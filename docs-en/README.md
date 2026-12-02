@@ -12,7 +12,7 @@ MiniCode is a terminal coding agent built on the MiniCore kernel: the interactiv
 
 - Prompts and context are sent to the provider you configure. Configured MCP and LSP servers may also receive data or perform external effects.
 - The path jail, bash guard (platform-aware shell tokenizer + mutation-verb denylist), WorkMode, PermissionMode, and tool access policy constrain execution; they do not guarantee that model output is correct.
-- `fetchPinnedUrl` pins addresses to prevent SSRF on pricing, DNS strict/noCache is used during compaction, the verifier caps `maxBuffer` at 32 MB and classifies infrastructure failures, and undo/restore is fail-closed (a failed `rm` is recorded as `skipped`).
+- `fetchPinnedUrl` pins addresses to prevent SSRF on pricing, DNS strict/noCache is used during compaction, the verifier caps captured output at 256 KiB (`VERIFY_MAX_CAPTURE_BYTES`) and classifies infrastructure failures, and undo/restore is fail-closed (a failed `rm` is recorded as `skipped`).
 - Operational limits and contracts are described in the active guides in this directory. Dated audit reports have been trimmed from the documentation baseline.
 
 ## Documentation map

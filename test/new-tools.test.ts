@@ -2,12 +2,13 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { deflateSync } from "node:zlib"
 import { createPermissionHandler } from "../src/policy/permission.ts"
 import { osSandboxAvailable } from "../src/sandbox/os.ts"
 import { codeRunTool } from "../src/tools/code_run.ts"
 import { deleteFileTool } from "../src/tools/delete_file.ts"
 import { moveFileTool } from "../src/tools/move_file.ts"
-import { readImageTool } from "../src/tools/read_image.ts"
+import { exceedsVisionLimits, readImageTool, visionPatchCount } from "../src/tools/read_image.ts"
 
 // Regression test 4 tool P13 P0: move_file, delete_file, read_image, code_run.
 // Hermetic: tiap test memakai tmp dir sendiri; tanpa jaringan; tanpa TTY.
@@ -92,6 +93,44 @@ const PNG_1X1 = Buffer.from(
   "base64",
 )
 
+// [Audit 2026-12-01] PNG noisy valid untuk menguji auto-resize. Buffer nol
+// (dipakai test lain) BUKAN gambar valid — jalur fallback tetap menolak.
+function pngChunk(type: string, data: Uint8Array): Buffer {
+  const len = Buffer.alloc(4)
+  len.writeUInt32BE(data.length)
+  const t = Buffer.from(type, "ascii")
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(
+    (Bun.hash as unknown as { crc32(b: Uint8Array): number }).crc32(Buffer.concat([t, data])) >>> 0,
+  )
+  return Buffer.concat([len, t, data, crc])
+}
+function noisyPng(width: number, height: number, seed = 12345): Buffer {
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 2
+  const raw = Buffer.alloc((width * 3 + 1) * height)
+  let s = seed >>> 0
+  for (let y = 0; y < height; y++) {
+    const off = y * (width * 3 + 1)
+    raw[off] = 0
+    for (let x = 0; x < width; x++) {
+      s = (s * 1664525 + 1013904223) >>> 0
+      raw[off + 1 + x * 3] = s & 0xff
+      raw[off + 2 + x * 3] = (s >>> 8) & 0xff
+      raw[off + 3 + x * 3] = (s >>> 16) & 0xff
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw, { level: 6 })),
+    pngChunk("IEND", new Uint8Array()),
+  ])
+}
+
 test("read_image: base64 + mime + estimasi token", async () => {
   writeFileSync(join(dir, "img.png"), PNG_1X1)
   const r = (await readImageTool.execute({ path: "img.png" }, ctx())) as string
@@ -122,6 +161,40 @@ test("read_image: gambar yang lolos 2MB TAPI melewati batas b64 kernel ditolak (
   writeFileSync(join(dir, "small.png"), PNG_1X1)
   const r = (await readImageTool.execute({ path: "small.png" }, ctx())) as string
   expect(r).toContain("data:image/png;base64,")
+})
+
+const hasBunImage = typeof (Bun as { Image?: unknown }).Image === "function"
+test.skipIf(!hasBunImage)(
+  "read_image: gambar valid besar di-auto-resize sampai muat batas b64",
+  async () => {
+    writeFileSync(join(dir, "noisy.png"), noisyPng(800, 600))
+    const r = (await readImageTool.execute({ path: "noisy.png" }, ctx())) as string
+    expect(r).toContain("auto-resized")
+    expect(r).toMatch(/data:image\/(jpeg|webp);base64,/)
+    const b64 = r.slice(r.indexOf("base64,") + "base64,".length, r.indexOf("\n"))
+    expect(b64.length).toBeLessThanOrEqual(16_184)
+  },
+)
+
+test("read_image: binary=true mengembalikan byte mentah untuk image-part provider", async () => {
+  writeFileSync(join(dir, "raw.png"), PNG_1X1)
+  const r = await readImageTool.execute({ path: "raw.png", binary: true }, ctx())
+  expect(r).toBeInstanceOf(Uint8Array)
+  expect((r as Uint8Array)[0]).toBe(0x89)
+})
+
+test("read_image: binary menolak berkas yang bukan gambar", async () => {
+  writeFileSync(join(dir, "not-image.png"), Buffer.from("hello"))
+  await expect(
+    readImageTool.execute({ path: "not-image.png", binary: true }, ctx()),
+  ).rejects.toThrow(/not a recognized image/)
+})
+
+test("vision limits: patch 32px + sisi maksimum", () => {
+  expect(visionPatchCount(4536, 8064)).toBe(35_784)
+  expect(exceedsVisionLimits(4536, 8064)).toBe(true)
+  expect(exceedsVisionLimits(1024, 768)).toBe(false)
+  expect(exceedsVisionLimits(8001, 100)).toBe(true)
 })
 
 test("code_run: menolak tanpa sandbox", async () => {

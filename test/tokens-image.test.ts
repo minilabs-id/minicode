@@ -17,8 +17,8 @@ describe("estimateMessage sadar-gambar", () => {
       defaultTokenEstimator,
     )
     // Kode lama: est("[image:image/png]") ≈ 5 token → budget buta.
-    expect(n).toBeGreaterThanOrEqual(3000)
-    expect(n).toBeLessThan(6000)
+    expect(n).toBeGreaterThanOrEqual(1_500)
+    expect(n).toBeLessThan(2_000)
   })
 
   test("hasil tool Uint8Array tak meledak via JSON.stringify", () => {

@@ -85,6 +85,7 @@ export interface UiTurnSummary {
   toolsCancelled: number
   toolsInterrupted: number
   filesChanged: number
+  denialReasons?: Record<string, number>
   checkpointId?: string
   testSummary?: { passed: number; failed: number; summary: string }
   evidenceComplete?: boolean

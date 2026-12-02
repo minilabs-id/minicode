@@ -313,6 +313,18 @@ function normalizedPath(path: string): string {
   return path.replace(/\\/g, "/").replace(/^\.\/+/, "")
 }
 
+/** [Audit 2026-12-02 / R9] Label alasan denial yang aman untuk recap (tanpa path). */
+function normalizeRecapDenial(reason?: string): string {
+  if (!reason) return "other"
+  const r = reason.trim().toLowerCase()
+  if (r.includes("allowlist")) return "allowlist"
+  if (r.includes("jail") || r.includes("outside workspace")) return "jail"
+  if (r.includes("sensitive")) return "sensitive"
+  if (r.includes("invalid")) return "invalid-arguments"
+  if (r.includes("bash") || r.includes("guard")) return "bash-guard"
+  return "other"
+}
+
 export function deriveTurnSummary(
   state: PresentationState,
   sessionId: string,
@@ -326,6 +338,7 @@ export function deriveTurnSummary(
   let toolsDenied = 0
   let toolsCancelled = 0
   let toolsInterrupted = 0
+  const denialReasons: Record<string, number> = {}
   const paths = new Set<string>()
   let passed = 0
   let failed = 0
@@ -335,8 +348,11 @@ export function deriveTurnSummary(
   for (const activity of activities) {
     if (activity.status === "completed") toolsOk++
     else if (activity.status === "failed") toolsFailed++
-    else if (activity.status === "denied") toolsDenied++
-    else if (activity.status === "cancelled") toolsCancelled++
+    else if (activity.status === "denied") {
+      toolsDenied++
+      const reason = normalizeRecapDenial(activity.denyReason)
+      denialReasons[reason] = (denialReasons[reason] ?? 0) + 1
+    } else if (activity.status === "cancelled") toolsCancelled++
     else if (activity.status === "interrupted") toolsInterrupted++
     const receipt = activity.receipt
     if (!receipt) {
@@ -361,6 +377,7 @@ export function deriveTurnSummary(
     toolsCancelled,
     toolsInterrupted,
     filesChanged: paths.size,
+    ...(Object.keys(denialReasons).length > 0 ? { denialReasons } : {}),
     ...(checkpointId ? { checkpointId } : {}),
     ...(testSummaries.length > 0
       ? { testSummary: { passed, failed, summary: testSummaries.join("; ") } }

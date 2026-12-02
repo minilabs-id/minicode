@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.53.3] - 2026-12-02
+
+### Fixed — gambar, blob durable, dan estimasi konteks
+
+- **OpenAI Chat Completions:** gambar pada tool result tidak lagi dikirim sebagai `image_url` di role `tool` (wire menolak bentuk itu). Tool result menjadi teks + placeholder, lalu synthetic `user` message membawa gambar setelah seluruh run tool — termasuk tool call paralel.
+- **Responses API:** `Uint8Array` tidak lagi diubah menjadi base64 oleh router; `function_call_output` kini benar-benar memakai `input_image`.
+- **Estimasi token gambar:** content-part vision memakai `estimateVisionTokens` (flat 1.500, patch-based bila dimensi tersedia), bukan ukuran base64; estimator teks data-URL tetap dipertahankan.
+- **Blob sidecar durable:** tabel additive `blob_meta`/`blob_refs` + backfill migrasi; ref disinkronkan pada save, shrink, branch, delete, dan TTL purge. Hidrasi memakai ref, dengan fallback sesi legacy. Kuota `MINICODE_BLOB_MAX_BYTES_PER_SESSION` (default 32 MB) hanya menolak gambar baru — tidak menulis ulang history.
+- **Integritas blob:** SHA-256 diverifikasi saat baca; file korup menjadi descriptor. Tulis ulang atomik dengan retry `EPERM/EACCES/EBUSY` untuk Windows.
+- **GC blob:** sweep dijalankan setelah commit TTL/CLI (bukan di dalam transaksi), dengan grace 1 jam untuk race lintas proses; meta orphan ikut dibersihkan.
+- **Export sesi:** `sessions export` mengeluarkan marker JSON (bukan index map `Uint8Array`); opsi `--with-blobs --out <dir>` menyertakan `messages.jsonl`, `manifest.json`, dan file blob.
+- **Anthropic:** request dengan >20 gambar mengganti gambar tertua dengan teks agar tidak kena batas dimensi banyak-gambar.
+- **Blob location:** sidecar dibaca dari `sessions.cwd`, bukan cwd pemanggil, sehingga resume dari DB global/workspace lain tetap menemukan gambar.
+
 ## [0.53.2] - 2026-11-28
 
 ### Fixed

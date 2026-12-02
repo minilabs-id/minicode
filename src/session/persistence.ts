@@ -7,6 +7,19 @@ import { isSqliteContention } from "../lib/db-path.ts"
 import { perfCount, perfEnabled } from "../lib/perf-debug.ts"
 import { scrubSecrets } from "../policy/scrub.ts"
 import { type DomainEvent, DURABILITY, EVENT_SCHEMA_VERSION } from "../presentation/events.ts"
+import {
+  blobPath,
+  collectImageHashes,
+  collectImageMarkers,
+  gcOrphanBlobs,
+  hashBytes,
+  MAX_BLOB_BYTES,
+  makeImageMarker,
+  markerJson,
+  markerObject,
+  readBlobSync,
+  writeBlob,
+} from "./blobs.ts"
 
 // `local=true` = SELALU `<cwd>/.minicode/sessions.db`, tanpa fallback ke
 // `~/.minicode` global. Fallback global itu benar untuk histori lintas-repo,
@@ -82,14 +95,73 @@ export {
 
 // JSON-safe serialization: konten binary (Uint8Array) jangan di-stringify jadi
 // array ribuan angka — cukup placeholder agar DB tidak menggembung.
+// [Audit 2026-12-01 / R10] Binary image tak bisa disimpan utuh di kolom TEXT
+// (dan jangan sampai JSON.stringify(Uint8Array) meledak jadi index map).
+// Simpan deskriptor actionable; model bisa memanggil read_image lagi.
+function imageMimeOfBytes(bytes: Uint8Array): string | undefined {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e)
+    return "image/png"
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff)
+    return "image/jpeg"
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46)
+    return "image/gif"
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  )
+    return "image/webp"
+  return undefined
+}
+
+function describeBinaryForStorage(bytes: Uint8Array): string {
+  const mime = imageMimeOfBytes(bytes)
+  return mime
+    ? `[image omitted after resume: ${mime}, ${bytes.byteLength} bytes; call read_image again to reload]`
+    : `[binary: ${bytes.byteLength} bytes]`
+}
+
 function safeContent(value: unknown): string {
-  if (value instanceof Uint8Array) return `[binary: ${value.length} bytes]`
+  if (value instanceof Uint8Array) {
+    if (value.byteLength > MAX_BLOB_BYTES) return JSON.stringify(describeBinaryForStorage(value))
+    return markerJson(makeImageMarker(value))
+  }
   if (Array.isArray(value)) {
-    for (const p of value) {
-      if (p instanceof Uint8Array) return `[binary: ${value.length} parts]`
-      if (p && typeof p === "object" && (p as { data?: unknown }).data instanceof Uint8Array) {
-        return `[binary: ${value.length} parts (image)]`
-      }
+    // ContentPart[] dengan image: teks dipertahankan, data menjadi marker hash.
+    const hasImage = value.some(
+      (p) =>
+        p instanceof Uint8Array ||
+        (p != null &&
+          typeof p === "object" &&
+          (p as { data?: unknown }).data instanceof Uint8Array),
+    )
+    if (hasImage) {
+      const parts = value.map((p) => {
+        if (p && typeof p === "object" && "text" in p) {
+          return { type: "text", text: String((p as { text: unknown }).text) }
+        }
+        const data =
+          p instanceof Uint8Array
+            ? p
+            : (p as { data?: unknown } | null)?.data instanceof Uint8Array
+              ? (p as { data: Uint8Array }).data
+              : null
+        if (!data) return p
+        if (data.byteLength > MAX_BLOB_BYTES) {
+          return { type: "text", text: describeBinaryForStorage(data) }
+        }
+        const mime = (p as { mime?: unknown } | null)?.mime
+        return {
+          $minicodeImage: makeImageMarker(data, typeof mime === "string" ? mime : undefined),
+        }
+      })
+      return JSON.stringify(parts)
     }
   }
   try {
@@ -159,6 +231,8 @@ function stripAnsi(value: string): string {
 }
 
 function scrubStoredValue(value: unknown): unknown {
+  // [Audit 2026-12-01 / R10] Jangan Object.entries(Uint8Array) -> jutaan index.
+  if (value instanceof Uint8Array) return describeBinaryForStorage(value)
   if (typeof value === "string") {
     const clean = stripAnsi(scrubSecrets(value))
     return clean.length > MAX_STORED_STRING_CHARS
@@ -686,6 +760,53 @@ function normalizeMessageTupleForDedup(m: StoredMsg): Norm {
 const AUTO_PURGE_INTERVAL_MS = 60 * 60 * 1000
 let lastAutoPurgeAt = 0
 
+/** Kuota blob per sesi. 0 = nonaktif. Default 32 MB. */
+const DEFAULT_BLOB_SESSION_QUOTA_BYTES = 32 * 1024 * 1024
+
+function blobSessionQuotaBytes(): number {
+  const raw = process.env.MINICODE_BLOB_MAX_BYTES_PER_SESSION
+  if (raw == null || raw === "") return DEFAULT_BLOB_SESSION_QUOTA_BYTES
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_BLOB_SESSION_QUOTA_BYTES
+}
+
+/** Byte blob yang masih direferensikan satu sesi (meta join refs). */
+function sessionBlobBytes(db: Database, sessionId: string): number {
+  try {
+    const row = db
+      .prepare(
+        "SELECT COALESCE(SUM(bytes), 0) AS n FROM blob_meta WHERE hash IN (SELECT hash FROM blob_refs WHERE session_id = ?)",
+      )
+      .get(sessionId) as { n: number } | null
+    return typeof row?.n === "number" ? row.n : 0
+  } catch {
+    return 0
+  }
+}
+
+/** Catat meta+ref untuk marker gambar pada satu baris pesan. */
+function recordBlobRefs(
+  db: Database,
+  sessionId: string,
+  threadId: string,
+  seq: number,
+  content: unknown,
+  now = Date.now(),
+): void {
+  const markers = collectImageMarkers(content)
+  if (markers.length === 0) return
+  const insMeta = db.prepare(
+    "INSERT OR IGNORE INTO blob_meta(hash, bytes, mime, created_at) VALUES (?, ?, ?, ?)",
+  )
+  const insRef = db.prepare(
+    "INSERT OR IGNORE INTO blob_refs(session_id, thread_id, seq, hash) VALUES (?, ?, ?, ?)",
+  )
+  for (const marker of markers) {
+    insMeta.run(marker.hash, marker.bytes, marker.mime, now)
+    insRef.run(sessionId, threadId, seq, marker.hash)
+  }
+}
+
 export async function saveSession(
   id: string,
   cwd: string | undefined,
@@ -706,6 +827,12 @@ export async function saveSession(
   try {
     await withSessionDbAsync(cwd, async (db) => {
       const now = Date.now()
+      // Kuota per sesi: sisa byte untuk gambar BARU. Gambar lama tidak
+      // dihapus/diubah (append-only); yang tak muat menjadi descriptor.
+      const quota = blobSessionQuotaBytes()
+      const remaining = quota > 0 ? Math.max(0, quota - sessionBlobBytes(db, id)) : Infinity
+      await persistMessageBlobs(messages, cwd, remaining)
+      const expiredCwds = new Set<string>()
       const txn = db.transaction(() => {
         // P2.2: CAS generasi + mutasi = SATU transaksi. Lempar di sini → rollback
         // total (tak ada tulis parsial), dan withBusyRetry tak menyentuh error ini
@@ -811,6 +938,7 @@ export async function saveSession(
               allocateHistoryEventId(),
               opts?.runId ?? null,
             )
+            recordBlobRefs(db, id, tid, i, w[1], stamp)
           }
         } else if (changed) {
           // P2.7: saveSession APPEND-ONLY. Riwayat menyusut ATAU prefix berubah
@@ -901,13 +1029,20 @@ export async function saveSession(
         if (now - lastAutoPurgeAt >= AUTO_PURGE_INTERVAL_MS) {
           lastAutoPurgeAt = now
           try {
-            purgeExpired(db, now)
+            purgeExpired(db, now, expiredCwds)
           } catch (e) {
             process.stderr.write(`[warn] persistence: TTL purge failed: ${(e as Error).message}\n`)
           }
         }
       })
       await withBusyRetry(() => txn())
+      // [Audit 2026-12-02] File GC SETELAH commit: jangan lakukan unlink di
+      // dalam transaksi tulis. Grace 1 jam melindungi blob proses lain yang
+      // belum sempat commit barisnya. Pakai handle DB yang SAMA (bukan buka
+      // ulang per cwd, yang bisa menunjuk DB berbeda).
+      for (const expiredCwd of expiredCwds) {
+        sweepBlobsForDatabase(db, expiredCwd, 60 * 60 * 1000)
+      }
     })
   } finally {
     perfCount("persist.saveSession", perfEnabled() ? performance.now() - __t : 0, messages.length)
@@ -922,7 +1057,16 @@ export function getSessionTtlDays(): number {
   return Number.isFinite(n) && n >= 0 ? n : 30
 }
 
-export function purgeExpired(db: Database, now = Date.now()): number {
+export function purgeExpired(
+  db: Database,
+  now = Date.now(),
+  /**
+   * [Audit 2026-12-02] Workspace yang kehilangan sesi. File sidecar TIDAK
+   * dihapus di sini (ini berjalan di dalam transaksi tulis); pemanggil
+   * melakukan sweep setelah commit.
+   */
+  expiredCwds?: Set<string>,
+): number {
   const days = getSessionTtlDays()
   if (days <= 0) return 0
   const ttlMs = days * 24 * 60 * 60 * 1000
@@ -961,6 +1105,7 @@ export function purgeExpired(db: Database, now = Date.now()): number {
     for (const [cwd, ids] of byCwd) {
       const tasks = new TaskStore(cwd)
       const resolvedCwd = cwd ?? process.cwd()
+      expiredCwds?.add(resolvedCwd)
       for (const sid of ids) {
         // 1. invalidate in-flight executions, 2. remove task rows, 3. remove derived todo/plan files.
         tasks.bumpSessionIncarnation(sid)
@@ -999,6 +1144,7 @@ export function purgeExpired(db: Database, now = Date.now()): number {
     db.prepare(
       "DELETE FROM history_projections WHERE session_id NOT IN (SELECT id FROM sessions)",
     ).run()
+    db.prepare("DELETE FROM blob_refs WHERE session_id NOT IN (SELECT id FROM sessions)").run()
   } catch {}
   try {
     db.prepare(
@@ -1028,6 +1174,138 @@ function parseContent(s: string): unknown {
   }
 }
 
+function describeMarker(marker: { mime: string; bytes: number }): string {
+  return `[image omitted after resume: ${marker.mime}, ${marker.bytes} bytes; call read_image again to reload]`
+}
+
+/** Reload sidecar marker menjadi Uint8Array (tool result) / image part. */
+function resolveStoredContent(value: unknown, cwd?: string, allowed?: Set<string>): unknown {
+  const marker = markerObject(value)
+  if (marker) {
+    if (allowed && !allowed.has(marker.hash)) return describeMarker(marker)
+    const bytes = readBlobSync(cwd, marker.hash)
+    return bytes ?? describeMarker(marker)
+  }
+  if (Array.isArray(value)) {
+    return value.map((part) => {
+      const m = markerObject(part)
+      if (!m) return part
+      if (allowed && !allowed.has(m.hash)) return { type: "text", text: describeMarker(m) }
+      const bytes = readBlobSync(cwd, m.hash)
+      return bytes
+        ? { type: "image", data: bytes, mime: m.mime }
+        : { type: "text", text: describeMarker(m) }
+    })
+  }
+  return value
+}
+
+/** Tulis sidecar untuk semua binary content sebelum baris DB dimaterialisasi. */
+const persistedBlobBytes = new WeakMap<Uint8Array, { hash: string }>()
+
+function blobStillStored(cwd: string | undefined, data: Uint8Array): boolean {
+  const cached = persistedBlobBytes.get(data)
+  return cached !== undefined && existsSync(blobPath(cwd, cached.hash))
+}
+
+async function persistMessageBlobs(
+  messages: readonly unknown[],
+  cwd?: string,
+  budgetBytes = Number.POSITIVE_INFINITY,
+): Promise<void> {
+  let remaining = budgetBytes
+  const limit = Number.isFinite(remaining)
+  for (const raw of messages) {
+    const content = (raw as { content?: unknown } | null)?.content
+    if (content instanceof Uint8Array) {
+      if (blobStillStored(cwd, content)) continue
+      const hash = hashBytes(content)
+      const already = existsSync(blobPath(cwd, hash))
+      if (!already && limit && content.byteLength > remaining) continue
+      const marker = await writeBlob(cwd, content).catch(() => null)
+      if (marker) {
+        persistedBlobBytes.set(content, marker)
+        if (!already && limit) remaining -= content.byteLength
+      }
+      continue
+    }
+    if (!Array.isArray(content)) continue
+    for (const part of content) {
+      const data = (part as { data?: unknown } | null)?.data
+      if (!(data instanceof Uint8Array)) continue
+      if (blobStillStored(cwd, data)) continue
+      const hash = hashBytes(data)
+      const already = existsSync(blobPath(cwd, hash))
+      if (!already && limit && data.byteLength > remaining) continue
+      const mime = (part as { mime?: unknown } | null)?.mime
+      const marker = await writeBlob(cwd, data, typeof mime === "string" ? mime : undefined).catch(
+        () => null,
+      )
+      if (marker) {
+        persistedBlobBytes.set(data, marker)
+        if (!already && limit) remaining -= data.byteLength
+      }
+    }
+  }
+}
+
+/**
+ * Hash blob yang masih direferensikan messages di DB ini.
+ * Dipakai sweep pasca-commit; jangan membuka DB lain untuk workspace yang
+ * berbeda (DB global bisa memuat sesi dari beberapa cwd).
+ */
+export function referencedBlobHashes(db: Database): Set<string> {
+  const referenced = new Set<string>()
+  // Ref table adalah otoritas. Scan marker hanya untuk DB/legacy yang belum
+  // punya ref sama sekali; setelah migrasi, hindari O(messages) tiap sweep.
+  try {
+    const count = db.prepare("SELECT COUNT(*) AS n FROM blob_refs").get() as { n: number } | null
+    if ((count?.n ?? 0) > 0) {
+      const refs = db.prepare("SELECT DISTINCT hash FROM blob_refs").all() as { hash: string }[]
+      for (const row of refs) referenced.add(row.hash)
+      return referenced
+    }
+  } catch {}
+  try {
+    const rows = db
+      .prepare("SELECT content FROM messages WHERE content LIKE '%$minicodeImage%'")
+      .all() as { content: string }[]
+    for (const row of rows) for (const hash of collectImageHashes(row.content)) referenced.add(hash)
+  } catch {}
+  return referenced
+}
+
+export function sweepBlobsForDatabase(db: Database, cwd: string, graceMs = 0): number {
+  try {
+    db.prepare("DELETE FROM blob_meta WHERE hash NOT IN (SELECT hash FROM blob_refs)").run()
+  } catch {}
+  return gcOrphanBlobs(cwd, referencedBlobHashes(db), { graceMs })
+}
+
+/**
+ * Hapus sidecar yang tidak lagi direferensikan messages mana pun.
+ * Diekspor untuk sweep setelah purge TTL/CLI (di luar transaksi tulis).
+ */
+export async function sweepSessionBlobs(cwd?: string, graceMs = 0): Promise<number> {
+  let db: Database | undefined
+  try {
+    db = open(cwd)
+    try {
+      db.prepare("DELETE FROM blob_meta WHERE hash NOT IN (SELECT hash FROM blob_refs)").run()
+    } catch {}
+    const referenced = referencedBlobHashes(db)
+    db.close()
+    db = undefined
+    return gcOrphanBlobs(cwd, referenced, { graceMs })
+  } catch {
+    return 0
+  } finally {
+    try {
+      db?.close()
+    } catch {}
+  }
+}
+
 type StoredMessageRow = {
   seq: number
   role: string
@@ -1041,7 +1319,35 @@ type StoredMessageRow = {
 
 // P2.4: dekoder baris→pesan TUNGGAL (dipakai loadSession kompatibel +
 // loadThreadHistory ketat). Satu jalur decode = tak ada divergensi bentuk.
-function decodeMessageRows(rows: StoredMessageRow[]): unknown[] {
+/** [Audit 2026-12-02] Ref per-seq; null = sesi legacy tanpa ref (fallback marker). */
+function blobRefsForThread(
+  db: Database,
+  sessionId: string,
+  threadId: string,
+): Map<number, Set<string>> | null {
+  try {
+    const rows = db
+      .prepare("SELECT seq, hash FROM blob_refs WHERE session_id = ? AND thread_id = ?")
+      .all(sessionId, threadId) as { seq: number; hash: string }[]
+    if (rows.length === 0) return null
+    const bySeq = new Map<number, Set<string>>()
+    for (const row of rows) {
+      const set = bySeq.get(row.seq) ?? new Set<string>()
+      set.add(row.hash)
+      bySeq.set(row.seq, set)
+    }
+    return bySeq
+  } catch {
+    return null
+  }
+}
+
+function decodeMessageRows(
+  rows: StoredMessageRow[],
+  cwd?: string,
+  hydrate = true,
+  refsBySeq?: Map<number, Set<string>> | null,
+): unknown[] {
   // `reasoning` ditulis lewat safeContent (JSON) supaya ikut scrub + cap
   // seperti `content`, jadi dibalik simetris di sini. String kosong
   // diperlakukan absen: menyetel `reasoning: ""` / `isError: false` di setiap
@@ -1060,7 +1366,9 @@ function decodeMessageRows(rows: StoredMessageRow[]): unknown[] {
       r.toolCalls && r.toolCalls !== "null" ? parseContent(r.toolCalls) : undefined
     return {
       role: r.role,
-      content: parseContent(r.content),
+      content: hydrate
+        ? resolveStoredContent(parseContent(r.content), cwd, refsBySeq?.get(r.seq))
+        : parseContent(r.content),
       ...(Array.isArray(rawToolCalls) ? { toolCalls: rawToolCalls } : {}),
       ...(r.toolCallId ? { toolCallId: r.toolCallId } : {}),
       ...(r.name ? { name: r.name } : {}),
@@ -1117,6 +1425,10 @@ export function saveSessionWorkMode(
 export function loadSession(
   id: string,
   cwd?: string,
+  opts?: {
+    /** false = kembalikan marker JSON mentah (export), bukan byte gambar. */
+    hydrate?: boolean
+  },
 ): {
   messages: unknown[]
   system?: string
@@ -1143,7 +1455,10 @@ export function loadSession(
         "SELECT * FROM messages WHERE session_id = ? AND (thread_id = ? OR thread_id IS NULL) ORDER BY seq",
       )
       .all(id, tid) as StoredMessageRow[]
-    const messages = decodeMessageRows(rows)
+    // [Audit 2026-12-02] Sidecar blob milik `sessions.cwd`, bukan cwd pemanggil:
+    // DB global bisa memuat sesi dari workspace lain tanpa kehilangan gambar.
+    const refs = opts?.hydrate === false ? null : blobRefsForThread(db, id, tid)
+    const messages = decodeMessageRows(rows, sess.cwd || cwd, opts?.hydrate !== false, refs)
     const turnRow = db
       .prepare("SELECT MAX(turn_idx) as m FROM turns WHERE session_id = ?")
       .get(id) as { m: number | null } | null
@@ -1359,13 +1674,26 @@ export function loadSessionMeta(
 
 // P2.4: baca histori SATU thread (ketat: tanpa NULL transisional).
 // Beda dari loadSession (kompatibel): di sini thread scope eksplisit.
+/** [Audit 2026-12-02] Blob mengikuti workspace pemilik sesi, bukan pemanggil. */
+function blobCwdForSession(db: Database, sessionId: string, fallback?: string): string | undefined {
+  const row = db.prepare("SELECT cwd FROM sessions WHERE id = ?").get(sessionId) as {
+    cwd: string | null
+  } | null
+  return row?.cwd || fallback
+}
+
 export function loadThreadHistory(sessionId: string, threadId: string, cwd?: string): unknown[] {
   const db = open(cwd)
   try {
     const rows = db
       .prepare("SELECT * FROM messages WHERE session_id = ? AND thread_id = ? ORDER BY seq")
       .all(sessionId, threadId) as StoredMessageRow[]
-    return decodeMessageRows(rows)
+    return decodeMessageRows(
+      rows,
+      blobCwdForSession(db, sessionId, cwd),
+      true,
+      blobRefsForThread(db, sessionId, threadId),
+    )
   } finally {
     db.close()
   }
@@ -1384,7 +1712,12 @@ export function loadThreadHistoryWithSeq(
     const rows = db
       .prepare("SELECT * FROM messages WHERE session_id = ? AND thread_id = ? ORDER BY seq")
       .all(sessionId, threadId) as StoredMessageRow[]
-    const decoded = decodeMessageRows(rows)
+    const decoded = decodeMessageRows(
+      rows,
+      blobCwdForSession(db, sessionId, cwd),
+      true,
+      blobRefsForThread(db, sessionId, threadId),
+    )
     return decoded.map((message, i) => ({ seq: rows[i]!.seq, message }))
   })
 }
@@ -3196,6 +3529,10 @@ export function shrinkThreadHistory(
       const ins = db.prepare(
         "INSERT INTO messages (session_id, thread_id, seq, role, content, toolCalls, toolCallId, name, reasoning, is_error, ts, event_id, run_id, migrated, migrated_compacted, projection_note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
+      db.prepare("DELETE FROM blob_refs WHERE session_id = ? AND thread_id = ?").run(
+        sessionId,
+        threadId,
+      )
       db.prepare("DELETE FROM messages WHERE session_id = ? AND thread_id = ?").run(
         sessionId,
         threadId,
@@ -3234,6 +3571,7 @@ export function shrinkThreadHistory(
             got.migrated_compacted,
             got.projection_note,
           )
+          recordBlobRefs(db, sessionId, threadId, i, w[1], now)
         } else {
           // Slot baru/berubah: identitas fresh, tanpa atribusi run (proyeksi
           // dan validitas tak boleh membaca klaim palsu), provenance shrink.
@@ -3255,6 +3593,7 @@ export function shrinkThreadHistory(
             1,
             null,
           )
+          recordBlobRefs(db, sessionId, threadId, i, w[1], now)
         }
       }
       // Shrink menomori ulang seq: proyeksi thread mana pun tak lagi valid —
@@ -3385,6 +3724,7 @@ async function deleteSessionCompletely(id: string, cwd?: string): Promise<void> 
       db.prepare("DELETE FROM turns WHERE session_id = ?").run(kid.id)
       db.prepare("DELETE FROM turn_ledger WHERE session_id = ?").run(kid.id)
       db.prepare("DELETE FROM presentation_events WHERE session_id = ?").run(kid.id)
+      db.prepare("DELETE FROM blob_refs WHERE session_id = ?").run(kid.id)
       db.prepare("DELETE FROM sessions WHERE id = ?").run(kid.id)
     }
     // P2.2: peta alias + rekaman takeover ikut terhapus (satu txn sama).
@@ -3402,6 +3742,8 @@ async function deleteSessionCompletely(id: string, cwd?: string): Promise<void> 
     // v7.31: hapus provenance ringkasan bersama proyeksinya (lihat atas).
     db.prepare("DELETE FROM history_summaries WHERE session_id = ?").run(id)
     db.prepare("DELETE FROM history_projections WHERE session_id = ?").run(id)
+    // [Audit 2026-12-02] Ref blob ikut mati; file/meta dibersihkan sweep.
+    db.prepare("DELETE FROM blob_refs WHERE session_id = ?").run(id)
   })
   try {
     await withBusyRetry(() => txn())
@@ -3428,6 +3770,10 @@ export async function deleteSession(id: string, cwd?: string) {
   // Operasi kanonik memiliki bump incarnation + cleanup TaskStore + hapus baris
   // sesi, sehingga urutan/semantika gagal tak bisa menyimpang.
   await deleteSessionCompletely(id, cwd)
+  // [Audit 2026-12-02 / R10b] Buang sidecar yang tidak lagi direferensikan.
+  try {
+    await sweepSessionBlobs(cwd)
+  } catch {}
   // Lifecycle: jurnal ikut hapus sesi (best-effort; tak boleh gagalkan hapus).
   try {
     const { deleteJournalFile } = await import("./journal.ts")
@@ -3607,6 +3953,7 @@ export async function branchSession(
         r.migrated_compacted,
         r.projection_note,
       )
+      recordBlobRefs(db, dstId, r.thread_id ?? DEFAULT_THREAD_ID, r.seq, r.content, now)
     }
     copied = branchRows.length
     if (opts?.beforeOrdinal !== undefined) {

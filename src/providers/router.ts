@@ -38,7 +38,13 @@ function fixRequest(req: StreamRequest): StreamRequest {
 }
 
 function needsBinaryFix(p: ModelProvider): boolean {
-  return (p as unknown as { kind?: string }).kind !== "anthropic"
+  // [Audit 2026-12-01 / R10] openai-compat punya cabang image_url native
+  // (sniff magic bytes). Dulu router mengubah Uint8Array menjadi base64 string
+  // untuk SEMUA non-anthropic, sehingga cabang itu tidak pernah tercapai.
+  // Responses API juga native: function_call_output menerima input_image;
+  // mengubahnya menjadi base64 lebih dulu membuat cabang itu dead code.
+  const kind = (p as unknown as { kind?: string }).kind
+  return kind !== "anthropic" && kind !== "openai-compat" && kind !== "responses"
 }
 
 // Adapter resmi (`anthropic`, `responses`, dan kini `openai-compat` di

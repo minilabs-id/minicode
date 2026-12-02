@@ -12,7 +12,7 @@ import { isMcpToolName } from "../presentation/label.ts"
 import type { CanonicalScope } from "../session/verification.ts"
 import { createBashJobTools } from "../tools/bash.ts"
 import { withEvidence } from "../tools/evidence.ts"
-import { allTools, withMcpTools } from "../tools/index.ts"
+import { allTools, withActivityLabel, withMcpTools } from "../tools/index.ts"
 import { createWriteMemoryTool } from "../tools/memory.ts"
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -144,7 +144,10 @@ export async function setupToolLayer(
   if (jobOwnerSid) {
     const owned = createBashJobTools(jobOwnerSid)
     const rebind = new Map<string, Tool>([
-      ["bash", owned.bash],
+      // [Audit 2026-12-01] Instans bash produksi wajib ikut wrapper label;
+      // tanpa ini schema kehilangan `label` padahal system prompt menyuruh
+      // model mengirimnya (3x `unknown property: label` di sesi 56136f35).
+      ["bash", withActivityLabel(owned.bash)],
       ["bash_output", owned.bashOutput],
       ["bash_kill", owned.bashKill],
     ])

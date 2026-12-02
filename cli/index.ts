@@ -494,7 +494,14 @@ try {
       console.error(cErr.dim(`[loaded skill /${skill.name}]`))
     }
   }
-} catch {}
+} catch (skillErr) {
+  // Skill ialah kenyamanan, bukan syarat sesi jalan — tetap diam di default.
+  // MINICODE_DEBUG=1 menyisakan jejak saat expand gagal (mis. skill korup).
+  if (process.env.MINICODE_DEBUG === "1")
+    process.stderr.write(
+      cErr.dim(`[skill] expand failed: ${String((skillErr as Error)?.message ?? skillErr)}\n`),
+    )
+}
 
 // -- build session --
 const startupProgress = (await import("./tui.ts")).createStartupProgress({

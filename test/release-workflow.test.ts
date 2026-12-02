@@ -13,8 +13,18 @@ test("publish workflow requires matching semver tag and runs release gates on ch
   expect(workflow).toMatch(/refs\/tags\/v\$\{PKG_VERSION\}/)
   expect(workflow).toContain("bun x tsc --noEmit")
   expect(workflow).toContain("bun run lint")
-  expect(workflow).toContain("bun test")
-  expect(workflow).toContain("bun run gate:coverage")
+  // `bun test` hanya muncul di komentar publish.yml; gate:coverage-lah yang
+  // menjalankan suite penuh. Periksa langkah aktif + sumber gate, bukan komentar.
+  const activeWorkflow = workflow
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith("#"))
+    .join("\n")
+  expect(activeWorkflow).toMatch(/run: bun run gate:coverage\b/)
+  const coverageGate = await readFile(
+    join(import.meta.dir, "..", "scripts", "coverage-gate.ts"),
+    "utf8",
+  )
+  expect(coverageGate).toContain('"test", "--coverage"')
   expect(workflow).toContain("bun run gate:pack")
   expect(workflow).toContain("bun run audit:harness")
 })

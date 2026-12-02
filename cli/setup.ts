@@ -228,6 +228,7 @@ import { SESSION_RENEW_INTERVAL_MS } from "../src/task/session-authority.ts"
 import { setTaskTransitionSink, TaskStore } from "../src/task/store.ts"
 import { createTaskIdentityResolver, settleSessionVerifyingTasks } from "../src/task/sync.ts"
 import {
+  buildGateToolTraceRows,
   classifyToolResult,
   denyReasonOf,
   summarizeArgs,
@@ -2658,6 +2659,20 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // juga mengisolasi listener yang melempar). Deny diklasifikasi dari isi
   // observasi karena kernel hanya meng-emit execution:* untuk call yang lolos.
   const toolStarts = new Map<string, number>()
+  // [Audit 2026-12-01] Id yang sudah ditrace sebagai kind=tool. Gate failure
+  // (deny/validasi) tidak mengemit execution:*, jadi step:completed di bawah
+  // menulis barisnya; set ini mencegah baris ganda bila executor kustom
+  // mem-forward hasil deny lewat execution event.
+  const tracedToolIds = new Set<string>()
+  const rememberTracedTool = (id: string): boolean => {
+    if (!id || tracedToolIds.has(id)) return false
+    if (tracedToolIds.size >= 2048) {
+      const oldest = tracedToolIds.values().next().value
+      if (oldest !== undefined) tracedToolIds.delete(oldest)
+    }
+    tracedToolIds.add(id)
+    return true
+  }
   session.events.on("execution:started", (e) => {
     try {
       toolStarts.set(e.execution.call.id, Date.now())
@@ -2666,8 +2681,10 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   session.events.on("execution:completed", (e) => {
     try {
       const { call, result } = e.execution
+      rememberTracedTool(call.id)
       const t0 = toolStarts.get(call.id)
       if (t0 !== undefined) toolStarts.delete(call.id)
+      const requestInputTokens = usage.lastProviderTokens()?.inputTokens
       const kind = classifyToolResult(result)
       const reason = kind === "denied" ? denyReasonOf(result) : undefined
       void writeStepTrace(cwd, {
@@ -2689,6 +2706,9 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         // menelan seluruh error async di dalamnya (trace.ts), dan argumen
         // dibangun sinkron di bawah guard `try/catch` di atas.
         totalTokens: usage.getSession().totalTokens,
+        // [Audit 2026-12-01] Ukuran prompt request yang menghasilkan tool ini;
+        // `totalTokens` kumulatif tidak bisa menjawab "berapa konteks per step".
+        ...(requestInputTokens !== undefined ? { requestInputTokens } : {}),
       })
     } catch {}
   })
@@ -2698,6 +2718,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         bashObservationEpoch++
       }
       const s = e.step
+      const requestInputTokens = usage.lastProviderTokens()?.inputTokens
       void writeStepTrace(cwd, {
         sessionId,
         timestamp: new Date().toISOString(),
@@ -2711,7 +2732,20 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         // menelan seluruh error async di dalamnya (trace.ts), dan argumen
         // dibangun sinkron di bawah guard `try/catch` di atas.
         totalTokens: usage.getSession().totalTokens,
+        ...(requestInputTokens !== undefined ? { requestInputTokens } : {}),
       })
+      // [Audit 2026-12-01/02] Baris tool untuk hasil gate yang tidak punya
+      // execution:* — deny permission dan invalid-args. Helper murni agar bisa
+      // diuji tanpa createCliSession.
+      const rows = buildGateToolTraceRows({
+        sessionId,
+        step: s,
+        tracedIds: tracedToolIds,
+        sandbox: process.env.MINICODE_SANDBOX ?? "none",
+        totalTokens: usage.getSession().totalTokens,
+        ...(requestInputTokens !== undefined ? { requestInputTokens } : {}),
+      })
+      for (const row of rows) void writeStepTrace(cwd, row)
     } catch {}
   })
   // ── Phase C: soft-cap warning (host-side) ──

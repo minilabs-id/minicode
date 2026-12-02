@@ -6,7 +6,15 @@
 
 import { Database } from "bun:sqlite"
 import { expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync } from "node:fs"
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -234,6 +242,99 @@ test("P2.3: migrasi mempertahankan epoch + identitas + alias", async () => {
   expect(loadSession("s", cwd)!.messages.length).toBe(1)
 })
 
+test("P2.3: binary image disimpan sebagai sidecar + marker (bukan index map)", async () => {
+  const cwd = ws()
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
+  await saveSession(
+    "img",
+    cwd,
+    undefined,
+    [{ role: "tool", toolCallId: "t1", name: "read_image", content: png }] as never,
+    { t: 1 },
+  )
+  const loaded = loadSession("img", cwd)!
+  const content = (loaded.messages[0] as { content?: unknown } | undefined)?.content
+  expect(content).toBeInstanceOf(Uint8Array)
+  expect(Array.from(content as Uint8Array)).toEqual(Array.from(png))
+
+  // Resume + save lagi: marker deterministik di memori harus cocok dengan
+  // marker tersimpan (prefix dedup), bukan rewrite/duplikasi.
+  await saveSession(
+    "img",
+    cwd,
+    undefined,
+    [...(loaded.messages as never[]), { role: "user", content: "lanjut" }] as never,
+    { t: 2 },
+  )
+  expect(loadSession("img", cwd)!.messages.length).toBe(2)
+})
+
+test("P2.3: blob hilang → descriptor actionable; delete sesi membersihkan sidecar", async () => {
+  const cwd = ws()
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7])
+  await saveSession(
+    "img2",
+    cwd,
+    undefined,
+    [{ role: "tool", toolCallId: "t1", name: "read_image", content: png }] as never,
+    { t: 1 },
+  )
+  const blobDir = join(cwd, ".minicode", "blobs")
+  const [file] = readdirSync(blobDir)
+  expect(file).toBeDefined()
+  unlinkSync(join(blobDir, file!))
+  const content = (loadSession("img2", cwd)!.messages[0] as { content?: unknown } | undefined)
+    ?.content
+  expect(String(content)).toContain("image omitted after resume")
+
+  // Tulis ulang lalu hapus sesi: sidecar harus dibersihkan.
+  await saveSession(
+    "img2",
+    cwd,
+    undefined,
+    [{ role: "tool", toolCallId: "t1", name: "read_image", content: png }] as never,
+    { t: 2 },
+  )
+  expect(readdirSync(blobDir).length).toBeGreaterThan(0)
+  await deleteSession("img2", cwd)
+  expect(readdirSync(blobDir).filter((n) => /^[0-9a-f]{64}$/.test(n)).length).toBe(0)
+})
+
+test("P2.3: blob korup (sha mismatch) → descriptor, bukan byte salah", async () => {
+  const cwd = ws()
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 6, 6, 6])
+  await saveSession(
+    "corrupt",
+    cwd,
+    undefined,
+    [{ role: "tool", toolCallId: "t1", name: "read_image", content: png }] as never,
+    { t: 1 },
+  )
+  const blobDir = join(cwd, ".minicode", "blobs")
+  const [file] = readdirSync(blobDir)
+  writeFileSync(join(blobDir, file!), Buffer.from("rusak"))
+  const content = (loadSession("corrupt", cwd)!.messages[0] as { content?: unknown } | undefined)
+    ?.content
+  expect(String(content)).toContain("image omitted after resume")
+})
+
+test("P2.3: branch berbagi sidecar; hapus sumber tidak menghapus blob cabang", async () => {
+  const cwd = ws()
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 4, 3])
+  await saveSession(
+    "src",
+    cwd,
+    undefined,
+    [{ role: "tool", toolCallId: "t1", name: "read_image", content: png }] as never,
+    { t: 1 },
+  )
+  await branchSession("src", "dst", cwd)
+  await deleteSession("src", cwd)
+  const content = (loadSession("dst", cwd)!.messages[0] as { content?: unknown } | undefined)
+    ?.content
+  expect(content).toBeInstanceOf(Uint8Array)
+})
+
 test("P2.3: netralitas runtime — operasi existing tak mematerialisasi Thread/Run", async () => {
   const cwd = ws()
   await saveSession("a", cwd, undefined, [{ role: "user", content: "h" }], { t: 1 })
@@ -261,4 +362,83 @@ test("P2.3: tasks.db tak tersentuh skema sesi", async () => {
   await saveSession("s", cwd, undefined, [{ role: "user", content: "h" }], { t: 1 })
   expect(store.listTasks("s").length).toBe(1)
   expect(store.getSessionIncarnation("s")).toBe(1)
+})
+
+test("P2.3: export hydrate:false mengembalikan marker, bukan index map", async () => {
+  const cwd = ws()
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 7, 7])
+  await saveSession(
+    "exp",
+    cwd,
+    undefined,
+    [{ role: "tool", toolCallId: "t1", name: "read_image", content: png }] as never,
+    { t: 1 },
+  )
+  const hydrated = (loadSession("exp", cwd)!.messages[0] as { content?: unknown }).content
+  expect(hydrated).toBeInstanceOf(Uint8Array)
+  const raw = (loadSession("exp", cwd, { hydrate: false })!.messages[0] as { content?: unknown })
+    ?.content as Record<string, unknown> | undefined
+  expect(raw && typeof raw === "object").toBe(true)
+  expect(JSON.stringify(raw)).toContain("$minicodeImage")
+})
+
+test("P2.3: kuota sesi menolak gambar baru menjadi descriptor (tanpa rewrite)", async () => {
+  const cwd = ws()
+  const previous = process.env.MINICODE_BLOB_MAX_BYTES_PER_SESSION
+  process.env.MINICODE_BLOB_MAX_BYTES_PER_SESSION = "1"
+  try {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 8, 8, 8])
+    await saveSession(
+      "quota",
+      cwd,
+      undefined,
+      [{ role: "tool", toolCallId: "t1", name: "read_image", content: png }] as never,
+      { t: 1 },
+    )
+    const content = (loadSession("quota", cwd)!.messages[0] as { content?: unknown }).content
+    expect(String(content)).toContain("image omitted after resume")
+  } finally {
+    if (previous === undefined) delete process.env.MINICODE_BLOB_MAX_BYTES_PER_SESSION
+    else process.env.MINICODE_BLOB_MAX_BYTES_PER_SESSION = previous
+  }
+})
+
+test("P2.3: DB lama tanpa blob refs di-backfill saat migrasi", async () => {
+  const cwd = ws()
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 3, 3, 3])
+  await saveSession(
+    "mig",
+    cwd,
+    undefined,
+    [{ role: "tool", toolCallId: "t1", name: "read_image", content: png }] as never,
+    { t: 1 },
+  )
+  // Tiru DB pra-ref: tabel belum ada, marker + file tetap.
+  const raw = new Database(dbPath(cwd))
+  raw.exec("DROP TABLE blob_refs; DROP TABLE blob_meta")
+  raw.close()
+  const content = (loadSession("mig", cwd)!.messages[0] as { content?: unknown }).content
+  expect(content).toBeInstanceOf(Uint8Array)
+  expect(Array.from(content as Uint8Array)).toEqual(Array.from(png))
+})
+
+test("P2.3: blob mengikuti sessions.cwd, bukan cwd pemanggil (DB global)", async () => {
+  const source = ws()
+  const caller = ws()
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 4, 2, 1])
+  await saveSession(
+    "move",
+    source,
+    undefined,
+    [{ role: "tool", toolCallId: "t1", name: "read_image", content: png }] as never,
+    { t: 1 },
+  )
+  // Tiru DB global: salin DB sesi ke workspace pemanggil; baris sessions.cwd
+  // tetap menunjuk workspace sumber tempat blob ditulis.
+  copyFileSync(dbPath(source), dbPath(caller))
+  if (existsSync(`${dbPath(source)}-wal`))
+    copyFileSync(`${dbPath(source)}-wal`, `${dbPath(caller)}-wal`)
+  const content = (loadSession("move", caller)!.messages[0] as { content?: unknown }).content
+  expect(content).toBeInstanceOf(Uint8Array)
+  expect(Array.from(content as Uint8Array)).toEqual(Array.from(png))
 })

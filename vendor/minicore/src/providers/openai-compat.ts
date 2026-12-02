@@ -343,59 +343,150 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
   return provider;
 }
 
-function toMessages(messages: readonly Message[], takeMeta: (id: string) => unknown): unknown[] {
-  return messages.map((message) => {
-    if ((message as { role: string }).role === "system") {
+/**
+ * [Audit 2026-12-02] OpenAI Chat Completions TIDAK menerima gambar di role
+ * `tool` (spec: content hanya string/teks). Cline memakai pola produksi:
+ * tool-result menjadi teks + placeholder, lalu synthetic `user` message
+ * membawa gambarnya. Kita ikuti pola itu, tetapi synthetic user dibuat SEKALI
+ * per run tool berurutan agar semua tool result paralel tetap mendahului pesan
+ * non-tool (syarat OpenAI).
+ */
+const TOOL_IMAGE_PLACEHOLDER = "[image omitted from tool result: see the following user message]"
+
+interface ToolImage {
+  readonly name?: string
+  readonly mime: string
+  readonly bytes: Uint8Array
+}
+
+function toolMessageWire(message: Extract<Message, { role: "tool" }>): {
+  wire: unknown
+  images: readonly ToolImage[]
+} {
+  const content = (message as unknown as { content: unknown }).content
+  const base = { role: "tool", tool_call_id: message.toolCallId }
+  // Biner: gambar → placeholder + user; biner lain → placeholder teks biasa.
+  if (content instanceof Uint8Array) {
+    const mime = sniffImageMime(content)
+    if (mime) {
       return {
-        role: "system",
-        content: toContent((message as unknown as { content: Content }).content),
-      };
-    }
-    switch (message.role) {
-      case "user":
-        return { role: "user", content: toContent(message.content) };
-      case "assistant":
-        return {
-          role: "assistant",
-          content: toContent(message.content),
-          // DeepSeek-style thinking: provider butuh reasoning_content di history
-          // saat thinking mode aktif, agar multi-turn tidak 400.
-          ...((message as { reasoning?: string }).reasoning ? { reasoning_content: (message as { reasoning?: string }).reasoning } : {}),
-          tool_calls: message.toolCalls?.length
-              ? message.toolCalls.map((call) => {
-                // Echo provider metadata from the side-map (consume-once);
-                // args are sent exactly as received, with no hidden keys.
-                const extra = takeMeta(call.id)
-                return {
-                  id: call.id,
-                  type: "function",
-                  function: { name: call.name, arguments: JSON.stringify(call.args ?? {}) },
-                  ...(extra != null ? { extra_content: extra } : {}),
-                }
-              })
-            : undefined,
-        };
-      case "tool": {
-        const content = message.content;
-        // Binary tool results must never reach the wire as a JSON index map
-        // ({"0":1,...}): sniffed images travel as an image_url data-URL part;
-        // any other binary becomes an explicit placeholder string.
-        if (content instanceof Uint8Array) {
-          const mime = sniffImageMime(content);
-          const wire = mime
-            ? [{ type: "image_url", image_url: { url: `data:${mime};base64,${bytesToBase64(content)}` } }]
-            : `[binary: ${content.byteLength} bytes]`;
-          return { role: "tool", tool_call_id: message.toolCallId, content: wire };
-        }
-        return {
-          role: "tool",
-          tool_call_id: message.toolCallId,
-          content: typeof content === "string" ? content : JSON.stringify(content),
-        };
+        wire: { ...base, content: [{ type: "text", text: TOOL_IMAGE_PLACEHOLDER }] },
+        images: [{ name: message.name, mime, bytes: content }],
       }
     }
-  });
+    return { wire: { ...base, content: `[binary: ${content.byteLength} bytes]` }, images: [] }
+  }
+  // Content part[]: teks tetap di tool, gambar dipindah ke user.
+  if (Array.isArray(content)) {
+    const texts: { type: "text"; text: string }[] = []
+    const images: ToolImage[] = []
+    for (const part of content) {
+      const p = part as { type?: string; text?: string; mime?: string; data?: Uint8Array }
+      if (p?.type === "text" && typeof p.text === "string") {
+        texts.push({ type: "text", text: p.text })
+      } else if (p?.type === "image" && p.data instanceof Uint8Array) {
+        images.push({
+          name: message.name,
+          mime: p.mime ?? sniffImageMime(p.data) ?? "image/png",
+          bytes: p.data,
+        })
+      }
+    }
+    if (images.length === 0) {
+      return {
+        wire: { ...base, content: texts.length > 0 ? texts : JSON.stringify(content) },
+        images: [],
+      }
+    }
+    return {
+      wire: { ...base, content: [...texts, { type: "text", text: TOOL_IMAGE_PLACEHOLDER }] },
+      images,
+    }
+  }
+  return {
+    wire: { ...base, content: typeof content === "string" ? content : JSON.stringify(content) },
+    images: [],
+  }
 }
+
+function syntheticImageUser(images: readonly ToolImage[]): unknown {
+  const content: unknown[] = []
+  for (const image of images) {
+    const label = image.name
+      ? `Image from tool "${image.name}" (${image.mime}, ${image.bytes.byteLength} bytes):`
+      : `Image from tool result (${image.mime}, ${image.bytes.byteLength} bytes):`
+    content.push({ type: "text", text: label })
+    content.push({
+      type: "image_url",
+      image_url: { url: `data:${image.mime};base64,${bytesToBase64(image.bytes)}` },
+    })
+  }
+  return { role: "user", content }
+}
+
+function toMessages(messages: readonly Message[], takeMeta: (id: string) => unknown): unknown[] {
+  const out: unknown[] = []
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!
+    if (message.role !== "tool") {
+      out.push(toNonToolWire(message, takeMeta))
+      continue
+    }
+    // Kumpulkan run tool berurutan; synthetic user baru boleh setelah run
+    // selesai agar semua tool_result paralel mendahului pesan non-tool.
+    const images: ToolImage[] = []
+    while (i < messages.length && messages[i]!.role === "tool") {
+      const { wire, images: found } = toolMessageWire(
+        messages[i] as Extract<Message, { role: "tool" }>,
+      )
+      out.push(wire)
+      images.push(...found)
+      i++
+    }
+    i--
+    if (images.length > 0) out.push(syntheticImageUser(images))
+  }
+  return out
+}
+
+function toNonToolWire(message: Message, takeMeta: (id: string) => unknown): unknown {
+  if ((message as { role: string }).role === "system") {
+    return {
+      role: "system",
+      content: toContent((message as unknown as { content: Content }).content),
+    }
+  }
+  switch (message.role) {
+    case "user":
+      return { role: "user", content: toContent(message.content) }
+    case "assistant":
+      return {
+        role: "assistant",
+        content: toContent(message.content),
+        // DeepSeek-style thinking: provider butuh reasoning_content di history
+        // saat thinking mode aktif, agar multi-turn tidak 400.
+        ...((message as { reasoning?: string }).reasoning
+          ? { reasoning_content: (message as { reasoning?: string }).reasoning }
+          : {}),
+        tool_calls: message.toolCalls?.length
+          ? message.toolCalls.map((call) => {
+              // Echo provider metadata from the side-map (consume-once);
+              // args are sent exactly as received, with no hidden keys.
+              const extra = takeMeta(call.id)
+              return {
+                id: call.id,
+                type: "function",
+                function: { name: call.name, arguments: JSON.stringify(call.args ?? {}) },
+                ...(extra != null ? { extra_content: extra } : {}),
+              }
+            })
+          : undefined,
+      }
+    default:
+      return { role: message.role, content: "" }
+  }
+}
+
 
 function toContent(content: Content): unknown {
   if (typeof content === "string") return content;

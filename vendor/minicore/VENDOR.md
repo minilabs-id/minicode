@@ -36,7 +36,12 @@ Dicatat agar saat vendor di-upgrade dari upstream, perubahan ini tidak hilang:
   serta `wireTools` opsional di `contextTokens()`/`fixedContextTokens()` agar estimasi sinkron dengan wire filter.
 - `src/core/types.ts` — kolom opsional aditif `AssistantMessage.reasoningBlocks` untuk replay blok thinking terotentikasi.
 - `src/core/tokens.ts` — memo `WeakMap` berbasis `TokenEstimator.cacheKey` pada `estimateMessage`,
-  `estimateMessages`, `estimateTools`, dan `estimateSystem` (`O(1)` per pesan/tool).
+  `estimateMessages`, `estimateTools`, dan `estimateSystem` (`O(1)` per pesan/tool); serta
+  `estimateVisionTokens()` (flat 1.500 / patch-based) — estimator byte-base64 lama tetap
+  diekspor sebagai `estimateImageTokens` untuk data URL teks.
+- `src/providers/openai-compat.ts` — tool result bergambar dipisah menjadi teks +
+  placeholder di role `tool`, lalu synthetic `user` message setelah run tool (Chat
+  Completions tidak menerima `image_url` di role `tool`).
 
 Kontrak seam: steering hanya diterima saat turn aktif (`steer()` = `false` saat
 idle); pesan yang belum tersalur ketika turn gagal hilang bersama turn itu.

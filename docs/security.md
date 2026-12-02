@@ -51,7 +51,7 @@ tidak mewarisi konfigurasi tersebut.
 
 ## Prompt injection
 
-- Output verify dibungkus fence agar instruksi di error build tidak diikuti model. Verifier membatasi output (`maxBuffer` 32 MB); ENOENT/over-buffer diklasifikasikan `infraFailure`, timeout sebagai `timedOut` — keduanya transien, bukan kegagalan assertion.
+- Output verify dibungkus fence agar instruksi di error build tidak diikuti model. Verifier membatasi output tangkapan hingga 256 KiB (`VERIFY_MAX_CAPTURE_BYTES`); ENOENT/over-buffer diklasifikasikan `infraFailure`, timeout sebagai `timedOut` — keduanya transien, bukan kegagalan assertion.
 - `mcp_read`/`mcp_prompt` di-gate meski read-only — konten pihak ketiga langsung ke konteks = jalur injection; "read-only ≠ aman".
 - Secret scrubber meredaksi `sk-`, `ghp_`, `AKIA`, PEM, JWT, Bearer, `api_key=...` sebelum teks ke LLM (read_file/bash/grep), tanpa whitelist kata.
 - Bypass korpus: `bun run gate:bash`. Batas jujur: analisis statis atas bahasa Turing-complete; `$(curl …)` dinamis perlu sandbox OS/docker.

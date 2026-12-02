@@ -3,7 +3,7 @@ import { sanitizeIncoming } from "../daemon/sanitize.ts"
 import {
   callMcpTool,
   capMcpText,
-  extractMcpText,
+  extractMcpContent,
   getMcpPrompt,
   getMcpServerIds,
   McpCallOutcomeUnknownError,
@@ -89,11 +89,17 @@ export const mcpCallTool: Tool = {
 
     try {
       const result = await callMcpTool(sid, tn, a, ctx.signal)
-      const content = extractMcpText(result)
-      const capped = capMcpText(content)
-      return isAlreadyFenced(capped)
-        ? capped
-        : fenceUntrustedToolOutput(`mcp_call:${sid}.${tn}`, capped)
+      const content = extractMcpContent(result)
+      const label = `mcp_call:${sid}.${tn}`
+      if (typeof content === "string") {
+        const capped = capMcpText(content)
+        return isAlreadyFenced(capped) ? capped : fenceUntrustedToolOutput(label, capped)
+      }
+      return content.map((part) =>
+        part.type === "image"
+          ? part
+          : { type: "text" as const, text: fenceUntrustedToolOutput(label, capMcpText(part.text)) },
+      )
     } catch (e) {
       // Mulanya semua error (termasuk isError=true dari server, yang diterjemah
       // client menjadi Error "MCP tool …") DIKEMBALIKAN sebagai string sukses

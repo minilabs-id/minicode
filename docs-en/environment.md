@@ -36,7 +36,16 @@ The variables that most determine behaviour (the rest are referenced below):
 | `MINICODE_TELEMETRY` | `0`/`false`/`off` -> disable writing traces.jsonl |
 | `MINICODE_VERIFY_CMD` | Custom verify command (replaces `detectVerifyCommand`) |
 | `MINICODE_ACE_ENABLED` | `0`/`false`/`off`/`no` -> disable the ACE-Lite consequence engine (instant rollback to the pure baseline, no self-heal loop). Default `true`. Hard safety/tamper guard & permission policy STAY active — this switch only disables consequence evaluation, not security boundaries |
-| `MINICODE_BASH_ALLOWLIST` | Custom bash allowlist (comma-separated). Replaces the **entire** built-in narrow list — the built-in additions (e.g. `tree`/`du`/`df`/`date`/`uname`) are not used when this env is set; include the patterns yourself. Takes precedence over `bashAllowlist` in config |
+| `MINICODE_BASH_ALLOWLIST` | Custom bash allowlist (comma-separated). Replaces the **entire** built-in narrow list - the built-in additions (e.g. `tree`/`du`/`df`/`date`/`uname`) are not used when this env is set; include the patterns yourself. Takes precedence over `bashAllowlist` in config |
+| `MINICODE_IMAGE_AUTORESIZE` | `0` - disable automatic `read_image` downscaling (oversized images are rejected; default uses `Bun.Image`) |
+| `MINICODE_GATE_DENIAL_WINDOW` | Tool-result window for repeated gate-denial detection (default 20; `0` disables detection) |
+| `MINICODE_VISION_DISABLE` | `1` - treat the model as image-blind: `read_image({binary:true})` falls back to a text data URL and MCP images stay text |
+| `MINICODE_VISION_MAX_BYTES` | Byte cap for binary images sent to the provider (default 1048576). Larger images are rejected/auto-resized |
+| `MINICODE_VISION_MAX_SIDE` | Image side cap in px for the patch guard (default 8000) |
+| `MINICODE_VISION_MAX_PATCHES` | 32px patch cap (OpenAI; default 30000, Anthropic unlimited). Useful for a gateway that rejects earlier |
+| `MINICODE_BLOB_MAX_BYTES_PER_SESSION` | Per-session image sidecar byte quota (default 33554432 / 32 MB; `0` disables). New images over quota become descriptors; existing images are neither deleted nor rewritten |
+| `MINICODE_EARLY_MICROCOMPACT` | Token threshold (>= 64000) to trim old tool results **before** window pressure. Off by default; trims tool contents only, not full compaction, and emits no transcript notice |
+| `MINICODE_LOOP_GUARD_OFF` | `1` - skip the LOOP_GUARD pre-check for legitimate repeated polling. Other guards (permission, verification) stay active |
 
 ## Auto-update (v0.41)
 

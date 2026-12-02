@@ -51,7 +51,7 @@ not inherit that configuration.
 
 ## Prompt injection
 
-- Verify output is fenced so the model does not follow instructions embedded in a build error.
+- Verify output is fenced so the model does not follow instructions embedded in a build error. The verifier caps captured output at 256 KiB (`VERIFY_MAX_CAPTURE_BYTES`); ENOENT/over-buffer are classified as `infraFailure`, timeout as `timedOut` — both transient, not assertion failures.
 - `mcp_read`/`mcp_prompt` are gated even though read-only — third-party content straight into context is an injection path; "read-only is not safe".
 - The secret scrubber redacts `sk-`, `ghp_`, `AKIA`, PEM, JWT, Bearer, `api_key=...` before text reaches the LLM (read_file/bash/grep), with no word whitelist.
 - Bypass corpus: `bun run gate:bash`. Honest limit: static analysis over a Turing-complete language; dynamic `$(curl ...)` needs an OS/docker sandbox.

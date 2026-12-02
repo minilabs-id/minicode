@@ -3,9 +3,13 @@ import { readdir, realpath } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { promisify } from "node:util"
 import type { TokenEstimator } from "#minicore"
-import { DEFAULT_CHARS_PER_TOKEN, estimateImageTokens } from "#minicore/core/tokens.ts"
+import {
+  DEFAULT_CHARS_PER_TOKEN,
+  estimateImageTokens,
+  estimateVisionTokens,
+} from "#minicore/core/tokens.ts"
 
-export { estimateImageTokens }
+export { estimateImageTokens, estimateVisionTokens }
 
 import { LIMITS } from "../constants.ts"
 import { GIT_SAFE_BASE } from "../lib/git-hardening.ts"

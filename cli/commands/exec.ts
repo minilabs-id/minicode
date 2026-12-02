@@ -483,7 +483,14 @@ export async function handleExec(
     unsubText()
     try {
       await ctx.persistCurrent(ctx.usage.get(ctx.modelRef.current))
-    } catch {}
+    } catch (persistErr) {
+      // Jangan menimpa error utama yang sedang dilaporkan; debug-only agar
+      // kegagalan persist tidak hilang tanpa jejak saat mode JSON dipakai.
+      if (process.env.MINICODE_DEBUG === "1")
+        process.stderr.write(
+          `[exec] persistCurrent failed: ${String((persistErr as Error)?.message ?? persistErr)}\n`,
+        )
+    }
     await ctx.close()
     process.exit(1)
   }

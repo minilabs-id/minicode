@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite"
 import { chmodSync, statSync } from "node:fs"
 import { LIMITS } from "../../constants.ts"
 import { resolveDbPath, resolveLocalDbPath, withSqliteBusyRetrySync } from "../../lib/db-path.ts"
+import { collectImageMarkers } from "../blobs.ts"
 
 export const dbPath = (cwd?: string, local = false): string =>
   local ? resolveLocalDbPath("sessions.db", cwd) : resolveDbPath("sessions.db", cwd)
@@ -60,6 +61,8 @@ const SESSION_REQUIRED_COLUMNS: Record<string, readonly string[]> = {
   daemon_approvals: ["args_hash", "invocation_id"],
   runs: ["takeover_epoch"],
   history_projections: ["anchor_event_id"],
+  blob_meta: ["hash", "bytes", "mime", "created_at"],
+  blob_refs: ["session_id", "thread_id", "seq", "hash"],
 }
 
 // Seam uji: injeksi kegagalan DDL. `null` = produksi normal (tak ada injeksi).
@@ -211,6 +214,39 @@ function assertEmptyTableForRebuild(db: Database, table: string): void {
   }
 }
 
+/**
+ * [Audit 2026-12-02] Backfill sekali saat tabel ref pertama kali dibuat.
+ * Marker di `messages.content` menjadi sumber ref; setelah ini ref adalah
+ * otoritas (hidrasi tidak mempercayai marker tanpa ref, kecuali sesi legacy
+ * yang sama sekali belum punya ref).
+ */
+function backfillBlobRefs(db: Database): void {
+  const rows = db
+    .prepare(
+      `SELECT m.session_id, COALESCE(m.thread_id, s.default_thread_id, 'th_default') AS thread_id,
+              m.seq, m.content
+       FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+       WHERE m.content LIKE '%$minicodeImage%'`,
+    )
+    .all() as { session_id: string; thread_id: string; seq: number; content: string }[]
+  if (rows.length === 0) return
+  const insMeta = db.prepare(
+    "INSERT OR IGNORE INTO blob_meta(hash, bytes, mime, created_at) VALUES (?, ?, ?, ?)",
+  )
+  const insRef = db.prepare(
+    "INSERT OR IGNORE INTO blob_refs(session_id, thread_id, seq, hash) VALUES (?, ?, ?, ?)",
+  )
+  const now = Date.now()
+  db.transaction(() => {
+    for (const row of rows) {
+      for (const marker of collectImageMarkers(row.content)) {
+        insMeta.run(marker.hash, marker.bytes, marker.mime, now)
+        insRef.run(row.session_id, row.thread_id, row.seq, marker.hash)
+      }
+    }
+  })()
+}
+
 export function openSessionHandle(cwd?: string, local = false): Database {
   const p = dbPath(cwd, local)
   const db = withBusyRetrySync(() => {
@@ -274,8 +310,25 @@ export function openSessionHandle(cwd?: string, local = false): Database {
       payload TEXT NOT NULL,
       PRIMARY KEY(session_id, event_seq)
     );
+    CREATE TABLE IF NOT EXISTS blob_meta (
+      hash TEXT PRIMARY KEY,
+      bytes INTEGER NOT NULL,
+      mime TEXT NOT NULL,
+      width INTEGER NULL,
+      height INTEGER NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS blob_refs (
+      session_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      hash TEXT NOT NULL,
+      PRIMARY KEY(session_id, thread_id, seq, hash)
+    );
     CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, seq);
     CREATE INDEX IF NOT EXISTS idx_presentation_events_session ON presentation_events(session_id, event_seq);
+    CREATE INDEX IF NOT EXISTS idx_blob_refs_hash ON blob_refs(hash);
+    CREATE INDEX IF NOT EXISTS idx_blob_refs_session ON blob_refs(session_id, thread_id);
   `)
       })
       try {
@@ -458,6 +511,18 @@ export function openSessionHandle(cwd?: string, local = false): Database {
         process.stderr.write(
           `[warn] persistence: daemon_approvals migration skipped: ${(e as Error).message}\n`,
         )
+      }
+      // [Audit 2026-12-02] Isi ref dari marker lama sekali, setelah semua tabel
+      // dan kolom siap. Gagal backfill tidak boleh membuat DB tak bisa dibuka:
+      // hidrasi masih punya fallback legacy untuk sesi tanpa ref.
+      if (!ddlError) {
+        try {
+          backfillBlobRefs(db)
+        } catch (e) {
+          process.stderr.write(
+            `[warn] persistence: blob ref backfill skipped: ${(e as Error).message}\n`,
+          )
+        }
       }
       // Bila ada ALTER gagal, JANGAN tandai migrated dan lempar error supaya
       // caller tahu & open berikutnya mengulang dari awal blok DDL.

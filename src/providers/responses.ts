@@ -45,9 +45,57 @@ export function clearResponsesChain(): void {
  * Petakan riwayat kernel ke Responses input items TANPA menghancurkan linkage.
  * Versi lama me-JSON-kan seluruh pesan (tool_calls, tool_call_id, reasoning,
  * multimodal hilang) sehingga turn lanjutan buta terhadap tool-nya sendiri.
- * Multimodal non-teks tetap di-stringify (keterbatasan jujur: Responses
- * input teks; image akan ditangani bila adapter mendukung part image).
  */
+function sniffImageMime(bytes: Uint8Array): string | undefined {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50) return "image/png"
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff)
+    return "image/jpeg"
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46)
+    return "image/gif"
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[8] === 0x57 && bytes[9] === 0x45)
+    return "image/webp"
+  return undefined
+}
+
+function toolOutput(
+  content: unknown,
+  isError: boolean,
+): string | { type: string; text?: string; image_url?: string }[] {
+  const parts: { type: string; text?: string; image_url?: string }[] = []
+  if (content instanceof Uint8Array) {
+    const mime = sniffImageMime(content)
+    if (mime) {
+      parts.push({
+        type: "input_image",
+        image_url: `data:${mime};base64,${Buffer.from(content).toString("base64")}`,
+      })
+      return parts
+    }
+    return `[binary: ${content.byteLength} bytes]`
+  }
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      const p = part as { type?: string; text?: string; mime?: string; data?: Uint8Array }
+      if (p?.type === "text" && typeof p.text === "string") {
+        parts.push({ type: "input_text", text: p.text })
+      } else if (p?.type === "image" && p.data instanceof Uint8Array) {
+        const mime = p.mime ?? sniffImageMime(p.data) ?? "image/png"
+        parts.push({
+          type: "input_image",
+          image_url: `data:${mime};base64,${Buffer.from(p.data).toString("base64")}`,
+        })
+      }
+    }
+    if (parts.length > 0) {
+      return isError
+        ? parts.map((p) => (p.type === "input_text" ? { ...p, text: `ERROR: ${p.text}` } : p))
+        : parts
+    }
+  }
+  const text = typeof content === "string" ? content : JSON.stringify(content ?? null)
+  return isError ? `ERROR: ${text}` : text
+}
+
 export function toResponsesInput(
   messages: readonly {
     role: string
@@ -75,11 +123,13 @@ export function toResponsesInput(
     }
     if (m.role === "tool") {
       const t = m as unknown as { toolCallId?: string; content?: unknown; isError?: boolean }
-      const content = typeof t.content === "string" ? t.content : JSON.stringify(t.content ?? null)
+      // [Audit 2026-12-02 / R10b] Binary/content-part jangan di-JSON-stringify
+      // menjadi index map; Responses API memakai input_image berdata-URL.
+      const output = toolOutput(t.content, Boolean(t.isError))
       out.push({
         type: "function_call_output",
         call_id: t.toolCallId ?? "",
-        output: t.isError ? `ERROR: ${content}` : content,
+        output,
       })
       continue
     }

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { createOpenAICompatProvider } from "#minicore/providers/openai-compat.ts"
 import { createAnthropicProvider } from "../src/providers/anthropic.ts"
 import { createRouterProvider } from "../src/providers/router.ts"
 
@@ -88,6 +89,45 @@ test("non-image binary tool content falls back to base64 string", async () => {
     const tr = blocks.find((b: { type: string }) => b.type === "tool_result")
     expect(typeof tr.content).toBe("string")
     expect(tr.content).toBe(Buffer.from(bytes).toString("base64"))
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("router preserves Uint8Array image for openai-compat (R10)", async () => {
+  let capturedBody = ""
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (_input: unknown, init?: { body?: string }) => {
+    capturedBody = init?.body ?? ""
+    return new Response('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n', {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    })
+  }) as unknown as typeof fetch
+
+  try {
+    const openai = createOpenAICompatProvider({
+      apiKey: "k",
+      baseUrl: "https://example.test/v1",
+      models: ["m"],
+    })
+    const router = createRouterProvider({ providers: [openai] })
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    for await (const _ of router.stream(
+      { model: "m", messages: makeToolMessage(png), tools: [] } as never,
+      new AbortController().signal,
+    )) {
+    }
+    const parsed = JSON.parse(capturedBody)
+    const toolMsg = parsed.messages.find((m: { role: string }) => m.role === "tool")
+    expect(Array.isArray(toolMsg.content)).toBe(true)
+    expect(toolMsg.content[0].type).toBe("text")
+    expect(JSON.stringify(toolMsg)).toContain("image omitted from tool result")
+    const user = parsed.messages.find(
+      (m: { role: string }) => m.role === "user" && JSON.stringify(m).includes("image_url"),
+    )
+    expect(user).toBeDefined()
+    expect(JSON.stringify(user)).toContain("data:image/png;base64,")
   } finally {
     globalThis.fetch = origFetch
   }

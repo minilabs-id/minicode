@@ -115,14 +115,24 @@ export async function executeTurn(
       limitTokens: contextWindowTokens,
     });
     let reduced = false;
+    // [Audit 2026-12-02 / R7] Opt-in: pemicu mikrokompak lebih awal. Hanya
+    // memangkas isi hasil tool lama (bukan kompaksi penuh) dan tidak memancarkan
+    // notice transkrip agar UI tidak berisik.
+    const pressureCompact = s.budget.shouldCompact(pressure)
+    const earlyTrigger = s.earlyMicrocompactTokens ?? 0
+    const earlyMicro =
+      earlyTrigger > 0 && contextTokens(s) >= Math.min(earlyTrigger, contextWindowTokens)
     // Lapisan termurah lebih dulu: pangkas isi hasil tool lama. Ini TIDAK
     // memanggil model apa pun, jadi aman dicoba di setiap titik tekanan — bila
     // ia berhasil menurunkan token di bawah ambang, kompaksi penuh (mahal +
     // lossy) tidak perlu dijalankan sama sekali.
-    if (s.budget.shouldCompact(pressure) && s.compaction.microcompact) {
+    if ((pressureCompact || earlyMicro) && s.compaction.microcompact) {
       const beforeMicro = contextTokens(s);
       try {
-        const trimmed = s.compaction.microcompact(s.store, { budgetTokens: contextWindowTokens });
+        const microBudget = earlyMicro
+          ? Math.min(earlyTrigger, contextWindowTokens)
+          : contextWindowTokens
+        const trimmed = s.compaction.microcompact(s.store, { budgetTokens: microBudget });
         if (trimmed !== s.store.messages) {
           s.store.replace(0, s.store.messages.length, trimmed);
         }
@@ -133,7 +143,10 @@ export async function executeTurn(
       const afterMicro = contextTokens(s);
       if (afterMicro < beforeMicro) {
         const freed = beforeMicro - afterMicro;
-        s.events.emit({ type: "context:compacted", reason: `microcompact:${freed}` });
+        // Notice hanya untuk tekanan normal; early micro cukup diam.
+        if (pressureCompact) {
+          s.events.emit({ type: "context:compacted", reason: `microcompact:${freed}` });
+        }
         pressure = s.budget.evaluate({ usedTokens: afterMicro, limitTokens: contextWindowTokens });
       }
     }

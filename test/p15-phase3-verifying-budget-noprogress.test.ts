@@ -903,6 +903,119 @@ describe("LOOP-G19 & LOOP-G27 — detektor deterministik No-Progress & Oscillati
 })
 
 describe("Wave 5 / G4 — pengetatan NoProgressDetector & regresi planning", () => {
+  test("isBlocked murni membaca blok aktif tanpa mengonsumsi retry", () => {
+    const det = createNoProgressDetector({ maxRepeatedErrors: 3, maxSimilarErrors: 5 })
+    for (let i = 1; i <= 5; i++) {
+      det.recordOutcome({
+        name: "bash",
+        args: { cmd: `x${i}` },
+        isError: true,
+        content: "permission denied: bash-guard: empty command",
+      })
+    }
+    // Call berikutnya dengan argumen baru tetap terblokir oleh headline yang sama.
+    const first = det.isBlocked({ name: "bash", args: { cmd: "x6" } })
+    expect(first.allowed).toBe(false)
+    // Murni: memanggil berulang tidak mengubah state/justified retry.
+    const second = det.isBlocked({ name: "bash", args: { cmd: "x6" } })
+    expect(second.allowed).toBe(false)
+    // Tool lain tidak ikut terblokir.
+    expect(det.isBlocked({ name: "read_file", args: { path: "a.ts" } }).allowed).toBe(true)
+  })
+
+  test("gate denial window: deny diselingi sukses tetap memblokir", () => {
+    const det = createNoProgressDetector({
+      maxSimilarErrors: 99,
+      maxWindowedGateDenials: 5,
+      gateDenialWindowSize: 20,
+    })
+    for (let i = 0; i < 5; i++) {
+      det.recordOutcome({
+        name: "bash",
+        args: { cmd: `x${i}` },
+        isError: true,
+        content: "permission denied: bash-guard: empty command",
+      })
+      // Sukses tool lain TIDAK boleh menyembunyikan loop bash.
+      det.recordOutcome({ name: "read_file", args: { path: `f${i}` }, content: "ok" })
+    }
+    expect(det.isBlocked({ name: "bash", args: { cmd: "next" } }).allowed).toBe(false)
+    expect(det.isBlocked({ name: "read_file", args: { path: "x" } }).allowed).toBe(true)
+  })
+
+  test("gate denial window: headline berbeda tidak diblokir; sukses bash membersihkan", () => {
+    const det = createNoProgressDetector({
+      maxSimilarErrors: 99,
+      maxWindowedGateDenials: 5,
+      gateDenialWindowSize: 20,
+    })
+    for (let i = 0; i < 4; i++) {
+      det.recordOutcome({
+        name: "bash",
+        args: { cmd: `x${i}` },
+        isError: true,
+        content: `permission denied: bash-guard: reason-${i}`,
+      })
+    }
+    expect(det.isBlocked({ name: "bash", args: { cmd: "next" } }).allowed).toBe(true)
+
+    for (let i = 0; i < 5; i++) {
+      det.recordOutcome({
+        name: "bash",
+        args: { cmd: `y${i}` },
+        isError: true,
+        content: "permission denied: bash-guard: empty command",
+      })
+    }
+    expect(det.isBlocked({ name: "bash", args: { cmd: "next" } }).allowed).toBe(false)
+    det.recordOutcome({ name: "bash", args: { cmd: "ok" }, content: "done" })
+    expect(det.isBlocked({ name: "bash", args: { cmd: "next" } }).allowed).toBe(true)
+  })
+
+  test("gate denial window: reset per-turn mencegah blokir lintas turn", () => {
+    const det = createNoProgressDetector({
+      maxSimilarErrors: 99,
+      maxWindowedGateDenials: 5,
+      gateDenialWindowSize: 20,
+    })
+    for (let i = 0; i < 3; i++) {
+      det.recordOutcome({
+        name: "bash",
+        args: { cmd: `x${i}` },
+        isError: true,
+        content: "permission denied: bash-guard: empty command",
+      })
+    }
+    det.noteAssistantResponse()
+    for (let i = 0; i < 2; i++) {
+      det.recordOutcome({
+        name: "bash",
+        args: { cmd: `y${i}` },
+        isError: true,
+        content: "permission denied: bash-guard: empty command",
+      })
+    }
+    expect(det.isBlocked({ name: "bash", args: { cmd: "next" } }).allowed).toBe(true)
+  })
+
+  test("gate denial window: opt-out operator melewati guard", () => {
+    const det = createNoProgressDetector({
+      maxSimilarErrors: 99,
+      maxWindowedGateDenials: 5,
+      gateDenialWindowSize: 20,
+      loopGuardOptOut: true,
+    })
+    for (let i = 0; i < 5; i++) {
+      det.recordOutcome({
+        name: "bash",
+        args: { cmd: `x${i}` },
+        isError: true,
+        content: "permission denied: bash-guard: empty command",
+      })
+    }
+    expect(det.isBlocked({ name: "bash", args: { cmd: "next" } }).allowed).toBe(true)
+  })
+
   test("streak error sekunder (tool + normalizedErrorHeadline, ambang 5) memblokir variasi argumen kecil", async () => {
     const det = createNoProgressDetector({ maxRepeatedErrors: 3, maxSimilarErrors: 5 })
     for (let i = 1; i <= 4; i++) {

@@ -227,6 +227,12 @@ export function isPermanentQuotaMessage(message?: string): boolean {
     /\b402\b/.test(message) ||
     /quota[\s_]?exceeded|insufficient[\s_]?quota|exceeded (?:its|your) quota|credit[\s_]?balance[\s_]?exhausted/i.test(
       message,
+    ) ||
+    // [Audit 2026-12-01] Kuota harian endpoint (AMD/DeepSeek-style) tidak
+    // memakai kata "quota": "Daily usage limit exceeded: at most 1 pt per day".
+    // Tanpa pola ini, 429 kuota diulang seperti rate-limit sementara.
+    /daily\s+usage\s+limit\s+exceeded|usage\s+limit\s+exceeded|at\s+most\s+\d+\s+.*per\s+day|额度上限|用量上限/i.test(
+      message,
     )
   )
 }

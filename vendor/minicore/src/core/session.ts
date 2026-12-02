@@ -64,6 +64,9 @@ export interface SessionConfig {
   recovery?: RecoveryPolicy;
   maxSteps?: number;
   contextWindowTokens?: number;
+  /** [Audit 2026-12-02 / R7] Pemicu mikrokompak lebih awal (opsional, host).
+   * 0/undefined = nonaktif; hanya memangkas hasil tool lama, bukan kompaksi penuh. */
+  earlyMicrocompactTokens?: number;
   /** Resolve a model-specific context limit for each run. Additive app seam;
    * the numeric option remains the fallback for existing library callers. */
   contextWindowTokensForModel?: (model?: string) => number;
@@ -189,6 +192,7 @@ export interface SessionInternal {
   readonly maxSteps: number;
   readonly maxStepsForRun?: () => number;
   readonly contextWindowTokens: number;
+  readonly earlyMicrocompactTokens?: number;
   readonly contextWindowTokensForModel?: (model?: string) => number;
   readonly maxOutputTokensForModel?: (model?: string) => number | undefined;
   readonly toolResultMaxTokens: number;
@@ -242,6 +246,9 @@ export function createSession(config: SessionConfig): Session {
     maxSteps: config.maxSteps ?? DEFAULT_MAX_STEPS,
     maxStepsForRun: config.maxStepsForRun,
     contextWindowTokens: config.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
+    ...(config.earlyMicrocompactTokens !== undefined
+      ? { earlyMicrocompactTokens: config.earlyMicrocompactTokens }
+      : {}),
     contextWindowTokensForModel: config.contextWindowTokensForModel,
     maxOutputTokensForModel: config.maxOutputTokensForModel,
     toolResultMaxTokens: config.toolResultMaxTokens ?? DEFAULT_TOOL_RESULT_MAX_TOKENS,

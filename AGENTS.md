@@ -29,7 +29,7 @@ Roadmap arsitektur adalah milik pemilik repo. `ROADMAP.md` (dan `PLAN.md` legacy
 
 ## Status checkout
 
-HEAD checkout ini adalah kandidat rilis **v0.53.1** (`package.json` mencatat `0.53.1`). Kontrak terminal aktif: [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md) (entri terbaru 2026-11-28; arsip lama dipindah ke `.audit/TERMINAL_CONTRACT_ARCHIVE.md`). `ROADMAP.md`, `PLAN.md`, `docs/ARCHITECTURE.html`, dan `docs/audit/` tidak ada; status roadmap belum tersedia. Gate repository dapat dijalankan, tetapi checkout tidak boleh disebut hijau atau release-ready sebelum seluruh gate lulus pada kandidat yang sama.
+HEAD checkout ini adalah kandidat rilis **v0.53.3** (`package.json` mencatat `0.53.3`). Kontrak terminal aktif: [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md) (entri terbaru 2026-11-28; arsip lama dipindah ke `.audit/TERMINAL_CONTRACT_ARCHIVE.md`). `ROADMAP.md`, `PLAN.md`, `docs/ARCHITECTURE.html`, dan `docs/audit/` tidak ada; status roadmap belum tersedia. Gate repository dapat dijalankan, tetapi checkout tidak boleh disebut hijau atau release-ready sebelum seluruh gate lulus pada kandidat yang sama.
 
 Peta dokumentasi aktif: [docs/README.md](docs/README.md), navigasi:
 [`docs/SUMMARY.md`](docs/SUMMARY.md), arsitektur: [docs/architecture.md](docs/architecture.md),
@@ -43,7 +43,7 @@ bun x tsc --noEmit && bun run lint && bun test && bun run gate:coverage && bun r
 
 Lima perintah di atas adalah **minimum lokal**. Set canonical untuk seluruh gate adalah `bun run gate:fast` (`tsc`, `lint`, `test`, `coverage`, `pack`, `bash`, `bench:smoke`, `audit:harness`, dan `gate:telemetry`).
 
-Catatan hasil historis: `.audit/FINAL-STATE.md` menyimpan catatan gate historis kandidat sebelumnya (`v0.33.0`, 2026-11-21) dan **bukan** status checkout saat ini. Jalankan ulang gate jika ada perubahan setelah kandidat tersebut.
+Catatan hasil historis: `.audit/FINAL-STATE.md` menyimpan catatan gate historis beberapa kandidat lama (`v0.34`/`v0.36`/`v0.40.0`, 2026-11) dan **bukan** status checkout saat ini. Jalankan ulang gate jika ada perubahan setelah kandidat tersebut.
 
 Gejala flake Windows di bawah beban suite penuh (lulus saat dijalankan terpisah):
 - timeout batas 5–7,5 dtk pada `test/supply-chain.test.ts`, `test/work-mode-cli.test.ts`, `test/writer-inventory.test.ts`, `test/exit-codes.test.ts`, `test/extreme.test.ts`, `test/phase1-tools.test.ts`

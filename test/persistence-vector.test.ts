@@ -92,7 +92,7 @@ test("persistence incremental: append-only pada turn ke-2", async () => {
   await rm(tmp, { recursive: true, force: true }).catch(() => {})
 })
 
-test("persistence Uint8Array content disimpan sebagai placeholder", async () => {
+test("persistence Uint8Array content disimpan sebagai sidecar + marker", async () => {
   await mkdir(tmpDir, { recursive: true })
   const id = `b-${randomUUID().slice(0, 6)}`
   await saveSession(
@@ -106,9 +106,9 @@ test("persistence Uint8Array content disimpan sebagai placeholder", async () => 
     {},
   )
   const loaded = loadSession(id, tmp)
-  const msg = loaded?.messages[0] as { content: string }
-  expect(typeof msg.content).toBe("string")
-  expect(msg.content).toMatch(/\[binary: 4 bytes\]/)
+  const msg = loaded?.messages[0] as { content: unknown }
+  expect(msg.content).toBeInstanceOf(Uint8Array)
+  expect(Array.from(msg.content as Uint8Array)).toEqual([0, 1, 2, 3])
   expect((loaded!.messages[1] as { content: string }).content).toBe("ok")
   await rm(tmp, { recursive: true, force: true }).catch(() => {})
 })

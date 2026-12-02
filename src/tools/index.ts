@@ -94,7 +94,7 @@ const OPEN_INTENT_LABEL_TOOLS = new Set(["bash", "code_run", "web_search", "web_
  * agar tetap lolos `additionalProperties: false`, lalu kupas sebelum diteruskan
  * ke `execute()` asli.
  */
-function withActivityLabel(tool: Tool, force = false): Tool {
+export function withActivityLabel(tool: Tool, force = false): Tool {
   if (!force && !OPEN_INTENT_LABEL_TOOLS.has(tool.name)) return tool
   const params = tool.parameters
   const props = params?.properties

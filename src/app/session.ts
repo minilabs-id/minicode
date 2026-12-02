@@ -51,6 +51,7 @@ import {
   type PermissionMode,
 } from "../policy/permission.ts"
 import {
+  isPermanentQuotaMessage,
   isRecoverable,
   planRecovery,
   RECOVERY_ATTEMPT_QUOTA,
@@ -58,6 +59,7 @@ import {
 } from "../policy/recovery-budget.ts"
 import { DEFAULT_SESSION_MAX_STEPS, nextStepLimit } from "../policy/step-escalation.ts"
 import { getCachedTokenizer, loadTokenizer } from "../policy/tokenizer-registry.ts"
+import { coerceToolArgs } from "../policy/tool-args-coerce.ts"
 import { contractForTool } from "../policy/tool-contract.ts"
 import { maxTurnsExceededError } from "../policy/usage.ts"
 import {
@@ -66,6 +68,7 @@ import {
   type WorkMode,
 } from "../policy/work-mode.ts"
 import type { ApprovalEventHook } from "../presentation/events.ts"
+import { classifyToolResult } from "../telemetry/trace.ts"
 
 /** Predikat otorisasi LIVE: `tools` dimutasi in-place saat Shift+Tab, jadi snapshot
  * awal membekukan izin (MCP baru tertolak). Baca ulang tiap call + `refresh()`
@@ -237,12 +240,11 @@ function evaluateCappedRecovery(
   ledger?: RecoveryLedger,
 ): RecoveryAction {
   const category = error.category
-  // 402 / kuota habis tidak akan sembuh dengan retry — fail-fast.
-  if (
-    category === "unknown" &&
-    (/\b402\b/.test(error.message) ||
-      /quota_exceeded|insufficient_quota|exceeded its quota/i.test(error.message))
-  ) {
+  // 402 / kuota habis tidak akan sembuh dengan retry — fail-fast. Berlaku
+  // untuk SEMUA kategori: 429 kuota tetap `rate_limit` di adapter, jadi
+  // pengecekan `category === "unknown"` lama melewatkannya (audit 2026-12-01:
+  // `Daily usage limit exceeded` diulang ±8 menit).
+  if (isPermanentQuotaMessage(error.message)) {
     return { type: "throw" }
   }
   const ra = error.retryAfterMs
@@ -803,11 +805,41 @@ export async function createMinicodeSession(
   // handler base memakai peta privat; kernel membacanya via `describeDenial`.
   let authorizationVersion = 0
   const staleDenyReasons = new Map<string, string>()
+  // [Audit 2026-12-01] Alasan deny dari LOOP_GUARD pra-permission. Dipisah dari
+  // stale karena guard harus menembak SEBELUM permission: call yang berulang
+  // tetap ditolak permission dan tak pernah sampai ke `beforeToolEffectCheck`.
+  const loopDenyReasons = new Map<string, string>()
+  // [Audit 2026-12-02 / R2c] Hitungan blok berturut-turut; setelah 3 blok
+  // pesan diperkuat (notice) tanpa mengubah kontrak abort kernel.
+  let loopGuardBlocks = 0
   // Barrier selalu dipasang: verifikasi approval berlaku di semua konfigurasi,
   // termasuk sesi tanpa jurnal/detektor.
   const withEffectBarrier: PermissionHandler = {
     ...permissions,
     check: async (call, deps) => {
+      // Pra-cek murni: bila guard aktif sudah memblokir pola ini, jangan
+      // tanyakan/panggil permission lagi — hentikan loop sebelum model
+      // menghabiskan langkah dan token berikutnya.
+      if (detector !== null) {
+        const blocked = detector.isBlocked(call)
+        if (!blocked.allowed) {
+          loopGuardBlocks += 1
+          // Kernel memotong alasan deny ke 160 char; suffix panjang tak akan
+          // terlihat, jadi penanda STOP diletakkan di DEPAN.
+          const message =
+            loopGuardBlocks >= 3
+              ? `STOP after ${loopGuardBlocks} consecutive blocks — change approach. ${blocked.message}`
+              : blocked.message
+          const id = (call as { id?: string } | null)?.id
+          if (id) {
+            if (loopDenyReasons.size > 500)
+              loopDenyReasons.delete(loopDenyReasons.keys().next().value as string)
+            loopDenyReasons.set(id, message)
+          }
+          return "deny"
+        }
+        loopGuardBlocks = 0
+      }
       const authorizedVersion = authorizationVersion
       const decision = await permissions.check(call, deps)
       // Kernel hanya memblokir literal "deny": validasi di sini menjaga
@@ -862,6 +894,13 @@ export async function createMinicodeSession(
     describeDenial: (call) => {
       const id = (call as { id?: string } | null)?.id
       if (id) {
+        const loopReason = loopDenyReasons.get(id)
+        if (loopReason) {
+          // JANGAN hapus di sini: describeDenial bisa dipanggil lebih dari
+          // sekali (telemetri + hasil). Peta dibatasi 500 di atas; id tool
+          // unik, jadi entri lama aman tergeser.
+          return loopReason
+        }
         const reason = staleDenyReasons.get(id)
         if (reason) {
           staleDenyReasons.delete(id)
@@ -1108,6 +1147,19 @@ export async function createMinicodeSession(
     typeof rest.maxSteps === "number" && Number.isFinite(rest.maxSteps) && rest.maxSteps >= 1
       ? Math.floor(rest.maxSteps)
       : DEFAULT_SESSION_MAX_STEPS
+  // [Audit 2026-12-02 / R7] Opt-in early microcompact; env integer >= 64k.
+  // Default off agar perilaku lama tidak berubah.
+  const earlyMicrocompactTokens = (() => {
+    if (typeof rest.earlyMicrocompactTokens === "number") {
+      return rest.earlyMicrocompactTokens >= 64_000
+        ? Math.floor(rest.earlyMicrocompactTokens)
+        : undefined
+    }
+    const raw = process.env.MINICODE_EARLY_MICROCOMPACT
+    if (!raw) return undefined
+    const n = Number(raw)
+    return Number.isFinite(n) && n >= 64_000 ? Math.floor(n) : undefined
+  })()
   const escalateMaxSteps = (observedSteps: number) => {
     const next = nextStepLimit(effectiveMaxSteps, observedSteps)
     if (next === undefined) return
@@ -1142,6 +1194,7 @@ export async function createMinicodeSession(
         hiddenWireTools && hiddenWireTools.size > 0
           ? rawTools.filter((t) => !hiddenWireTools.has(t.name))
           : rawTools
+      const schemaByName = new Map(tools.map((t) => [t.name, t.parameters]))
       const __estT = perfEnabled() ? performance.now() : 0
       let localInputTokens = 0
       try {
@@ -1288,13 +1341,28 @@ export async function createMinicodeSession(
             outputAllowance = Math.max(0, limit - inputTokens - reserve)
           }
           admittedFactor = currentFactor
+          // [Audit 2026-12-02 / R1b] Provider-agnostic arg coercion sebelum
+          // permission/validasi: alias per tool + JSON-string untuk array/obj.
+          // Tidak membuang properti asing dan hanya menyentuh schema properties.
+          const coercedEvent: ProviderEvent =
+            event.type === "tool_call"
+              ? {
+                  ...event,
+                  args: coerceToolArgs(
+                    event.name,
+                    schemaByName.get(event.name) as never,
+                    event.args,
+                  ).args,
+                }
+              : (event as ProviderEvent)
+          const outEvent: ProviderEvent = coercedEvent
           let added = 0
-          if (event.type === "text") {
-            added = streamedText.add(event.text, calibration.snapshot().factor)
-          } else if (event.type === "tool_call") {
-            added = estimator(event.name) + estimator(safeStringify(event.args))
-          } else if (event.type === "extension" && event.kind === "reasoning") {
-            const reasoning = (event.data as { text?: unknown } | undefined)?.text
+          if (outEvent.type === "text") {
+            added = streamedText.add(outEvent.text, calibration.snapshot().factor)
+          } else if (outEvent.type === "tool_call") {
+            added = estimator(outEvent.name) + estimator(safeStringify(outEvent.args))
+          } else if (outEvent.type === "extension" && outEvent.kind === "reasoning") {
+            const reasoning = (outEvent.data as { text?: unknown } | undefined)?.text
             if (typeof reasoning === "string") {
               added = streamedReasoning.add(reasoning, calibration.snapshot().factor)
             }
@@ -1306,7 +1374,7 @@ export async function createMinicodeSession(
             throw error
           }
           outputTokens += added
-          yield event as ProviderEvent
+          yield outEvent
         }
       } catch (error) {
         if (
@@ -1388,6 +1456,7 @@ export async function createMinicodeSession(
     // `max_steps_exceeded`; kernel baca sekali per turn via `maxStepsForRun`.
     maxSteps: effectiveMaxSteps,
     maxStepsForRun: () => effectiveMaxSteps,
+    ...(earlyMicrocompactTokens ? { earlyMicrocompactTokens } : {}),
     // Kompaksi lebih agresif (host-side): ringkas mulai 65% jendela, bukan 75%.
     budget: createAggressiveBudgetPolicy(() => maxOutputTokensForModel(currentContextModel())),
     provider: dynamicProvider,
@@ -1496,12 +1565,27 @@ export async function createMinicodeSession(
     })
   })
   if (detector !== null) {
+    // [Audit 2026-12-01] Id hasil yang sudah dilaporkan ke detektor. Gate
+    // failure tidak mengemit `execution:completed`, jadi `step:completed`
+    // adalah satu-satunya sumbernya; set ini mencegah double-count bila suatu
+    // executor kustom mem-forward hasil deny lewat execution event.
+    const seenOutcomeIds = new Set<string>()
+    const rememberOutcomeId = (id: string): boolean => {
+      if (!id || seenOutcomeIds.has(id)) return false
+      if (seenOutcomeIds.size >= 512) {
+        const oldest = seenOutcomeIds.values().next().value
+        if (oldest !== undefined) seenOutcomeIds.delete(oldest)
+      }
+      seenOutcomeIds.add(id)
+      return true
+    }
     core.events.on("execution:completed", (e) => {
       if ((e as { forwardedChild?: unknown }).forwardedChild != null) return
       const call = e.execution?.call as { id?: unknown; name?: unknown; args?: unknown } | undefined
       const result = e.execution?.result as { isError?: unknown; content?: unknown } | undefined
       if (!call || typeof call.name !== "string") return
       const callId = typeof call.id === "string" ? call.id : ""
+      rememberOutcomeId(callId)
       detector.recordOutcome({
         id: callId,
         name: call.name,
@@ -1520,6 +1604,47 @@ export async function createMinicodeSession(
           effectiveRoot,
         )
         .catch(() => {})
+    })
+    core.events.on("step:completed", (e) => {
+      if ((e as { forwardedChild?: unknown }).forwardedChild != null) return
+      const step = (
+        e as {
+          step?: {
+            toolCalls?: unknown
+            results?: unknown
+          }
+        }
+      ).step
+      if (!step || !Array.isArray(step.toolCalls) || !Array.isArray(step.results)) return
+      const calls = new Map<string, { name: string; args?: unknown }>()
+      for (const c of step.toolCalls as Array<{ id?: unknown; name?: unknown; args?: unknown }>) {
+        if (typeof c?.id === "string" && typeof c?.name === "string")
+          calls.set(c.id, { name: c.name, args: c.args })
+      }
+      for (const r of step.results as Array<{
+        toolCallId?: unknown
+        name?: unknown
+        isError?: unknown
+        content?: unknown
+      }>) {
+        if (r?.isError !== true) continue
+        const id = typeof r.toolCallId === "string" ? r.toolCallId : ""
+        if (!id) continue
+        const content = typeof r.content === "string" ? r.content : ""
+        const denied = classifyToolResult({ isError: true, content }) === "denied"
+        const invalid = content.trimStart().startsWith("invalid arguments:")
+        if (!denied && !invalid) continue
+        // Guard sendiri tidak boleh menambah streak baru.
+        if (content.includes("[LOOP_GUARD kind=")) continue
+        if (!rememberOutcomeId(id)) continue
+        const call = calls.get(id)
+        const name = typeof r.name === "string" ? r.name : (call?.name ?? "")
+        if (!name) continue
+        detector.recordOutcome({ id, name, args: call?.args, isError: true, content })
+      }
+    })
+    core.events.on("turn:started", () => {
+      loopGuardBlocks = 0
     })
     core.events.on("turn:completed", () => {
       detector.noteAssistantResponse()

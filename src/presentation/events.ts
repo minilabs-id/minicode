@@ -103,6 +103,8 @@ export interface TurnSummary {
   toolsCancelled: number
   toolsInterrupted: number
   filesChanged: number
+  /** [Audit 2026-12-02 / R9] Alasan denial dominan (normalized), hanya bila ada denial. */
+  denialReasons?: Record<string, number>
   checkpointId?: string
   testSummary?: { passed: number; failed: number; summary: string }
   evidenceComplete?: boolean

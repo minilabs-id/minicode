@@ -1003,7 +1003,13 @@ describe("phase 2 semantic state", () => {
       toolTerminal("child", "failed", { sessionId: "child" }),
     ])
     const summary = deriveTurnSummary(state, "s1", 1)
-    expect(summary).toMatchObject({ toolsOk: 1, toolsFailed: 1, toolsDenied: 1, toolsCancelled: 1 })
+    expect(summary).toMatchObject({
+      toolsOk: 1,
+      toolsFailed: 1,
+      toolsDenied: 1,
+      toolsCancelled: 1,
+      denialReasons: { jail: 1 },
+    })
     refreshTurnSummary(state, "missing", 99)
     expect(state.turns.has(turnKey("missing", 99))).toBe(false)
   })

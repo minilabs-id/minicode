@@ -81,8 +81,10 @@ describe("harness P1.2: step trace", () => {
       errors: 0,
       sandbox: "none",
       totalTokens: 1234,
+      requestInputTokens: 987,
     })
     const txt = await readFile(`${dir}/.minicode/step-traces.jsonl`, "utf8")
     expect(txt).toContain('"totalTokens":1234')
+    expect(txt).toContain('"requestInputTokens":987')
   })
 })

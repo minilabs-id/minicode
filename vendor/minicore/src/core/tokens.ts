@@ -58,12 +58,33 @@ export function estimateImageTokens(byteLength: number): number {
   return Math.ceil(Math.ceil((byteLength * 4) / 3) / DEFAULT_CHARS_PER_TOKEN);
 }
 
+/**
+ * [Audit 2026-12-02] Biaya token gambar sebagai **content part** (bukan teks
+ * data URL). Provider menagih per patch vision, bukan per byte base64.
+ * Flat 1.500 mengikuti Cline (1.600) / OpenCode (1.500) / Continue (1.024);
+ * bila dimensi diketahui, pakai formula patch provider yang konservatif.
+ */
+const DEFAULT_VISION_TOKENS_PER_IMAGE = 1_500;
+
+export function estimateVisionTokens(
+  byteLength: number,
+  dims?: { readonly width: number; readonly height: number },
+): number {
+  if (!(byteLength > 0)) return 0;
+  if (dims && dims.width > 0 && dims.height > 0) {
+    const openai = Math.ceil(Math.ceil(dims.width / 32) * Math.ceil(dims.height / 32) * 1.2);
+    const anthropic = Math.ceil(dims.width / 28) * Math.ceil(dims.height / 28);
+    return Math.max(DEFAULT_VISION_TOKENS_PER_IMAGE, openai, anthropic);
+  }
+  return DEFAULT_VISION_TOKENS_PER_IMAGE;
+}
+
 function estimateContent(content: Content, est: TokenEstimator): number {
   if (typeof content === "string") return est(content);
   let total = 0;
   for (const part of content) {
     if (part.type === "text") total += est(part.text);
-    else total += estimateImageTokens(part.data.byteLength);
+    else total += estimateVisionTokens(part.data.byteLength);
   }
   return total;
 }
@@ -104,7 +125,7 @@ function estimateMessageUncached(message: Message, est: TokenEstimator): number 
       // Binary tool results (e.g. images): JSON.stringify of a Uint8Array
       // explodes into a {"0":..} map, faking pressure and triggering
       // premature compaction. Price it as image bytes instead.
-      if (c instanceof Uint8Array) return estimateImageTokens(c.byteLength);
+      if (c instanceof Uint8Array) return estimateVisionTokens(c.byteLength);
       return est(typeof c === "string" ? c : safeStringify(c ?? null));
     }
     default:

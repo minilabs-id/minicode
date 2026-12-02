@@ -4,7 +4,11 @@ import { ContextStore } from "#minicore/core/index.ts"
 import { Pool } from "../src/agents/pool.ts"
 import { loadAllowlist, matchAllowlist } from "../src/policy/allowlist.ts"
 import { compactWithLlm, createLlmCompaction } from "../src/policy/compaction.ts"
-import { estimateImageTokens, minicodeEstimator } from "../src/policy/context.ts"
+import {
+  estimateImageTokens,
+  estimateVisionTokens,
+  minicodeEstimator,
+} from "../src/policy/context.ts"
 import { createPermissionHandler } from "../src/policy/permission.ts"
 import {
   findSkill,
@@ -261,7 +265,10 @@ test("pool concurrency limits parallel runs", async () => {
 test("estimator + image tokens", () => {
   expect(minicodeEstimator("abcd")).toBe(1)
   expect(minicodeEstimator("abcde")).toBe(2)
+  // Data URL sebagai teks memang base64; content-part vision memakai patch.
   expect(estimateImageTokens(1024 * 1024)).toBeGreaterThan(300000)
+  expect(estimateVisionTokens(1024 * 1024)).toBe(1_500)
+  expect(estimateVisionTokens(1, { width: 3840, height: 2160 })).toBeGreaterThan(9_000)
 })
 
 test("createLlmCompaction sync compact falls back to mechanical", () => {

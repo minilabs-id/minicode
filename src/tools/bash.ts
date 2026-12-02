@@ -358,7 +358,11 @@ function makeBashTool(ownerSid: string | null): Tool {
         cmd: {
           type: "string",
           description:
-            "shell command (Windows: cmd.exe — use double quotes \"...\", NOT single quotes '...' around >/<|& or <<)",
+            "shell command (Windows: cmd.exe — use double quotes \"...\", NOT single quotes '...' around >/<|& or <<). Alias: `command`.",
+        },
+        command: {
+          type: "string",
+          description: "alias of `cmd` (accepted for provider/tool compatibility)",
         },
         cwd: {
           type: "string",
@@ -370,10 +374,15 @@ function makeBashTool(ownerSid: string | null): Tool {
           description: "run async and return job id",
         },
       },
-      required: ["cmd"],
+      required: [],
       additionalProperties: false,
     },
-    async execute({ cmd, cwd, timeoutMs, background }, ctx) {
+    async execute({ cmd, command, cwd, timeoutMs, background }, ctx) {
+      // [Audit 2026-12-02 / R1b] `command` diterima untuk klien non-sesi
+      // (MCP/daemon) dan model yang memakai nama field berbeda; `cmd` menang.
+      const shellCmd =
+        typeof cmd === "string" && cmd.trim() ? cmd : typeof command === "string" ? command : ""
+      if (!shellCmd.trim()) throw new Error("missing required argument 'cmd'")
       const sessionRoot = requireToolCwd(ctx)
       const relaxed = contextUnrestricted(ctx)
       const c = cwd as string | undefined
@@ -408,13 +417,13 @@ function makeBashTool(ownerSid: string | null): Tool {
             "background:true is not supported while --sandbox is active (the process must outlive the turn)",
           )
         }
-        const hazard = detectWindowsCmdQuotingHazard(cmd as string)
+        const hazard = detectWindowsCmdQuotingHazard(shellCmd)
         if (hazard) throw new Error(hazard)
-        const id = startBackground(cmd as string, effectiveCwd, ownerSid, relaxed)
+        const id = startBackground(shellCmd, effectiveCwd, ownerSid, relaxed)
         // F-07: echo perintah di-scrub seperti output foreground — command line
         // bisa membawa secret (`curl -H "Authorization: Bearer …"`), dan versi
         // lama menaruhnya mentah ke konteks model.
-        return `background job started: ${id}\ncmd: ${scrubSecrets(String(cmd)).slice(0, 200)}\ncollect output: bash_output({ id: "${id}" })`
+        return `background job started: ${id}\ncmd: ${scrubSecrets(shellCmd).slice(0, 200)}\ncollect output: bash_output({ id: "${id}" })`
       }
 
       // Progres inkremental ringan untuk sandbox agar turn & sub-agent watchdog tetap
@@ -436,7 +445,7 @@ function makeBashTool(ownerSid: string | null): Tool {
       // Docker sandbox mode — run in ephemeral isolated container
       if (process.env.MINICODE_SANDBOX === "docker") {
         if (dockerAvailable()) {
-          const res = await runInDocker(cmd as string, effectiveCwd, {
+          const res = await runInDocker(shellCmd, effectiveCwd, {
             timeoutMs: timeout,
             env: sanitizeSpawnEnv(process.env, undefined, relaxed) as Record<string, string>,
             signal: ctx.signal,
@@ -467,7 +476,7 @@ function makeBashTool(ownerSid: string | null): Tool {
         process.env.MINICODE_SANDBOX === "bwrap"
       ) {
         if (osSandboxAvailable()) {
-          const res = await runInOsSandbox(cmd as string, effectiveCwd, {
+          const res = await runInOsSandbox(shellCmd, effectiveCwd, {
             signal: ctx.signal,
             timeoutMs: timeout,
             env: sanitizeSpawnEnv(process.env, undefined, relaxed) as Record<string, string>,
@@ -490,7 +499,7 @@ function makeBashTool(ownerSid: string | null): Tool {
         )
       }
 
-      const hazard = detectWindowsCmdQuotingHazard(cmd as string)
+      const hazard = detectWindowsCmdQuotingHazard(shellCmd)
       if (hazard) throw new Error(hazard)
 
       const idleBase = bashIdleTimeoutOverrideMs ?? LIMITS.BASH_IDLE_TIMEOUT_MS
@@ -507,7 +516,7 @@ function makeBashTool(ownerSid: string | null): Tool {
         let timedOut = false
         let idleTimedOut = false
         let settled = false
-        const p = spawn(cmd as string, {
+        const p = spawn(shellCmd, {
           shell: true,
           // F-24: selalu effectiveCwd (sessionRoot bila arg cwd absen), bukan
           // undefined (= inherit process.cwd()). Jail/permission dievaluasi

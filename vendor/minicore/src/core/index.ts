@@ -14,6 +14,7 @@ export type { TokenEstimator } from "./tokens.ts";
 export {
   defaultTokenEstimator,
   estimateImageTokens,
+  estimateVisionTokens,
   estimateMessage,
   estimateMessages,
   estimateTools,

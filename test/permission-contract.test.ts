@@ -186,6 +186,32 @@ describe("contract C — describeDenial observability", () => {
   })
 })
 
+// ── Audit 2026-12-01 — alias `command` & pesan `cmd` yang actionable ──
+
+describe("audit 2026-12-01 — alias command bash", () => {
+  test("command diperiksa guard (bukan empty) dan pesan missing cmd menyebut key", async () => {
+    const root = tmpRoot("cmd-alias")
+    try {
+      const all = reasoned({ mode: "allow-all", root })
+      const safeAlias = call("alias-safe", "bash", { command: "echo hi" })
+      expect(await all.check(safeAlias, {} as never)).toBe("allow")
+
+      const dangerAlias = call("alias-danger", "bash", { command: "rm -rf /" })
+      expect(await all.check(dangerAlias, {} as never)).toBe("deny")
+      expect(all.describeDenial(dangerAlias)).toBe("bash-guard: destructive rm")
+
+      const auto = reasoned({ mode: "auto", root })
+      const missing = call("alias-missing", "bash", {})
+      expect(await auto.check(missing, {} as never)).toBe("deny")
+      const reason = auto.describeDenial(missing)
+      expect(reason).toContain("missing required argument 'cmd'")
+      expect(reason).toContain("bash needs")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
 // ── Contract D — K-1 `always` (subproses HOME terisolasi) ──
 
 describe("contract D — K-1 always: persistensi repo-lokal & scope kunci", () => {

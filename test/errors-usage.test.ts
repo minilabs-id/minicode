@@ -45,6 +45,34 @@ test("friendlyFromCategory: rate_limit / server / network", () => {
   )
 })
 
+test("rate_limit: kuota harian vs kapasitas model", () => {
+  const quota = friendlyFromCategory(
+    "rate_limit",
+    "rate limited (429): Daily usage limit exceeded: at most 1 pt per day; resets at 16:00 UTC",
+  )
+  expect(quota.message).toContain("balance or quota")
+  expect(quota.fix).toContain("/model")
+
+  const capacity = friendlyFromCategory(
+    "rate_limit",
+    "rate limited (429): Model 'DeepSeek' is at capacity; please retry in 6 seconds",
+  )
+  expect(capacity.message).toContain("at capacity")
+  expect(capacity.fix).toContain("switch")
+})
+
+test("network: ENOTFOUND menyarankan cek endpoint/provider", () => {
+  const f = friendlyFromCategory("network", "getaddrinfo ENOTFOUND developer.amd.com.cn")
+  expect(f.message).toContain("Failed to reach provider")
+  expect(f.fix).toContain("minicode providers")
+})
+
+test("agent: exceeded N steps dipetakan ke step limit, bukan unknown", () => {
+  const f = friendlyFromCategory("agent", "exceeded 200 steps")
+  expect(f.message.toLowerCase()).toContain("step limit")
+  expect(f.fix?.toLowerCase()).toContain("max-steps")
+})
+
 test("friendlyFromCategory: invalid_request & context_length", () => {
   expect(friendlyFromCategory("invalid_request", "400 model not found").message).toContain(
     "rejected by provider",

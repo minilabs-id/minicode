@@ -124,6 +124,23 @@ function contentText(content: unknown): string {
   if (typeof content === "string") return content
   if (content === null || content === undefined) return ""
   if (content instanceof Uint8Array) return `[binary ${content.byteLength} bytes]`
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        const p = part as { type?: unknown; text?: unknown; data?: unknown } | null
+        if (p?.type === "text" && typeof p.text === "string") return p.text
+        if (p?.type === "image") {
+          const bytes = p.data instanceof Uint8Array ? p.data.byteLength : 0
+          return `[image ${bytes} bytes]`
+        }
+        try {
+          return JSON.stringify(part) ?? ""
+        } catch {
+          return String(part)
+        }
+      })
+      .join("\n")
+  }
   try {
     return JSON.stringify(content) ?? ""
   } catch {

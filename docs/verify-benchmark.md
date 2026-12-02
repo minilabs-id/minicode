@@ -4,7 +4,7 @@
 
 `--verify` auto-detect perintah (`typecheck` → `test` → `tsconfig`) atau `MINICODE_VERIFY_CMD` / `verifyCommand` di config.
 
-Alur: baseline diuji dulu (bila merah, Health-Check ditempel ke prompt awal) → run utama → verify → bila gagal, agen perbaiki (maks 3 siklus). Output error dibungkus fence agar tidak jadi prompt injection. Verifier membatasi output dengan `maxBuffer` 32 MB; kegagalan infrastruktur (ENOENT, `maxBuffer` terlampaui) diklasifikasikan `infraFailure` dan timeout sebagai `timedOut` — keduanya diperlakukan transien, bukan kegagalan assertion, agar gangguan lingkungan tak disalahartikan sebagai bug kode.
+Alur: baseline diuji dulu (bila merah, Health-Check ditempel ke prompt awal) → run utama → verify → bila gagal, agen perbaiki (maks 3 siklus). Output error dibungkus fence agar tidak jadi prompt injection. Verifier membatasi output tangkapan hingga 256 KiB (`VERIFY_MAX_CAPTURE_BYTES`); kegagalan infrastruktur (ENOENT, `maxBuffer` terlampaui) diklasifikasikan `infraFailure` dan timeout sebagai `timedOut` — keduanya diperlakukan transien, bukan kegagalan assertion, agar gangguan lingkungan tak disalahartikan sebagai bug kode.
 
 Checkpoint shadow-git: snapshot per turn sebagai SHA tree (O(delta), tanpa cap file, `HEAD`/index tak tersentuh, ref menunjuk *tree* sehingga tak muncul di `git log`). `.gitignore` dihormati. Non-repo fallback snapshot file. Restore bersifat fail-closed: baca diff yang gagal melempar error (bukan menganggap berkas "identical") dan `rm` yang gagal ditandai `skipped: remove failed: <code>` (bukan `(removed)`), supaya kegagalan tak tersembunyi sebagai sukses.
 

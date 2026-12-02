@@ -71,7 +71,7 @@ diselaraskan 0.9.27 saat seam dihilirkan; sebelumnya `budget:<…>`):
 
 Pengambilan ringkasan kompaksi memakai resolver DNS **strict/noCache** (tanpa cache)
 agar pin alamat tetap berlaku di tengah kompaksi, bersama `fetchPinnedUrl` dengan SSRF
-pinning; verifier membatasi `maxBuffer` 32MB dan memisahkan kegagalan infrastruktur dari
+pinning; verifier membatasi tangkapan output 256 KiB (`VERIFY_MAX_CAPTURE_BYTES`) dan memisahkan kegagalan infrastruktur dari
 kegagalan konten.
 
 **Contract wajib menjawab:**

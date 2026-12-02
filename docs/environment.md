@@ -37,6 +37,15 @@ Variabel yang paling menentukan perilaku (sisanya referensi di bawah):
 | `MINICODE_VERIFY_CMD` | Custom verify command (ganti `detectVerifyCommand`) |
 | `MINICODE_ACE_ENABLED` | `0`/`false`/`off`/`no` → nonaktifkan ACE-Lite consequence engine (rollback instan ke baseline murni, tanpa self-heal loop). Default `true`. Hard-safety/tamper-guard & permission policy TETAP aktif — sakelar ini hanya mematikan evaluasi consequence, bukan batas keamanan |
 | `MINICODE_BASH_ALLOWLIST` | Kustom allowlist bash (koma-pisah). Mengganti **seluruh** daftar narrow bawaan — penambahan bawaan (mis. `tree`/`du`/`df`/`date`/`uname`) tak ikut dipakai bila env ini aktif; sertakan sendiri polanya. Menang atas `bashAllowlist` di config |
+| `MINICODE_IMAGE_AUTORESIZE` | `0` → nonaktifkan downscale otomatis `read_image` (gambar kebesaran langsung ditolak; default aktif memakai `Bun.Image`) |
+| `MINICODE_GATE_DENIAL_WINDOW` | Ukuran jendela hasil-tool untuk deteksi gate denial berulang (default 20; `0` → deteksi dimatikan) |
+| `MINICODE_VISION_DISABLE` | `1` → model dianggap buta gambar: `read_image({binary:true})` jatuh ke data URL teks dan MCP image tetap dikirim sebagai teks |
+| `MINICODE_VISION_MAX_BYTES` | Batas byte gambar binary yang dikirim ke provider (default 1048576). Lebih besar → tolak/auto-resize |
+| `MINICODE_VISION_MAX_SIDE` | Batas sisi gambar (px) untuk guard patch (default 8000) |
+| `MINICODE_VISION_MAX_PATCHES` | Batas patch 32px (OpenAI; default 30000, Anthropic tak terbatas). Berguna untuk gateway yang menolak lebih awal |
+| `MINICODE_BLOB_MAX_BYTES_PER_SESSION` | Kuota byte sidecar gambar per sesi (default 33554432 / 32 MB; `0` = nonaktif). Gambar baru yang melebihi kuota menjadi descriptor; gambar lama tidak dihapus/ditulis ulang |
+| `MINICODE_EARLY_MICROCOMPACT` | Ambang token (>= 64000) untuk memangkas hasil tool lama **sebelum** tekanan jendela. Default nonaktif; hanya memangkas isi tool, bukan kompaksi penuh, dan tanpa notice transkrip |
+| `MINICODE_LOOP_GUARD_OFF` | `1` → lewati pra-cek LOOP_GUARD untuk polling sah yang memang berulang. Guard lain (permission, verifikasi) tetap aktif |
 
 ## Auto-update (v0.41)
 

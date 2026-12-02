@@ -279,6 +279,25 @@ function summarize(args: unknown, toolName?: string): ArgsSummary {
 }
 
 function firstLine(content: unknown, max: number): string {
+  // [Audit 2026-12-01 / R10] Binary image: jangan String(Uint8Array)
+  // (menghasilkan daftar byte); tampilkan deskriptor ringkas.
+  if (content instanceof Uint8Array) return `[image ${content.byteLength} bytes]`
+  // [Audit 2026-12-02 / R10b] Content part: ambil teks pertama / ringkas gambar.
+  if (Array.isArray(content)) {
+    const text = content
+      .map((c) => {
+        const p = c as { type?: unknown; text?: unknown; data?: unknown } | null
+        if (p?.type === "text" && typeof p.text === "string") return p.text
+        if (p?.type === "image") {
+          const bytes = p.data instanceof Uint8Array ? p.data.byteLength : 0
+          return `[image ${bytes} bytes]`
+        }
+        return ""
+      })
+      .filter(Boolean)
+      .join(" ")
+    return text.length > max ? `${text.slice(0, max)}…` : text
+  }
   const s = typeof content === "string" ? content : String(content ?? "")
   const line = s.split("\n")[0] ?? ""
   return line.length > max ? `${line.slice(0, max)}…` : line
@@ -294,6 +313,10 @@ function contentText(content: unknown): string {
         if (c && typeof c === "object" && "text" in c) {
           const t = (c as { text?: unknown }).text
           return typeof t === "string" ? t : ""
+        }
+        if (c && typeof c === "object" && (c as { type?: unknown }).type === "image") {
+          const data = (c as { data?: unknown }).data
+          return `[image ${data instanceof Uint8Array ? data.byteLength : 0} bytes]`
         }
         return ""
       })
@@ -508,7 +531,13 @@ export function createPresentationAdapter(
   // v7.40: finding inkremental dari satu child sering berbagi 24 char awal →
   // findingId benturan (override di reducer). Pakai counter monotonic per child.
   const childFindingSeq = new Map<string, number>()
-  const counts = { ok: 0, failed: 0, denied: 0, cancelled: 0 }
+  const counts = {
+    ok: 0,
+    failed: 0,
+    denied: 0,
+    cancelled: 0,
+    denialReasons: new Map<string, number>(),
+  }
   const handlers = new Set<(e: DomainEvent) => void>()
   const diag: AdapterDiagnostics = {
     eventsIn: 0,
@@ -906,6 +935,9 @@ export function createPresentationAdapter(
       toolsCancelled: counts.cancelled,
       toolsInterrupted: 0,
       filesChanged: 0,
+      ...(counts.denialReasons.size > 0
+        ? { denialReasons: Object.fromEntries(counts.denialReasons) }
+        : {}),
       durationMs: Math.max(0, Date.now() - turnStartTs),
     }
     return turnSummaryProvider?.({ sessionId, turnId: currentTurn, fallback }) ?? fallback
@@ -916,6 +948,7 @@ export function createPresentationAdapter(
     counts.failed = 0
     counts.denied = 0
     counts.cancelled = 0
+    counts.denialReasons.clear()
   }
 
   const unsubs: (() => void)[] = []
@@ -1032,13 +1065,15 @@ export function createPresentationAdapter(
       if (isPermissionDenied(r.content)) {
         terminalTools.add(id)
         openTools.delete(id)
+        const denyReason = denyReasonOf({ isError: true, content: r.content }) ?? "unknown"
         counts.denied++
+        counts.denialReasons.set(denyReason, (counts.denialReasons.get(denyReason) ?? 0) + 1)
         diag.deniedReconstructed++
         publish({
           ...base(currentTurn),
           type: "tool.denied",
           toolCallId: id,
-          reason: denyReasonOf({ isError: true, content: r.content }) ?? "unknown",
+          reason: denyReason,
           message: firstLine(r.content, 200),
         })
         continue
@@ -1252,14 +1287,18 @@ export function createPresentationAdapter(
       // Pertahanan lapis-dua: hasil deny yang lolos dengan execution event
       // (tak terjadi via runCall kernel, tapi bisa via forward/executor custom).
       if (isPermissionDenied(result.content)) {
-        if (count) counts.denied++
+        const denyReason = denyReasonOf({ isError: true, content: result.content }) ?? "unknown"
+        if (count) {
+          counts.denied++
+          counts.denialReasons.set(denyReason, (counts.denialReasons.get(denyReason) ?? 0) + 1)
+        }
         diag.deniedReconstructed++
         publish(
           withLink({
             ...nextBase(),
             type: "tool.denied" as const,
             toolCallId: call.id,
-            reason: denyReasonOf({ isError: true, content: result.content }) ?? "unknown",
+            reason: denyReason,
             message: firstLine(result.content, 200),
           }),
         )

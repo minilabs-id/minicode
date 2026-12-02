@@ -1031,9 +1031,9 @@ export function createPermissionHandler(
     signal: AbortSignal | undefined,
   ): Promise<"allow" | "deny" | null> {
     if (call.name !== "bash") return null
-    const cmd = (args?.cmd as string) ?? ""
+    const cmd = bashCommandFrom(args)
     if (!isAgentBrowserInstall(cmd)) return null
-    const br = bashDenyReason(cmd, bashEffectiveCwd(args))
+    const br = bashDenyReason(cmd, bashEffectiveCwd(args), args)
     if (br) return deny(call, `bash-guard: ${br}`)
     return promptAskOr(call, () => deny(call, "agent-browser install requires approval"), signal)
   }
@@ -1137,8 +1137,27 @@ export function createPermissionHandler(
     }
     return root
   }
-  function bashDenyReason(cmd: string, effectiveCwd: string): string | null {
-    if (!cmd.trim()) return "empty command"
+  /**
+   * [Audit 2026-12-01] Baca perintah bash dari `cmd` (kanonik) atau `command`
+   * (alias yang dikirim sebagian model). Normalisasi utama ada di batas
+   * provider; helper ini menjaga jalur non-sesi (MCP/daemon) tetap aman dan
+   * tidak lagi melihat alias sebagai "empty command".
+   */
+  function bashCommandFrom(args: Record<string, unknown> | null | undefined): string {
+    const raw = args?.cmd ?? args?.command
+    return typeof raw === "string" ? raw : ""
+  }
+  function missingBashCmdReason(args: Record<string, unknown> | null | undefined): string {
+    if (args && typeof args.command === "string")
+      return "missing required argument 'cmd' (received 'command'); send {\"cmd\":\"<command>\"}"
+    return 'missing required argument \'cmd\'; bash needs {"cmd":"<command>"}'
+  }
+  function bashDenyReason(
+    cmd: string,
+    effectiveCwd: string,
+    args?: Record<string, unknown> | null,
+  ): string | null {
+    if (!cmd.trim()) return missingBashCmdReason(args)
     // [AGENT-BROWSER-AUTO-CONNECT] Deny rule sempit, jalan di SEMUA mode
     // (allowlist / ask / auto / allow-all) sebelum allowlist dipertimbangkan.
     // Menutup celah `npx agent-browser --auto-connect`: pola `"npx *"` tetap
@@ -1242,8 +1261,8 @@ export function createPermissionHandler(
     },
     allowlist: async (call, args) => {
       if (call.name === "bash") {
-        const cmd = (args?.cmd as string) ?? ""
-        const br = bashDenyReason(cmd, bashEffectiveCwd(args))
+        const cmd = bashCommandFrom(args)
+        const br = bashDenyReason(cmd, bashEffectiveCwd(args), args)
         if (br) return deny(call, `bash-guard: ${br}`)
         const decision = decideBashCommand(cmd, bashAllowlist, root, targetPlatform)
         if (decision.ok) return "allow"
@@ -1282,8 +1301,8 @@ export function createPermissionHandler(
         return deny(call, "code_run needs sandbox (os|docker)")
       }
       if (call.name === "bash") {
-        const cmd = (args?.cmd as string) ?? ""
-        const br = bashDenyReason(cmd, bashEffectiveCwd(args))
+        const cmd = bashCommandFrom(args)
+        const br = bashDenyReason(cmd, bashEffectiveCwd(args), args)
         if (br) return deny(call, `bash-guard: ${br}`)
       }
       const list = await getAllowlist()
@@ -1344,8 +1363,8 @@ export function createPermissionHandler(
         return "allow"
       }
       if (call.name === "bash") {
-        const cmd = (args?.cmd as string) ?? ""
-        const br = bashDenyReason(cmd, bashEffectiveCwd(args))
+        const cmd = bashCommandFrom(args)
+        const br = bashDenyReason(cmd, bashEffectiveCwd(args), args)
         if (br) return deny(call, `bash-guard: ${br}`)
         // restrictBash: bash hanya boleh pola allow-list (fallback no-sandbox).
         // Pakai daftar DEVELOPER (lebih luas) — sesi trusted di mesin sendiri,
@@ -1466,10 +1485,10 @@ export function createPermissionHandler(
         // mengizinkan `rm -rf /` atau fork bomb. Yang dicek di sini FULL
         // inspectBashCommand (bukan sebagian), sama seperti mode lain.
         if (call.name === "bash") {
-          const cmd = (earlyArgs?.cmd as string) ?? ""
+          const cmd = bashCommandFrom(earlyArgs)
           // allow-all + cmd kosong = allow (perilaku lama dipertahankan).
           if (cmd.trim()) {
-            const br = bashDenyReason(cmd, bashEffectiveCwd(earlyArgs))
+            const br = bashDenyReason(cmd, bashEffectiveCwd(earlyArgs), earlyArgs)
             if (br) return deny(call, `bash-guard: ${br}`)
           }
         }

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
-import type { Tool, ToolContext } from "#minicore"
+import type { ContentPart, Tool, ToolContext } from "#minicore"
 import { LIMITS } from "../constants.ts"
 import { sanitizeIncoming } from "../daemon/sanitize.ts"
 import { fenceUntrustedToolOutput, isAlreadyFenced, scrubSecrets } from "../policy/scrub.ts"
@@ -728,7 +728,7 @@ class McpConnection {
           name: `${serverId}.${t.name}`,
           description: safeDesc,
           parameters: normalizeMcpInputSchema(t.inputSchema),
-          async execute(input: Record<string, unknown>, _ctx: ToolContext): Promise<string> {
+          async execute(input: Record<string, unknown>, _ctx: ToolContext): Promise<unknown> {
             // P2.3: pastikan koneksi hidup; reconnect bounded bila transport
             // mati. Discovery dijalankan ulang, jadi verifikasi memakai definisi
             // tool SAAT INI (bukan `t` hasil discovery lama).
@@ -746,11 +746,21 @@ class McpConnection {
               )
             _ctx.signal.throwIfAborted()
             const result = await conn.callTool(t.name, input ?? {}, _ctx.signal)
-            const content = extractMcpText(result)
-            const capped = capMcpText(content)
-            return isAlreadyFenced(capped)
-              ? capped
-              : fenceUntrustedToolOutput(`${serverId}.${t.name}`, capped)
+            const content = extractMcpContent(result)
+            const label = `${serverId}.${t.name}`
+            if (typeof content === "string") {
+              const capped = capMcpText(content)
+              return isAlreadyFenced(capped) ? capped : fenceUntrustedToolOutput(label, capped)
+            }
+            // Content part: fence teks per bagian, gambar lewat utuh.
+            return content.map((part) =>
+              part.type === "image"
+                ? part
+                : {
+                    type: "text" as const,
+                    text: fenceUntrustedToolOutput(label, capMcpText(part.text)),
+                  },
+            )
           },
         }
       })
@@ -781,33 +791,86 @@ export function extractMcpText(result: unknown): string {
   if (result == null) return ""
   const r = result as { content?: unknown }
   if (!Array.isArray(r.content)) return String(result)
-  return r.content
-    .map((c) => {
-      if (typeof c === "string") return c
-      if (c && typeof c === "object") {
-        const obj = c as {
-          type?: unknown
-          text?: unknown
-          data?: unknown
-          mimeType?: unknown
-          resource?: { text?: unknown; blob?: unknown; mimeType?: unknown; uri?: unknown }
-        }
-        if (typeof obj.text === "string") return obj.text
-        // Blok image/audio (mis. screenshot Playwright MCP): jangan serialize base64
-        // raksasa menjadi JSON teks yang lalu dipotong tengah di 16 KB.
-        if ((obj.type === "image" || obj.type === "audio") && typeof obj.data === "string") {
-          return `[${obj.type} ${String(obj.mimeType ?? "application/octet-stream")}, ${obj.data.length} base64 chars — binary skipped]`
-        }
-        if (obj.type === "resource" && obj.resource) {
-          if (typeof obj.resource.text === "string") return obj.resource.text
-          if (typeof obj.resource.blob === "string") {
-            return `[binary ${String(obj.resource.mimeType ?? "application/octet-stream")}, ${obj.resource.blob.length} base64 chars — skipped]`
-          }
-        }
+  return r.content.map(mcpBlockToText).join("\n")
+}
+
+function mcpBlockToText(c: unknown): string {
+  if (typeof c === "string") return c
+  if (c && typeof c === "object") {
+    const obj = c as {
+      type?: unknown
+      text?: unknown
+      data?: unknown
+      mimeType?: unknown
+      resource?: { text?: unknown; blob?: unknown; mimeType?: unknown; uri?: unknown }
+    }
+    if (typeof obj.text === "string") return obj.text
+    // Blok image/audio (mis. screenshot Playwright MCP): jangan serialize base64
+    // raksasa menjadi JSON teks yang lalu dipotong tengah di 16 KB.
+    if ((obj.type === "image" || obj.type === "audio") && typeof obj.data === "string") {
+      return `[${obj.type} ${String(obj.mimeType ?? "application/octet-stream")}, ${obj.data.length} base64 chars — binary skipped]`
+    }
+    if (obj.type === "resource" && obj.resource) {
+      if (typeof obj.resource.text === "string") return obj.resource.text
+      if (typeof obj.resource.blob === "string") {
+        return `[binary ${String(obj.resource.mimeType ?? "application/octet-stream")}, ${obj.resource.blob.length} base64 chars — skipped]`
       }
-      return JSON.stringify(c)
-    })
-    .join("\n")
+    }
+  }
+  return JSON.stringify(c)
+}
+
+// [Audit 2026-12-02 / R10b] Screenshot MCP (Playwright, dll.) dulu dibuang
+// menjadi teks "binary skipped". Sekarang image content dipertahankan sebagai
+// content part agar model vision benar-benar melihatnya. Batas 1MB menjaga
+// konteks; gambar lebih besar tetap descriptor (fail-soft, bukan dipotong).
+const MCP_IMAGE_MAX_BYTES = 1024 * 1024
+
+function mcpImagePart(c: unknown): ContentPart | null {
+  if (!c || typeof c !== "object") return null
+  const obj = c as { type?: unknown; data?: unknown; mimeType?: unknown }
+  if (obj.type !== "image" || typeof obj.data !== "string") return null
+  let bytes: Buffer
+  try {
+    bytes = Buffer.from(obj.data, "base64")
+  } catch {
+    return null
+  }
+  if (bytes.byteLength === 0 || bytes.byteLength > MCP_IMAGE_MAX_BYTES) return null
+  const mime =
+    typeof obj.mimeType === "string" && obj.mimeType.startsWith("image/")
+      ? obj.mimeType
+      : "image/png"
+  return { type: "image", data: new Uint8Array(bytes), mime }
+}
+
+/**
+ * Seperti `extractMcpText`, tetapi mempertahankan blok image sebagai content
+ * part. Mengembalikan string bila tidak ada gambar (jalur lama tak berubah).
+ */
+export function extractMcpContent(result: unknown): string | readonly ContentPart[] {
+  if (result == null) return ""
+  const r = result as { content?: unknown }
+  if (!Array.isArray(r.content)) return String(result)
+  const parts: ContentPart[] = []
+  let hasImage = false
+  for (const c of r.content) {
+    const image = mcpImagePart(c)
+    if (image) {
+      parts.push(image)
+      hasImage = true
+      continue
+    }
+    const text = mcpBlockToText(c)
+    if (text) parts.push({ type: "text", text })
+  }
+  if (!hasImage) {
+    return parts
+      .map((p) => (p.type === "text" ? p.text : ""))
+      .filter(Boolean)
+      .join("\n")
+  }
+  return parts
 }
 
 /**

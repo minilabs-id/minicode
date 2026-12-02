@@ -486,6 +486,25 @@ export function toAnthropicMessages(messages: readonly Message[]): unknown[] {
         entryContent = mime
           ? [{ type: "image", source: { type: "base64", media_type: mime, data: b64 } }]
           : b64
+      } else if (Array.isArray(c.content)) {
+        // [Audit 2026-12-02 / R10b] Content part (image MCP) → blok Anthropic.
+        const blocks: unknown[] = []
+        for (const part of c.content) {
+          const p = part as { type?: string; text?: string; mime?: string; data?: Uint8Array }
+          if (p?.type === "text" && typeof p.text === "string") {
+            blocks.push({ type: "text", text: p.text || " " })
+          } else if (p?.type === "image" && p.data instanceof Uint8Array) {
+            blocks.push({
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: p.mime ?? sniffImageMime(p.data) ?? "image/png",
+                data: Buffer.from(p.data).toString("base64"),
+              },
+            })
+          }
+        }
+        entryContent = blocks.length > 0 ? blocks : JSON.stringify(c.content)
       } else {
         entryContent = JSON.stringify(c.content)
       }
@@ -501,7 +520,44 @@ export function toAnthropicMessages(messages: readonly Message[]): unknown[] {
     }
   }
   flushToolGroup()
+  capAnthropicImages(out, 20)
   return out
+}
+
+/**
+ * [Audit 2026-12-02] Anthropic memperketat batas dimensi (>3000px) bila satu
+ * request memuat >20 gambar; sebagian besar turn tidak membawa dimensi, jadi
+ * cara paling stabil adalah membatasi JUMLAH gambar. Ganti gambar tertua
+ * dengan teks; sisakan 20 gambar terbaru.
+ */
+function capAnthropicImages(messages: unknown[], max: number): void {
+  const images: { container: Record<string, unknown>[]; index: number }[] = []
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const item = value[i] as unknown
+        if (item && typeof item === "object") {
+          const block = item as Record<string, unknown>
+          if (block.type === "image")
+            images.push({ container: value as Record<string, unknown>[], index: i })
+          else visit(item)
+        }
+      }
+      return
+    }
+    if (value && typeof value === "object") {
+      for (const nested of Object.values(value as Record<string, unknown>)) visit(nested)
+    }
+  }
+  visit(messages)
+  const excess = images.length - max
+  for (let i = 0; i < excess; i++) {
+    const target = images[i]!
+    target.container[target.index] = {
+      type: "text",
+      text: "[image omitted: request has more than 20 images; send fewer or resize older images]",
+    }
+  }
 }
 
 function toContent(content: Content): unknown {

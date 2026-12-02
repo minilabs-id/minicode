@@ -76,6 +76,10 @@ export interface StepTrace {
    * Monoton naik per sesi — replay file menghasilkan kurva token tanpa
    * perlu join ke traces.jsonl. Opsional: baris lama tak memilikinya. */
   totalTokens?: number
+  /** [Audit 2026-12-01] Ukuran prompt (inputTokens) request provider yang
+   * menghasilkan step/tool ini. `totalTokens` kumulatif tidak bisa dipakai
+   * untuk mengukur biaya per-request. Opsional: baris lama tak memilikinya. */
+  requestInputTokens?: number
 }
 
 // Kunci argumen yang aman diringkas; `content`/`code`/body lain SENGAJA
@@ -112,11 +116,20 @@ export function summarizeArgs(args: unknown): string {
 
 function resultText(content: unknown): string {
   if (typeof content === "string") return content
+  // [Audit 2026-12-01 / R10] binary image -> ringkas, jangan index map.
+  if (content instanceof Uint8Array) return `[image ${content.byteLength} bytes]`
   if (Array.isArray(content)) {
     return content
-      .map((p) =>
-        typeof p === "string" ? p : typeof p?.text === "string" ? (p.text as string) : "",
-      )
+      .map((p) => {
+        const part = p as { type?: unknown; text?: unknown; data?: unknown } | null
+        if (typeof p === "string") return p
+        if (part?.type === "image") {
+          const bytes = part.data instanceof Uint8Array ? part.data.byteLength : 0
+          return `[image ${bytes} bytes]`
+        }
+        return typeof part?.text === "string" ? part.text : ""
+      })
+      .filter(Boolean)
       .join("\n")
   }
   return ""
@@ -150,6 +163,63 @@ export function denyReasonOf(result: { isError?: boolean; content: unknown }): s
   if (/allowlist/i.test(reason)) return "allowlist"
   if (/bash|guard|destructive|interpreter|env-dump/i.test(reason)) return "bash-guard"
   return reason.slice(0, 40)
+}
+
+// [Audit 2026-12-02 / R8] Baris trace untuk hasil gate (deny permission atau
+// validasi argumen) yang tidak punya `execution:*`. Fungsi murni (selain
+// timestamp default) agar bisa diuji tanpa createCliSession.
+export function buildGateToolTraceRows(input: {
+  sessionId: string
+  step: {
+    index: number
+    toolCalls: readonly { id: string; name: string; args?: unknown }[]
+    results: readonly {
+      toolCallId: string
+      name: string
+      isError?: boolean
+      content: unknown
+    }[]
+  }
+  tracedIds: Set<string>
+  timestamp?: string
+  sandbox?: string
+  totalTokens?: number
+  requestInputTokens?: number
+}): StepTrace[] {
+  const rows: StepTrace[] = []
+  const calls = new Map<string, { name: string; args?: unknown }>()
+  for (const call of input.step.toolCalls) {
+    if (typeof call?.id === "string" && typeof call?.name === "string")
+      calls.set(call.id, { name: call.name, args: call.args })
+  }
+  for (const result of input.step.results) {
+    if (result?.isError !== true) continue
+    const id = typeof result.toolCallId === "string" ? result.toolCallId : ""
+    if (!id || input.tracedIds.has(id)) continue
+    const content = typeof result.content === "string" ? result.content : resultText(result.content)
+    const denied = classifyToolResult({ isError: true, content }) === "denied"
+    const invalid = content.trimStart().startsWith("invalid arguments:")
+    if (!denied && !invalid) continue
+    input.tracedIds.add(id)
+    const call = calls.get(id)
+    rows.push({
+      sessionId: input.sessionId,
+      timestamp: input.timestamp ?? new Date().toISOString(),
+      kind: "tool",
+      step: input.step.index,
+      tool: result.name,
+      ok: false,
+      ...(denied ? { denied: true } : {}),
+      denyReason: denied ? denyReasonOf({ isError: true, content }) : "invalid-arguments",
+      args: summarizeArgs(call?.args),
+      sandbox: input.sandbox ?? process.env.MINICODE_SANDBOX ?? "none",
+      ...(input.totalTokens !== undefined ? { totalTokens: input.totalTokens } : {}),
+      ...(input.requestInputTokens !== undefined
+        ? { requestInputTokens: input.requestInputTokens }
+        : {}),
+    })
+  }
+  return rows
 }
 
 // Opt-out privasi: MINICODE_TELEMETRY=0/false/off → tidak ada file ditulis.

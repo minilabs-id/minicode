@@ -146,11 +146,31 @@ export function friendlyFromCategory(category: string, detail: string): Friendly
   switch (category) {
     // Deteksi kata kunci TETAP Inggris: body error provider berbahasa Inggris
     // apa pun locale UI. Yang diterjemahkan hanya pesan/fix tampil (via tSystem).
-    case "rate_limit":
+    case "rate_limit": {
+      const low = truth.toLowerCase()
+      // [Audit 2026-12-01] 429 punya dua wajah: kuota habis (permanen,
+      // actionable = ganti provider/isi ulang) vs kapasitas model sementara.
+      if (
+        /daily\s+usage\s+limit|usage\s+limit\s+exceeded|quota|insufficient_quota|credit[\s_]?balance|insufficient\s+balance|credits|billing|额度上限|用量上限/i.test(
+          low,
+        )
+      ) {
+        return {
+          message: withDetail(tSystem("err.balance")),
+          fix: hint ?? tSystem("err.balanceFix"),
+        }
+      }
+      if (/at\s+capacity|capacity|overloaded/i.test(low)) {
+        return {
+          message: withDetail(tSystem("err.modelCapacity")),
+          fix: hint ?? tSystem("err.modelCapacityFix"),
+        }
+      }
       return {
         message: withDetail(tSystem("err.rateLimit")),
         fix: hint ?? tSystem("err.rateLimitFix"),
       }
+    }
     case "auth": {
       const low = truth.toLowerCase()
       if (
@@ -175,11 +195,17 @@ export function friendlyFromCategory(category: string, detail: string): Friendly
         message: withDetail(tSystem("err.server")),
         fix: hint ?? tSystem("err.serverFix"),
       }
-    case "network":
+    case "network": {
+      const low = truth.toLowerCase()
+      const endpoint =
+        /enotfound|getaddrinfo|econnrefused|eai_again|ehostunreach|enetunreach|connection\s+refused/i.test(
+          low,
+        )
       return {
         message: withDetail(tSystem("err.network")),
-        fix: hint ?? tSystem("err.networkFix"),
+        fix: hint ?? tSystem(endpoint ? "err.networkEndpointFix" : "err.networkFix"),
       }
+    }
     case "invalid_request":
       return {
         message: withDetail(tSystem("err.invalid")),
@@ -222,7 +248,11 @@ function classifyGenericError(safeText: string): FriendlyError | null {
   if (lower.includes("timed out") || lower.includes("timeout") || lower.includes("etimedout")) {
     return { message: tSystem("err.timeout"), fix: tSystem("err.timeoutFix") }
   }
-  if (lower.includes("max steps") || lower.includes("max_steps")) {
+  if (
+    lower.includes("max steps") ||
+    lower.includes("max_steps") ||
+    /exceeded\s+\d+\s+steps?/.test(lower)
+  ) {
     return { message: tSystem("err.steps"), fix: tSystem("err.stepsFix") }
   }
   // [Live Hardening 0.13.x] Satu-satunya throw kernel ber-kind budget_exceeded

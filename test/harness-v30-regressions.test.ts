@@ -70,6 +70,27 @@ describe("v0.30.0 hardening regressions", () => {
     ).toEqual({
       type: "throw",
     })
+    // [Audit 2026-12-01] 429 kuota harian tetap `rate_limit` di adapter; harus
+    // fail-fast, bukan diulang seperti kapasitas sementara.
+    expect(
+      cappedRecovery.onError(
+        new ProviderError(
+          "rate_limit",
+          "rate limited (429): Daily usage limit exceeded: at most 1 pt per day; resets at 16:00 UTC",
+        ),
+        1,
+      ),
+    ).toEqual({ type: "throw" })
+    // Kapasitas sementara (bukan kuota) tetap boleh retry.
+    expect(
+      cappedRecovery.onError(
+        new ProviderError(
+          "rate_limit",
+          "rate limited (429): Model 'X' is at capacity; please retry in 6 seconds",
+        ),
+        1,
+      ),
+    ).not.toEqual({ type: "throw" })
   })
 
   test("Transcript.clear resets thinkingRowId and replaceEntry updates thinking lines cleanly", () => {

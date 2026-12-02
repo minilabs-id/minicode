@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite"
-import { existsSync, mkdirSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { LIMITS } from "../../src/constants.ts"
 import { homeDir } from "../../src/lib/db-path.ts"
+import { blobPath, collectImageMarkers } from "../../src/session/blobs.ts"
 import { resolveSessionDisplayTarget } from "../../src/session/identity.ts"
 import { deleteJournalFile, findOrphanJournals } from "../../src/session/journal.ts"
 import {
@@ -10,6 +11,7 @@ import {
   listSessions,
   loadSession,
   purgeExpired,
+  sweepBlobsForDatabase,
 } from "../../src/session/persistence.ts"
 import { t } from "../../src/ui/i18n/locale.ts"
 import { sanitizeAnsiLine } from "../../src/ui/render/sanitize.ts"
@@ -71,16 +73,63 @@ export async function handleSessions(
   } else if (sub === "export") {
     const id = positionalSubArg(args, 2)
     const asJsonl = args.includes("--jsonl")
+    const withBlobs = args.includes("--with-blobs")
+    const outDir = getArg("--out")
     if (!id) {
-      err("usage: minicode sessions export <id> [--jsonl]")
+      err("usage: minicode sessions export <id> [--jsonl] [--with-blobs --out <dir>]")
       process.exit(2)
     }
     // P2.1 read-compat: alias eksak resolve ke kanonik; selain itu input
     // apa adanya (lenien untuk baca; tulis tetap jalur kanonik tunggal).
-    const sess = loadSession(resolveSessionDisplayTarget(id, getArg("--cwd")), getArg("--cwd"))
+    const sess = loadSession(
+      resolveSessionDisplayTarget(id, getArg("--cwd")),
+      getArg("--cwd"),
+      // Export menulis marker JSON, bukan index map Uint8Array hasil hidrasi.
+      { hydrate: false },
+    )
     if (!sess) {
       err(`session "${sanitizeAnsiLine(id)}" not found - see: minicode sessions list`)
       process.exit(1)
+    }
+    if (withBlobs) {
+      if (!outDir) {
+        err("usage: minicode sessions export <id> --with-blobs --out <dir>")
+        process.exit(2)
+      }
+      const target = resolve(outDir)
+      const blobsDir = join(target, "blobs")
+      mkdirSync(blobsDir, { recursive: true })
+      const manifest: {
+        id: string
+        cwd?: string
+        exportedAt: number
+        blobs: { hash: string; mime: string; bytes: number; file: string }[]
+      } = { id, cwd: sess.cwd, exportedAt: Date.now(), blobs: [] }
+      const seen = new Set<string>()
+      for (const message of sess.messages) {
+        for (const marker of collectImageMarkers((message as { content?: unknown }).content)) {
+          if (seen.has(marker.hash)) continue
+          seen.add(marker.hash)
+          const source = blobPath(sess.cwd, marker.hash)
+          if (!existsSync(source)) continue
+          copyFileSync(source, join(blobsDir, marker.hash))
+          manifest.blobs.push({
+            hash: marker.hash,
+            mime: marker.mime,
+            bytes: marker.bytes,
+            file: `blobs/${marker.hash}`,
+          })
+        }
+      }
+      writeFileSync(
+        join(target, "messages.jsonl"),
+        `${sess.messages.map((m) => JSON.stringify(m)).join("\n")}\n`,
+      )
+      writeFileSync(join(target, "manifest.json"), JSON.stringify(manifest, null, 2))
+      out(
+        `Exported ${manifest.blobs.length} blob(s) and ${sess.messages.length} message(s) to ${target}`,
+      )
+      process.exit(0)
     }
     if (asJsonl) for (const m of sess.messages) out(JSON.stringify(m))
     else out(JSON.stringify(sess, null, 2))
@@ -112,7 +161,13 @@ export async function handleSessions(
           ).map((r) => r.id)
         }
       } catch {}
-      const removed = purgeExpired(db)
+      const expiredCwds = new Set<string>()
+      const removed = purgeExpired(db, Date.now(), expiredCwds)
+      // File blob TIDAK dihapus di dalam transaksi purge; sweep setelah commit
+      // memakai handle DB yang sama agar tidak membuka DB workspace lain.
+      for (const expiredCwd of expiredCwds) {
+        sweepBlobsForDatabase(db, expiredCwd)
+      }
       // Yatim & jurnal sesi terhapus dibersihkan SETELAH `purgeExpired` sukses
       // agar gagal purge tidak meninggalkan baris DB hidup tanpa file jurnalnya.
       let orphans = 0

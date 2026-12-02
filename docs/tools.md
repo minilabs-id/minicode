@@ -23,7 +23,7 @@ bun -e "import {allTools} from './src/tools/index.ts'; console.log(allTools.map(
 | `apply_patch` | Blok SEARCH/REPLACE multi-hunk ala Aider | Satu call banyak patch |
 | `move_file` | Pindah/rename atomik | Dest yang ada dibackup ke trash dulu (catat path). Dijail di permission layer juga; cek pre-mutasi `[dep-graph] warning:`, `didClose` LSP, & invalidasi cache graf |
 | `delete_file` | Soft-delete ke `.minicode/.trash/` | Undo via `move_file`. Cap 100 terbaru, gitignored. Shared helper `src/lib/trash.ts`; cek pre-mutasi `[dep-graph] warning:`, `didClose` LSP, & invalidasi cache graf |
-| `read_image` | Gambar → konteks model | Base64 utuh + lapor `(bytes mime, tokens)` via `estimateImageTokens`. Pembukaan memeriksa target canonical, boundary ulang, identitas handle `dev+ino`, dan hardlink (`safeOpenRead`). Guard file-size 2 MB, tetapi batas efektif lebih ketat: b64 dibatasi anggaran truncate kernel (`toolResultMaxTokens` 4096×4−200 ≈ 16 KB) agar gambar tak terpotong korup |
+| `read_image` | Gambar → konteks model | Base64 utuh + lapor `(bytes mime, tokens)` via `estimateImageTokens`. Gambar besar di-downscale otomatis (`Bun.Image`) sampai muat batas b64 kernel (`toolResultMaxTokens` 4096×4−200 ≈ 16 KB) agar tidak terpotong korup; `binary:true` mengirim byte mentah ke provider vision (maks 1 MB / sisi 8000 px / 30k patch — batas mengikuti capability model, bisa ditimpa `MINICODE_VISION_*`; byte dipersistensi sebagai sidecar lokal, panggil ulang hanya bila blob hilang/korup). Bila provider buta gambar (`MINICODE_VISION_DISABLE=1`), `binary:true` jatuh ke data URL teks. Pembukaan memeriksa target canonical, boundary ulang, identitas handle `dev+ino`, dan hardlink (`safeOpenRead`). Guard file-size 2 MB |
 
 Contoh paging:
 
@@ -109,7 +109,7 @@ Untuk halaman yang di-render JavaScript atau butuh klik/form/verifikasi UI, ada 
 | `mcp_read` | `resources/read` | Di-gate **meski read-only** (konten pihak ketiga = jalur prompt-injection). Biner diganti penanda ukuran |
 | `mcp_prompt` | `prompts/get` | Di-gate, server merender argumen |
 
-Plus tool dinamis `serverId.toolName`. Semua bertitik selalu di-gate (tanpa wildcard auto-allow). Detail transport di [MCP & LSP](mcp-lsp.md).
+Plus tool dinamis `serverId.toolName`. Semua bertitik selalu di-gate (tanpa wildcard auto-allow). Blok `image` dari server (mis. screenshot Playwright) dipertahankan sebagai content part (maks 1 MB) dan diteruskan ke provider vision sebagai image block/data-URL; blok lebih besar tetap diganti penanda ukuran. Detail transport di [MCP & LSP](mcp-lsp.md).
 
 ## LSP
 

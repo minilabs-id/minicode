@@ -22,7 +22,7 @@ The file tools' `cwd` **must** come from `ToolContext.cwd`, never `process.cwd()
 | `apply_patch` | Multi-hunk Aider-style SEARCH/REPLACE blocks | Many patches in one call |
 | `move_file` | Atomic move/rename | An existing destination is first backed up to trash (the path is recorded). Jailed in the permission layer too; runs pre-mutation `[dep-graph] warning:`, LSP `didClose`, and graph cache invalidation |
 | `delete_file` | Soft-delete into `.minicode/.trash/` | Undo via `move_file`. Capped at the newest 100, gitignored. Shared helper `src/lib/trash.ts`; runs pre-mutation `[dep-graph] warning:`, LSP `didClose`, and graph cache invalidation |
-| `read_image` | Image -> model context | Full base64 + reports `(bytes mime, tokens)` via `estimateImageTokens`. Opening checks the canonical target, a boundary re-check, `dev+ino` handle identity, and hardlinks (`safeOpenRead`). A 2 MB file-size guard applies, but the effective limit is stricter: base64 is bounded by the kernel truncation budget (`toolResultMaxTokens` 4096x4-200 ~ 16 KB) so images are not corrupted mid-truncation |
+| `read_image` | Image -> model context | Full base64 + reports `(bytes mime, tokens)` via `estimateImageTokens`. Oversized images are auto-downscaled (`Bun.Image`) to fit the kernel truncation budget (`toolResultMaxTokens` 4096x4-200 ~ 16 KB) so they are not corrupted mid-truncation; `binary:true` sends raw bytes to vision providers (max 1 MB / 8000 px side / 30k patches — capability-driven, overridable via `MINICODE_VISION_*`; bytes are persisted as a local sidecar, re-call only if the blob is missing/corrupt). If the provider is image-blind (`MINICODE_VISION_DISABLE=1`), `binary:true` falls back to a text data URL. Opening checks the canonical target, a boundary re-check, `dev+ino` handle identity, and hardlinks (`safeOpenRead`). A 2 MB file-size guard applies |
 
 Paging examples:
 
@@ -108,7 +108,7 @@ For JavaScript-rendered pages or UI clicks/forms/verification, `agent-browser` v
 | `mcp_read` | `resources/read` | Gated **even though read-only** (third-party content is a prompt-injection path). Binaries are replaced with a size marker |
 | `mcp_prompt` | `prompts/get` | Gated, the server renders the arguments |
 
-Plus dynamic `serverId.toolName` tools. Anything dotted is always gated (no auto-allow wildcard). Transport details in [MCP & LSP](mcp-lsp.md).
+Plus dynamic `serverId.toolName` tools. Anything dotted is always gated (no auto-allow wildcard). `image` blocks from a server (for example a Playwright screenshot) are preserved as content parts (max 1 MB) and forwarded to vision providers as image blocks/data URLs; larger blocks are still replaced with a size marker. Transport details in [MCP & LSP](mcp-lsp.md).
 
 ## LSP
 

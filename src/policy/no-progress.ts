@@ -59,6 +59,15 @@ export interface NoProgressOptions {
    * argumen sedikit bervariasi sebelum memicu REPEATED_ACTION_ERROR (default 5).
    */
   readonly maxSimilarErrors?: number
+  /**
+   * [Audit 2026-12-01] Maksimum kegagalan GATE (permission/invalid-args) dengan
+   * tool + headline sama di dalam jendela outcome, meski diselingi sukses
+   * (default 5). Pola nyata sesi 56136f35: deny -> sukses -> deny -> ...
+   * tidak tertangkap oleh streak berturut-turut.
+   */
+  readonly maxWindowedGateDenials?: number
+  /** Ukuran jendela outcome untuk `maxWindowedGateDenials` (default 20; 0 = nonaktif). */
+  readonly gateDenialWindowSize?: number
   /** Maksimum siklus kembali ke hash file lama tanpa verifikasi hijau (default 2). */
   readonly maxOscillations?: number
   /** Maksimum panggilan PURE_READ berturut-turut di postur aktif (default 30). */
@@ -79,6 +88,8 @@ export interface NoProgressOptions {
     tool?: string
     detail?: string
   }) => void
+  /** [Audit 2026-12-02 / R2c] Opt-out operator untuk polling sah. */
+  readonly loopGuardOptOut?: boolean
 }
 
 function canonicalize(value: unknown): string {
@@ -130,6 +141,16 @@ export function computeActionErrorFingerprint(
 ): string {
   const payload = `${toolName}\0${canonicalArgsHash(args)}\0${normalizeErrorHeadline(errorText)}`
   return createHash("sha256").update(payload, "utf8").digest("hex")
+}
+
+/** Kegagalan gate (permission/validasi) — bukan error eksekusi tool biasa. */
+function isGateFailure(errorText: string): boolean {
+  const t = String(errorText ?? "").trimStart()
+  return (
+    t.startsWith("permission denied") ||
+    t.startsWith("permission error") ||
+    t.startsWith("invalid arguments:")
+  )
 }
 
 const HASH_MAX_BYTES = 8 * 1024 * 1024
@@ -195,6 +216,13 @@ export interface NoProgressDetector {
     call: { id?: string; name: string; args?: unknown },
     workspaceRoot?: string,
   ): void
+  /**
+   * [Audit 2026-12-01] Cek MURNI apakah call ini akan diblokir blok aktif.
+   * Tidak mengonsumsi retry terjustifikasi dan tidak mengemit event; dipakai
+   * sebagai pra-cek sebelum permission karena gate failure tidak mengemit
+   * `execution:*`.
+   */
+  isBlocked(call: { id?: string; name: string; args?: unknown }): NoProgressVerdict
   capturePreMutation(
     call: { id: string; name: string; args?: unknown },
     workspaceRoot: string,
@@ -252,6 +280,22 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
     options.maxSimilarErrors >= 1
       ? Math.floor(options.maxSimilarErrors)
       : Math.max(5, maxRepeatedErrors)
+  const maxWindowedGateDenials =
+    typeof options.maxWindowedGateDenials === "number" &&
+    Number.isFinite(options.maxWindowedGateDenials) &&
+    options.maxWindowedGateDenials >= 1
+      ? Math.floor(options.maxWindowedGateDenials)
+      : maxSimilarErrors
+  const gateDenialWindowSize =
+    typeof options.gateDenialWindowSize === "number" &&
+    Number.isFinite(options.gateDenialWindowSize) &&
+    options.gateDenialWindowSize >= 0
+      ? Math.floor(options.gateDenialWindowSize)
+      : process.env.MINICODE_GATE_DENIAL_WINDOW === "0"
+        ? 0
+        : 20
+  const loopGuardOptOut =
+    options.loopGuardOptOut === true || process.env.MINICODE_LOOP_GUARD_OFF === "1"
   const maxOscillations =
     typeof options.maxOscillations === "number" &&
     Number.isFinite(options.maxOscillations) &&
@@ -294,6 +338,12 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
   // mengulang perintah yang sama secara buta.
   let activeBlock: { fingerprint: string; actionKey: string; streak: number } | null = null
   let activeHeadlineBlock: { headlineKey: string; tool: string; streak: number } | null = null
+  // [Audit 2026-12-01] Jendela denial gate: menangkap pola “deny → sukses →
+  // deny” yang selalu mereset headlineErrorStreak. Hanya kegagalan gate
+  // (permission/invalid-args) yang dihitung; error tool biasa tetap memakai
+  // streak berturut-turut agar tidak memblokir debugging yang sah.
+  const recentGateDenials: { key: string; tool: string }[] = []
+  let activeWindowBlock: { key: string; tool: string; count: number } | null = null
   let newEvidenceAfterBlock = false
   let justifiedRetries = 0
   // Sidik jari observasi baca `(tool + canonicalArgs + hash(content))` berbatas
@@ -375,6 +425,7 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
   }
 
   const evaluateBeforeCall: NoProgressDetector["evaluateBeforeCall"] = (call, workspaceRoot) => {
+    if (loopGuardOptOut) return { allowed: true }
     const name = String(call.name ?? "")
     const actionKey = `${name}\0${canonicalArgsHash(call.args)}`
 
@@ -471,6 +522,28 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
           `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${headlineErrorStreak}] ` +
           `Tool '${name}' failed ${headlineErrorStreak} times consecutively with the same error headline. ` +
           `Inspect fresh diagnostic evidence or change your approach before retrying.`,
+      }
+    }
+
+    // [Audit 2026-12-01] Jendela denial gate (pola interleaved). Sengaja TIDAK
+    // membuka retry lewat newEvidence: gate failure tidak sampai ke
+    // beforeToolEffectCheck, jadi unlock tak akan pernah dikonsumsi dan loop
+    // bisa lolos kembali. Model harus memperbaiki argumen / berhenti.
+    if (activeWindowBlock !== null && name === activeWindowBlock.tool) {
+      emitGuard({
+        kind: "NO_PROGRESS",
+        reason: "REPEATED_ACTION_ERROR",
+        tool: name,
+        detail: `windowedGateStreak=${activeWindowBlock.count}`,
+      })
+      return {
+        allowed: false,
+        kind: "NO_PROGRESS",
+        reason: "REPEATED_ACTION_ERROR",
+        message:
+          `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${activeWindowBlock.count} window=${gateDenialWindowSize}] ` +
+          `Tool '${name}' failed ${activeWindowBlock.count} times within the last ${gateDenialWindowSize} tool outcomes with the same gate error. ` +
+          `Stop probing this path and change your approach.`,
       }
     }
 
@@ -583,6 +656,56 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
     return { allowed: true }
   }
 
+  // [Audit 2026-12-01] Pra-cek MURNI sebelum permission. Gate failure (deny
+  // permission / validasi argumen) tidak pernah mengemit `execution:*`, jadi
+  // `beforeToolEffectCheck` tak pernah berjalan untuk call berikutnya yang
+  // sejenis. `isBlocked` hanya MEMBACA blok aktif — tidak mengonsumsi
+  // `justifiedRetries`/`newEvidenceAfterBlock` dan tidak mengemit event —
+  // supaya retry terjustifikasi tetap hanya terpakai sekali.
+  const isBlocked: NoProgressDetector["isBlocked"] = (call) => {
+    if (loopGuardOptOut) return { allowed: true }
+    const name = String(call.name ?? "")
+    const actionKey = `${name}\0${canonicalArgsHash(call.args)}`
+    if (activeBlock !== null && actionKey === activeBlock.actionKey) {
+      if (newEvidenceAfterBlock && justifiedRetries < maxNewEvidenceRetries)
+        return { allowed: true }
+      return {
+        allowed: false,
+        kind: "NO_PROGRESS",
+        reason: "REPEATED_ACTION_ERROR",
+        message:
+          `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${activeBlock.streak}] ` +
+          `Identical tool call failed ${activeBlock.streak} times consecutively with the same error. ` +
+          `Read fresh diagnostic evidence or change your approach before retrying.`,
+      }
+    }
+    if (activeHeadlineBlock !== null && name === activeHeadlineBlock.tool) {
+      if (newEvidenceAfterBlock && justifiedRetries < maxNewEvidenceRetries)
+        return { allowed: true }
+      return {
+        allowed: false,
+        kind: "NO_PROGRESS",
+        reason: "REPEATED_ACTION_ERROR",
+        message:
+          `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${activeHeadlineBlock.streak}] ` +
+          `Tool '${name}' failed ${activeHeadlineBlock.streak} times consecutively with the same error headline. ` +
+          `Inspect fresh diagnostic evidence or change your approach before retrying.`,
+      }
+    }
+    if (activeWindowBlock !== null && name === activeWindowBlock.tool) {
+      return {
+        allowed: false,
+        kind: "NO_PROGRESS",
+        reason: "REPEATED_ACTION_ERROR",
+        message:
+          `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${activeWindowBlock.count} window=${gateDenialWindowSize}] ` +
+          `Tool '${name}' failed ${activeWindowBlock.count} times within the last ${gateDenialWindowSize} tool outcomes with the same gate error. ` +
+          `Stop probing this path and change your approach.`,
+      }
+    }
+    return { allowed: true }
+  }
+
   const recordFileMutation: NoProgressDetector["recordFileMutation"] = (input) => {
     const key = normalizeTrackPath(input.path)
     if (!key) return { allowed: true }
@@ -660,6 +783,7 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
 
   return {
     evaluateBeforeCall,
+    isBlocked,
     assertBeforeCall(call, workspaceRoot) {
       const verdict = evaluateBeforeCall(call, workspaceRoot)
       if (!verdict.allowed) {
@@ -694,6 +818,18 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
         const fp = computeActionErrorFingerprint(name, input.args, content)
         const actionKey = `${name}\0${canonicalArgsHash(input.args)}`
         const headlineKey = `${name}\0${headline}`
+        // [Audit 2026-12-01] Hitung denial gate dalam jendela outcome. Sukses
+        // tidak menghapus entri (justru pola interleaved yang ingin ditangkap);
+        // sukses pada tool yang sama menghapus entri tool itu di bawah.
+        let windowedGateCount = 0
+        if (gateDenialWindowSize > 0 && isGateFailure(content)) {
+          recentGateDenials.push({ key: headlineKey, tool: name })
+          if (recentGateDenials.length > gateDenialWindowSize) recentGateDenials.shift()
+          windowedGateCount = recentGateDenials.filter((entry) => entry.key === headlineKey).length
+          if (windowedGateCount >= maxWindowedGateDenials) {
+            activeWindowBlock = { key: headlineKey, tool: name, count: windowedGateCount }
+          }
+        }
         if (fp === lastErrorFingerprint && actionKey === lastErrorActionKey) {
           repeatedErrorStreak += 1
         } else {
@@ -753,6 +889,18 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
               `Inspect fresh diagnostic evidence or change your approach before retrying.`,
           }
         }
+        if (activeWindowBlock !== null && activeWindowBlock.key === headlineKey) {
+          newEvidenceAfterBlock = false
+          return {
+            allowed: false,
+            kind: "NO_PROGRESS",
+            reason: "REPEATED_ACTION_ERROR",
+            message:
+              `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${activeWindowBlock.count} window=${gateDenialWindowSize}] ` +
+              `Tool '${name}' failed ${activeWindowBlock.count} times within the last ${gateDenialWindowSize} tool outcomes with the same gate error. ` +
+              `Stop probing this path and change your approach.`,
+          }
+        }
         return { allowed: true }
       }
       // Eksekusi sukses memutus streak error berulang. [Fase 6A / ACE-04]
@@ -765,7 +913,10 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
         const contentHash = createHash("sha256").update(content, "utf8").digest("hex")
         const evKey = `${name}\0${canonicalArgsHash(input.args)}\0${contentHash}`
         const isNovelObservation = rememberReadEvidence(evKey)
-        if ((activeBlock !== null || activeHeadlineBlock !== null) && isNovelObservation) {
+        if (
+          (activeBlock !== null || activeHeadlineBlock !== null || activeWindowBlock !== null) &&
+          isNovelObservation
+        ) {
           newEvidenceAfterBlock = true
         }
       } else if (tier === "WORKSPACE_MUTATION") {
@@ -777,7 +928,7 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
           if (oldest === undefined) break
           fileTrackers.delete(oldest)
         }
-        if (activeBlock !== null || activeHeadlineBlock !== null) {
+        if (activeBlock !== null || activeHeadlineBlock !== null || activeWindowBlock !== null) {
           newEvidenceAfterBlock = true
         }
       } else if (tier === "LOCAL_ENV_MUTATION") {
@@ -794,6 +945,19 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
       }
       if (activeHeadlineBlock !== null && activeHeadlineBlock.tool === name) {
         activeHeadlineBlock = null
+        if (activeBlock === null) {
+          justifiedRetries = 0
+          newEvidenceAfterBlock = false
+        }
+      }
+      // [Audit 2026-12-01] Sukses pada tool yang sama membuktikan jalur itu
+      // sudah diperbaiki; buang denial lama tool tersebut agar tidak memblokir
+      // lagi setelah 4 denial baru.
+      if (activeWindowBlock !== null && activeWindowBlock.tool === name) {
+        activeWindowBlock = null
+        for (let i = recentGateDenials.length - 1; i >= 0; i--) {
+          if (recentGateDenials[i]?.tool === name) recentGateDenials.splice(i, 1)
+        }
         if (activeBlock === null) {
           justifiedRetries = 0
           newEvidenceAfterBlock = false
@@ -858,6 +1022,8 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
       // repeated-error tidak lagi relevan.
       activeBlock = null
       activeHeadlineBlock = null
+      activeWindowBlock = null
+      recentGateDenials.length = 0
       newEvidenceAfterBlock = false
       justifiedRetries = 0
       seenReadEvidence.clear()
@@ -872,6 +1038,11 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
       // [Wave 5 / G4] Narasi teks polos tidak boleh diam-diam mereset rentetan
       // PURE_READ lintas jeda antar-respons; reset hanya lewat mutasi nyata,
       // pembaruan todo_write yang berubah, noteVerificationPassed(), atau reset().
+      // [Audit 2026-12-01] Jendela denial gate bersifat PER-TURN: prompt user
+      // baru adalah intent baru; denial turn sebelumnya tidak boleh memblokir
+      // panggilan pertama turn berikutnya.
+      recentGateDenials.length = 0
+      activeWindowBlock = null
     },
     reset() {
       lastErrorFingerprint = null
@@ -883,6 +1054,8 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
       lastTodoArgsHash = null
       activeBlock = null
       activeHeadlineBlock = null
+      activeWindowBlock = null
+      recentGateDenials.length = 0
       newEvidenceAfterBlock = false
       justifiedRetries = 0
       seenReadEvidence.clear()

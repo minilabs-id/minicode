@@ -10,6 +10,7 @@ verifikasi independen 3 sub-agent (2026-11-23), dan `.audit/FINAL-STATE.md:34-78
 1. Namespace ini **terpisah** dari rilis v0.43.0. Tidak ada perbaikan di bawah yang
    boleh disisipkan ke kandidat rilis yang sedang berjalan.
 2. Todo di `.audit/FINAL-STATE.md:34-44` masih `[ ]` untuk F-1/F-2/F-3 — artinya belum fixed.
+   Catatan 2026-11-28: ini snapshot historis, bukan status terkini. F-1 (migrasi vector/session DB) sudah diperbaiki di v0.43.1 (lihat `CHANGELOG.md:148-168`); status F-2/F-3 tidak dinyatakan berubah oleh catatan ini.
 3. Ambang `scripts/coverage-gate.ts` dan budget `scripts/pack-budget.ts` **tidak boleh**
    diturunkan/enaikkan untuk membuat gate hijau.
 4. Penutupan track penuh mensyaratkan `bun run gate:fast` hijau pada **satu kandidat final

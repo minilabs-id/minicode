@@ -84,7 +84,7 @@ minicode --interactive
 # minicode > explain the contents of src/tools/index.ts
 # /model   -> provider::model picker, Enter selects and sets effort
 # /status  -> session token usage + cumulative cost
-# /exit    -> quit (double Esc during an abort also works)
+# /exit    -> quit (closing block: model, mode, tool category breakdown, agent count, and token in/out; disable with MINICODE_SESSION_SUMMARY=0 — double Esc during an abort also works)
 ```
 
 ## 3. Automatic verify (2 minutes)

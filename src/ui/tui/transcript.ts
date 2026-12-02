@@ -490,6 +490,7 @@ type TurnCountKey =
   | "ts.turnOk"
   | "ts.turnFailed"
   | "ts.turnDenied"
+  | "ts.turnDeniedReason"
   | "ts.turnCancelled"
   | "ts.turnInterrupted"
   | "ts.turnFiles"
@@ -500,6 +501,14 @@ function formatElapsed(ms: number): string {
   const minutes = Math.floor(seconds / 60)
   if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`
   return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`
+}
+
+/** [Audit 2026-12-02 / R9] Alasan denial dominan untuk suffix ringkasan turn. */
+function topDenialReason(reasons?: Record<string, number>): string | undefined {
+  if (!reasons) return undefined
+  const entries = Object.entries(reasons).filter(([, n]) => n > 0)
+  entries.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+  return entries[0]?.[0]
 }
 
 type FenceState = "outside" | "inside" | `inside:${string}` | "boundary" | `open:${string}`
@@ -3384,8 +3393,19 @@ export class Transcript {
       { value: summary.toolsInterrupted, key: "ts.turnInterrupted" },
       { value: summary.filesChanged, key: "ts.turnFiles" },
     ]
+    const topDenied = topDenialReason(summary.denialReasons)
     for (const { value, key } of counters) {
-      if (value != null && value > 0) parts.push(t(key, { n: value }))
+      if (value == null || value <= 0) continue
+      if (key === "ts.turnDenied" && topDenied) {
+        parts.push(
+          t("ts.turnDeniedReason", {
+            n: value,
+            reason: sanitizeAnsiLine(topDenied).slice(0, 24),
+          }),
+        )
+        continue
+      }
+      parts.push(t(key, { n: value }))
     }
     if (summary.checkpointId) parts.push(t("ts.turnCkpt", { id: summary.checkpointId }))
     parts.push(formatElapsed(summary.durationMs))

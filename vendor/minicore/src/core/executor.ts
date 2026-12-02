@@ -149,8 +149,40 @@ function clampTailStart(text: string, idx: number): number {
   return c >= 0xdc00 && c <= 0xdfff ? idx + 1 : idx
 }
 
+function isContentPartArray(value: unknown): value is readonly (
+  | { type: "text"; text: string }
+  | { type: "image"; data: Uint8Array; mime: string }
+)[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((part) => {
+      if (!part || typeof part !== "object") return false;
+      const p = part as { type?: unknown; text?: unknown; data?: unknown; mime?: unknown };
+      if (p.type === "text") return typeof p.text === "string";
+      if (p.type === "image") return p.data instanceof Uint8Array && typeof p.mime === "string";
+      return false;
+    })
+  );
+}
+
 function serializeContent(value: unknown, maxTokens: number): unknown {
   if (value instanceof Uint8Array) return value;
+  // [Audit 2026-12-02 / R10b] Image content part (hasil MCP/read_image) harus
+  // bertahan sebagai parts, bukan di-JSON-stringify menjadi index map.
+  if (isContentPartArray(value)) {
+    const maxChars = maxTokens * DEFAULT_CHARS_PER_TOKEN;
+    let used = 0;
+    return value.map((part) => {
+      if (part.type === "image") return part;
+      const remain = Math.max(0, maxChars - used);
+      const text = part.text.length > remain
+        ? `${part.text.slice(0, remain)}\n…[output dipotong]…`
+        : part.text;
+      used += text.length;
+      return { type: "text" as const, text };
+    });
+  }
   let text: string;
   if (typeof value === "string") text = value;
   else {
