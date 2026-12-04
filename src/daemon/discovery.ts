@@ -29,6 +29,7 @@ import {
 import { userInfo } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
 import { resolveLocalDbPath } from "../lib/db-path.ts"
+import { killWindowsPidTreeAsync } from "../lib/process-tree.ts"
 import { resolveTrustedExecutable } from "../lib/trusted-exec.ts"
 import { sanitizeSpawnEnv } from "../policy/scrub.ts"
 
@@ -345,4 +346,92 @@ export function clearDiscovery(incarnation: string, cwd?: string): boolean {
     }
   }
   return removed > 0
+}
+
+/** Cek apakah PID masih hidup di OS (hanya untuk konfirmasi proses berakhir saat stop). */
+export function isPidAlive(pid: number): boolean {
+  return !isPidDead(pid)
+}
+
+function readProcessCommandLine(pid: number): string | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null
+  if (process.platform === "win32") {
+    try {
+      const ps = resolveTrustedExecutable("powershell")
+      const out = execFileSync(
+        ps,
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `(Get-CimInstance Win32_Process -Filter "ProcessId=${Math.floor(pid)}").CommandLine`,
+        ],
+        {
+          encoding: "utf8",
+          timeout: 1_500,
+          windowsHide: true,
+          env: sanitizeSpawnEnv(process.env),
+        },
+      )
+      return out?.trim() || null
+    } catch {
+      return null
+    }
+  }
+  try {
+    const raw = readFileSync(`/proc/${Math.floor(pid)}/cmdline`, "utf8")
+    if (raw) return raw.replace(/\0+/g, " ").trim()
+  } catch {}
+  try {
+    const ps = resolveTrustedExecutable("ps")
+    const out = execFileSync(ps, ["-p", String(Math.floor(pid)), "-o", "args="], {
+      encoding: "utf8",
+      timeout: 1_000,
+      env: sanitizeSpawnEnv(process.env),
+    })
+    return out?.trim() || null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Eskalasi penghentian paksa hanya bila graceful shutdown gagal/macet DAN
+ * command line PID terverifikasi memang milik `minicode daemon` (anti PID-reuse).
+ */
+export async function terminateStuckDaemonProcess(opts: {
+  pid?: number | null
+  incarnation?: string | null
+  cwd?: string
+}): Promise<{ terminated: boolean; discoveryCleared: boolean }> {
+  let terminated = false
+  const pid =
+    typeof opts.pid === "number" && Number.isInteger(opts.pid) && opts.pid > 0 ? opts.pid : null
+  if (pid && !isPidDead(pid)) {
+    const cmd = (readProcessCommandLine(pid) ?? "").toLowerCase()
+    const looksLikeMinicodeDaemon =
+      cmd.includes("daemon") &&
+      (cmd.includes("minicode") || cmd.includes("cli/index") || cmd.includes("cli\\index"))
+    if (looksLikeMinicodeDaemon) {
+      if (process.platform === "win32") {
+        terminated = await killWindowsPidTreeAsync(pid, {
+          env: sanitizeSpawnEnv(process.env),
+          timeoutMs: 2_000,
+        })
+      } else {
+        try {
+          process.kill(-pid, "SIGKILL")
+          terminated = true
+        } catch {
+          try {
+            process.kill(pid, "SIGKILL")
+            terminated = true
+          } catch {}
+        }
+      }
+    }
+  }
+  const inc = opts.incarnation?.trim()
+  const discoveryCleared = inc ? clearDiscovery(inc, opts.cwd) : false
+  return { terminated, discoveryCleared }
 }

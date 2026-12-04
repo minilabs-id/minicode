@@ -92,45 +92,89 @@ export function withStreamGuards(
       else signal.addEventListener("abort", onParentAbort, { once: true })
       let timedOut = false
       const streamStartMono = performance.now()
+      let lastActivityMono = streamStartMono
       let timer: ReturnType<typeof setTimeout> | undefined
-      const armTotal = () => {
+      const scheduleTotalTimer = (delayMs: number) => {
         if (timer) {
           clearTimeout(timer)
           timer = undefined
         }
-        const elapsed = Math.max(0, performance.now() - streamStartMono)
-        const remainingMax = Math.max(1, maxActiveDurationMs - Math.floor(elapsed))
-        const windowMs = extendOnActivity ? Math.min(timeoutMs, remainingMax) : timeoutMs
-        if (elapsed >= maxActiveDurationMs && extendOnActivity) {
-          timedOut = true
-          ctl.abort(new Error(`provider request timed out after ${maxActiveDurationMs}ms`))
+        timer = setTimeout(
+          () => {
+            timer = undefined
+            const now = performance.now()
+            const hardDeadline = streamStartMono + maxActiveDurationMs
+            if (extendOnActivity) {
+              const softDeadline = Math.min(hardDeadline, lastActivityMono + timeoutMs)
+              const rem = Math.ceil(softDeadline - now)
+              if (rem > 0) {
+                scheduleTotalTimer(rem)
+                return
+              }
+            }
+            timedOut = true
+            ctl.abort(
+              new Error(
+                `provider request timed out after ${extendOnActivity ? Math.round(now - streamStartMono) : timeoutMs}ms`,
+              ),
+            )
+          },
+          Math.max(1, delayMs),
+        )
+        timer.unref?.()
+      }
+      const armTotal = () => {
+        if (extendOnActivity && timer) {
+          if (performance.now() - streamStartMono >= maxActiveDurationMs) {
+            clearTimeout(timer)
+            timer = undefined
+            timedOut = true
+            ctl.abort(new Error(`provider request timed out after ${maxActiveDurationMs}ms`))
+          }
           return
         }
-        timer = setTimeout(() => {
-          timedOut = true
-          ctl.abort(
-            new Error(
-              `provider request timed out after ${extendOnActivity ? Math.round(performance.now() - streamStartMono) : timeoutMs}ms`,
-            ),
-          )
-        }, windowMs)
-        timer.unref?.()
+        scheduleTotalTimer(extendOnActivity ? Math.min(timeoutMs, maxActiveDurationMs) : timeoutMs)
       }
       armTotal()
       // Timeout DIAM (audit freeze 2026-11-16 + amandemen keepalive SSE 2026-11-27):
       // fase tunggu byte pertama memakai firstByteTimeoutMs (prefill/thinking
       // awal), lalu turun ke idleTimeoutMs antar-chunk setelah stream/keepalive
-      // masuk. Hook STREAM_ACTIVITY_SYMBOL memungkinkan parser wire mereset
-      // timer saat frame keepalive (: ping / event: ping) tiba tanpa menyuntik
-      // event palsu ke kernel.
+      // masuk. Menggunakan deadline check sehingga chunk SSE tidak memicu
+      // clearTimeout/setTimeout setiap token.
       const firstMs = firstByteTimeoutMs > 0 ? firstByteTimeoutMs : 0
       const idleMs = idleTimeoutMs > 0 ? idleTimeoutMs : 0
       let receivedActivity = false
       let currentLimitMs = firstMs
       let idleFired = false
       let idleTimer: ReturnType<typeof setTimeout> | undefined
+      const scheduleIdleTimer = (delayMs: number, expectedLimitMs: number) => {
+        if (idleTimer) {
+          clearTimeout(idleTimer)
+          idleTimer = undefined
+        }
+        if (!expectedLimitMs) return
+        idleTimer = setTimeout(
+          () => {
+            idleTimer = undefined
+            const activeMs = receivedActivity ? idleMs : firstMs
+            if (!activeMs) return
+            const elapsed = performance.now() - lastActivityMono
+            const rem = Math.ceil(activeMs - elapsed)
+            if (rem > 0) {
+              scheduleIdleTimer(rem, activeMs)
+              return
+            }
+            idleFired = true
+            ctl.abort(new Error(`provider sent nothing for ${activeMs}ms (connection stalled)`))
+          },
+          Math.max(1, delayMs),
+        )
+        idleTimer.unref?.()
+      }
       const armIdle = (fromWire = false) => {
+        const wasReceived = receivedActivity
         if (fromWire) {
+          lastActivityMono = performance.now()
           receivedActivity = true
           if (extendOnActivity) armTotal()
           // Teruskan denyut aktivitas wire (termasuk komentar keepalive SSE) ke
@@ -144,16 +188,17 @@ export function withStreamGuards(
         }
         const activeMs = receivedActivity ? idleMs : firstMs
         currentLimitMs = activeMs
-        if (idleTimer) {
-          clearTimeout(idleTimer)
-          idleTimer = undefined
+        if (!activeMs) {
+          if (idleTimer) {
+            clearTimeout(idleTimer)
+            idleTimer = undefined
+          }
+          return
         }
-        if (!activeMs) return
-        idleTimer = setTimeout(() => {
-          idleFired = true
-          ctl.abort(new Error(`provider sent nothing for ${activeMs}ms (connection stalled)`))
-        }, activeMs)
-        idleTimer.unref?.()
+        // Re-arm timer OS hanya saat inisialisasi atau transisi firstByte -> idle yang lebih singkat.
+        if (!idleTimer || (!wasReceived && receivedActivity && activeMs < firstMs)) {
+          scheduleIdleTimer(activeMs, activeMs)
+        }
       }
       try {
         Object.defineProperty(ctl.signal, STREAM_ACTIVITY_SYMBOL, {

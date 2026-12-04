@@ -467,6 +467,7 @@ export const id: Record<MsgKey, string> = {
   "tui.copyInvalid": "jumlah turn tidak valid: {n} (gunakan 1–{max})",
   "tui.copyNeedTty": "(clipboard butuh terminal TTY)",
   "tui.copyTooLarge": "payload salin terlalu besar ({n} byte, maks {max})",
+  "tui.pasteTruncated": "paste dipotong di batas 2 MiB",
   "tui.unknownMode": "mode tidak dikenal: {a} — pilihan: {modes}",
   "tui.modeLine": "mode: {m}",
   "tui.workModeUnknown": "WorkMode tidak dikenal: {a} — pilihan: {modes}",

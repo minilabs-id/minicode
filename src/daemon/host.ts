@@ -5,10 +5,12 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { currentRuntimeView } from "../runtime/runtime-status-provider.ts"
 import { ApprovalBroker } from "./approvals.ts"
+import { AskBroker } from "./ask.ts"
 import { mintCapability } from "./capability.ts"
 import { ChildSupervisor } from "./children.ts"
 import { type ControlActions, IdempotencyStore } from "./control.ts"
 import { clearDiscovery, type DaemonEndpoint, writeEndpoint, writeLease } from "./discovery.ts"
+import type { InteractiveActions } from "./interactive.ts"
 import type { DaemonScope } from "./protocol.ts"
 import { ResourceMonitor } from "./resource.ts"
 import { sanitizeLabel } from "./sanitize.ts"
@@ -33,6 +35,7 @@ export interface DaemonHostOptions {
   port?: number
   feeds: FeedRegistry
   actions?: ControlActions | null
+  interactive?: InteractiveActions | null
   /** Label workspace untuk diagnosis (dibasuh). */
   workspace?: string
   leaseIntervalMs?: number
@@ -45,6 +48,8 @@ export interface DaemonHostOptions {
    * tahu ada lifecycle yang harus ditunggu. Tanpa ini, anak proses bisa yatim
    * dan jurnal tak ditutup rapi saat daemon berhenti. */
   closeHostedSession?: (() => Promise<void>) | null
+  /** Batas tunggu maksimal menutup sesi yang di-host saat shutdown sebelum lanjut cleanup sisa langkah. Default 6000ms. */
+  closeSessionTimeoutMs?: number
   /** Seam uji batas antrean per langganan; `0` = overflow deterministik. */
   maxQueuePerSubscription?: number
   /** Seam uji batas antrean per konsumen logis (tertahan tanpa efek ke lain). */
@@ -55,6 +60,7 @@ export class DaemonHost {
   readonly incarnation: string
   readonly telemetry = new Telemetry()
   readonly approvals: ApprovalBroker
+  readonly asks: AskBroker
   readonly children: ChildSupervisor
   readonly idem = new IdempotencyStore()
   readonly server: DaemonServer
@@ -85,6 +91,18 @@ export class DaemonHost {
         this.telemetry.inc("approval.requested")
         this.server.broadcastApproval(view)
       },
+      onSettled: (view) => {
+        this.server.broadcastApprovalSettled(view)
+      },
+      warn: (msg) => this.#warn(msg),
+    })
+    this.asks = new AskBroker({
+      propose: (view) => {
+        this.server.broadcastAsk(view)
+      },
+      onSettled: (info) => {
+        this.server.broadcastAskSettled(info)
+      },
       warn: (msg) => this.#warn(msg),
     })
     this.server = new DaemonServer({
@@ -95,6 +113,8 @@ export class DaemonHost {
       ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
       feeds: opts.feeds,
       approvals: this.approvals,
+      asks: this.asks,
+      interactive: opts.interactive ?? null,
       control: {
         actions: opts.actions ?? null,
         idem: this.idem,
@@ -233,16 +253,29 @@ export class DaemonHost {
     this.#track("halt-consumers")
 
     this.approvals.shutdownAll()
+    this.asks.shutdownAll()
     this.#track("settle-approvals")
 
     // Tutup dan tunggu sesi yang di-host (jurnal + anak proses) sebelum daemon
-    // menutup diri; tanpa ini proses anak bisa yatim.
+    // menutup diri; dibatasi deadline agar daemon tidak pernah menggantung permanen.
     const closeSession = this.#opts.closeHostedSession
     if (closeSession) {
+      const deadlineMs = Math.max(500, this.#opts.closeSessionTimeoutMs ?? 6_000)
+      let timer: ReturnType<typeof setTimeout> | undefined
       try {
-        await closeSession()
+        await Promise.race([
+          closeSession(),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              reject(new Error(`timeout (${deadlineMs}ms) menutup sesi saat shutdown`))
+            }, deadlineMs)
+            timer.unref?.()
+          }),
+        ])
       } catch (e) {
         this.#shutdownErrors.push(e instanceof Error ? e : new Error(String(e)))
+      } finally {
+        if (timer) clearTimeout(timer)
       }
       this.#track("close-hosted-session")
     }

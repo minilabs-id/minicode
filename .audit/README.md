@@ -23,3 +23,6 @@ Berkas yang dipertahankan:
 - `2026-12-03-audit-kolom-pengetikan.md` — audit ergonomi & stabilitas kolom pengetikan/composer.
 - `2026-12-04-audit-llm-summary-compaction.md` — audit akar masalah kegagalan & timeout LLM summary / LLM compaction.
 - `2026-12-04-plan-perbaikan-llm-compaction.md` — rencana perbaikan 4-batch ketahanan LLM summary / LLM compaction + verifikasi uji regresi.
+- `2026-12-04-audit-minicode-desktop.md`, `2026-12-04-audit-ui-ux.md`, `2026-12-04-audit-performa-turn.md`, `2026-12-04-plan-perbaikan-desktop-dan-audit.md` — audit & remediasi MiniCode Desktop (daemon interaktif, UX markdown/tool-recap, optimasi performa render/IPC).
+- `2026-12-04-audit-keselarasan-total.md`, `2026-12-04-plan-penyempurnaan-keselarasan.md` — audit total & eksekusi penyelarasan backend-to-frontend Fase 1–4.
+- `2026-12-04-evaluasi-rilis-v0540.md` — laporan evaluasi akhir, verifikasi gate penuh, dan rincian artefak rilis `v0.54.0`.

@@ -52,6 +52,17 @@ jobs:
         working-directory: minicode
         run: bun run lint
 
+      - name: Release manifest parity check
+        working-directory: minicode
+        run: bun run release:check
+
+      - name: Desktop typecheck & unit tests
+        working-directory: minicode/desktop
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test test
+
       # F2: step ini HANYA subset invariant p*.test.ts/p15..p24 — BUKAN suite
       # penuh. Suite penuh yang WAJIB di job utama dijalankan oleh step
       # "Full test suite + coverage gate (aggregate)" di bawah (coverage-gate
@@ -242,3 +253,11 @@ jobs:
         run: bun experiments/bash-bypass-probe.ts
       - name: Pack check (npm tarball)
         run: bun run gate:pack
+
+      - name: Desktop typecheck & unit tests
+        working-directory: desktop
+        shell: bash
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test test

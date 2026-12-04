@@ -1,6 +1,6 @@
 {
   "name": "minicode-ai",
-  "version": "0.53.4",
+  "version": "0.54.0",
   "description": "Open-source terminal coding agent on a vendored zero-dependency MiniCore kernel — layered permissions, path jail, sandboxing, MCP/LSP, and durable shadow-git checkpoints",
   "type": "module",
   "private": false,
@@ -69,6 +69,8 @@
     "lint:fix": "biome check --write src cli test bench scripts",
     "format": "biome format --write src cli test bench scripts",
     "gate:telemetry": "bun scripts/telemetry-gate.ts",
+    "release:sync": "bun scripts/release-sync.ts",
+    "release:check": "bun scripts/release-sync.ts --check",
     "dev": "bun cli/index.ts",
     "bench": "bun bench/runner.ts",
     "bench:smoke": "bun bench/runner.ts --fake",

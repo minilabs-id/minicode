@@ -500,6 +500,12 @@ function shortLlmFailureReason(raw: string): string {
         .trim(),
     )
   if (parts.length > 0) return parts.join(" · ")
+  // HTML error (mis. halaman Cloudflare/proxy 5xx) -> ambil judul atau ringkas aman tanpa tag.
+  const title = /<title>([^<\r\n]{1,120})(?:<\/title>|$)/i.exec(body)?.[1]?.trim()
+  if (title) return status ? `${status} · ${title}` : title
+  if (/<!doctype\s+html|<html\b|<!--\[if\b/i.test(body)) {
+    return status ? `${status} · HTML error page` : "HTML error page"
+  }
   // Teks biasa (timeout, auth): ambil kalimat pertama saja.
   const firstBreak = body.indexOf("\n")
   const firstLine = firstBreak >= 0 ? body.slice(0, firstBreak) : body
@@ -646,6 +652,13 @@ export class Transcript {
   /** Baris thinking turn berjalan (mode AREA, Fase 3): dirender sebagai blok
    * live maks 10 baris, bukan di-commit per baris. Diringkas saat turn selesai. */
   private thinkingArea: string[] = []
+  /** Cache incremental wrap baris logis `thinkingArea` agar `thinkingRows()` O(1) per frame streaming. */
+  private thinkingWrapCache: {
+    width: number
+    count: number
+    totalVisual: number
+    rows: string[]
+  } = { width: -1, count: 0, totalVisual: 0, rows: [] }
   /** Id baris ringkasan thinking turn berjalan (null = belum ada). Dipakai
    * untuk MENGGANTI baris yang sama saat segmen thinking berikutnya datang,
    * bukan menambah baris baru. */
@@ -1100,6 +1113,7 @@ export class Transcript {
         this.thinkingTail = ""
       }
       this.thinkingArea = []
+      this.thinkingWrapCache = { width: -1, count: 0, totalVisual: 0, rows: [] }
       this.thinkingBuf = ""
       this.thinkingSeenSegment = true
       if (lines.length > 0) {
@@ -1142,6 +1156,7 @@ export class Transcript {
       this.thinkingBuf = ""
       this.thinkingTail = ""
       this.thinkingArea = []
+      this.thinkingWrapCache = { width: -1, count: 0, totalVisual: 0, rows: [] }
       return
     }
     if (this.thinkingTail) {
@@ -1226,7 +1241,14 @@ export class Transcript {
   }
 
   pushError(message: string): void {
-    this.push(c.error(sanitizeAnsiLine(message)), { kind: "diagnostic" })
+    const lines = String(message ?? "").split(/\r?\n/)
+    let pushed = false
+    for (const line of lines) {
+      const clean = sanitizeAnsiLine(line)
+      if (!clean && pushed) continue
+      this.push(c.error(clean), { kind: "diagnostic" })
+      pushed = true
+    }
   }
 
   pushInfo(lines: string[]): void {
@@ -1744,17 +1766,32 @@ export class Transcript {
       return []
     }
     if (!this.thinkingAreaMode()) return []
-    const logical = [...this.thinkingArea]
-    if (this.thinkingTail) logical.push(this.thinkingTail)
-    if (logical.length === 0) return []
-    const visual: string[] = []
     const contentWidth = Math.max(1, w - 2)
-    for (const line of logical) {
-      if (line === "") visual.push("")
-      else visual.push(...wrapByWidth(line, contentWidth))
+    if (
+      this.thinkingWrapCache.width !== contentWidth ||
+      this.thinkingArea.length < this.thinkingWrapCache.count
+    ) {
+      this.thinkingWrapCache = { width: contentWidth, count: 0, totalVisual: 0, rows: [] }
     }
-    const shown = visual.slice(-MAX_THINKING_ROWS)
-    const hidden = visual.length - shown.length
+    const cache = this.thinkingWrapCache
+    if (cache.count < this.thinkingArea.length) {
+      for (let i = cache.count; i < this.thinkingArea.length; i++) {
+        const line = this.thinkingArea[i] ?? ""
+        const wrapped = line === "" ? [""] : wrapByWidth(line, contentWidth)
+        cache.totalVisual += wrapped.length
+        cache.rows.push(...wrapped)
+      }
+      if (cache.rows.length > MAX_THINKING_ROWS) {
+        cache.rows.splice(0, cache.rows.length - MAX_THINKING_ROWS)
+      }
+      cache.count = this.thinkingArea.length
+    }
+    const tailVisual = this.thinkingTail ? wrapByWidth(this.thinkingTail, contentWidth) : []
+    const totalVisual = cache.totalVisual + tailVisual.length
+    if (totalVisual === 0) return []
+    const combined = tailVisual.length > 0 ? [...cache.rows, ...tailVisual] : cache.rows
+    const shown = combined.slice(-MAX_THINKING_ROWS)
+    const hidden = totalVisual - shown.length
     const out: TranscriptRow[] = []
     const push = (raw: string) => {
       out.push({

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.54.0] - 2026-12-04
+
+### Added — MiniCode Desktop, Sync Models, i18n `en`/`id`, & Rilis Mandiri
+- **MiniCode Desktop (`desktop/`):** Aplikasi GUI native Electrobun di atas `minicode daemon` lewat IPC berkapabilitas (`src/daemon/interactive.ts`, `cli/commands/daemon-interactive.ts`, `AskBroker`), mendukung sidebar sesi yang dapat di-resize, pemilih workspace, unggah & tempel screenshot clipboard, markdown + syntax highlighter + devicon aman XSS, rekap tool bergaya CLI, undo/redo per turn, approval & `ask_user` modal, dan shortcut identik CLI.
+- **Bundling mandiri Desktop (`minicode-core`):** `desktop/electrobun.config.ts` membundel runtime `cli/`, `src/`, dan `#minicore` ke `Resources/app/minicode-core` bersama runtime `bun` bawaan, serta `resolveDaemonCommand()` & `isInternalAppDir()` mendukung peluncuran mandiri tanpa `minicode`/`bun` di `PATH`.
+- **Sync Models & auto-detect `/models`:** Tombol **Sync Models** (`provider.sync`) di Settings → Model & Provider serta auto-deteksi `/models` saat menyimpan provider tanpa daftar model eksplisit.
+- **Infrastruktur rilis & CI (`CLI` + `Desktop`):** Tambah `scripts/release-sync.ts` (`release:sync` & `release:check`), perluas `.github/workflows/ci.yml` dengan cek `desktop` (typecheck + unit test) di `ubuntu-latest` dan `windows-latest`, dan tambah `.github/workflows/desktop-release.yml` untuk rilis tag multi-OS + tarball CLI `.tgz`.
+
+### Fixed — Penyelarasan Backend-to-Frontend & Multi-Session Safety
+- **Metrik sesi & biaya live:** `buildHostedSessionFeed()` kini meneruskan event `context-window`, menyertakan akumulasi `session.usage.getSession()` (`inputTokens`, `outputTokens`, `totalTokens`, `cacheReadTokens`, `cacheWriteTokens`, `costUsd`) lintas step dan pasca-turn, menormalkan `sessionHistory.usageSummary.cost`, serta memakai `usageSummary` sebagai fallback awal saat membuka sesi lama.
+- **Kanonisasi event, pesan, task, & `@file`:** `sanitizeJsonMessages()` membaca `ContentPart.mime` dan `mimeType`, `buildTurnsFromMessages()` mendukung `AssistantMessage.content` berbentuk array parts, `store.ts` membaca `finding.detected.summary` serta mencatat `context.cutoff`, `workspace.meta` memetakan `TaskDto.taskId` serta default locale via `currentLocale()`, dan `git ls-files --cached --others --exclude-standard` menyertakan berkas baru yang belum di-stage pada autocomplete `@file`.
+- **Isolasi multi-sesi & pembersihan resource:** Tambah frame `{ t: "unsubscribe", sid }` pada `DaemonServer`/`DaemonClient`, `cancelSession(sid)` pada `ApprovalBroker`/`AskBroker` saat sesi ditutup/diganti, filter `sid` aktif di penerima event Webview, refresh `durableTurns` dari `getWorkspaceMeta()`, peringatan saat provider milik model aktif dihapus, penghapusan `.minicode/attachments/<sid>` saat `purgeExpired()`, normalisasi `auth: "apikey" | "oauth"`, serta paritas terjemahan penuh `en`/`id` dan penyederhanaan `PermissionMode` Settings ke `auto | ask`.
+
 ## [0.53.4] - 2026-12-04
 
 ### Fixed — ketahanan LLM compaction/summary & rute provider

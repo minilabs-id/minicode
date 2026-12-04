@@ -1116,6 +1116,7 @@ export class TuiApp {
     // memutasi state di belakang view. Gagal-di-kode-lama.
     if (this.suspended > 0) return false
     const coalesced: DecodedKey[] = []
+    let pasteTruncated = false
     for (const item of keys) {
       if (item.pasted && item.key.type === "char") {
         // Akumulasi payload paste lintas-chunk saat `pasteEnd === false`
@@ -1123,6 +1124,7 @@ export class TuiApp {
         // dengan batas keras 2 MiB agar terminal rusak tak memicu OOM.
         const cur = this.pendingPasteBuf ?? ""
         const room = Math.max(0, 2 * 1024 * 1024 - cur.length)
+        if (item.key.ch.length > room) pasteTruncated = true
         this.pendingPasteBuf =
           room > 0
             ? cur + (item.key.ch.length > room ? item.key.ch.slice(0, room) : item.key.ch)
@@ -1153,6 +1155,9 @@ export class TuiApp {
         }
       }
       coalesced.push(item)
+    }
+    if (pasteTruncated) {
+      this.showToast(tSystem("tui.pasteTruncated"), 3_000)
     }
     // Satu chunk stdin = satu key-event di decoder (burst/paste), jadi semua
     // key di sini digabung menjadi satu paint. finally WAJIB menurunkan depth

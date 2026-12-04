@@ -521,7 +521,7 @@ describe("P13.2 â€” kegagalan shutdown dilaporkan", () => {
     expect(steps).toContain("clear-discovery")
   })
 
-  test("tanpa sesi yang di-host â†’ tak ada langkah close-hosted-session", async () => {
+  test("tanpa sesi yang di-host -> tak ada langkah close-hosted-session", async () => {
     const dir = tempDir()
     const host = await DaemonHost.start({
       cwd: dir,
@@ -531,5 +531,29 @@ describe("P13.2 â€” kegagalan shutdown dilaporkan", () => {
     await host.shutdown("test")
     expect(host.shutdownSteps).not.toContain("close-hosted-session")
     expect(host.shutdownErrors).toEqual([])
+  })
+
+  test("sesi hosted yang hang melampaui closeSessionTimeoutMs tetap lanjut menutup server & discovery", async () => {
+    const dir = tempDir()
+    const host = await DaemonHost.start({
+      cwd: dir,
+      port: 0,
+      feeds: { get: () => null as never, known: () => [] },
+      closeSessionTimeoutMs: 500,
+      closeHostedSession: async () => {
+        await new Promise(() => {})
+      },
+    })
+    let rejected = false
+    try {
+      await host.shutdown("test-timeout")
+    } catch {
+      rejected = true
+    }
+    expect(rejected).toBe(true)
+    expect(host.shutdownErrors.some((e) => e.message.includes("timeout"))).toBe(true)
+    expect(host.shutdownSteps).toContain("stop-monitors")
+    expect(host.shutdownSteps).toContain("close-connections")
+    expect(host.shutdownSteps).toContain("clear-discovery")
   })
 })

@@ -996,14 +996,21 @@ export async function createMinicodeSession(
   // state turn aktif lewat finally. Token monoton + pemilik aktif menjaga cleanup.
   let runSeq = 0
   let stateOwner = 0
+  let cachedLiveSystem: { key: string; value: string } | null = null
   const computeLiveSystem = (): string => {
     const __t = perfEnabled() ? performance.now() : 0
     try {
       const pm = livePermissionModeForSystem()
       const wm = liveWorkModeForSystem()
       const contextWindow = contextWindowForModel(currentContextModel())
+      const key = `${wm ?? ""}|${pm ?? ""}|${contextWindow}`
+      if (cachedLiveSystem && cachedLiveSystem.key === key) {
+        return cachedLiveSystem.value
+      }
       const capacityHint = `\n\n# Harness context capacity\nThe harness currently budgets ${contextWindow} tokens for the selected model. This is the configured/resolved session limit, not a guarantee from the provider. It is independent of the Windows operating system and shell. System instructions, tool schemas, history, and output share this budget; compaction starts before the full window is exhausted. Preserve durable task progress before compaction.`
-      return baseSystem + workModeHint(wm) + permissionModeHint(pm, wm) + capacityHint
+      const value = baseSystem + workModeHint(wm) + permissionModeHint(pm, wm) + capacityHint
+      cachedLiveSystem = { key, value }
+      return value
     } finally {
       perfCount("session.computeLiveSystem", perfEnabled() ? performance.now() - __t : 0)
     }

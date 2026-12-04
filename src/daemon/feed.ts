@@ -14,7 +14,7 @@ import {
   presentationHead,
   readWriterEpoch,
 } from "../session/persistence.ts"
-import type { SessionFrontiers, SessionSnapshot } from "./protocol.ts"
+import type { LiveDeltaKind, SessionFrontiers, SessionSnapshot } from "./protocol.ts"
 
 /** Batas event dalam satu snapshot — memori daemon tak boleh ikut ukuran sesi. */
 const SNAPSHOT_EVENT_LIMIT = 400
@@ -35,6 +35,8 @@ export interface SessionFeed {
   ): { events: DomainEvent[]; rejected: number; head: number }
   /** Pasang listener live; kembalikan fungsi lepas. Tak ada live bila !hosted. */
   liveSubscribe(fn: (event: DomainEvent) => void): () => void
+  /** Saluran opsional untuk delta non-durable (ketikan live, thinking, retry). */
+  liveDeltaSubscribe?: (fn: (delta: { kind: LiveDeltaKind; data: unknown }) => void) => () => void
 }
 
 function durableFrontiers(sid: string, cwd?: string): SessionFrontiers {

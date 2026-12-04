@@ -239,6 +239,13 @@ describe("Transcript", () => {
     expect(out).toContain(`minicode ${glyphs.arrow} tanya`)
     expect(out).toContain("gagal <x>")
     expect(out).toContain("dua")
+
+    t.clear()
+    t.pushError("Provider gagal\n  → cek apiKey")
+    const errLines = t.view(60, 2, 0)
+    expect(errLines[0]).toContain("Provider gagal")
+    expect(errLines[1]).toContain("cek apiKey")
+
     t.clear()
     expect(t.size()).toBe(0)
     expect(t.view(40, 2, 0)).toEqual(["", ""])

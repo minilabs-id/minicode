@@ -27,6 +27,7 @@ import {
   getRun,
   hasExplicitFileMutationAtOrAfter,
   hasExplicitFileMutationInRange,
+  listSessionTurnMetadata,
   listSessionTurns,
   loadPresentationEvents,
   loadSession,
@@ -83,8 +84,15 @@ function recordPath(id: string, cwd: string): string {
   return join(directory(cwd), `${sanitizeSessionPart(id)}.json`)
 }
 
-export function listUserTurns(sessionId: string, cwd?: string): UserTurn[] {
-  const ledger = listSessionTurns(sessionId, cwd)
+export function listUserTurns(
+  sessionId: string,
+  cwd?: string,
+  opts?: { includeMessages?: boolean },
+): UserTurn[] {
+  const includeMessages = opts?.includeMessages !== false
+  const ledger = includeMessages
+    ? listSessionTurns(sessionId, cwd)
+    : listSessionTurnMetadata(sessionId, cwd)
   const events = loadPresentationEvents(sessionId, cwd)
   const users = events.filter((event) => event.type === "user.message")
   const legacy = users
@@ -99,18 +107,25 @@ export function listUserTurns(sessionId: string, cwd?: string): UserTurn[] {
   if (ledger.length)
     return [
       ...legacy,
-      ...ledger.map((turn) => ({
-        ordinal: turn.ordinal,
-        turnId: turn.ordinal - 1,
-        prompt: turn.prompt,
-        ts: turn.startedAt,
-        eventSeq: turn.beforeEventSeq,
-        beforeSeq: turn.beforeSeq,
-        beforeMessages: turn.beforeMessages,
-        ...(turn.beforeMessagesPruned ? { beforeMessagesPruned: true } : {}),
-        checkpointId: turn.checkpointId,
-        status: turn.status,
-      })),
+      ...ledger.map((turn) => {
+        const fullTurn = turn as { beforeMessages?: unknown[]; beforeMessagesPruned?: boolean }
+        return {
+          ordinal: turn.ordinal,
+          turnId: turn.ordinal - 1,
+          prompt: turn.prompt,
+          ts: turn.startedAt,
+          eventSeq: turn.beforeEventSeq,
+          beforeSeq: turn.beforeSeq,
+          ...(includeMessages && fullTurn.beforeMessages !== undefined
+            ? { beforeMessages: fullTurn.beforeMessages }
+            : {}),
+          ...(includeMessages && fullTurn.beforeMessagesPruned
+            ? { beforeMessagesPruned: true }
+            : {}),
+          checkpointId: turn.checkpointId,
+          status: turn.status,
+        }
+      }),
     ]
   if (legacy.length) return legacy
   const messages = loadSession(sessionId, cwd)?.messages ?? []
@@ -125,7 +140,7 @@ export function listUserTurns(sessionId: string, cwd?: string): UserTurn[] {
         ts: 0,
         eventSeq: -1,
         beforeSeq: index,
-        beforeMessages: messages.slice(0, index),
+        ...(includeMessages ? { beforeMessages: messages.slice(0, index) } : {}),
       })
     }
   }

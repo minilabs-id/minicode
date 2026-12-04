@@ -338,9 +338,16 @@ export async function handleExec(
     process.off("SIGHUP", onSigHup)
   }
   try {
-    const runPrompt = effectivePrompt.includes("@")
-      ? (await expandMentions(effectivePrompt, cwd ?? process.cwd(), sigCtl.signal)).prompt
-      : effectivePrompt
+    let runPrompt = effectivePrompt
+    if (effectivePrompt.includes("@")) {
+      const expanded = await expandMentions(effectivePrompt, cwd ?? process.cwd(), sigCtl.signal)
+      // Sama seperti jalur one-shot: @mention yang ditolak/tidak ketemu jangan
+      // hilang diam-diam. stdout tetap JSONL bersih; catatan ke stderr manusia.
+      for (const note of expanded.notes) {
+        warnStderr(`[@mention] ${cleanUntrusted(note, Boolean(process.stdout.isTTY))}\n`)
+      }
+      runPrompt = expanded.prompt
+    }
     if (autoContinue || autonomous) {
       // Lanjutkan sampai selesai / cap tercapai. `isStepLimit` memisahkan
       // "habis langkah" (layak dilanjut) dari error lain (auth/network/dll yang

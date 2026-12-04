@@ -5,6 +5,7 @@ import type { Tool, ToolContext } from "#minicore"
 import { LIMITS } from "../constants.ts"
 import {
   killProcessTree,
+  killProcessTreeAsync,
   signalProcessGroup,
   signalProcessGroupGraceful,
 } from "../lib/process-tree.ts"
@@ -253,6 +254,19 @@ export function killAllBackgroundJobs(): void {
     } catch {}
     jobs.delete(id)
   }
+}
+
+/** Hentikan seluruh background job secara paralel (non-blocking) saat teardown sesi. */
+export async function killAllBackgroundJobsAsync(): Promise<void> {
+  const cleanEnv = sanitizeSpawnEnv(process.env)
+  const kills: Promise<void>[] = []
+  for (const [id, j] of jobs) {
+    if (!j.done) {
+      kills.push(killProcessTreeAsync(j.proc, { env: cleanEnv }).catch(() => {}))
+    }
+    jobs.delete(id)
+  }
+  if (kills.length > 0) await Promise.allSettled(kills)
 }
 
 export function listBackgroundJobs(): { id: string; cmd: string; done: boolean }[] {

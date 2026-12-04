@@ -11,16 +11,32 @@ import { sliceSafeChars } from "./context.ts"
 // luar TTY tool MENOLAK jalan (fail-closed) — model harus memilih default
 // yang aman sendiri, bukan mengarang jawaban user.
 
+export type AskTextOutcome = {
+  answer: string | null
+  reason?: "answered" | "declined" | "expired" | "cancelled"
+}
+
 export type AskTextFn = (
   question: string,
   options?: string[],
   signal?: AbortSignal,
-) => Promise<string | null>
+) => Promise<string | null | AskTextOutcome>
+
+export interface SetAskTextOptions {
+  /**
+   * Izinkan jalur interaktif non-TTY (mis. host daemon / desktop UI) yang
+   * menyuntikkan bridge dialog eksplisit. Default `false` agar `exec`/`acp`/CI
+   * tetap fail-closed.
+   */
+  allowNonTty?: boolean
+}
 
 let askTextFn: AskTextFn | undefined
+let allowNonTtyAsk = false
 
-export function setAskTextFn(fn: AskTextFn | undefined): void {
+export function setAskTextFn(fn: AskTextFn | undefined, opts?: SetAskTextOptions): void {
   askTextFn = fn
+  allowNonTtyAsk = fn !== undefined && opts?.allowNonTty === true
 }
 
 // Hook observability Fase 1 (pola sama seperti setAskTextFn): pertanyaan dan
@@ -86,7 +102,7 @@ export const askUserTool: Tool = {
       })
       throw new Error("ask_user unavailable: no question view injected (headless run?)")
     }
-    if (!process.stdin.isTTY) {
+    if (!process.stdin.isTTY && !allowNonTtyAsk) {
       emitAskApproval({ kind: "requested", approvalId, call: callInfo, via: "system" })
       emitAskApproval({
         kind: "settled",
@@ -98,9 +114,16 @@ export const askUserTool: Tool = {
     }
     emitAskApproval({ kind: "requested", approvalId, call: callInfo, via: "prompt" })
     let answer: string | null
+    let outcomeReason: AskTextOutcome["reason"]
     try {
       // v7.32: teruskan sinyal turn ke modal — abort memutus penungguan jawaban.
-      answer = await askTextFn(q, opts, ctx.signal)
+      const res = await askTextFn(q, opts, ctx.signal)
+      if (res !== null && typeof res === "object") {
+        answer = res.answer
+        outcomeReason = res.reason
+      } else {
+        answer = res
+      }
     } catch (e) {
       const aborted = (e instanceof Error && e.name === "AbortError") || ctx.signal.aborted
       emitAskApproval({
@@ -112,6 +135,28 @@ export const askUserTool: Tool = {
           : { decision: "deny", by: "system", reason: "prompt-error" },
       })
       throw e
+    }
+    if (outcomeReason === "expired") {
+      emitAskApproval({
+        kind: "settled",
+        approvalId,
+        call: callInfo,
+        outcome: { decision: "deny", by: "system", reason: "idle-timeout" },
+      })
+      throw new Error("ask_user timed out (expired)")
+    }
+    if (outcomeReason === "cancelled") {
+      emitAskApproval({
+        kind: "settled",
+        approvalId,
+        call: callInfo,
+        outcome: {
+          decision: "cancelled",
+          by: "system",
+          reason: ctx.signal.aborted ? "parent-aborted" : "parent-ended",
+        },
+      })
+      throw new Error("ask_user cancelled (session closed)")
     }
     if (answer == null || !answer.trim()) {
       emitAskApproval({

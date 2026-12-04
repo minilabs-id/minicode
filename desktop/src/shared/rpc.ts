@@ -1,0 +1,317 @@
+// Kontrak RPC bertipe antara proses Bun Main dan Webview Electrobun.
+// Menjaga batas keamanan: Webview tidak mengakses filesystem, shell, maupun
+// token bootstrap daemon secara langsung.
+
+import type { RPCSchema } from "electrobun/bun"
+
+export type DesktopWorkMode = "DISCUSS" | "BUILD"
+export type DesktopPermissionMode = "auto" | "ask" | "readonly" | "plan"
+export type DesktopLang = "id" | "en"
+
+export interface DesktopApprovalDto {
+  approvalId: string
+  sid: string
+  state: string
+  tool: string
+  summary: string
+  createdAt: number
+  expiresAt: number | null
+  decidedAt: number | null
+  canAlways?: boolean
+}
+
+export interface DesktopAskDto {
+  askId: string
+  sid: string
+  question: string
+  options?: string[]
+  createdAt: number
+  expiresAt: number
+}
+
+export interface DesktopLiveSummary {
+  sid: string
+  title?: string
+  cwd: string
+  workMode: DesktopWorkMode
+  permissionMode: string
+  model: string
+  contextTokens: number
+  contextWindow: number
+  usage: {
+    inputTokens: number
+    outputTokens: number
+    totalTokens: number
+    cost?: number | null
+    cacheReadTokens?: number
+    cacheWriteTokens?: number
+  }
+  runState: {
+    runId: string | null
+    status: "RUNNING" | "COMPLETED" | "FAILED" | "INTERRUPTED" | null
+  }
+  toolsCount: number
+  openApprovals: DesktopApprovalDto[]
+  openAsks: DesktopAskDto[]
+  startupNotices: string[]
+}
+
+export interface DesktopDaemonInfo {
+  alive: boolean
+  cwd: string
+  port: number | null
+  incarnation: string | null
+  pid: number | null
+  connected: boolean
+  reason?: string
+}
+
+export interface DesktopTurnRecord {
+  ordinal: number
+  turnId: number
+  prompt: string
+  ts: number
+  eventSeq: number
+  checkpointId?: string | null
+  status?: string
+}
+
+export interface DesktopSessionListDto {
+  hosted: Array<{
+    sid: string
+    hosted: boolean
+    runId: string | null
+    runStatus: string | null
+    workMode?: string
+    recoveryStatus?: string | null
+  }>
+  stored: Array<{
+    sid: string
+    createdAt: number
+    updatedAt: number
+    cwd: string
+    title?: string
+    preview?: string
+    pinned?: boolean
+    archived?: boolean
+    turnCount?: number
+  }>
+}
+
+export interface DesktopWorkspaceMetaDto {
+  cwd: string
+  lang: DesktopLang
+  providers: Array<{
+    id: string
+    baseUrl: string
+    models: string[]
+    auth: string
+    hasApiKey: boolean
+  }>
+  mcpServers: Array<{ id: string; command: string }>
+  lspServers: Array<{ ext: string; command: string }>
+  skills: Array<{ name: string; description: string }>
+  files: string[]
+  tasks: Array<{
+    taskId: string
+    title: string
+    status: string
+    blockedReason?: string
+  }>
+  turns?: DesktopTurnRecord[]
+  live: DesktopLiveSummary | null
+}
+
+export interface DesktopRecentWorkspaceDto {
+  cwd: string
+  name: string
+  parentPath: string
+}
+
+export interface DesktopSessionStateDto {
+  daemon: DesktopDaemonInfo
+  live: DesktopLiveSummary
+  messages: unknown[]
+  turns: DesktopTurnRecord[]
+  usageSummary: {
+    inputTokens: number
+    outputTokens: number
+    totalTokens: number
+    cost: number | null
+    cacheReadTokens?: number
+    cacheWriteTokens?: number
+    turnCount?: number
+  }
+  lang: DesktopLang
+  /** Opsional: dibundel dari pembukaan sesi agar UI hemat round-trip awal/pindah sesi. */
+  sessions?: DesktopSessionListDto
+  meta?: DesktopWorkspaceMetaDto
+  recentWorkspaces?: DesktopRecentWorkspaceDto[]
+  /** True bila daemon sehat tetapi belum ada provider AI terkonfigurasi. */
+  noProvider?: boolean
+}
+
+export type MinicodeDesktopRPC = {
+  bun: RPCSchema<{
+    requests: {
+      bootstrap: {
+        params: { cwd?: string } | undefined
+        response: DesktopSessionStateDto
+      }
+      pickWorkspaceFolder: {
+        params: undefined
+        response: { cancelled: boolean; state?: DesktopSessionStateDto }
+      }
+      pickImages: {
+        params: undefined
+        response: { paths: string[] }
+      }
+      stageClipboardImage: {
+        params: { mimeType: string; base64: string; name?: string }
+        response: { ok: boolean; path?: string; error?: string }
+      }
+      discardStagedImage: {
+        params: { path: string }
+        response: { ok: boolean }
+      }
+      openWorkspace: {
+        params: { cwd: string; resumeId?: string; createNew?: boolean }
+        response: DesktopSessionStateDto
+      }
+      openSession: {
+        params: { sid?: string; resumeId?: string; createNew?: boolean }
+        response: DesktopSessionStateDto
+      }
+      manageSession: {
+        params: { sid: string; action: "pin" | "unpin" | "archive" | "unarchive" | "delete" }
+        response: {
+          ok: boolean
+          error?: string
+          sessions?: DesktopSessionListDto
+          replacement?: DesktopSessionStateDto
+        }
+      }
+      listSessions: {
+        params: undefined
+        response: DesktopSessionListDto
+      }
+      removeRecentWorkspace: {
+        params: { cwd: string }
+        response: { recentWorkspaces: DesktopRecentWorkspaceDto[] }
+      }
+      submitPrompt: {
+        params: { sid: string; prompt: string; imagePaths?: string[] }
+        response: { ok: boolean; error?: string; mentionNotes?: string[] }
+      }
+      steerTurn: {
+        params: { sid: string; text: string }
+        response: { steered: boolean }
+      }
+      interruptRun: {
+        params: { sid: string; runId?: string | null }
+        response: { ok: boolean; message?: string }
+      }
+      setMode: {
+        params: {
+          sid: string
+          workMode?: DesktopWorkMode
+          permissionMode?: DesktopPermissionMode
+        }
+        response: { ok: boolean; live?: DesktopLiveSummary; error?: string }
+      }
+      setModel: {
+        params: { sid: string; model: string }
+        response: { ok: boolean; live?: DesktopLiveSummary; error?: string }
+      }
+      decideApproval: {
+        params: {
+          sid: string
+          approvalId: string
+          decision: "accept" | "deny" | "always"
+        }
+        response: { ok: boolean; error?: string }
+      }
+      answerAsk: {
+        params: { sid: string; askId: string; answer: string | null }
+        response: { ok: boolean; error?: string }
+      }
+      rewindTurn: {
+        params: { sid: string; action: "undo" | "redo"; turnOrdinal?: number }
+        response: {
+          ok: boolean
+          state?: DesktopSessionStateDto
+          restoredFiles?: string[]
+          error?: string
+        }
+      }
+      getWorkspaceMeta: {
+        params: { refresh?: boolean } | undefined
+        response: DesktopWorkspaceMetaDto
+      }
+      saveConfig: {
+        params: {
+          action: "lang" | "provider.save" | "provider.remove" | "provider.sync"
+          lang?: DesktopLang
+          id?: string
+          keepExistingKey?: boolean
+          provider?: {
+            id: string
+            baseUrl: string
+            apiKey?: string
+            models?: string[]
+            auth?: "apikey" | "apiKey" | "oauth"
+          }
+        }
+        response: {
+          ok: boolean
+          error?: string
+          models?: string[]
+          updated?: Array<{ id: string; from: number; to: number }>
+          failed?: Array<{ id: string; reason: string }>
+        }
+      }
+      daemonAction: {
+        params: { action: "status" | "stop" | "restart" }
+        response: { ok: boolean; daemon: DesktopDaemonInfo; state?: DesktopSessionStateDto; error?: string }
+      }
+      openExternalUrl: {
+        params: { url: string }
+        response: { ok: boolean }
+      }
+      windowAction: {
+        params: { action: "state" | "minimize" | "toggleMaximize" | "close" }
+        response: { maximized: boolean }
+      }
+    }
+    messages: {}
+  }>
+  webview: RPCSchema<{
+    requests: {}
+    messages: {
+      daemonStatus: DesktopDaemonInfo
+      windowState: { maximized: boolean }
+      streamReset: { sid: string; phase: "replay" | "live" }
+      domainEvent: { sid: string; seq: number; provenance: string; event: unknown }
+      streamPhase: { sid: string; phase: "replay" | "live"; atSeq?: number }
+      liveDelta: {
+        sid: string
+        textDelta?: string
+        thinkingDelta?: string
+        turnId?: number
+        progress?: { toolCallId: string; message: string }
+        retry?: unknown
+        metrics?: unknown
+        notice?: string
+        sessionTitle?: string
+      }
+      approvalRequested: DesktopApprovalDto
+      approvalSettled: { approvalId: string; sid: string; state: string }
+      askRequested: DesktopAskDto
+      askSettled: {
+        askId: string
+        sid: string
+        reason: "answered" | "declined" | "expired" | "cancelled"
+      }
+    }
+  }>
+}

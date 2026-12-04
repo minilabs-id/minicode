@@ -276,6 +276,7 @@ test("tool MCP runtime (srv.tool) selalu gated kecuali allow-all", async () => {
 // ── delegate_task: forced explore + anti-rekursi + isolasi job ──
 
 test("delegate_task parent plan/readonly dipaksa explore read-only", async () => {
+  const prevKey = process.env.OPENAI_API_KEY
   if (!process.env.OPENAI_API_KEY && !process.env.AGENT_API_KEY)
     process.env.OPENAI_API_KEY = "sk-test-hermetic"
   let seen: SubAgentSpec | undefined
@@ -293,31 +294,37 @@ test("delegate_task parent plan/readonly dipaksa explore read-only", async () =>
       cwd: tmpdir(),
       permissionMode: mode,
     }) as never
-  for (const parent of ["plan", "readonly"]) {
-    seen = undefined
-    const out = (await delegateTaskTool.execute(
-      { prompt: "x", mode: "plan" },
-      ctx(parent),
-    )) as string
-    expect(out).toContain("sub-agent (explore) done")
-    const names = new Set(((seen as SubAgentSpec | undefined)?.tools ?? []).map((t) => t.name))
-    for (const w of [
-      "write_file",
-      "edit",
-      "bash",
-      "mcp_call",
-      "code_run",
-      "delegate_task",
-      "write_memory",
-      "git_commit",
-    ])
-      expect(names.has(w)).toBe(false)
-    expect(names.has("read_file")).toBe(true)
+  try {
+    for (const parent of ["plan", "readonly"]) {
+      seen = undefined
+      const out = (await delegateTaskTool.execute(
+        { prompt: "x", mode: "plan" },
+        ctx(parent),
+      )) as string
+      expect(out).toContain("sub-agent (explore) done")
+      const names = new Set(((seen as SubAgentSpec | undefined)?.tools ?? []).map((t) => t.name))
+      for (const w of [
+        "write_file",
+        "edit",
+        "bash",
+        "mcp_call",
+        "code_run",
+        "delegate_task",
+        "write_memory",
+        "git_commit",
+      ])
+        expect(names.has(w)).toBe(false)
+      expect(names.has("read_file")).toBe(true)
+    }
+  } finally {
+    clearSubAgentSessionFactory()
+    if (prevKey === undefined) delete process.env.OPENAI_API_KEY
+    else process.env.OPENAI_API_KEY = prevKey
   }
-  clearSubAgentSessionFactory()
 })
 
 test("delegate_task parent auto + mode plan = child bertulis (jalur eskalasi sadar)", async () => {
+  const prevKey = process.env.OPENAI_API_KEY
   if (!process.env.OPENAI_API_KEY && !process.env.AGENT_API_KEY)
     process.env.OPENAI_API_KEY = "sk-test-hermetic"
   let seen2: SubAgentSpec | undefined
@@ -328,13 +335,18 @@ test("delegate_task parent auto + mode plan = child bertulis (jalur eskalasi sad
       run: async () => ({ finalText: "ok", usage: { steps: 1 } }),
     }
   })
-  const ctx = { signal: new AbortController().signal, emit: () => {}, cwd: tmpdir() } as never
-  const out = (await delegateTaskTool.execute({ prompt: "x", mode: "plan" }, ctx)) as string
-  expect(out).toContain("sub-agent (plan) done")
-  // Diizinkan HANYA karena outer gate (GATED) meminta approval delegate_task
-  // di auto/ask — child auto di sini by-design, bukan bypass.
-  expect(new Set((seen2?.tools ?? []).map((t) => t.name)).has("write_file")).toBe(true)
-  clearSubAgentSessionFactory()
+  try {
+    const ctx = { signal: new AbortController().signal, emit: () => {}, cwd: tmpdir() } as never
+    const out = (await delegateTaskTool.execute({ prompt: "x", mode: "plan" }, ctx)) as string
+    expect(out).toContain("sub-agent (plan) done")
+    // Diizinkan HANYA karena outer gate (GATED) meminta approval delegate_task
+    // di auto/ask — child auto di sini by-design, bukan bypass.
+    expect(new Set((seen2?.tools ?? []).map((t) => t.name)).has("write_file")).toBe(true)
+  } finally {
+    clearSubAgentSessionFactory()
+    if (prevKey === undefined) delete process.env.OPENAI_API_KEY
+    else process.env.OPENAI_API_KEY = prevKey
+  }
 })
 
 // ── read_memory/RAG: tanpa tulis access_count di readonly/plan ──

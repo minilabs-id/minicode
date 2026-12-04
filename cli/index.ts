@@ -2,6 +2,7 @@
 import { resolve as resolvePath } from "node:path"
 import { perfEnabled, perfReport } from "../src/lib/perf-debug.ts"
 import { t } from "../src/ui/i18n/locale.ts"
+import { cleanUntrusted } from "../src/ui/render/sanitize.ts"
 import { c, cErr } from "../src/ui/render/theme.ts"
 import {
   allowLocalConfig,
@@ -138,11 +139,13 @@ if (typeof AbortSignal.any !== "function") {
 // fire-and-forget, cache 24 jam, hormat NO_UPDATE_CHECK/CI/--json.
 // REPL interaktif TIDAK lewat sini — ditangani maybeAutoUpdate (cek fresh +
 // install + restart) setelah enterRepl dihitung, agar tidak ada pesan ganda.
+// Proses daemon juga dilewati agar tidak melakukan request jaringan yang tak perlu saat boot.
 if (
   !hasFlag(args, "--version") &&
   !args.includes("-v") &&
   !args.includes("-h") &&
-  !args.includes("--help")
+  !args.includes("--help") &&
+  !args.includes("daemon")
 ) {
   const likelyRepl =
     hasFlag(args, "--interactive") || (promptFromArgs(args) === "" && process.stdin.isTTY === true)
@@ -697,7 +700,14 @@ if (enterRepl) {
   try {
     let finalPrompt = effectivePrompt
     if (finalPrompt.includes("@")) {
-      finalPrompt = (await expandMentions(finalPrompt, wcwd ?? process.cwd(), sigCtl.signal)).prompt
+      const expanded = await expandMentions(finalPrompt, wcwd ?? process.cwd(), sigCtl.signal)
+      // TUI sudah menampilkan catatan @mention yang gagal; one-shot dulu membuangnya,
+      // sehingga prompt bisa hilang tanpa jejak. Pakai sink stderr yang sama agar
+      // inventaris writer tidak bertambah.
+      for (const note of expanded.notes) {
+        warnStderr(`[@mention] ${cleanUntrusted(note, Boolean(process.stdout.isTTY))}\n`)
+      }
+      finalPrompt = expanded.prompt
     }
     if (autonomous) {
       const { createAutonomousLoopController } = await import("../src/policy/autonomous-loop.ts")

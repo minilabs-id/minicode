@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process"
 import { LIMITS } from "../constants.ts"
 import { sanitizeIncoming } from "../daemon/sanitize.ts"
-import { killProcessTree } from "../lib/process-tree.ts"
+import { killProcessTree, killProcessTreeAsync } from "../lib/process-tree.ts"
 import { resolveSpawnTarget } from "../lib/trusted-exec.ts"
 import { sanitizeSpawnEnv } from "../policy/scrub.ts"
 
@@ -172,31 +172,35 @@ export class McpTransport {
     } catch {}
     // Untuk shim .cmd/.bat di Windows, bunuh seluruh subtree SEBELUM killSignal.abort()
     // karena abort() hanya menghentikan wrapper cmd.exe dan meninggalkan anak (node/Chromium).
-    if (
+    const cleanEnv = sanitizeSpawnEnv(process.env)
+    const killPromise =
       this.winCmdTree &&
       process.platform === "win32" &&
       this.proc &&
       this.proc.exitCode === null &&
       this.proc.signalCode === null
-    ) {
-      killProcessTree(this.proc, { env: sanitizeSpawnEnv(process.env) })
-    }
+        ? killProcessTreeAsync(this.proc, { env: cleanEnv })
+        : Promise.resolve()
     this.killSignal.abort()
     if (this.proc) {
       const p = this.proc
       if (p.exitCode === null && p.signalCode === null) {
-        await new Promise<void>((r) => {
-          const t = setTimeout(() => {
-            killProcessTree(p, { env: sanitizeSpawnEnv(process.env) })
-            r()
-          }, 2_000)
-          p.once("exit", () => {
-            clearTimeout(t)
-            r()
-          })
-        })
+        await Promise.race([
+          killPromise,
+          new Promise<void>((r) => {
+            const t = setTimeout(() => {
+              void killProcessTreeAsync(p, { env: cleanEnv }).finally(r)
+            }, 500)
+            t.unref?.()
+            p.once("exit", () => {
+              clearTimeout(t)
+              r()
+            })
+          }),
+        ])
       }
     }
+    await killPromise
     this.proc = null
   }
 

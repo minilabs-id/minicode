@@ -213,6 +213,7 @@ import {
 import { recoverRewindWorkspace } from "../src/session/rewind.ts"
 import { collectOperationalState } from "../src/session/runtime-header.ts"
 import { snapshotTree } from "../src/session/shadow-git.ts"
+import { buildSessionTitlePrompt, normalizeSessionTitle } from "../src/session/title.ts"
 import {
   captureSessionEvaluationBaseline,
   checkWorkspaceIntegrity,
@@ -237,8 +238,8 @@ import {
   summarizeArgs,
   writeStepTrace,
 } from "../src/telemetry/trace.ts"
-import { setAskApprovalHook, setAskTextFn } from "../src/tools/ask_user.ts"
-import { killAllBackgroundJobs } from "../src/tools/bash.ts"
+import { type AskTextFn, setAskApprovalHook, setAskTextFn } from "../src/tools/ask_user.ts"
+import { killAllBackgroundJobs, killAllBackgroundJobsAsync } from "../src/tools/bash.ts"
 import {
   setSubAgentExecutionRunner,
   setSubAgentGovernance,
@@ -479,6 +480,15 @@ export interface CliSessionOptions {
    * invokasi yang mati sebelumnya tetap senyap. */
   sandboxNotice?: string
   /**
+   * Pengganti `promptAskText` TTY untuk host interaktif non-TTY (daemon/desktop).
+   * Absen = memakai `promptAskText` (fail-closed di non-TTY).
+   */
+  askTextFn?: AskTextFn
+  /** Izinkan `askTextFn` berjalan di non-TTY hanya bila bridge interaktif host aktif. */
+  allowNonTtyAsk?: boolean
+  /** Tahan notice startup ke `startupNotices` agar tidak bocor ke stderr daemon. */
+  quietStartup?: boolean
+  /**
    * Hook fase startup (bar loading). Dipanggil saat fase panjang mulai:
    * "provider-layer", "rag-layer", "tool-layer", "kernel-session", "resume".
    * Optional — absen = tanpa progres (perilaku lama).
@@ -548,6 +558,12 @@ export interface CliSession {
   uiState: UiSessionState
   persistCurrent: (usageData: unknown) => Promise<void>
   runPromptWithVerify: (prompt: string, signal?: AbortSignal) => Promise<void>
+  /** Hasilkan judul ringkas 3-6 kata untuk sidebar lewat model aktif sesi (fail-soft). */
+  suggestSessionTitle?: (
+    firstPrompt: string,
+    assistantSummary?: string,
+    signal?: AbortSignal,
+  ) => Promise<string | undefined>
   /**
    * P2.3 daemon: identitas/status run untuk operator control. runId berasal
    * dari jurnal Run kanonik (bukan id sintetis daemon); status RUNNING selama
@@ -871,7 +887,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // (lihat cli/tui.ts). Non-interaktif ATAU non-TTY (pipe/CI) tetap
   // mencetak langsung seperti sebelumnya — tidak ada diagnostik yang bisa
   // hilang di jalur yang tak punya transcript.
-  const deferStartup = enterRepl && process.stderr.isTTY === true
+  const deferStartup = (enterRepl && process.stderr.isTTY === true) || opts.quietStartup === true
   const startupNotices: string[] = []
   const startupWrite = (s: string): void => {
     if (deferStartup) startupNotices.push(s)
@@ -2164,7 +2180,11 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // View pertanyaan ask_user — composition root meng-inject, tool menolak
   // jalan tanpanya (fail-closed, sama seperti `ask` pada permission).
   // v7.32: teruskan AbortSignal turn ke modal ask_user.
-  setAskTextFn((question, options, signal) => promptAskText(question, options, signal))
+  if (opts.askTextFn) {
+    setAskTextFn(opts.askTextFn, { allowNonTty: opts.allowNonTtyAsk === true })
+  } else {
+    setAskTextFn((question, options, signal) => promptAskText(question, options, signal))
+  }
   // Cermin observability ask_user → adaptor presentasi (perilaku tool utuh).
   setAskApprovalHook((e) => {
     presentation?.publishApproval(e)
@@ -2194,7 +2214,9 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // ceiling WorkMode.
   const hiddenWireTools = computeUnavailableWireTools(cfg, {
     sandboxMode: process.env.MINICODE_SANDBOX,
-    interactiveAsk: Boolean(enterRepl || (!machineOutput && process.stdin.isTTY)),
+    interactiveAsk: Boolean(
+      enterRepl || opts.allowNonTtyAsk === true || (!machineOutput && process.stdin.isTTY),
+    ),
   })
   setSubAgentWorkMode(() => workModeControl?.getWorkMode() ?? effectiveWorkMode)
   setSubAgentGovernance(() => ({
@@ -3303,7 +3325,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
           // countdown Esc cancel) — one-shot/headless CLI gagal bersih pasca Tier-1.
           const outageMaxWaitMs = autonomous
             ? Math.max(AUTONOMOUS_OUTAGE_MAX_WAIT_MS, recoveryProfile.outageMaxWaitMs)
-            : enterRepl
+            : enterRepl || opts.allowNonTtyAsk === true
               ? recoveryProfile.outageMaxWaitMs
               : 0
           if (
@@ -3957,7 +3979,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     // tetap melukis seperti dulu.
     detachSimple = attachSimpleLogger(session.events, {
       verbose,
-      quiet: enterRepl === true || machineOutput,
+      quiet: enterRepl === true || machineOutput || opts.quietStartup === true,
       getSnapshot: getPresentationSnapshot,
       onPresentationEvent,
       // [Area A · PROMPT 06] State sesi — buffer /copy & error tertunda
@@ -3971,7 +3993,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         provenanceMark,
       },
     })
-    if (enterRepl === true) {
+    if (enterRepl === true || opts.quietStartup === true) {
       turnStatus = null
       return
     }
@@ -4629,10 +4651,9 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     setAskApprovalHook(undefined)
     // P2.3: lepas sink transisi task milik sesi ini (single-session).
     setTaskTransitionSink(null)
-    // background job harus mati bersama CLI — jangan tinggalkan proses yatim
-    killAllBackgroundJobs()
-    await mcpCloseAll()
-    await lspCloseAll()
+    // background job, MCP & LSP ditutup paralel agar teardown cepat tanpa meninggalkan yatim.
+    await killAllBackgroundJobsAsync()
+    await Promise.allSettled([mcpCloseAll(), lspCloseAll()])
     // P2.2 — lepas pagar penulis TERAKHIR (setelah scheduler berhenti, agar
     // token bersama tak dilepas sebelum stop-nya selesai; token-guarded jadi
     // urutan tak kritis). Best-effort + diam (kontrak teardown OAP-008).
@@ -4715,6 +4736,56 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     uiState,
     persistCurrent,
     runPromptWithVerify,
+    suggestSessionTitle: async (
+      firstPrompt: string,
+      assistantSummary?: string,
+      outerSignal?: AbortSignal,
+    ): Promise<string | undefined> => {
+      const promptInput = buildSessionTitlePrompt(firstPrompt, assistantSummary)
+      if (!promptInput) return undefined
+      const titleCtl = new AbortController()
+      const timeoutTimer = setTimeout(
+        () => titleCtl.abort(new Error("session title timeout")),
+        8_000,
+      )
+      const onOuterAbort = () => titleCtl.abort(outerSignal?.reason)
+      if (outerSignal) {
+        if (outerSignal.aborted) {
+          clearTimeout(timeoutTimer)
+          return undefined
+        }
+        outerSignal.addEventListener("abort", onOuterAbort, { once: true })
+      }
+      try {
+        const activeModel = modelRef.current ?? effectiveInitialModel
+        let text = ""
+        for await (const ev of router.stream(
+          {
+            messages: [{ role: "user", content: promptInput }],
+            ...(activeModel ? { model: activeModel } : {}),
+            maxTokens: Math.max(LIMITS.TITLE_MAX_TOKENS, 40),
+            disableThinking: true,
+            purpose: "title",
+          },
+          titleCtl.signal,
+        )) {
+          if (ev.type === "text") {
+            text += ev.text
+            if (text.length > 160) break
+          } else if (ev.type === "finish") {
+            break
+          }
+        }
+        if (titleCtl.signal.aborted) return undefined
+        const clean = normalizeSessionTitle(text, "")
+        return clean || undefined
+      } catch {
+        return undefined
+      } finally {
+        clearTimeout(timeoutTimer)
+        outerSignal?.removeEventListener("abort", onOuterAbort)
+      }
+    },
     runState: () => {
       if (currentRunId === null) return lastTerminalRun ?? { runId: null, status: null }
       return {

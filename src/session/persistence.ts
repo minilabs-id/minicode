@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite"
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync } from "node:fs"
+import { existsSync, rmSync } from "node:fs"
+import { join } from "node:path"
 import { LIMITS } from "../constants.ts"
 import { isSqliteContention } from "../lib/db-path.ts"
 // [Audit F-04 2026-11-22] Instrumentasi durasi; nonaktif = no-op O(1).
@@ -20,7 +21,6 @@ import {
   readBlobSync,
   writeBlob,
 } from "./blobs.ts"
-
 // `local=true` = SELALU `<cwd>/.minicode/sessions.db`, tanpa fallback ke
 // `~/.minicode` global. Fallback global itu benar untuk histori lintas-repo,
 // tetapi salah untuk state per-workspace (offset konsumen & persetujuan
@@ -67,6 +67,8 @@ import {
   withSessionRetryTxn,
   withSessionTxn,
 } from "./db/schema.ts"
+import { deleteJournalFile } from "./journal.ts"
+import { normalizeSessionTitle } from "./title.ts"
 
 export type { RunRow, RunStatus }
 export {
@@ -1096,6 +1098,19 @@ export function getSessionTtlDays(): number {
   return Number.isFinite(n) && n >= 0 ? n : 30
 }
 
+/** Hapus berkas attachment lokal milik sesi (best-effort agar purge/delete tidak meninggalkan sampah disk). */
+function removeSessionAttachmentsSync(sid: string, cwd?: string): void {
+  try {
+    const safeSid = sid.replace(/[^A-Za-z0-9_.-]+/g, "_")
+    if (safeSid) {
+      rmSync(join(cwd ?? process.cwd(), ".minicode", "attachments", safeSid), {
+        recursive: true,
+        force: true,
+      })
+    }
+  } catch {}
+}
+
 export function purgeExpired(
   db: Database,
   now = Date.now(),
@@ -1146,10 +1161,11 @@ export function purgeExpired(
       const resolvedCwd = cwd ?? process.cwd()
       expiredCwds?.add(resolvedCwd)
       for (const sid of ids) {
-        // 1. invalidate in-flight executions, 2. remove task rows, 3. remove derived todo/plan files.
+        // 1. invalidate in-flight executions, 2. remove task rows, 3. remove derived todo/plan files & attachments.
         tasks.bumpSessionIncarnation(sid)
         tasks.deleteSessionTasks(sid)
         deleteTodoFilesSync(sid, resolvedCwd)
+        removeSessionAttachmentsSync(sid, resolvedCwd)
       }
     }
   }
@@ -1781,6 +1797,44 @@ export interface SessionTurnRecord {
   endedAt: number | null
 }
 
+export function listSessionTurnMetadata(
+  id: string,
+  cwd?: string,
+): Omit<SessionTurnRecord, "beforeMessages" | "beforeMessagesPruned">[] {
+  return execBusyRetryOrThrow(
+    () =>
+      withSessionDb(cwd, (db) => {
+        const rows = db
+          .prepare(
+            "SELECT ordinal, run_id, prompt, status, before_seq, before_event_seq, checkpoint_id, started_at, ended_at FROM turn_ledger WHERE session_id = ? ORDER BY ordinal",
+          )
+          .all(id) as {
+          ordinal: number
+          run_id: string
+          prompt: string
+          status: SessionTurnRecord["status"]
+          before_seq: number
+          before_event_seq: number
+          checkpoint_id: string | null
+          started_at: number
+          ended_at: number | null
+        }[]
+        return rows.map((row) => ({
+          ordinal: row.ordinal,
+          runId: row.run_id,
+          prompt: row.prompt,
+          status: row.status,
+          beforeSeq: row.before_seq,
+          beforeEventSeq: row.before_event_seq,
+          checkpointId: row.checkpoint_id,
+          startedAt: row.started_at,
+          endedAt: row.ended_at,
+        }))
+      }),
+    "listSessionTurnMetadata",
+  )
+}
+
 export function listSessionTurns(id: string, cwd?: string): SessionTurnRecord[] {
   return execBusyRetryOrThrow(
     () =>
@@ -1997,6 +2051,168 @@ export function loadSessionUsageSummary(id: string, cwd?: string): SessionUsageS
   } finally {
     db.close()
   }
+}
+
+export interface SessionSummaryRecord {
+  id: string
+  created_at: number
+  updated_at: number
+  cwd: string
+  turnCount: number
+  preview: string
+  title?: string
+  pinned?: boolean
+  archived?: boolean
+}
+
+/** Baca judul sesi tersimpan (null bila belum diberi judul oleh model/operator). */
+export function getSessionTitle(id: string, cwd?: string): string | null {
+  return withReadOnlyDb(
+    cwd,
+    (db) => {
+      const row = db.prepare("SELECT title FROM sessions WHERE id = ?").get(id) as {
+        title: string | null
+      } | null
+      const clean = row?.title ? normalizeSessionTitle(row.title, "") : ""
+      return clean || null
+    },
+    null,
+  )
+}
+
+/** Simpan judul sesi terkurasi ke kolom `sessions.title` setelah dinormalisasi. */
+export function setSessionTitle(id: string, title: string, cwd?: string): boolean {
+  const normalized = normalizeSessionTitle(title, "")
+  if (!normalized) return false
+  return execBusyRetryOrThrow(
+    () =>
+      withSessionDb(cwd, (db) => {
+        const res = db.prepare("UPDATE sessions SET title = ? WHERE id = ?").run(normalized, id)
+        return Number(res.changes ?? 0) > 0
+      }),
+    "setSessionTitle",
+  )
+}
+
+/** Perbarui flag pin / arsip pada baris sesi tanpa menyentuh histori percakapan. */
+export function setSessionFlags(
+  id: string,
+  patch: { pinned?: boolean; archived?: boolean },
+  cwd?: string,
+): boolean {
+  const sets: string[] = []
+  const params: Array<number | string> = []
+  if (patch.pinned !== undefined) {
+    sets.push("pinned = ?")
+    params.push(patch.pinned ? 1 : 0)
+  }
+  if (patch.archived !== undefined) {
+    sets.push("archived = ?")
+    params.push(patch.archived ? 1 : 0)
+  }
+  if (sets.length === 0) return false
+  params.push(id)
+  return execBusyRetryOrThrow(
+    () =>
+      withSessionDb(cwd, (db) => {
+        const res = db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`).run(...params)
+        return Number(res.changes ?? 0) > 0
+      }),
+    "setSessionFlags",
+  )
+}
+
+/** Hapus permanen satu sesi beserta seluruh tabel anak & jurnal lokalnya dalam satu transaksi. */
+export function deleteSessionPermanently(id: string, cwd?: string): boolean {
+  const removed = execBusyRetryOrThrow(
+    () =>
+      withSessionDb(cwd, (db) =>
+        withSessionTxn(db, () => {
+          for (const table of [
+            "messages",
+            "turns",
+            "turn_ledger",
+            "presentation_events",
+            "session_takeovers",
+            "threads",
+            "runs",
+            "history_projections",
+            "history_summaries",
+            "consumer_offsets",
+            "daemon_approvals",
+            "blob_refs",
+          ]) {
+            db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(id)
+          }
+          db.prepare("DELETE FROM session_aliases WHERE canonical = ?").run(id)
+          const res = db.prepare("DELETE FROM sessions WHERE id = ?").run(id)
+          return Number(res.changes ?? 0) > 0
+        }),
+      ),
+    "deleteSessionPermanently",
+  )
+  try {
+    deleteJournalFile(id, cwd)
+  } catch {}
+  removeSessionAttachmentsSync(id, cwd)
+  return removed
+}
+
+/** Daftar sesi sekaligus ringkasan preview & jumlah turn dalam satu query tanpa parse `before_messages`. */
+export function listSessionSummaries(
+  cwd?: string,
+  opts?: { includeSubagents?: boolean; excludeEmpty?: boolean; previewLimit?: number },
+): SessionSummaryRecord[] {
+  return execBusyRetryOrThrow(
+    () =>
+      withSessionDb(cwd, (db) => {
+        const clauses: string[] = []
+        if (!opts?.includeSubagents) clauses.push("sessions.parent_session_id IS NULL")
+        if (opts?.excludeEmpty) {
+          clauses.push("EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id)")
+        }
+        const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""
+        const previewN = Math.max(0, opts?.previewLimit ?? 30)
+        const rows = db
+          .prepare(
+            `SELECT sessions.id, sessions.created_at, sessions.updated_at, sessions.cwd,
+              sessions.title, sessions.pinned, sessions.archived,
+              (SELECT COUNT(*) FROM turn_ledger tl WHERE tl.session_id = sessions.id) AS turn_count,
+              (SELECT tl.prompt FROM turn_ledger tl WHERE tl.session_id = sessions.id AND TRIM(tl.prompt) != '' ORDER BY tl.ordinal ASC LIMIT 1) AS first_prompt
+             FROM sessions ${where}
+             ORDER BY COALESCE(sessions.pinned, 0) DESC, COALESCE(sessions.updated_at, sessions.created_at) DESC
+             LIMIT 60`,
+          )
+          .all() as Array<{
+          id: string
+          created_at: number
+          updated_at: number | null
+          cwd: string
+          title: string | null
+          pinned: number | null
+          archived: number | null
+          turn_count: number
+          first_prompt: string | null
+        }>
+        return rows.map((r, idx) => {
+          const rawPreview = idx < previewN && r.first_prompt ? r.first_prompt.trim() : ""
+          const preview = rawPreview ? rawPreview.replace(/\s+/g, " ").slice(0, 96) : ""
+          const cleanTitle = r.title ? normalizeSessionTitle(r.title, "") : ""
+          return {
+            id: r.id,
+            created_at: r.created_at,
+            updated_at: r.updated_at ?? r.created_at,
+            cwd: r.cwd,
+            turnCount: Number(r.turn_count ?? 0),
+            preview,
+            ...(cleanTitle ? { title: cleanTitle } : {}),
+            ...(r.pinned ? { pinned: true } : {}),
+            ...(r.archived ? { archived: true } : {}),
+          }
+        })
+      }),
+    "listSessionSummaries",
+  )
 }
 
 export function listSessions(

@@ -27,3 +27,27 @@ test("dua pemanggilan ask_user menghasilkan approvalId berbeda", async () => {
   const settledIds = events.filter((e) => e.kind === "settled").map((e) => e.approvalId)
   expect(settledIds).toEqual(ids)
 })
+
+test("ask_user membedakan settled reason expired vs cancelled vs declined", async () => {
+  const events: ApprovalHookEvent[] = []
+  setAskApprovalHook((e) => events.push(e))
+  const ctx = { signal: new AbortController().signal } as never
+
+  setAskTextFn(async () => ({ answer: null, reason: "expired" }), { allowNonTty: true })
+  await expect(askUserTool.execute({ question: "timeout?" }, ctx)).rejects.toThrow()
+
+  setAskTextFn(async () => ({ answer: null, reason: "cancelled" }), { allowNonTty: true })
+  await expect(askUserTool.execute({ question: "cancel?" }, ctx)).rejects.toThrow()
+
+  setAskTextFn(async () => ({ answer: null, reason: "declined" }), { allowNonTty: true })
+  await expect(askUserTool.execute({ question: "decline?" }, ctx)).rejects.toThrow()
+
+  const settled = events.filter(
+    (e): e is Extract<ApprovalHookEvent, { kind: "settled" }> => e.kind === "settled",
+  )
+  expect(settled.map((s) => s.outcome)).toEqual([
+    { decision: "deny", by: "system", reason: "idle-timeout" },
+    { decision: "cancelled", by: "system", reason: "parent-ended" },
+    { decision: "deny", by: "user", reason: "declined" },
+  ])
+})

@@ -136,7 +136,17 @@ export type ServerMessage =
     }
   | { t: "ack_ok"; sid: string; consumer: string; seq: number }
   | { t: "approval"; consumer: string; approval: ApprovalView }
+  | { t: "approval_settled"; approvalId: string; sid: string; state: ApprovalState }
+  | { t: "ask"; consumer: string; ask: AskView }
+  | {
+      t: "ask_settled"
+      askId: string
+      sid: string
+      reason: "answered" | "declined" | "expired" | "cancelled"
+    }
+  | { t: "live_delta"; sid: string; kind: LiveDeltaKind; data: unknown }
   | { t: "control_result"; idem: string; ok: boolean; result?: unknown; refusal?: RefusalBody }
+  | { t: "interactive_result"; id: string; ok: boolean; result?: unknown; refusal?: RefusalBody }
   | { t: "halt"; reason: HaltReason }
   | { t: "pong"; id: string }
   | { t: "error"; code: RefusalCode; message: string }
@@ -245,5 +255,65 @@ export function requiredScope(op: ControlOp): DaemonScope {
       return "approve"
     case "daemon.shutdown":
       return "admin"
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ekstensi interaktif aditif (kompatibel P2.12 — tanpa mengubah CONTROL_OPS)
+// ---------------------------------------------------------------------------
+
+export type LiveDeltaKind = "text" | "thinking" | "progress" | "retry" | "metrics" | "notice"
+
+export interface AskView {
+  askId: string
+  sid: string
+  question: string
+  options?: string[]
+  createdAt: number
+  expiresAt: number
+}
+
+export const INTERACTIVE_OPS = [
+  "session.open",
+  "session.listAll",
+  "session.history",
+  "session.manage",
+  "turn.submit",
+  "turn.steer",
+  "mode.set",
+  "model.set",
+  "session.rewind",
+  "ask.list",
+  "ask.answer",
+  "approval.allowAlways",
+  "workspace.meta",
+  "config.save",
+] as const
+
+export type InteractiveOp = (typeof INTERACTIVE_OPS)[number]
+
+export function isInteractiveOp(v: string): v is InteractiveOp {
+  return (INTERACTIVE_OPS as readonly string[]).includes(v)
+}
+
+export function requiredInteractiveScope(op: InteractiveOp): DaemonScope {
+  switch (op) {
+    case "session.listAll":
+    case "session.history":
+    case "workspace.meta":
+      return "read:session"
+    case "session.open":
+    case "session.manage":
+    case "turn.submit":
+    case "turn.steer":
+    case "mode.set":
+    case "model.set":
+    case "session.rewind":
+    case "config.save":
+      return "control:session"
+    case "ask.list":
+    case "ask.answer":
+    case "approval.allowAlways":
+      return "approve"
   }
 }

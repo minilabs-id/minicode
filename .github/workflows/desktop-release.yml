@@ -1,0 +1,107 @@
+name: Release CLI & Desktop
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-cli-tarball:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify semver tag & version sync
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            if [[ ! "${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "Refusing non-semver tag ${GITHUB_REF}"
+              exit 1
+            fi
+            PKG_VERSION=$(node -p "require('./package.json').version")
+            if [[ "${GITHUB_REF}" != "refs/tags/v${PKG_VERSION}" ]]; then
+              echo "Tag ${GITHUB_REF#refs/tags/v} != package.json ${PKG_VERSION} — abort"
+              exit 1
+            fi
+          fi
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install & validate release parity
+        run: |
+          bun install --frozen-lockfile
+          bun run release:check
+          bun run gate:pack
+      - name: Pack CLI tarball & SHA256
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          npm pack --pack-destination release-assets
+          (cd release-assets && sha256sum * > SHA256SUMS-cli.txt)
+      - name: Attach CLI assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/*.tgz
+            release-assets/SHA256SUMS-cli.txt
+          generate_release_notes: true
+
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win-x64
+          - os: macos-latest
+            platform: macos-arm64
+          - os: ubuntu-latest
+            platform: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - name: Install dependencies (root + desktop)
+        shell: bash
+        run: |
+          bun install --frozen-lockfile
+          bun run release:check
+          cd desktop
+          bun install --frozen-lockfile
+      - name: Typecheck & test Desktop
+        working-directory: desktop
+        shell: bash
+        run: |
+          bun run typecheck
+          bun test test
+      - name: Build Desktop stable bundle
+        working-directory: desktop
+        shell: bash
+        run: |
+          bun run build:stable
+          mkdir -p ../release-desktop
+          shopt -s nullglob
+          for f in artifacts/*; do
+            base="$(basename "$f")"
+            cp -r "$f" "../release-desktop/${base}"
+          done
+      - name: Upload Desktop workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: minicode-desktop-${{ matrix.platform }}
+          path: release-desktop/*
+      - name: Attach Desktop assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-desktop/*
+          generate_release_notes: true

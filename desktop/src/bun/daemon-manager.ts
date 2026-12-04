@@ -1,0 +1,1365 @@
+// Manajer koneksi dan spawn latar belakang `minicode daemon` untuk Desktop.
+//
+// Menjaga kontrak arsitektur:
+// - Setiap workspace (`cwd`) memiliki proses daemon sendiri (`<cwd>/.minicode`).
+// - Saat aplikasi desktop dibuka: probeDaemon() → attach ke daemon hidup atau
+//   spawn `minicode daemon start` sebagai proses detached (`windowsHide: true`).
+// - Saat jendela desktop ditutup: cukup disconnect `DaemonClient` (daemon tetap
+//   berjalan di latar belakang); stop penuh hanya jika operator memilih Stop Daemon.
+
+import { spawn } from "node:child_process"
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
+import { homedir, tmpdir } from "node:os"
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path"
+import { issueCapabilityFromEndpoint } from "../../../src/daemon/capability.ts"
+import { DaemonClient, probeDaemon } from "../../../src/daemon/client.ts"
+import {
+  type DaemonEndpoint,
+  discover,
+  isPidAlive,
+  readEndpoint,
+  terminateStuckDaemonProcess,
+} from "../../../src/daemon/discovery.ts"
+import type { DaemonScope, ServerMessage } from "../../../src/daemon/protocol.ts"
+import { formatFriendlyError } from "../shared/errors.ts"
+import type {
+  DesktopApprovalDto,
+  DesktopAskDto,
+  DesktopDaemonInfo,
+  DesktopLang,
+  DesktopLiveSummary,
+  DesktopPermissionMode,
+  DesktopRecentWorkspaceDto,
+  DesktopSessionListDto,
+  DesktopSessionStateDto,
+  DesktopTurnRecord,
+  DesktopWorkMode,
+  DesktopWorkspaceMetaDto,
+} from "../shared/rpc.ts"
+
+const DESKTOP_SCOPES: DaemonScope[] = [
+  "subscribe",
+  "read:session",
+  "control:session",
+  "approve",
+  "admin",
+]
+
+const CAPABILITY_TTL_MS = 12 * 60 * 60 * 1000
+const DAEMON_SPAWN_WAIT_MS = 15_000
+const DELTA_FLUSH_MS = 20
+const ACK_COALESCE_MS = 180
+
+export interface DaemonEmitSink {
+  daemonStatus: (info: DesktopDaemonInfo) => void
+  streamReset: (p: { sid: string; phase: "replay" | "live" }) => void
+  domainEvent: (p: { sid: string; seq: number; provenance: string; event: unknown }) => void
+  streamPhase: (p: { sid: string; phase: "replay" | "live"; atSeq?: number }) => void
+  liveDelta: (p: {
+    sid: string
+    textDelta?: string
+    thinkingDelta?: string
+    turnId?: number
+    progress?: { toolCallId: string; message: string }
+    retry?: unknown
+    metrics?: unknown
+    notice?: string
+    sessionTitle?: string
+  }) => void
+  approvalRequested: (a: DesktopApprovalDto) => void
+  approvalSettled?: (p: { approvalId: string; sid: string; state: string }) => void
+  askRequested: (a: DesktopAskDto) => void
+  askSettled?: (p: {
+    askId: string
+    sid: string
+    reason: "answered" | "declined" | "expired" | "cancelled"
+  }) => void
+}
+
+export interface DesktopWindowFrame {
+  x?: number
+  y?: number
+  width: number
+  height: number
+  maximized?: boolean
+}
+
+interface DesktopPersistedState {
+  lastCwd?: string
+  recentCwds?: string[]
+  windowFrame?: DesktopWindowFrame
+}
+
+const MAX_RECENT_WORKSPACES = 8
+
+function sameWorkspacePath(a: string, b: string): boolean {
+  const na = resolve(a).replace(/[\\/]+$/, "")
+  const nb = resolve(b).replace(/[\\/]+$/, "")
+  return process.platform === "win32" ? na.toLowerCase() === nb.toLowerCase() : na === nb
+}
+
+export function toRecentWorkspaceDto(cwd: string): DesktopRecentWorkspaceDto {
+  const clean = resolve(cwd).replace(/[\\/]+$/, "") || resolve(cwd)
+  const name = basename(clean) || clean
+  const parentRaw = dirname(clean)
+  const parentClean = parentRaw && parentRaw !== clean ? parentRaw.replace(/\\/g, "/") : ""
+  return {
+    cwd: clean,
+    name,
+    parentPath: parentClean,
+  }
+}
+
+export function loadRecentDesktopWorkspaces(): DesktopRecentWorkspaceDto[] {
+  const state = readDesktopState()
+  const rawList: string[] = []
+  if (typeof state.lastCwd === "string" && state.lastCwd.trim()) rawList.push(state.lastCwd.trim())
+  if (Array.isArray(state.recentCwds)) {
+    for (const entry of state.recentCwds) {
+      if (typeof entry === "string" && entry.trim()) rawList.push(entry.trim())
+    }
+  }
+  const out: DesktopRecentWorkspaceDto[] = []
+  for (const item of rawList) {
+    let resolved: string
+    try {
+      resolved = resolve(item)
+    } catch {
+      continue
+    }
+    if (isInternalAppDir(resolved) || !existsSync(resolved)) continue
+    if (out.some((x) => sameWorkspacePath(x.cwd, resolved))) continue
+    out.push(toRecentWorkspaceDto(resolved))
+    if (out.length >= MAX_RECENT_WORKSPACES) break
+  }
+  return out
+}
+
+export function recordRecentDesktopCwd(cwd: string): DesktopRecentWorkspaceDto[] {
+  let resolved: string
+  try {
+    resolved = resolve(cwd)
+  } catch {
+    return loadRecentDesktopWorkspaces()
+  }
+  if (isInternalAppDir(resolved)) return loadRecentDesktopWorkspaces()
+  const existing = loadRecentDesktopWorkspaces()
+    .map((w) => w.cwd)
+    .filter((p) => !sameWorkspacePath(p, resolved))
+  const nextCwds = [resolved, ...existing].slice(0, MAX_RECENT_WORKSPACES)
+  writeDesktopState({ lastCwd: resolved, recentCwds: nextCwds })
+  return nextCwds.map(toRecentWorkspaceDto)
+}
+
+export function removeRecentDesktopCwd(cwd: string): DesktopRecentWorkspaceDto[] {
+  const existing = loadRecentDesktopWorkspaces()
+    .map((w) => w.cwd)
+    .filter((p) => !sameWorkspacePath(p, cwd))
+  const state = readDesktopState()
+  const nextLast =
+    typeof state.lastCwd === "string" && sameWorkspacePath(state.lastCwd, cwd)
+      ? existing[0]
+      : state.lastCwd
+  writeDesktopState({
+    ...(nextLast ? { lastCwd: nextLast } : { lastCwd: undefined }),
+    recentCwds: existing,
+  })
+  return existing.filter((p) => existsSync(p) && !isInternalAppDir(p)).map(toRecentWorkspaceDto)
+}
+
+const DEFAULT_WINDOW_FRAME: DesktopWindowFrame = {
+  width: 1080,
+  height: 780,
+}
+
+function desktopStatePath(): string {
+  const base = process.env.MINICODE_HOME?.trim() || homedir()
+  return join(base, ".minicode", "desktop-state.json")
+}
+
+function readDesktopState(): DesktopPersistedState {
+  try {
+    const raw = readFileSync(desktopStatePath(), "utf8")
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed && typeof parsed === "object") return parsed as DesktopPersistedState
+  } catch {}
+  return {}
+}
+
+function writeDesktopState(patch: Partial<DesktopPersistedState>): void {
+  try {
+    const target = desktopStatePath()
+    const next = { ...readDesktopState(), ...patch }
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, JSON.stringify(next, null, 2), "utf8")
+  } catch {}
+}
+
+export function sanitizeWindowFrame(raw: unknown): DesktopWindowFrame {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_WINDOW_FRAME }
+  const r = raw as Record<string, unknown>
+  const w = typeof r.width === "number" && Number.isFinite(r.width)
+    ? Math.max(360, Math.min(3840, Math.round(r.width)))
+    : DEFAULT_WINDOW_FRAME.width
+  const h = typeof r.height === "number" && Number.isFinite(r.height)
+    ? Math.max(320, Math.min(2160, Math.round(r.height)))
+    : DEFAULT_WINDOW_FRAME.height
+  // Abaikan koordinat minimize Win32 (~ -32000) agar jendela tidak pernah muncul di luar layar.
+  const validX =
+    typeof r.x === "number" && Number.isFinite(r.x) && r.x >= -3200 && r.x <= 7680
+      ? Math.round(r.x)
+      : undefined
+  const validY =
+    typeof r.y === "number" && Number.isFinite(r.y) && r.y >= -2160 && r.y <= 4320
+      ? Math.round(r.y)
+      : undefined
+  return {
+    width: w,
+    height: h,
+    ...(validX !== undefined && validY !== undefined ? { x: validX, y: validY } : {}),
+    ...(r.maximized === true ? { maximized: true } : {}),
+  }
+}
+
+export function loadWindowFrame(): DesktopWindowFrame {
+  return sanitizeWindowFrame(readDesktopState().windowFrame)
+}
+
+export function saveWindowFrame(frame: DesktopWindowFrame): void {
+  const prev = readDesktopState().windowFrame
+  const cleaned = sanitizeWindowFrame(frame)
+  // Saat maximized, pertahankan dimensi non-maximized sebelumnya supaya unmaximize kembali rapi.
+  if (cleaned.maximized && prev) {
+    writeDesktopState({
+      windowFrame: {
+        width: prev.width,
+        height: prev.height,
+        ...(prev.x !== undefined && prev.y !== undefined ? { x: prev.x, y: prev.y } : {}),
+        maximized: true,
+      },
+    })
+    return
+  }
+  writeDesktopState({ windowFrame: cleaned })
+}
+
+export function formatWindowTitle(_cwd?: string): string {
+  return "Minicode"
+}
+
+function isInternalAppDir(dir: string): boolean {
+  const norm = dir.replace(/\\/g, "/").replace(/\/+$/, "")
+  return (
+    /\/desktop\/build\//i.test(norm) ||
+    /\/MiniCode(?:-dev|-canary)?\/bin$/i.test(norm) ||
+    /\.app\/Contents\/MacOS$/i.test(norm) ||
+    /\/Resources\/app(?:\/|$)/i.test(norm) ||
+    existsSync(join(norm, "..", "Resources", "app", "minicode-core", "cli", "index.ts")) ||
+    /\/desktop$/i.test(norm)
+  )
+}
+
+export function loadLastDesktopCwd(): string | undefined {
+  const parsed = readDesktopState()
+  if (
+    typeof parsed.lastCwd === "string" &&
+    parsed.lastCwd.trim() &&
+    existsSync(parsed.lastCwd) &&
+    !isInternalAppDir(parsed.lastCwd)
+  ) {
+    return parsed.lastCwd
+  }
+  return undefined
+}
+
+/**
+ * Tentukan workspace awal desktop. Saat Electrobun launcher dijalankan dari
+ * `.../desktop/build/.../MiniCode-dev/bin` atau `.../desktop`, naik ke root repo
+ * (atau `homedir()` bila di luar repo) supaya daemon tidak berjalan di folder bin.
+ */
+export function resolveDefaultDesktopCwd(
+  rawCwd = process.cwd(),
+  saved = loadLastDesktopCwd(),
+  envCwd = process.env.MINICODE_DESKTOP_CWD,
+): string {
+  const fromEnv = envCwd?.trim()
+  if (fromEnv) return resolve(fromEnv)
+  if (saved && !isInternalAppDir(saved)) return resolve(saved)
+
+  const cur = resolve(rawCwd)
+  if (isInternalAppDir(cur)) {
+    let dir = cur
+    for (let i = 0; i < 10; i++) {
+      if (!isInternalAppDir(dir) && (existsSync(join(dir, "cli", "index.ts")) || existsSync(join(dir, ".git")))) {
+        return dir
+      }
+      const parent = dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+    return homedir()
+  }
+  return cur
+}
+
+export function saveLastDesktopCwd(cwd: string): void {
+  recordRecentDesktopCwd(cwd)
+}
+
+/** Temukan root repo lokal (`cli/index.ts`), bundle `minicode-core/cli/index.ts`, atau executable `minicode`. */
+export function resolveDaemonCommand(cwd: string): { cmd: string; argsPrefix: string[] } {
+  const envEntry = process.env.MINICODE_CLI_ENTRY?.trim()
+  const execDir = dirname(process.execPath)
+  const bunName = process.platform === "win32" ? "bun.exe" : "bun"
+  const siblingBunCandidates = [
+    join(execDir, bunName),
+    join(execDir, "..", "bin", bunName),
+    join(import.meta.dir, "..", "..", "..", "bin", bunName),
+  ]
+  const siblingBun = siblingBunCandidates.find((p) => existsSync(p)) ?? null
+  const bunBin =
+    siblingBun ??
+    Bun.which("bun") ??
+    (basename(process.execPath).toLowerCase().includes("bun") ? process.execPath : null)
+
+  if (envEntry && existsSync(envEntry) && bunBin) {
+    return { cmd: bunBin, argsPrefix: [envEntry] }
+  }
+
+  // Cari ke atas dari direktori modul, binary app, & cwd saat ini (termasuk app/Resources/app/minicode-core).
+  const starts = [import.meta.dir, execDir, process.cwd(), cwd]
+  for (const start of starts) {
+    let dir = resolve(start)
+    for (let i = 0; i < 12; i++) {
+      for (const candidate of [
+        join(dir, "cli", "index.ts"),
+        join(dir, "minicode-core", "cli", "index.ts"),
+        join(dir, "Resources", "app", "minicode-core", "cli", "index.ts"),
+      ]) {
+        if (existsSync(candidate) && bunBin) {
+          return { cmd: bunBin, argsPrefix: [candidate] }
+        }
+      }
+      const parent = dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+  }
+
+  const globalBin = Bun.which("minicode")
+  if (globalBin) {
+    // Di Windows, shim npm/bun berakhiran .cmd/.bat perlu dieksekusi lewat cmd.exe saat detached spawn.
+    if (process.platform === "win32" && /\.(cmd|bat)$/i.test(globalBin)) {
+      const comspec = process.env.ComSpec?.trim() || "cmd.exe"
+      return { cmd: comspec, argsPrefix: ["/d", "/c", globalBin] }
+    }
+    return { cmd: globalBin, argsPrefix: [] }
+  }
+
+  throw new Error(
+    "Tidak menemukan `cli/index.ts` maupun binary `minicode` di PATH untuk menjalankan minicode daemon.",
+  )
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+export function isAllowedExternalUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw)
+    return u.protocol === "https:" || u.protocol === "http:"
+  } catch {
+    return false
+  }
+}
+
+const MIME_TO_EXT: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+}
+const MAX_CLIPBOARD_IMAGE_BYTES = 15 * 1024 * 1024
+const CLIPBOARD_TEMP_DIR = join(tmpdir(), "minicode-desktop-paste")
+const CLIPBOARD_TEMP_TTL_MS = 60 * 60 * 1000
+const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"])
+
+function pruneStaleClipboardTempImages(dir = CLIPBOARD_TEMP_DIR, maxAgeMs = CLIPBOARD_TEMP_TTL_MS): void {
+  try {
+    if (!existsSync(dir)) return
+    const now = Date.now()
+    for (const name of readdirSync(dir)) {
+      const full = join(dir, name)
+      try {
+        const st = statSync(full)
+        if (st.isFile() && now - st.mtimeMs > maxAgeMs) unlinkSync(full)
+      } catch {}
+    }
+  } catch {}
+}
+
+/** Hapus satu berkas temp gambar clipboard bila masih berada di direktori temporer desktop. */
+export function discardStagedClipboardImage(rawPath: string): { ok: boolean } {
+  try {
+    const target = resolve(rawPath)
+    const root = resolve(CLIPBOARD_TEMP_DIR)
+    const rel = relative(root, target)
+    const inside = rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
+    if (!inside) return { ok: false }
+    if (existsSync(target)) unlinkSync(target)
+    return { ok: true }
+  } catch {
+    return { ok: false }
+  }
+}
+
+/**
+ * Pastikan gambar lampiran berada di dalam workspace aktif (`<cwd>/.minicode/attachments/<sid>/`)
+ * agar tool `read_image` lolos jail `safeOpenRead` pada permission mode normal.
+ */
+export function stagePromptImageAttachments(cwd: string, sid: string, imagePaths: string[]): string[] {
+  const wsRoot = resolve(cwd)
+  const tempRoot = resolve(CLIPBOARD_TEMP_DIR)
+  const safeSid = sid.replace(/[^A-Za-z0-9_-]/g, "_") || "session"
+  const destDir = join(wsRoot, ".minicode", "attachments", safeSid)
+  const out: string[] = []
+
+  for (const raw of imagePaths) {
+    let src: string
+    try {
+      src = resolve(raw)
+    } catch {
+      continue
+    }
+    const relWs = relative(wsRoot, src)
+    const insideWs = relWs !== "" && !relWs.startsWith("..") && !isAbsolute(relWs)
+    if (insideWs) {
+      out.push(src)
+      continue
+    }
+    if (!existsSync(src)) {
+      out.push(src)
+      continue
+    }
+    try {
+      mkdirSync(destDir, { recursive: true })
+      const rawExt = extname(src).toLowerCase()
+      const ext = ALLOWED_IMAGE_EXTS.has(rawExt) ? rawExt : ".png"
+      const stem = basename(src, rawExt).replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 32) || "image"
+      const dest = join(destDir, `${stem}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ext}`)
+      copyFileSync(src, dest)
+      out.push(dest)
+
+      const relTemp = relative(tempRoot, src)
+      if (relTemp !== "" && !relTemp.startsWith("..") && !isAbsolute(relTemp)) {
+        try {
+          unlinkSync(src)
+        } catch {}
+      }
+    } catch {
+      out.push(src)
+    }
+  }
+  return out
+}
+
+/** Simpan gambar hasil Ctrl+V ke direktori temporer terisolasi untuk preview sebelum kirim. */
+export function stageClipboardImage(params: {
+  mimeType: string
+  base64: string
+  name?: string
+}): { ok: boolean; path?: string; error?: string } {
+  const ext = MIME_TO_EXT[params.mimeType.trim().toLowerCase()]
+  if (!ext) return { ok: false, error: `Format gambar clipboard tidak didukung: ${params.mimeType}` }
+  const cleanB64 = params.base64.replace(/^data:[^;]+;base64,/, "").trim()
+  if (!cleanB64) return { ok: false, error: "Data gambar clipboard kosong" }
+  const buf = Buffer.from(cleanB64, "base64")
+  if (buf.byteLength === 0 || buf.byteLength > MAX_CLIPBOARD_IMAGE_BYTES) {
+    return { ok: false, error: "Ukuran gambar melebihi batas 15 MB" }
+  }
+  mkdirSync(CLIPBOARD_TEMP_DIR, { recursive: true })
+  pruneStaleClipboardTempImages()
+  const rawStem = (params.name ?? "clipboard").replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 24) || "clipboard"
+  const filePath = join(CLIPBOARD_TEMP_DIR, `${rawStem}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${ext}`)
+  writeFileSync(filePath, buf)
+  return { ok: true, path: filePath }
+}
+
+export class DaemonManager {
+  readonly #sink: DaemonEmitSink
+  #cwd: string
+  #client: DaemonClient | null = null
+  #unsubClient: (() => void) | null = null
+  #activeSid: string | null = null
+  #lastAckSeq = -1
+  #connectSeq = 0
+  #clientIssuedAt = 0
+  #intentionalDisconnect = false
+  #haltedReason: string | null = null
+  #reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  #reconnectAttempts = 0
+  #connectPromise: { cwd: string; promise: Promise<DaemonClient> } | null = null
+  #opTail: Promise<void> = Promise.resolve()
+
+  // Buffer koalesensi delta live (~20ms) agar Webview tidak kebanjiran frame IPC.
+  #deltaSid: string | null = null
+  #deltaTurnId: number | undefined
+  #pendingText = ""
+  #pendingThinking = ""
+  #deltaTimer: ReturnType<typeof setTimeout> | null = null
+
+  // Coalesce ack agar replay/burst ratusan event tidak memicu transaksi SQLite per event.
+  #pendingAckSid: string | null = null
+  #pendingAckSeq = -1
+  #ackTimer: ReturnType<typeof setTimeout> | null = null
+
+  constructor(sink: DaemonEmitSink, initialCwd: string) {
+    this.#sink = sink
+    this.#cwd = resolve(initialCwd)
+  }
+
+  get cwd(): string {
+    return this.#cwd
+  }
+
+  get activeSid(): string | null {
+    return this.#activeSid
+  }
+
+  #clearDeltaBuffer(): void {
+    if (this.#deltaTimer) {
+      clearTimeout(this.#deltaTimer)
+      this.#deltaTimer = null
+    }
+    this.#deltaSid = null
+    this.#deltaTurnId = undefined
+    this.#pendingText = ""
+    this.#pendingThinking = ""
+  }
+
+  #clearAckBuffer(): void {
+    if (this.#ackTimer) {
+      clearTimeout(this.#ackTimer)
+      this.#ackTimer = null
+    }
+    this.#pendingAckSid = null
+    this.#pendingAckSeq = -1
+  }
+
+  #flushAck(): void {
+    if (this.#ackTimer) {
+      clearTimeout(this.#ackTimer)
+      this.#ackTimer = null
+    }
+    const sid = this.#pendingAckSid
+    const seq = this.#pendingAckSeq
+    this.#pendingAckSid = null
+    this.#pendingAckSeq = -1
+    if (!this.#client || this.#client.closed || !sid || seq <= this.#lastAckSeq) return
+    this.#client.ack(sid, seq)
+    this.#lastAckSeq = seq
+  }
+
+  #queueAck(sid: string, seq: number): void {
+    if (this.#pendingAckSid && this.#pendingAckSid !== sid) {
+      this.#flushAck()
+    }
+    if (seq <= this.#lastAckSeq && !this.#pendingAckSid) return
+    this.#pendingAckSid = sid
+    if (seq > this.#pendingAckSeq) this.#pendingAckSeq = seq
+    if (!this.#ackTimer) {
+      this.#ackTimer = setTimeout(() => this.#flushAck(), ACK_COALESCE_MS)
+      this.#ackTimer.unref?.()
+    }
+  }
+
+  #flushDeltas(): void {
+    if (this.#deltaTimer) {
+      clearTimeout(this.#deltaTimer)
+      this.#deltaTimer = null
+    }
+    const sid = this.#deltaSid
+    const textDelta = this.#pendingText
+    const thinkingDelta = this.#pendingThinking
+    const turnId = this.#deltaTurnId
+    this.#pendingText = ""
+    this.#pendingThinking = ""
+    if (!sid || (!textDelta && !thinkingDelta)) return
+    this.#sink.liveDelta({
+      sid,
+      ...(textDelta ? { textDelta } : {}),
+      ...(thinkingDelta ? { thinkingDelta } : {}),
+      ...(turnId !== undefined ? { turnId } : {}),
+    })
+  }
+
+  #queueDelta(sid: string, kind: "text" | "thinking", data: unknown): void {
+    const rec = (data && typeof data === "object" ? data : {}) as {
+      delta?: unknown
+      turnId?: unknown
+    }
+    const chunk = typeof rec.delta === "string" ? rec.delta : ""
+    if (!chunk) return
+    if (this.#deltaSid && this.#deltaSid !== sid) this.#flushDeltas()
+    this.#deltaSid = sid
+    if (typeof rec.turnId === "number") this.#deltaTurnId = rec.turnId
+    if (kind === "text") this.#pendingText += chunk
+    else this.#pendingThinking += chunk
+    if (!this.#deltaTimer) {
+      this.#deltaTimer = setTimeout(() => this.#flushDeltas(), DELTA_FLUSH_MS)
+      this.#deltaTimer.unref?.()
+    }
+  }
+
+  async daemonInfo(): Promise<DesktopDaemonInfo> {
+    const probe = await probeDaemon(this.#cwd, 600)
+    return {
+      alive: probe.alive,
+      cwd: this.#cwd,
+      port: probe.target?.port ?? probe.discovery.endpoint?.port ?? null,
+      incarnation: probe.discovery.endpoint?.incarnation ?? null,
+      pid: probe.discovery.lease?.pid ?? null,
+      connected: Boolean(this.#client && !this.#client.closed && probe.alive),
+      ...(probe.reason ? { reason: probe.reason } : {}),
+    }
+  }
+
+  /** Putus koneksi client SAJA — membiarkan `minicode daemon` tetap jalan di background. */
+  disconnect(): void {
+    this.#intentionalDisconnect = true
+    if (this.#reconnectTimer) {
+      clearTimeout(this.#reconnectTimer)
+      this.#reconnectTimer = null
+    }
+    this.#flushAck()
+    this.#clearDeltaBuffer()
+    this.#clearAckBuffer()
+    if (this.#unsubClient) {
+      this.#unsubClient()
+      this.#unsubClient = null
+    }
+    if (this.#client) {
+      try {
+        this.#client.close("desktop-disconnect")
+      } catch {}
+      this.#client = null
+    }
+    this.#clientIssuedAt = 0
+  }
+
+  #withOpLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.#opTail
+    let release!: () => void
+    this.#opTail = new Promise<void>((r) => {
+      release = r
+    })
+    return prev.then(fn).finally(release)
+  }
+
+  #buildInfoFromDiscovery(cwd: string, connected: boolean, epOverride?: DaemonEndpoint | null): DesktopDaemonInfo {
+    const disc = discover(cwd)
+    const ep = epOverride ?? disc.endpoint
+    return {
+      alive: connected || Boolean(ep),
+      cwd,
+      port: ep?.port ?? null,
+      incarnation: ep?.incarnation ?? null,
+      pid: disc.lease?.pid ?? null,
+      connected,
+    }
+  }
+
+  async #spawnDetachedDaemon(cwd: string): Promise<DaemonEndpoint> {
+    const { cmd, argsPrefix } = resolveDaemonCommand(cwd)
+    const minicodeDir = join(cwd, ".minicode")
+    mkdirSync(minicodeDir, { recursive: true })
+    const logPath = join(minicodeDir, "daemon.log")
+    const logFd = openSync(logPath, "a")
+
+    let exitedCode: number | null = null
+    let spawnErr: Error | null = null
+    try {
+      const child = spawn(cmd, [...argsPrefix, "daemon", "start", "--cwd", cwd], {
+        cwd,
+        detached: true,
+        windowsHide: true,
+        stdio: ["ignore", logFd, logFd],
+        env: process.env,
+      })
+      child.once("error", (e) => {
+        spawnErr = e
+      })
+      child.once("exit", (code) => {
+        exitedCode = code ?? 1
+      })
+      child.unref()
+    } finally {
+      try {
+        closeSync(logFd)
+      } catch {}
+    }
+
+    const deadline = Date.now() + DAEMON_SPAWN_WAIT_MS
+    let attempt = 0
+    while (Date.now() < deadline) {
+      if (spawnErr) throw spawnErr
+      if (exitedCode !== null && exitedCode !== 0) {
+        throw new Error(`minicode daemon berhenti saat startup (exit ${exitedCode}); lihat ${logPath}`)
+      }
+      const probe = await probeDaemon(cwd, 250)
+      const ep = probe.alive ? (probe.discovery.endpoint ?? readEndpoint(cwd)) : null
+      if (probe.alive && ep) return ep
+      attempt++
+      await sleep(attempt < 8 ? 40 : 80)
+    }
+    throw new Error(`Timeout menunggu minicode daemon siap di ${cwd}; lihat ${logPath}`)
+  }
+
+  async #ensureClient(cwd: string): Promise<DaemonClient> {
+    const targetCwd = resolve(cwd)
+    const capFresh = Date.now() - this.#clientIssuedAt < CAPABILITY_TTL_MS - 10 * 60_000
+    if (sameWorkspacePath(targetCwd, this.#cwd) && this.#client && !this.#client.closed && capFresh) {
+      return this.#client
+    }
+    // Single-flight mutex: panggilan paralel pada cwd yang sama berbagi satu spawn/connect
+    // sehingga tidak pernah melahirkan dua proses daemon berbarengan.
+    if (this.#connectPromise && sameWorkspacePath(this.#connectPromise.cwd, targetCwd)) {
+      return this.#connectPromise.promise
+    }
+    const prevFlight = this.#connectPromise?.promise
+    const promise = (async () => {
+      if (prevFlight) {
+        try {
+          await prevFlight
+        } catch {}
+      }
+      if (!sameWorkspacePath(targetCwd, this.#cwd)) {
+        this.disconnect()
+        this.#cwd = targetCwd
+        this.#activeSid = null
+      } else if (this.#client && !this.#client.closed && Date.now() - this.#clientIssuedAt >= CAPABILITY_TTL_MS - 10 * 60_000) {
+        // Capability hampir kedaluwarsa: putus koneksi lama lalu terbitkan token baru yang segar.
+        this.disconnect()
+      }
+      this.#intentionalDisconnect = false
+      if (this.#client && !this.#client.closed) {
+        return this.#client
+      }
+
+      const probe = await probeDaemon(this.#cwd, 350)
+      const ep = probe.alive
+        ? (probe.discovery.endpoint ?? readEndpoint(this.#cwd))
+        : await this.#spawnDetachedDaemon(this.#cwd)
+      if (!ep) {
+        throw new Error(`Gagal terhubung ke minicode daemon di ${this.#cwd}`)
+      }
+
+      const cap = issueCapabilityFromEndpoint(ep, {
+        scopes: DESKTOP_SCOPES,
+        who: "desktop",
+        ttlMs: CAPABILITY_TTL_MS,
+      })
+      const client = await DaemonClient.connect({
+        target: { host: ep.host, port: ep.port },
+        capability: cap,
+        consumer: "desktop",
+      })
+
+      const myEpoch = ++this.#connectSeq
+      this.#client = client
+      this.#clientIssuedAt = Date.now()
+      this.#haltedReason = null
+      this.#reconnectAttempts = 0
+      this.#unsubClient = client.on((ev) => {
+        if (myEpoch !== this.#connectSeq) return
+        if (ev.kind === "closed") {
+          this.#clearDeltaBuffer()
+          this.#clearAckBuffer()
+          this.#client = null
+          this.#clientIssuedAt = 0
+          const halted = this.#haltedReason
+          if (!halted) {
+            void this.daemonInfo().then((info) => {
+              this.#sink.daemonStatus(info)
+              // Jika daemon masih hidup dan putus bukan disengaja, coba pulihkan stream satu-dua kali.
+              if (
+                !this.#intentionalDisconnect &&
+                info.alive &&
+                this.#activeSid &&
+                this.#reconnectAttempts < 2 &&
+                !this.#reconnectTimer
+              ) {
+                this.#reconnectAttempts++
+                const sid = this.#activeSid
+                const cwdSnap = this.#cwd
+                this.#reconnectTimer = setTimeout(() => {
+                  this.#reconnectTimer = null
+                  if (!this.#intentionalDisconnect && !this.#client && this.#activeSid === sid) {
+                    void this.openWorkspaceAndSession({ cwd: cwdSnap, sid }).catch(() => {})
+                  }
+                }, 250)
+                this.#reconnectTimer.unref?.()
+              }
+            })
+          }
+          return
+        }
+        if (ev.kind !== "message") return
+        this.#handleServerMessage(ev.msg)
+      })
+
+      const info = this.#buildInfoFromDiscovery(this.#cwd, true, ep)
+      this.#sink.daemonStatus(info)
+      return client
+    })()
+
+    this.#connectPromise = { cwd: targetCwd, promise }
+    try {
+      return await promise
+    } finally {
+      if (this.#connectPromise?.promise === promise) {
+        this.#connectPromise = null
+      }
+    }
+  }
+
+  #handleServerMessage(msg: ServerMessage): void {
+    switch (msg.t) {
+      case "subscribed": {
+        this.#flushAck()
+        this.#clearDeltaBuffer()
+        this.#lastAckSeq = Math.max(-1, msg.cursor)
+        this.#sink.streamReset({ sid: msg.sid, phase: msg.phase })
+        break
+      }
+      case "event": {
+        this.#flushDeltas()
+        this.#sink.domainEvent({
+          sid: msg.sid,
+          seq: msg.seq,
+          provenance: msg.provenance,
+          event: msg.event,
+        })
+        this.#queueAck(msg.sid, msg.seq)
+        const evType = (msg.event as { type?: unknown } | null)?.type
+        if (evType === "turn.completed" || evType === "turn.failed" || evType === "turn.cancelled") {
+          this.#flushAck()
+        }
+        break
+      }
+      case "tail_marker": {
+        this.#flushAck()
+        this.#sink.streamPhase({ sid: msg.sid, phase: msg.phase, atSeq: msg.atSeq })
+        break
+      }
+      case "live_delta": {
+        if (msg.kind === "text" || msg.kind === "thinking") {
+          this.#queueDelta(msg.sid, msg.kind, msg.data)
+        } else if (msg.kind === "progress") {
+          const d = msg.data as { toolCallId?: string; message?: string; turnId?: number }
+          if (d?.toolCallId && d?.message) {
+            this.#sink.liveDelta({
+              sid: msg.sid,
+              ...(typeof d.turnId === "number" ? { turnId: d.turnId } : {}),
+              progress: { toolCallId: d.toolCallId, message: d.message },
+            })
+          }
+        } else if (msg.kind === "retry") {
+          this.#sink.liveDelta({ sid: msg.sid, retry: msg.data })
+        } else if (msg.kind === "metrics") {
+          this.#sink.liveDelta({ sid: msg.sid, metrics: msg.data })
+        } else if (msg.kind === "notice") {
+          const d = msg.data as { line?: string; sessionTitle?: string } | undefined
+          if (typeof d?.sessionTitle === "string" && d.sessionTitle.trim()) {
+            this.#sink.liveDelta({ sid: msg.sid, sessionTitle: d.sessionTitle.trim() })
+          }
+          const line = d?.line
+          if (typeof line === "string" && line.trim()) {
+            this.#sink.liveDelta({ sid: msg.sid, notice: line })
+          }
+        }
+        break
+      }
+      case "approval": {
+        this.#sink.approvalRequested({
+          ...msg.approval,
+          canAlways: msg.approval.tool !== "delegate_task",
+        })
+        break
+      }
+      case "approval_settled": {
+        this.#sink.approvalSettled?.({ approvalId: msg.approvalId, sid: msg.sid, state: msg.state })
+        break
+      }
+      case "ask": {
+        this.#sink.askRequested(msg.ask)
+        break
+      }
+      case "ask_settled": {
+        this.#sink.askSettled?.({ askId: msg.askId, sid: msg.sid, reason: msg.reason })
+        break
+      }
+      case "halt": {
+        this.#haltedReason = msg.reason
+        this.#clearDeltaBuffer()
+        this.#clearAckBuffer()
+        this.#sink.daemonStatus({
+          alive: false,
+          cwd: this.#cwd,
+          port: null,
+          incarnation: null,
+          pid: null,
+          connected: false,
+          reason: msg.reason,
+        })
+        break
+      }
+    }
+  }
+
+  async openWorkspaceAndSession(opts: {
+    cwd?: string
+    sid?: string
+    resumeId?: string
+    createNew?: boolean
+  }): Promise<DesktopSessionStateDto> {
+    return this.#withOpLock(async () => this.#openWorkspaceAndSessionImpl(opts))
+  }
+
+  async #openWorkspaceAndSessionImpl(opts: {
+    cwd?: string
+    sid?: string
+    resumeId?: string
+    createNew?: boolean
+  }): Promise<DesktopSessionStateDto> {
+    const targetCwd = resolve(opts.cwd ?? this.#cwd)
+    const client = await this.#ensureClient(targetCwd)
+    const recentWorkspaces = recordRecentDesktopCwd(targetCwd)
+
+    let targetSid = opts.sid
+    let targetResume = opts.resumeId
+    let listDto: DesktopSessionListDto | undefined
+    if (!targetSid && !targetResume && !opts.createNew) {
+      const listRes = await client.interactive("session.listAll", {})
+      if (listRes.ok) {
+        listDto = listRes.result as DesktopSessionListDto
+        if (listDto.hosted.length > 0) {
+          targetSid = listDto.hosted[0]!.sid
+        }
+      }
+    }
+
+    const opened = await client.interactive(
+      "session.open",
+      {
+        ...(targetSid ? { sid: targetSid } : {}),
+        ...(targetResume ? { resumeId: targetResume } : {}),
+        ...(opts.createNew ? { createNew: true } : {}),
+      },
+      undefined,
+      30_000,
+    )
+    if (!opened.ok) {
+      const msg = opened.refusal?.message ?? "gagal membuka sesi di daemon"
+      if (/NO_PROVIDER|no provider configured/i.test(msg)) {
+        // First-run tanpa provider tetap izinkan desktop boot agar user bisa menambah provider di Pengaturan.
+        this.#activeSid = null
+        const [metaRes, postListRes] = await Promise.all([
+          client.interactive("workspace.meta", { fast: true }),
+          listDto ? Promise.resolve(null) : client.interactive("session.listAll", {}),
+        ])
+        const metaDto = metaRes.ok ? (metaRes.result as DesktopWorkspaceMetaDto) : undefined
+        const lang: DesktopLang = metaDto?.lang === "en" ? "en" : "id"
+        if (postListRes?.ok) {
+          listDto = postListRes.result as DesktopSessionListDto
+        }
+        return {
+          noProvider: true,
+          daemon: this.#buildInfoFromDiscovery(this.#cwd, !client.closed),
+          live: {
+            sid: "",
+            cwd: targetCwd,
+            workMode: "DISCUSS",
+            permissionMode: "auto",
+            model: "",
+            contextTokens: 0,
+            contextWindow: 0,
+            usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+            runState: { runId: null, status: null },
+            toolsCount: 0,
+            openApprovals: [],
+            openAsks: [],
+            startupNotices: [],
+          },
+          messages: [],
+          turns: [],
+          usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null },
+          lang,
+          ...(listDto ? { sessions: listDto } : {}),
+          ...(metaDto ? { meta: metaDto } : {}),
+          recentWorkspaces,
+        }
+      }
+      throw new Error(msg)
+    }
+    const prevActiveSid = this.#activeSid
+    const live = opened.result as DesktopLiveSummary
+    if (prevActiveSid && prevActiveSid !== live.sid) {
+      client.unsubscribe(prevActiveSid)
+    }
+    this.#activeSid = live.sid
+
+    // Jalankan history + meta cepat (+ refresh daftar bila sesi baru dibuka/resume) secara paralel.
+    const needListRefresh = !listDto || !listDto.hosted.some((h) => h.sid === live.sid)
+    const [histRes, metaRes, postListRes] = await Promise.all([
+      client.interactive("session.history", { sid: live.sid }),
+      client.interactive("workspace.meta", { fast: true }),
+      needListRefresh ? client.interactive("session.listAll", {}) : Promise.resolve(null),
+    ])
+    const hist = histRes.ok
+      ? (histRes.result as {
+          messages: unknown[]
+          turns: DesktopTurnRecord[]
+          usageSummary: DesktopSessionStateDto["usageSummary"]
+          live?: DesktopLiveSummary
+        })
+      : {
+          messages: [],
+          turns: [],
+          usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null },
+        }
+
+    const metaDto = metaRes.ok ? (metaRes.result as DesktopWorkspaceMetaDto) : undefined
+    const lang: DesktopLang = metaDto?.lang === "en" ? "en" : "id"
+    if (postListRes?.ok) {
+      listDto = postListRes.result as DesktopSessionListDto
+    }
+
+    client.subscribe(live.sid, 0)
+
+    return {
+      daemon: this.#buildInfoFromDiscovery(this.#cwd, !client.closed),
+      live: hist.live ?? live,
+      messages: hist.messages ?? [],
+      turns: hist.turns ?? [],
+      usageSummary: hist.usageSummary ?? {
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        cost: null,
+      },
+      lang,
+      ...(listDto ? { sessions: listDto } : {}),
+      ...(metaDto ? { meta: metaDto } : {}),
+      recentWorkspaces,
+    }
+  }
+
+  async listSessions(): Promise<DesktopSessionListDto> {
+    const client = await this.#ensureClient(this.#cwd)
+    const res = await client.interactive("session.listAll", {})
+    if (!res.ok) throw new Error(res.refusal?.message ?? "gagal memuat daftar sesi")
+    return res.result as DesktopSessionListDto
+  }
+
+  async manageSession(params: {
+    sid: string
+    action: "pin" | "unpin" | "archive" | "unarchive" | "delete"
+  }): Promise<{
+    ok: boolean
+    error?: string
+    sessions?: DesktopSessionListDto
+    replacement?: DesktopSessionStateDto
+  }> {
+    return this.#withOpLock(async () => {
+      try {
+        const client = await this.#ensureClient(this.#cwd)
+        const res = await client.interactive("session.manage", params)
+        if (!res.ok) return this.#failResult(res.refusal, "Gagal memperbarui sesi")
+        const data = res.result as {
+          wasCurrent?: boolean
+          sessions?: DesktopSessionListDto
+        }
+        let replacement: DesktopSessionStateDto | undefined
+        if (data.wasCurrent && (params.action === "delete" || params.action === "archive")) {
+          const nextSid = data.sessions?.stored.find((s) => !s.archived && s.sid !== params.sid)?.sid
+          replacement = await this.#openWorkspaceAndSessionImpl({
+            cwd: this.#cwd,
+            ...(nextSid ? { resumeId: nextSid } : { createNew: true }),
+          })
+        }
+        return {
+          ok: true,
+          ...(replacement?.sessions
+            ? { sessions: replacement.sessions }
+            : data.sessions
+              ? { sessions: data.sessions }
+              : {}),
+          ...(replacement ? { replacement } : {}),
+        }
+      } catch (e) {
+        return { ok: false, error: formatFriendlyError(e, { fallback: "Gagal memperbarui sesi" }).summary }
+      }
+    })
+  }
+
+  async submitPrompt(params: {
+    sid: string
+    prompt: string
+    imagePaths?: string[]
+  }): Promise<{ ok: boolean; error?: string; mentionNotes?: string[] }> {
+    const client = await this.#ensureClient(this.#cwd)
+    let fullPrompt = params.prompt.trim()
+    if (params.imagePaths && params.imagePaths.length > 0) {
+      const stagedPaths = stagePromptImageAttachments(this.#cwd, params.sid, params.imagePaths)
+      const refs = stagedPaths
+        .map((p) => `[Attached image: ${p} — inspect via read_image if needed]`)
+        .join("\n")
+      fullPrompt = fullPrompt ? `${fullPrompt}\n\n${refs}` : refs
+    }
+    const res = await client.interactive("turn.submit", { sid: params.sid, prompt: fullPrompt })
+    if (!res.ok) return this.#failResult(res.refusal, "Gagal mengirim pesan")
+    const data = res.result as { mentionNotes?: string[] }
+    return { ok: true, ...(data.mentionNotes ? { mentionNotes: data.mentionNotes } : {}) }
+  }
+
+  #failResult(
+    refusal: { message?: string } | undefined,
+    fallback: string,
+  ): { ok: false; error: string } {
+    return { ok: false, error: formatFriendlyError(refusal?.message, { fallback }).summary }
+  }
+
+  async steerTurn(params: { sid: string; text: string }): Promise<{ steered: boolean }> {
+    const client = await this.#ensureClient(this.#cwd)
+    const res = await client.interactive("turn.steer", { sid: params.sid, text: params.text })
+    if (!res.ok) return { steered: false }
+    return res.result as { steered: boolean }
+  }
+
+  async interruptRun(params: { sid: string; runId?: string | null }): Promise<{ ok: boolean; message?: string }> {
+    const client = await this.#ensureClient(this.#cwd)
+    const res = await client.control(
+      "run.interrupt",
+      { sid: params.sid, ...(params.runId !== undefined ? { runId: params.runId } : {}) },
+      `int-${Date.now()}`,
+    )
+    if (!res.ok) {
+      return { ok: false, message: formatFriendlyError(res.refusal?.message, { fallback: "Gagal menghentikan sesi" }).summary }
+    }
+    return { ok: true }
+  }
+
+  async setMode(params: {
+    sid: string
+    workMode?: DesktopWorkMode
+    permissionMode?: DesktopPermissionMode
+  }): Promise<{ ok: boolean; live?: DesktopLiveSummary; error?: string }> {
+    const client = await this.#ensureClient(this.#cwd)
+    const res = await client.interactive("mode.set", params)
+    if (!res.ok) return this.#failResult(res.refusal, "Gagal mengubah mode")
+    return { ok: true, live: res.result as DesktopLiveSummary }
+  }
+
+  async setModel(params: {
+    sid: string
+    model: string
+  }): Promise<{ ok: boolean; live?: DesktopLiveSummary; error?: string }> {
+    const client = await this.#ensureClient(this.#cwd)
+    const res = await client.interactive("model.set", params)
+    if (!res.ok) return this.#failResult(res.refusal, "Gagal mengganti model")
+    return { ok: true, live: res.result as DesktopLiveSummary }
+  }
+
+  async decideApproval(params: {
+    sid: string
+    approvalId: string
+    decision: "accept" | "deny" | "always"
+  }): Promise<{ ok: boolean; error?: string }> {
+    const client = await this.#ensureClient(this.#cwd)
+    if (params.decision === "always") {
+      const res = await client.interactive("approval.allowAlways", {
+        sid: params.sid,
+        approvalId: params.approvalId,
+      })
+      if (!res.ok) return this.#failResult(res.refusal, "Gagal memproses persetujuan")
+      return { ok: true }
+    }
+    const res = await client.control(
+      "approval.decide",
+      { sid: params.sid, approvalId: params.approvalId, decision: params.decision },
+      `apr-${params.approvalId}-${params.decision}`,
+    )
+    if (!res.ok) return this.#failResult(res.refusal, "Gagal memproses persetujuan")
+    return { ok: true }
+  }
+
+  async answerAsk(params: {
+    sid: string
+    askId: string
+    answer: string | null
+  }): Promise<{ ok: boolean; error?: string }> {
+    const client = await this.#ensureClient(this.#cwd)
+    const res = await client.interactive("ask.answer", params)
+    if (!res.ok) return this.#failResult(res.refusal, "Gagal mengirim jawaban")
+    return { ok: true }
+  }
+
+  async rewindTurn(params: {
+    sid: string
+    action: "undo" | "redo"
+    turnOrdinal?: number
+  }): Promise<{ ok: boolean; state?: DesktopSessionStateDto; restoredFiles?: string[]; error?: string }> {
+    return this.#withOpLock(async () => {
+      const client = await this.#ensureClient(this.#cwd)
+      const res = await client.interactive("session.rewind", params, undefined, 30_000)
+      if (!res.ok) return this.#failResult(res.refusal, "Gagal melakukan rewind sesi")
+      const data = res.result as { branchId?: string; restoredFiles?: string[] }
+      const state = await this.#openWorkspaceAndSessionImpl({
+        cwd: this.#cwd,
+        ...(data.branchId ? { resumeId: data.branchId } : { sid: params.sid }),
+      })
+      return { ok: true, state, restoredFiles: data.restoredFiles ?? [] }
+    })
+  }
+
+  async getWorkspaceMeta(refresh = false): Promise<DesktopWorkspaceMetaDto> {
+    const client = await this.#ensureClient(this.#cwd)
+    const res = await client.interactive("workspace.meta", refresh ? { refresh: true } : {})
+    if (!res.ok) throw new Error(res.refusal?.message ?? "gagal membaca metadata workspace")
+    return res.result as DesktopWorkspaceMetaDto
+  }
+
+  async saveConfig(params: {
+    action: "lang" | "provider.save" | "provider.remove" | "provider.sync"
+    lang?: DesktopLang
+    id?: string
+    keepExistingKey?: boolean
+    provider?: {
+      id: string
+      baseUrl: string
+      apiKey?: string
+      models?: string[]
+      auth?: "apikey" | "apiKey" | "oauth"
+    }
+  }): Promise<{
+    ok: boolean
+    error?: string
+    models?: string[]
+    updated?: Array<{ id: string; from: number; to: number }>
+    failed?: Array<{ id: string; reason: string }>
+  }> {
+    const client = await this.#ensureClient(this.#cwd)
+    const res = await client.interactive("config.save", params)
+    if (!res.ok) return this.#failResult(res.refusal, "Gagal menyimpan pengaturan")
+    const extra = res.result && typeof res.result === "object" ? (res.result as Record<string, unknown>) : {}
+    return { ok: true, ...extra }
+  }
+
+  async stopBackgroundDaemon(): Promise<DesktopDaemonInfo> {
+    return this.#withOpLock(async () => this.#stopBackgroundDaemonImpl())
+  }
+
+  async #stopBackgroundDaemonImpl(): Promise<DesktopDaemonInfo> {
+    const cwd = this.#cwd
+    const preDisc = discover(cwd)
+    const targetPid = preDisc.lease?.pid
+    const targetInc = preDisc.endpoint?.incarnation ?? preDisc.lease?.incarnation
+
+    if (this.#client && !this.#client.closed) {
+      try {
+        await this.#client.control(
+          "daemon.shutdown",
+          { reason: "desktop-user" },
+          `stop-${Date.now()}`,
+          2_500,
+        )
+      } catch {}
+    } else {
+      const probe = await probeDaemon(cwd, 400)
+      const ep = probe.discovery.endpoint ?? readEndpoint(cwd)
+      if (probe.alive && ep) {
+        try {
+          const cap = issueCapabilityFromEndpoint(ep, { scopes: ["admin"], who: "desktop" })
+          const c = await DaemonClient.connect({
+            target: { host: ep.host, port: ep.port },
+            capability: cap,
+            consumer: "desktop",
+          })
+          try {
+            await c.control("daemon.shutdown", { reason: "desktop-user" }, `stop-${Date.now()}`, 2_500)
+          } finally {
+            c.close()
+          }
+        } catch {}
+      }
+    }
+    this.disconnect()
+
+    // Tunggu daemon benar-benar mati agar restart tidak pernah bertabrakan dengan proses lama.
+    const deadline = Date.now() + 2_500
+    let exited = false
+    while (Date.now() < deadline) {
+      const probe = await probeDaemon(cwd, 200)
+      if (!probe.alive && (typeof targetPid !== "number" || !isPidAlive(targetPid))) {
+        exited = true
+        break
+      }
+      await sleep(60)
+    }
+
+    if (!exited) {
+      const forced = await terminateStuckDaemonProcess({
+        pid: targetPid ?? null,
+        incarnation: targetInc ?? null,
+        cwd,
+      })
+      if (forced.terminated) await sleep(80)
+    }
+
+    const info = await this.daemonInfo()
+    this.#sink.daemonStatus(info)
+    return info
+  }
+
+  async daemonAction(action: "status" | "stop" | "restart"): Promise<{
+    ok: boolean
+    daemon: DesktopDaemonInfo
+    state?: DesktopSessionStateDto
+    error?: string
+  }> {
+    try {
+      if (action === "status") {
+        return { ok: true, daemon: await this.daemonInfo() }
+      }
+      if (action === "stop") {
+        const daemon = await this.stopBackgroundDaemon()
+        return { ok: true, daemon }
+      }
+      return this.#withOpLock(async () => {
+        await this.#stopBackgroundDaemonImpl()
+        const state = await this.#openWorkspaceAndSessionImpl({ cwd: this.#cwd })
+        return { ok: true, daemon: state.daemon, state }
+      })
+    } catch (e) {
+      return {
+        ok: false,
+        daemon: await this.daemonInfo(),
+        error: formatFriendlyError(e, { fallback: "Aksi daemon gagal" }).summary,
+      }
+    }
+  }
+}

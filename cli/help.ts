@@ -74,7 +74,7 @@ Options:
                       admission runs nothing. Unknown value = off.
 
 TUI: /help /provider /model /context /status /logs /sessions /init /update /exit /mode /undo /redo /clear /copy /view /lang /scheduler
-Keys: Enter submit · Tab work-mode · Shift+Tab permission · Up/Down history · Mouse wheel/PgUp/PgDn scroll (Shift = half page)
+Keys: Enter submit · Tab work-mode (empty prompt) · Shift+Tab permission · Up/Down history · Mouse wheel/PgUp/PgDn scroll (Shift = half page)
       Home/End jump to transcript top/tail · Ctrl+R search · Ctrl+C copy/abort/clear · Esc abort turn (twice = quit) · Ctrl+D exit
 Subcommand flags (config/mcp/sessions/skills/doctor/exec/...): see 'minicode <cmd> --help'.
 `

@@ -460,6 +460,7 @@ export const en = {
   "tui.copyInvalid": "invalid turn count: {n} (use 1–{max})",
   "tui.copyNeedTty": "(clipboard needs a TTY terminal)",
   "tui.copyTooLarge": "copy payload too large ({n} bytes, max {max})",
+  "tui.pasteTruncated": "paste truncated at 2 MiB limit",
   "tui.unknownMode": "unknown mode: {a} — choices: {modes}",
   "tui.modeLine": "mode: {m}",
   "tui.workModeUnknown": "unknown work mode: {a} — choices: {modes}",

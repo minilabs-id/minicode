@@ -1,0 +1,1178 @@
+import { describe, expect, test } from "bun:test"
+import { existsSync, readFileSync, rmSync } from "node:fs"
+import { resolve } from "node:path"
+import { isAllowedExternalUrl, stageClipboardImage } from "../src/bun/daemon-manager.ts"
+import {
+  buildSessionTitlePrompt,
+  deriveFallbackSessionTitle,
+  normalizeSessionTitle,
+} from "../../src/session/title.ts"
+import {
+  formatCompactErrorDetail,
+  formatDenyReason,
+  formatDiagnosticLogLine,
+  formatFriendlyError,
+  formatRetryBanner,
+  formatToolFailureTag,
+} from "../src/shared/errors.ts"
+import {
+  renderDeviconImgHtml,
+  resolveDeviconForLang,
+  resolveDeviconForPath,
+  resolveDeviconForTool,
+} from "../src/mainview/devicons.ts"
+import {
+  clampSidebarWidth,
+  computeDraggedSidebarWidth,
+  countArchivedSessions,
+  extractProviderSiteName,
+  FOOTER_HIDE_ORDER,
+  formatModelDisplay,
+  formatProviderDisplayName,
+  groupSidebarSessions,
+  resolveSidebarSessionTitle,
+  selectHiddenFooterIds,
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+} from "../src/mainview/format.ts"
+import {
+  formatApprovalSummaryHtml,
+  renderMarkdownHtml,
+  renderMarkdownHtmlCached,
+} from "../src/mainview/markdown.ts"
+import {
+  applyApprovalSettledToStore,
+  applyAskSettledToStore,
+  applyDomainEventToStore,
+  applyLiveDeltaToStore,
+  collectPromptHistory,
+  compactDesktopCategory,
+  createInitialDesktopStore,
+  findTurnActivity,
+  hydrateFromSessionState,
+  markDaemonDisconnectedInStore,
+  pushOptimisticUserTurn,
+  resetForReplay,
+  setStreamPhase,
+  summarizeToolGroup,
+  type DesktopActivityItem,
+} from "../src/mainview/store.ts"
+
+describe("Webview markdown renderer (XSS-safe)", () => {
+  test("meng-escape HTML mentah dan menolak URL non-http(s)", () => {
+    const md = `<script>alert(1)</script>\n\n[klik](javascript:alert(1)) [aman](https://minilabs.id)`
+    const html = renderMarkdownHtml(md)
+    expect(html).not.toContain("<script>")
+    expect(html).toContain("&lt;script&gt;")
+    expect(html).not.toMatch(/<a[^>]+javascript:/i)
+    expect(html).not.toContain('data-external-url="javascript:')
+    expect(html).toContain('data-external-url="https://minilabs.id"')
+    expect(isAllowedExternalUrl("https://minilabs.id")).toBe(true)
+    expect(isAllowedExternalUrl("http://localhost:3000")).toBe(true)
+    expect(isAllowedExternalUrl("javascript:alert(1)")).toBe(false)
+    expect(isAllowedExternalUrl("file:///C:/Windows/System32")).toBe(false)
+  })
+
+  test("merender blok kode, tabel pipe, dan heading", () => {
+    const md = [
+      "## Ringkasan",
+      "",
+      "| A | B |",
+      "| --- | --- |",
+      "| x | y |",
+      "",
+      "```ts",
+      "const a = 1 < 2",
+      "```",
+    ].join("\n")
+    const html = renderMarkdownHtml(md)
+    expect(html).toContain("<h2")
+    expect(html).toContain("<table class=\"md-table\">")
+    expect(html).toContain("md-copy-btn")
+    expect(html).toContain('data-copy-text="const a = 1 &lt; 2"')
+    expect(html).toContain("tok-kw")
+    expect(html).toContain("tok-num")
+  })
+
+  test("mendukung fence 4-backtick, list bersarang, URL kurung seimbang, autolink, dan _italic_", () => {
+    const md = [
+      "````md",
+      "```ts",
+      "const inside = true",
+      "```",
+      "````",
+      "",
+      "- induk",
+      "  - anak",
+      "- lanjut dengan _miring_ dan snake_case_var",
+      "",
+      "Lihat [wiki](https://en.wikipedia.org/wiki/Foo_(bar)) serta https://example.com/a_(b).",
+    ].join("\n")
+    const html = renderMarkdownHtml(md)
+    expect(html).toContain("const inside = true")
+    expect(html).toContain("<ul>" .replace("<ul>", '<ul class="md-list">'))
+    expect(html).toContain("<li>anak</li>")
+    expect(html).toContain("<em>miring</em>")
+    expect(html).toContain("snake_case_var")
+    expect(html).toContain('data-external-url="https://en.wikipedia.org/wiki/Foo_(bar)"')
+    expect(html).toContain('data-external-url="https://example.com/a_(b)"')
+  })
+})
+
+describe("Webview store reducer", () => {
+  test("deduplikasi eventSeq, delta live, status tool, dan rekap", () => {
+    const st = createInitialDesktopStore()
+    resetForReplay(st, "live")
+    applyDomainEventToStore(st, 1, "LIVE", {
+      type: "user.message",
+      turnId: 1,
+      ts: 1000,
+      text: "halo",
+    })
+    applyDomainEventToStore(st, 2, "LIVE", {
+      type: "turn.started",
+      turnId: 1,
+      ts: 1001,
+    })
+    applyLiveDeltaToStore(st, { sid: "x", turnId: 1, textDelta: "hai " })
+    applyLiveDeltaToStore(st, { sid: "x", turnId: 1, textDelta: "dunia" })
+    applyDomainEventToStore(st, 3, "LIVE", {
+      type: "tool.started",
+      turnId: 1,
+      ts: 1002,
+      toolCallId: "t1",
+      identity: { origin: "builtin", name: "read_file", qualified: "read_file" },
+      argsSummary: { target: "README.md" },
+    })
+    applyDomainEventToStore(st, 4, "LIVE", {
+      type: "tool.completed",
+      turnId: 1,
+      ts: 2002,
+      toolCallId: "t1",
+      durationMs: 1000,
+      summary: "ok",
+    })
+    // Duplikat seq harus diabaikan.
+    applyDomainEventToStore(st, 4, "LIVE", {
+      type: "tool.failed",
+      turnId: 1,
+      ts: 2500,
+      toolCallId: "t1",
+      message: "duplikat",
+    })
+    applyDomainEventToStore(st, 5, "LIVE", {
+      type: "turn.completed",
+      turnId: 1,
+      ts: 3001,
+      summary: { durationMs: 2000 },
+    })
+
+    expect(st.turns).toHaveLength(1)
+    expect(st.turns[0]!.assistantText).toBe("hai dunia")
+    expect(st.turns[0]!.activities[0]!.status).toBe("completed")
+    expect(st.turns[0]!.recapText).toBe("1 read · 2s")
+  })
+
+  test("menjaga urutan segmen kronologis narasi -> tool -> narasi -> tool -> jawaban akhir", () => {
+    const st = createInitialDesktopStore()
+    resetForReplay(st, "live")
+    applyDomainEventToStore(st, 1, "LIVE", { type: "user.message", turnId: 1, ts: 1000, text: "cek file" })
+    applyDomainEventToStore(st, 2, "LIVE", { type: "turn.started", turnId: 1, ts: 1001 })
+
+    applyLiveDeltaToStore(st, { sid: "x", turnId: 1, textDelta: "Langkah 1: baca A." })
+    applyDomainEventToStore(st, 3, "LIVE", {
+      type: "tool.started",
+      turnId: 1,
+      ts: 1010,
+      toolCallId: "t1",
+      identity: { origin: "builtin", name: "read_file", qualified: "read_file" },
+      argsSummary: { target: "a.ts" },
+    })
+    applyDomainEventToStore(st, 4, "LIVE", {
+      type: "tool.completed",
+      turnId: 1,
+      ts: 1020,
+      toolCallId: "t1",
+      durationMs: 10,
+      summary: "ok",
+    })
+
+    // Step 2: narasi baru setelah tool t1, lalu tool t2
+    applyDomainEventToStore(st, 5, "LIVE", { type: "step.started", turnId: 1, step: 1, ts: 1030 })
+    applyLiveDeltaToStore(st, { sid: "x", turnId: 1, textDelta: "Langkah 2: baca B." })
+    applyDomainEventToStore(st, 6, "LIVE", {
+      type: "tool.started",
+      turnId: 1,
+      ts: 1040,
+      toolCallId: "t2",
+      identity: { origin: "builtin", name: "grep", qualified: "grep" },
+      argsSummary: { target: "foo" },
+    })
+    // Tool anak dari subagent tidak boleh mengotori daftar root segmen
+    applyDomainEventToStore(st, 7, "LIVE", {
+      type: "tool.started",
+      turnId: 1,
+      ts: 1045,
+      toolCallId: "t_child",
+      identity: { origin: "builtin", name: "glob", qualified: "glob" },
+      argsSummary: { target: "*.ts" },
+      parentLink: { parentToolCallId: "t2", label: "Explore" },
+    })
+    applyDomainEventToStore(st, 8, "LIVE", {
+      type: "tool.completed",
+      turnId: 1,
+      ts: 1050,
+      toolCallId: "t2",
+      durationMs: 10,
+      summary: "ok",
+    })
+
+    // Step 3: jawaban akhir & model.completed tidak boleh menghapus narasi Step 1 & Step 2
+    applyLiveDeltaToStore(st, { sid: "x", turnId: 1, textDelta: "Semua selesai." })
+    applyDomainEventToStore(st, 9, "LIVE", {
+      type: "model.completed",
+      turnId: 1,
+      ts: 1060,
+      text: "Semua selesai.",
+    })
+    applyDomainEventToStore(st, 10, "LIVE", {
+      type: "turn.completed",
+      turnId: 1,
+      ts: 1070,
+      summary: { durationMs: 70 },
+    })
+
+    const segs = st.turns[0]!.segments
+    expect(segs.map((s) => s.kind)).toEqual(["text", "tools", "text", "tools", "text"])
+    expect((segs[0] as { text: string }).text).toBe("Langkah 1: baca A.")
+    expect((segs[2] as { text: string }).text).toBe("Langkah 2: baca B.")
+    expect((segs[4] as { text: string }).text).toBe("Semua selesai.")
+    expect(st.turns[0]!.childActivities).toHaveLength(1)
+    expect(st.turns[0]!.activities).toHaveLength(2)
+  })
+
+  test("mempertahankan narasi antar-step setelah hydrate + subscribe replay", () => {
+    const st = createInitialDesktopStore()
+    hydrateFromSessionState(st, {
+      daemon: { alive: true, cwd: "/tmp", port: 1234, incarnation: "inc", pid: 1, connected: true },
+      live: {
+        sid: "s1",
+        cwd: "/tmp",
+        workMode: "DISCUSS",
+        permissionMode: "auto",
+        model: "m1",
+        contextTokens: 0,
+        contextWindow: 1000,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        runState: { runId: null, status: "COMPLETED" },
+        toolsCount: 1,
+        openApprovals: [],
+        openAsks: [],
+        startupNotices: [],
+      },
+      messages: [
+        { role: "user", content: "analisa" },
+        {
+          role: "assistant",
+          content: "Baca berkas X dulu.",
+          toolCalls: [{ id: "tc1", name: "read_file", arguments: { path: "x.ts" } }],
+        },
+        { role: "tool", toolCallId: "tc1", name: "read_file", content: "ok" },
+        { role: "assistant", content: "Analisa X selesai." },
+      ],
+      turns: [],
+      usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null },
+      lang: "id",
+    })
+
+    resetForReplay(st, "replay")
+    applyDomainEventToStore(st, 1, "REPLAY", { type: "user.message", turnId: 1, ts: 10, text: "analisa" })
+    applyDomainEventToStore(st, 2, "REPLAY", { type: "turn.started", turnId: 1, ts: 11 })
+    applyDomainEventToStore(st, 3, "REPLAY", {
+      type: "tool.started",
+      turnId: 1,
+      ts: 12,
+      toolCallId: "tc1",
+      identity: { origin: "builtin", name: "read_file", qualified: "read_file" },
+      argsSummary: { target: "x.ts" },
+    })
+    applyDomainEventToStore(st, 4, "REPLAY", {
+      type: "tool.completed",
+      turnId: 1,
+      ts: 50,
+      toolCallId: "tc1",
+      durationMs: 38,
+      summary: "ok",
+    })
+    applyDomainEventToStore(st, 5, "REPLAY", {
+      type: "model.completed",
+      turnId: 1,
+      ts: 60,
+      text: "Analisa X selesai.",
+    })
+    applyDomainEventToStore(st, 6, "REPLAY", {
+      type: "turn.completed",
+      turnId: 1,
+      ts: 70,
+      summary: { durationMs: 60 },
+    })
+    setStreamPhase(st, "live")
+
+    const segs = st.turns[0]!.segments
+    expect(segs.map((s) => s.kind)).toEqual(["text", "tools", "text"])
+    expect((segs[0] as { text: string }).text).toBe("Baca berkas X dulu.")
+    expect((segs[2] as { text: string }).text).toBe("Analisa X selesai.")
+  })
+
+  test("chunk thinking berselang-seling tidak membelah narasi dalam satu step", () => {
+    const st = createInitialDesktopStore()
+    resetForReplay(st, "live")
+    applyDomainEventToStore(st, 1, "LIVE", { type: "user.message", turnId: 1, ts: 100, text: "tes" })
+    applyDomainEventToStore(st, 2, "LIVE", { type: "turn.started", turnId: 1, ts: 101 })
+    applyLiveDeltaToStore(st, { sid: "x", turnId: 1, thinkingDelta: "pikir A " })
+    applyLiveDeltaToStore(st, { sid: "x", turnId: 1, textDelta: "Saya mel" })
+    applyLiveDeltaToStore(st, { sid: "x", turnId: 1, thinkingDelta: "pikir B" })
+    applyLiveDeltaToStore(st, { sid: "x", turnId: 1, textDelta: "anjutkan." })
+
+    const segs = st.turns[0]!.segments
+    expect(segs.map((s) => s.kind)).toEqual(["thinking", "text"])
+    expect((segs[0] as { text: string }).text).toBe("pikir A pikir B")
+    expect((segs[1] as { text: string }).text).toBe("Saya melanjutkan.")
+  })
+
+  test("hydrate yang datang setelah replay tetap menjaga durationMs dan narasi antar-step", () => {
+    const st = createInitialDesktopStore()
+    resetForReplay(st, "replay")
+    applyDomainEventToStore(st, 1, "REPLAY", { type: "user.message", turnId: 1, ts: 10, text: "analisa" })
+    applyDomainEventToStore(st, 2, "REPLAY", { type: "turn.started", turnId: 1, ts: 11 })
+    applyDomainEventToStore(st, 3, "REPLAY", {
+      type: "tool.started",
+      turnId: 1,
+      ts: 12,
+      toolCallId: "tc1",
+      identity: { origin: "builtin", name: "read_file", qualified: "read_file" },
+      argsSummary: { target: "x.ts" },
+    })
+    applyDomainEventToStore(st, 4, "REPLAY", {
+      type: "tool.completed",
+      turnId: 1,
+      ts: 50,
+      toolCallId: "tc1",
+      durationMs: 38,
+      summary: "ok",
+    })
+    applyDomainEventToStore(st, 5, "REPLAY", {
+      type: "model.completed",
+      turnId: 1,
+      ts: 60,
+      text: "Analisa selesai.",
+    })
+    applyDomainEventToStore(st, 6, "REPLAY", {
+      type: "turn.completed",
+      turnId: 1,
+      ts: 70,
+      summary: { durationMs: 60 },
+    })
+    setStreamPhase(st, "live")
+
+    hydrateFromSessionState(st, {
+      daemon: { alive: true, cwd: "/tmp", port: 1234, incarnation: "inc", pid: 1, connected: true },
+      live: {
+        sid: "s1",
+        cwd: "/tmp",
+        workMode: "DISCUSS",
+        permissionMode: "auto",
+        model: "m1",
+        contextTokens: 0,
+        contextWindow: 1000,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        runState: { runId: null, status: "COMPLETED" },
+        toolsCount: 1,
+        openApprovals: [],
+        openAsks: [],
+        startupNotices: [],
+      },
+      messages: [
+        { role: "user", content: "analisa" },
+        {
+          role: "assistant",
+          content: "Baca X dulu.",
+          toolCalls: [{ id: "tc1", name: "read_file", arguments: '{"path":"x.ts"}' }],
+        },
+        { role: "tool", toolCallId: "tc1", name: "read_file", content: "ok" },
+        { role: "assistant", content: "Analisa selesai." },
+      ],
+      turns: [],
+      usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null },
+      lang: "id",
+    })
+
+    const segs = st.turns[0]!.segments
+    expect(segs.map((s) => s.kind)).toEqual(["text", "tools", "text"])
+    expect((segs[0] as { text: string }).text).toBe("Baca X dulu.")
+    expect(st.turns[0]!.activities[0]!.durationMs).toBe(38)
+    expect(st.turns[0]!.activities[0]!.target).toBe("x.ts")
+  })
+
+  test("stageClipboardImage memvalidasi MIME dan menulis gambar temporer", () => {
+    const bad = stageClipboardImage({ mimeType: "image/svg+xml", base64: "PHN2Zz4=" })
+    expect(bad.ok).toBe(false)
+
+    const tinyPngB64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64")
+    const ok = stageClipboardImage({ mimeType: "image/png", base64: tinyPngB64, name: "shot" })
+    expect(ok.ok).toBe(true)
+    expect(ok.path?.endsWith(".png")).toBe(true)
+    if (ok.path) rmSync(ok.path, { force: true })
+  })
+
+  test("collectPromptHistory dan formatApprovalSummaryHtml bekerja aman", () => {
+    const st = createInitialDesktopStore()
+    st.durableTurns = [
+      { ordinal: 1, turnId: 1, prompt: "pertama", ts: 1, eventSeq: 1 },
+      { ordinal: 2, turnId: 2, prompt: "kedua", ts: 2, eventSeq: 2 },
+    ]
+    resetForReplay(st, "live")
+    applyDomainEventToStore(st, 3, "LIVE", { type: "user.message", turnId: 3, ts: 3, text: "ketiga" })
+    const hist = collectPromptHistory(st, ["kedua", "keempat"])
+    expect(hist).toEqual(["pertama", "kedua", "ketiga", "kedua", "keempat"])
+
+    const diffHtml = formatApprovalSummaryHtml("$ echo <ok>\n- old\n+ new")
+    expect(diffHtml).toContain("diff-line cmd")
+    expect(diffHtml).toContain("&lt;ok&gt;")
+    expect(diffHtml).toContain("diff-line del")
+    expect(diffHtml).toContain("diff-line add")
+  })
+
+  test("styles.css memakai scrollbar garis tipis rata tepi pinggir tanpa override scrollbar-width", () => {
+    const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+    expect(css).toContain("*::-webkit-scrollbar")
+    expect(css).toContain("width: 2px;")
+    expect(css).toContain("height: 2px;")
+    expect(css).toContain("*::-webkit-scrollbar-button")
+    expect(css).toContain(".transcript > *")
+    expect(css).not.toMatch(/\bscrollbar-width\s*:/)
+    expect(css).not.toMatch(/\bscrollbar-color\s*:/)
+  })
+
+  test("UI desktop flat tanpa outline/border dan memakai Google Font Material Symbols", () => {
+    const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+    const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
+    const ts = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    const cfg = readFileSync(resolve(import.meta.dir, "..", "electrobun.config.ts"), "utf8")
+
+    expect(css).toContain('"Material Symbols Rounded"')
+    expect(css).toContain("./fonts/material-symbols-rounded.woff2")
+    expect(cfg).toContain("material-symbols-rounded.woff2")
+    const fontSrc = resolve(
+      import.meta.dir,
+      "..",
+      "node_modules/@material-symbols/font-400/material-symbols-rounded.woff2",
+    )
+    expect(readFileSync(fontSrc).byteLength).toBeGreaterThan(100_000)
+
+    // Tidak ada border/outline aktif atau box-shadow pada UI datar (abaikan komentar CSS).
+    const cssClean = css.replace(/\/\*[\s\S]*?\*\//g, "")
+    const propVals = [...cssClean.matchAll(/\b(?:outline|border(?:-(?:top|right|bottom|left))?)\s*:\s*([^;\}]+)/g)]
+      .map((m) => m[1]!.trim())
+    expect(propVals.every((v) => v === "none")).toBe(true)
+    expect(cssClean).not.toContain("box-shadow")
+    expect(ts).not.toMatch(/outline\s*:/)
+    expect(ts).not.toMatch(/border-top\s*:/)
+
+    // Seluruh slot ikon utama memakai .ms-icon, bukan simbol Unicode lama.
+    expect(html).toContain('class="ms-icon"')
+    expect(ts).toContain("function msIcon(")
+    for (const oldSym of ["⚙", "✦", "●", "○", "■", "↳"]) {
+      expect(html).not.toContain(oldSym)
+      expect(ts).not.toContain(oldSym)
+    }
+  })
+
+  test("Devicon resolver, aset SVG lokal, dan ikon aplikasi terpasang lengkap", () => {
+    expect(resolveDeviconForLang("ts")?.key).toBe("typescript")
+    expect(resolveDeviconForLang("tsx")?.key).toBe("react")
+    expect(resolveDeviconForLang("py")?.key).toBe("python")
+    expect(resolveDeviconForLang("rs")).toEqual({ key: "rust", monoLight: true })
+    expect(resolveDeviconForPath("src/daemon/server.ts:42")?.key).toBe("typescript")
+    expect(resolveDeviconForPath("desktop/package.json")?.key).toBe("nodejs")
+    expect(resolveDeviconForPath("bun.lock")?.key).toBe("bun")
+    expect(resolveDeviconForTool("bash", "bun test")?.key).toBe("bun")
+    expect(resolveDeviconForTool("git_status")?.key).toBe("git")
+
+    const mdHtml = renderMarkdownHtml("```py\nprint(1)\n```\n\n```text\nplain\n```")
+    expect(mdHtml).toContain('./icons/devicon/python.svg')
+    expect(mdHtml).toContain('<span class="ms-icon" aria-hidden="true">code</span>')
+    expect(renderDeviconImgHtml({ key: "rust", monoLight: true }, 14)).toContain("mono-light")
+
+    // Pastikan setiap key ikon di devicons.ts memiliki berkas SVG fisik & ikon app tersedia.
+    const devSrc = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "devicons.ts"), "utf8")
+    const iconDir = resolve(import.meta.dir, "..", "src", "mainview", "icons", "devicon")
+    for (const m of devSrc.matchAll(/:\s*"([a-z0-9]+)"/g)) {
+      const key = m[1]!
+      expect(existsSync(resolve(iconDir, `${key}.svg`))).toBe(true)
+    }
+    expect(existsSync(resolve(import.meta.dir, "..", "src", "mainview", "icons", "app-icon.svg"))).toBe(true)
+    expect(existsSync(resolve(import.meta.dir, "..", "assets", "icon.png"))).toBe(true)
+    const appSvg = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "icons", "app-icon.svg"), "utf8")
+    expect(appSvg.match(/<rect\b/g)?.length).toBe(62)
+  })
+
+  test("formatProviderDisplayName mengambil nama web ringkas dan footer bersembunyi bertahap tanpa wrap", () => {
+    expect(extractProviderSiteName("https://providerkita.com/v1")).toBe("providerkita")
+    expect(extractProviderSiteName("https://api.providerkita.com/v1")).toBe("providerkita")
+    expect(extractProviderSiteName("https://sub.providerkita.co.id/api")).toBe("providerkita")
+    expect(extractProviderSiteName("https://developer.amd.com.cn/rad/v1")).toBe("amd")
+    expect(extractProviderSiteName("http://localhost:11434/v1")).toBeNull()
+
+    expect(formatProviderDisplayName("custom-local", "http://localhost:11434/v1")).toBe("custom-local")
+    expect(formatProviderDisplayName("providerkita-com")).toBe("providerkita")
+    expect(formatProviderDisplayName("developer-amd-com-cn-rad")).toBe("amd")
+
+    const fmt = formatModelDisplay("developer-amd-com-cn-rad::Hy4-flash", [
+      { id: "developer-amd-com-cn-rad", baseUrl: "https://developer.amd.com.cn/rad/v1" },
+    ])
+    expect(fmt).toEqual({
+      providerLabel: "amd",
+      modelLabel: "Hy4-flash",
+      displayText: "amd · Hy4-flash",
+    })
+
+    const footerItems = [
+      { id: "f-timer", width: 80 },
+      { id: "f-workmode", width: 75 },
+      { id: "f-model", width: 140 },
+      { id: "f-bg", width: 110 },
+      { id: "f-context", width: 85 },
+      { id: "f-permmode", width: 65 },
+    ]
+    // Muat penuh saat lebar lega, lalu sembunyikan satu per satu sesuai urutan prioritas.
+    expect(selectHiddenFooterIds(800, footerItems, 6)).toEqual(new Set())
+    const h1 = selectHiddenFooterIds(520, footerItems, 6)
+    expect(h1).toEqual(new Set(["f-bg"]))
+    const h2 = selectHiddenFooterIds(370, footerItems, 6)
+    expect(h2).toEqual(new Set(["f-bg", "f-context", "f-timer"]))
+    const hMin = selectHiddenFooterIds(50, footerItems, 6)
+    expect([...hMin]).toEqual([...FOOTER_HIDE_ORDER])
+
+    const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+    const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
+    expect(css).toMatch(/\.footer\s*\{[^}]*flex-wrap:\s*nowrap;/s)
+    expect(css).toContain(".f-hidden-item")
+
+    // Footer bebas folder & kontrol daemon; switcher repositori & indikator latar hadir.
+    expect(html).toContain('id="sidebar"')
+    expect(html).toContain('id="sb-new-session"')
+    expect(html).toContain('id="sb-workspace"')
+    expect(html).toContain('id="sb-cwd-path"')
+    expect(html).toContain('id="tb-repo"')
+    expect(html).toContain('id="repo-menu"')
+    expect(html).toContain('id="f-bg"')
+    expect(html).toContain('id="sb-sessions"')
+    expect(html).not.toContain('id="sb-daemon"')
+    expect(html).not.toContain('id="f-cwd"')
+    expect(html).not.toContain('id="f-daemon"')
+    expect(html).toContain('id="sb-settings"')
+    expect(html).not.toContain('id="f-settings"')
+
+    const now = new Date(2026, 11, 4, 14, 0, 0).getTime()
+    const grouped = groupSidebarSessions(
+      [
+        { sid: "s1", updatedAt: now - 60_000, preview: "audit sidebar baru" },
+        { sid: "s2", updatedAt: now - 30 * 3_600_000, preview: "kemarin kerja" },
+        { sid: "s3", updatedAt: now - 10 * 86_400_000, preview: "minggu lalu" },
+      ],
+      "",
+      now,
+    )
+    expect(grouped.map((g) => g.label)).toEqual(["Hari Ini", "Kemarin", "Lebih Lama"])
+    const filtered = groupSidebarSessions(
+      [
+        { sid: "s1", updatedAt: now, preview: "audit sidebar" },
+        { sid: "s2", updatedAt: now, preview: "bug provider" },
+      ],
+      "sidebar",
+      now,
+    )
+    expect(filtered).toHaveLength(1)
+    expect(filtered[0]!.items.map((i) => i.sid)).toEqual(["s1"])
+  })
+
+  test("custom top bar, window controls, dan sidebar resizable mematuhi batas ukuran serta flat style", () => {
+    expect(SIDEBAR_DEFAULT_WIDTH).toBe(248)
+    expect(clampSidebarWidth(100, 1280)).toBe(SIDEBAR_MIN_WIDTH)
+    expect(clampSidebarWidth(600, 1280)).toBe(SIDEBAR_MAX_WIDTH)
+    expect(clampSidebarWidth(420, 800)).toBe(384)
+    expect(clampSidebarWidth(Number.NaN, 1280)).toBe(SIDEBAR_DEFAULT_WIDTH)
+
+    expect(computeDraggedSidebarWidth(110, 1280, 290)).toEqual({
+      collapsed: true,
+      width: 290,
+    })
+    expect(computeDraggedSidebarWidth(320, 1280, 248)).toEqual({
+      collapsed: false,
+      width: 320,
+    })
+
+    const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    const bunTs = readFileSync(resolve(import.meta.dir, "..", "src", "bun", "index.ts"), "utf8")
+
+    expect(html).toContain('id="titlebar"')
+    expect(html).toContain('id="sb-toggle"')
+    expect(html).toContain('id="tb-new-session"')
+    expect(html).toContain('id="tb-drag"')
+    expect(html).toContain('id="win-min"')
+    expect(html).toContain('id="win-max"')
+    expect(html).toContain('id="win-close"')
+    expect(html).toContain('id="layout"')
+    expect(html).toContain('id="sb-resizer"')
+    expect(html).not.toContain('id="sb-expand"')
+    expect(html).not.toContain('id="sb-collapse"')
+    expect(html).not.toContain('class="sidebar-head"')
+
+    expect(css).toContain(".app-titlebar")
+    expect(css).toContain(".tb-win-btn")
+    expect(css).toContain(".sidebar-resizer")
+    expect(css).toMatch(/\.modal-backdrop\s*\{[^}]*top:\s*36px;/s)
+
+    expect(mainTs).toContain("STORAGE_SIDEBAR_WIDTH")
+    expect(mainTs).toContain("STORAGE_SIDEBAR_OPEN")
+    expect(mainTs).toContain("windowAction")
+    expect(mainTs).toContain("windowState")
+
+    expect(bunTs).toContain('titleBarStyle: "hiddenInset"')
+    expect(bunTs).toContain("windowAction")
+  })
+
+  test("Inter Variable lokal, palet anti-halation, micro-physics, dan container elasticity terpasang", () => {
+    const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    const cfg = readFileSync(resolve(import.meta.dir, "..", "electrobun.config.ts"), "utf8")
+
+    const interDir = resolve(import.meta.dir, "..", "node_modules", "@fontsource-variable", "inter", "files")
+    for (const file of [
+      "inter-latin-standard-normal.woff2",
+      "inter-latin-ext-standard-normal.woff2",
+      "inter-latin-standard-italic.woff2",
+      "inter-latin-ext-standard-italic.woff2",
+    ]) {
+      expect(existsSync(resolve(interDir, file))).toBe(true)
+      expect(cfg).toContain(file)
+      expect(css).toContain(`./fonts/${file}`)
+    }
+
+    expect(css).toContain('"Inter Variable"')
+    expect(css).toContain("font-optical-sizing: auto;")
+    expect(css).toContain('"cv02" 1, "cv03" 1, "cv04" 1, "cv11" 1')
+    expect(css).toContain("max-width: 72ch;")
+    expect(css).toContain("--ease-out:")
+    expect(css).toContain("@container (max-width: 560px)")
+    expect(css).toContain("@media (prefers-reduced-motion: reduce)")
+    expect(css).not.toMatch(/#(?:fff|ffffff)\b/i)
+
+    expect(html).toContain('id="btn-scroll-bottom"')
+    expect(mainTs).toContain("updateScrollBottomBtn")
+    expect(mainTs).toContain('class="input-box mono"')
+  })
+
+  test("ikon tool polos tanpa lingkaran serta summarizeToolGroup melipat tool sukses bergaya CLI", () => {
+    expect(compactDesktopCategory("read_file")).toBe("read")
+    expect(compactDesktopCategory("lsp_diagnostics")).toBe("read")
+    expect(compactDesktopCategory("lsp_rename")).toBe("edit")
+    expect(compactDesktopCategory("git_status")).toBe("command")
+    expect(compactDesktopCategory("delegate_task")).toBe("subagent")
+    expect(compactDesktopCategory("web_fetch")).toBe("web")
+    expect(compactDesktopCategory("mcp_call")).toBe("mcp")
+
+    const mk = (
+      id: string,
+      name: string,
+      status: DesktopActivityItem["status"],
+      tsStart: number,
+      tsEnd?: number,
+    ): DesktopActivityItem => ({
+      toolCallId: id,
+      name,
+      qualified: name,
+      status,
+      tsStart,
+      ...(tsEnd !== undefined ? { tsEnd, durationMs: tsEnd - tsStart } : {}),
+      receiptPaths: [],
+      childCount: 0,
+    })
+
+    const allDone = summarizeToolGroup([
+      mk("t1", "read_file", "completed", 1_000, 1_500),
+      mk("t2", "grep", "completed", 1_200, 1_800),
+      mk("t3", "edit", "completed", 1_900, 2_400),
+      mk("t4", "bash", "completed", 2_500, 3_500),
+    ])
+    expect(allDone.status).toBe("completed")
+    expect(allDone.categoryParts).toEqual([
+      { category: "command", count: 1 },
+      { category: "edit", count: 1 },
+      { category: "read", count: 2 },
+    ])
+    expect(allDone.durationMs).toBe(2_500)
+    expect(allDone.pinnedItems).toHaveLength(0)
+
+    const mixedLive = summarizeToolGroup(
+      [
+        mk("t1", "read_file", "completed", 1_000, 1_200),
+        mk("t2", "read_file", "completed", 1_100, 1_300),
+        mk("t3", "bash", "failed", 1_400, 1_700),
+        mk("t4", "grep", "running", 1_800),
+        mk("t5", "glob", "running", 1_900),
+        mk("t6", "read_file", "running", 2_000),
+      ],
+      3_400,
+    )
+    expect(mixedLive.status).toBe("running")
+    expect(mixedLive.failedCount).toBe(1)
+    expect(mixedLive.runningCount).toBe(3)
+    expect(mixedLive.durationMs).toBe(2_400)
+    expect(mixedLive.pinnedItems.map((i) => i.toolCallId)).toEqual(["t3", "t4", "t5"])
+    expect(mixedLive.extraPinnedCount).toBe(1)
+
+    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+    expect(mainTs).toContain("function toolStatusGlyph")
+    expect(mainTs).toContain('"check"')
+    expect(mainTs).toContain('"close"')
+    expect(mainTs).not.toContain("check_circle")
+    expect(mainTs).toContain("data-toggle-toolseg")
+    expect(mainTs).toContain('class="user-row"')
+    expect(mainTs).not.toContain('class="user-brand"')
+    expect(mainTs).not.toContain('class="user-chev"')
+    expect(css).toContain(".tool-recap-head")
+    expect(css).toContain(".tool-recap-body")
+    expect(css).toMatch(/\.user-row\s*\{[^}]*justify-content:\s*flex-end;/s)
+  })
+
+  test("indeks WeakMap turn/activity konsisten saat promosi optimistik, anak subagent, dan reset replay", () => {
+    const store = createInitialDesktopStore()
+    const opt = pushOptimisticUserTurn(store, "cek performa")
+    expect(opt.optimistic).toBe(true)
+
+    // Promosi optimistik ke turnId=5 harus memperbarui indeks turnId agar event tool langsung menempel ke turn 5.
+    applyDomainEventToStore(store, 1, "LIVE", { type: "user.message", turnId: 5, text: "cek performa", ts: 1000 })
+    expect(store.turns).toHaveLength(1)
+    expect(store.turns[0]!.turnId).toBe(5)
+    expect(store.turns[0]!.optimistic).toBe(false)
+
+    applyDomainEventToStore(store, 2, "LIVE", {
+      type: "tool.started",
+      turnId: 5,
+      toolCallId: "root-1",
+      identity: { name: "delegate_task", qualified: "delegate_task" },
+      ts: 1010,
+    })
+    applyDomainEventToStore(store, 3, "LIVE", {
+      type: "tool.started",
+      turnId: 5,
+      toolCallId: "child-1",
+      identity: { name: "read_file", qualified: "read_file" },
+      parentLink: { parentToolCallId: "root-1", label: "reader" },
+      ts: 1020,
+    })
+    applyDomainEventToStore(store, 4, "LIVE", {
+      type: "tool.completed",
+      turnId: 5,
+      toolCallId: "child-1",
+      durationMs: 12,
+      summary: "done",
+      ts: 1032,
+    })
+
+    const turn5 = store.turns[0]!
+    expect(findTurnActivity(turn5, "root-1")?.childCount).toBe(1)
+    expect(findTurnActivity(turn5, "child-1")?.status).toBe("completed")
+
+    resetForReplay(store, "replay")
+    expect(store.turns).toHaveLength(0)
+    applyDomainEventToStore(store, 10, "REPLAY", { type: "user.message", turnId: 7, text: "sesi baru", ts: 2000 })
+    expect(store.turns).toHaveLength(1)
+    expect(store.turns[0]!.turnId).toBe(7)
+  })
+
+  test("renderMarkdownHtmlCached identik dengan renderMarkdownHtml untuk input markdown + fence", () => {
+    const md = "Ringkasan:\n\n```ts\nconst x: number = 42\n```\n\nSelesai."
+    const direct = renderMarkdownHtml(md)
+    const cached1 = renderMarkdownHtmlCached(md)
+    const cached2 = renderMarkdownHtmlCached(md)
+    expect(cached1).toBe(direct)
+    expect(cached2).toBe(direct)
+  })
+
+  test("error HTML Cloudflare 502, JSON 429, network, token rahasia, dan tag tool diringkas ke bahasa sederhana", () => {
+    const cf502 =
+      'server error (502): <!DOCTYPE html>\n<!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->\n<head> <title>ciprouter.com | 502: Bad gateway</title> <meta charset="UTF-8" />'
+    const f502 = formatFriendlyError(cf502, { cause: "provider", lang: "id" })
+    expect(f502.summary).not.toContain("<")
+    expect(f502.summary).not.toContain("DOCTYPE")
+    expect(f502.summary).toContain("502")
+    expect(f502.summary).toContain("ciprouter.com")
+    expect(f502.summary).toContain("bermasalah")
+
+    // HTML terpotong sebelum <title> juga tidak boleh meloloskan tag mentah.
+    const cutHtml = 'server error (503): <!DOCTYPE html><!--[if lt IE 7]> <html class="no-js'
+    const fCut = formatFriendlyError(cutHtml)
+    expect(fCut.summary).not.toContain("<")
+    expect(fCut.summary).toContain("503")
+
+    // Rahasia Bearer / sk- wajib disamarkan baik di pesan maupun detail tool.
+    const leaked = formatFriendlyError("auth failed (401): Bearer secret-tok-999 sk-ant-abcdefghijklmnopqrstuv")
+    expect(leaked.summary).not.toContain("secret-tok-999")
+    expect(leaked.summary).not.toContain("sk-ant-abcdef")
+    expect(leaked.summary).toContain("Settings")
+
+    const detailSecret = formatCompactErrorDetail("error Authorization: Bearer supersecret123")
+    expect(detailSecret).not.toContain("supersecret123")
+
+    // Tag kegagalan tool & penolakan izin tetap ringkas 1-3 kata.
+    expect(formatToolFailureTag("Command failed with exit code 1:\nstderr noise", undefined, "id")).toBe("keluar 1")
+    expect(formatToolFailureTag(cf502, undefined, "id")).toBe("server bermasalah")
+    expect(formatToolFailureTag("ETIMEDOUT connecting", undefined, "id")).toBe("waktu habis")
+    expect(formatDenyReason("readonly")).toBe("mode baca-saja")
+    expect(formatDenyReason("policy")).toBe("kebijakan izin")
+
+    // Banner retry & outage memakai bahasa sederhana.
+    const bannerOutage = formatRetryBanner(
+      { attempt: 2, quota: 6, phase: "outage", nextRetryAtMs: 25_000 },
+      17_000,
+      "id",
+    )
+    expect(bannerOutage.main).toContain("Menyambung ulang")
+    expect(bannerOutage.main).toContain("8 dtk")
+    expect(bannerOutage.hint).toBe("Esc hentikan")
+
+    const bannerRate = formatRetryBanner({ attempt: 1, quota: 3, category: "rate_limit" }, 1000, "id")
+    expect(bannerRate.main).toContain("Batas permintaan")
+
+    // Diagnostic log & turn.failed di store juga tersanitasi otomatis.
+    const st = createInitialDesktopStore()
+    resetForReplay(st, "live")
+    applyDomainEventToStore(st, 1, "LIVE", { type: "user.message", turnId: 1, ts: 1000, text: "audit" })
+    applyDomainEventToStore(st, 2, "LIVE", {
+      type: "diagnostic.raised",
+      turnId: 1,
+      ts: 1010,
+      message: cf502,
+    })
+    applyDomainEventToStore(st, 3, "LIVE", {
+      type: "turn.failed",
+      turnId: 1,
+      ts: 1020,
+      error: { cause: "provider", message: cf502 },
+    })
+    expect(st.turns[0]!.errorText).not.toContain("<")
+    expect(st.turns[0]!.errorText).toContain("502")
+    expect(st.logs[0]).not.toContain("<")
+    expect(formatDiagnosticLogLine("context.compacted", "auto")).toContain("Riwayat diringkas")
+  })
+
+  test("penamaan sesi ideal (model + fallback bersih), grup pin/arsip, menu titik tiga, switcher repo & indikator proses latar", () => {
+    // Fallback judul membersihkan basa-basi, path attachment, dan mention panjang.
+    expect(deriveFallbackSessionTitle("bro tolong audit performa desktop dong")).toBe(
+      "Audit performa desktop",
+    )
+    expect(
+      deriveFallbackSessionTitle("[Attached image: C:\\tmp\\shot.png — inspect via read_image if needed]"),
+    ).toBe("Analisis gambar lampiran")
+    expect(
+      deriveFallbackSessionTitle("tolong cek error 502 di @desktop/src/mainview/index.ts"),
+    ).toBe("Cek error 502 di index.ts")
+
+    // Normalisasi judul model menolak HTML error / markdown / tanda kutip.
+    expect(normalizeSessionTitle('## "Audit Performa Desktop."')).toBe("Audit Performa Desktop")
+    expect(normalizeSessionTitle("<!DOCTYPE html><html><title>502</title>", "Fallback")).toBe(
+      "Fallback",
+    )
+    expect(buildSessionTitlePrompt("lakukan audit dong", "Sudah saya audit bagian UI.")).toContain(
+      "lakukan audit dong",
+    )
+
+    expect(
+      resolveSidebarSessionTitle({
+        sid: "s-1",
+        title: "Optimasi Performa SQLite",
+        preview: "bro tolong audit sql",
+      }),
+    ).toBe("Optimasi Performa SQLite")
+    expect(
+      resolveSidebarSessionTitle({
+        sid: "s-2",
+        preview: "tolong perbaiki @src/app/session.ts",
+      }),
+    ).toBe("Perbaiki session.ts")
+
+    const now = new Date(2026, 11, 4, 16, 0, 0).getTime()
+    const list = [
+      { sid: "a", updatedAt: now - 10_000, preview: "lama", archived: true },
+      { sid: "p", updatedAt: now - 5 * 86_400_000, title: "Tugas Utama", pinned: true },
+      { sid: "n", updatedAt: now - 1_000, preview: "chat baru", running: true },
+    ]
+    expect(countArchivedSessions(list)).toBe(1)
+
+    // Default menyembunyikan arsip & mengangkat Disematkan ke paling atas.
+    const defaultGroups = groupSidebarSessions(list, "", now)
+    expect(defaultGroups.map((g) => g.label)).toEqual(["Disematkan", "Hari Ini"])
+    expect(defaultGroups[0]!.items[0]!.sid).toBe("p")
+
+    // Dengan includeArchived atau pencarian query, arsip muncul bersih di bawah.
+    const withArchived = groupSidebarSessions(list, "", now, { includeArchived: true })
+    expect(withArchived.map((g) => g.label)).toEqual(["Disematkan", "Hari Ini", "Diarsipkan"])
+    const searched = groupSidebarSessions(list, "lama", now)
+    expect(searched.map((g) => g.label)).toEqual(["Diarsipkan"])
+
+    const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
+    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+    expect(html).toContain('id="sb-menu"')
+    expect(html).toContain('id="repo-menu"')
+    expect(html).toContain('id="tb-repo"')
+    expect(mainTs).toContain("data-sb-menu")
+    expect(mainTs).toContain("Proses berjalan")
+    expect(mainTs).toContain("Berjalan di latar")
+    expect(mainTs).toContain("Pindah Repositori")
+    expect(mainTs).toContain("Sematkan")
+    expect(mainTs).toContain("Arsipkan")
+    expect(mainTs).toContain("Konfirmasi Hapus?")
+    // Pastikan semua UI status/kontrol daemon manual sudah dihapus.
+    expect(mainTs).not.toContain("Daemon aktif")
+    expect(mainTs).not.toContain("Daemon active")
+    expect(mainTs).not.toContain("s-d-stop")
+    expect(mainTs).not.toContain("s-d-restart")
+    expect(mainTs).not.toContain("side-daemon")
+    expect(css).toContain(".sb-menu")
+    expect(css).toContain(".sb-sess-more")
+    expect(css).toContain(".repo-menu")
+    expect(css).toContain(".tb-repo-btn")
+    expect(css).toContain(".f-bg")
+    expect(css).not.toContain(".sb-sess-dot")
+    expect(css).not.toContain(".f-daemon")
+    const cleanCss = css.replace(/\/\*[\s\S]*?\*\//g, "")
+    const borderVals = [...cleanCss.matchAll(/\bborder(?:-(?:top|right|bottom|left|width|style|color))?\s*:\s*([^;\}]+)/gi)].map((m) =>
+      m[1]!.trim(),
+    )
+    expect(borderVals.every((v) => v === "none" || v === "0")).toBe(true)
+    expect(cleanCss).not.toMatch(/\bbox-shadow\s*:\s*(?!none\b)/i)
+  })
+
+  test("markdown autolink & list campuran + store race switch/settled + format bahasa Inggris", () => {
+    const md = [
+      'Cek "https://example.com/a_(b)" dan <https://minilabs.id>.',
+      "",
+      "- poin satu",
+      "1. urutan satu",
+      "2. urutan dua",
+    ].join("\n")
+    const html = renderMarkdownHtml(md)
+    expect(html).toContain('data-external-url="https://example.com/a_(b)"')
+    expect(html).toContain('data-external-url="https://minilabs.id"')
+    expect(html).toContain("<ul class=\"md-list\">")
+    expect(html).toContain("<ol class=\"md-list\">")
+    expect(html).toContain("urutan dua")
+
+    // Store switch race: streamReset + replay sid B datang sebelum DTO openSession resolves.
+    const st = createInitialDesktopStore()
+    const baseLive = {
+      sid: "sid-A",
+      cwd: "/tmp/a",
+      workMode: "DISCUSS" as const,
+      permissionMode: "auto",
+      model: "fake::m1",
+      contextTokens: 0,
+      contextWindow: 1000,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      runState: { runId: "r1", status: "RUNNING" as const },
+      toolsCount: 1,
+      openApprovals: [
+        {
+          approvalId: "ap-old",
+          sid: "sid-A",
+          tool: "bash",
+          summary: "ls",
+          canAlways: false,
+          state: "pending" as const,
+          createdAt: 100,
+          expiresAt: 10_000,
+          decidedAt: null,
+        },
+      ],
+      openAsks: [{ askId: "ask-old", sid: "sid-A", question: "old?", createdAt: 100, expiresAt: 10_000 }],
+      startupNotices: [],
+    }
+    st.live = baseLive
+    st.pendingApprovals = [...baseLive.openApprovals]
+    st.pendingAsks = [...baseLive.openAsks]
+    st.logs = ["log lama"]
+
+    resetForReplay(st, "replay", "sid-B")
+    expect(st.pendingApprovals).toHaveLength(0)
+    expect(st.pendingAsks).toHaveLength(0)
+    expect(st.logs).toHaveLength(0)
+
+    applyDomainEventToStore(st, 0, "REPLAY", { type: "user.message", turnId: 1, text: "halo B", ts: 100 })
+    applyDomainEventToStore(st, 1, "REPLAY", {
+      type: "tool.started",
+      turnId: 1,
+      toolCallId: "tc-b",
+      identity: { name: "read_file", qualified: "read_file" },
+      ts: 110,
+    })
+    applyDomainEventToStore(st, 2, "REPLAY", { type: "tool.completed", turnId: 1, toolCallId: "tc-b", ts: 210 })
+    applyDomainEventToStore(st, 3, "REPLAY", { type: "turn.completed", turnId: 1, summary: { durationMs: 320 }, ts: 420 })
+
+    hydrateFromSessionState(st, {
+      daemon: { alive: true, cwd: "/tmp/a", port: 1234, incarnation: "i1", pid: 1, connected: true },
+      live: { ...baseLive, sid: "sid-B", runState: { runId: null, status: "RUNNING" }, openApprovals: [], openAsks: [] },
+      messages: [
+        { role: "user", content: "halo B" },
+        { role: "assistant", content: "Cek dulu", toolCalls: [{ id: "tc-b", name: "read_file", args: { path: "a.ts" } }] },
+        { role: "tool", toolCallId: "tc-b", name: "read_file", content: "ok" },
+        { role: "assistant", content: "Selesai B" },
+      ],
+      turns: [],
+      usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null },
+      lang: "en",
+    })
+    setStreamPhase(st, "live")
+    // Replay durationMs preserved & pre-tool narrative present without duplication.
+    expect(st.turns[0]!.durationMs).toBe(320)
+    const cekCount = st.turns[0]!.segments.filter((s) => s.kind === "text" && s.text.includes("Cek dulu")).length
+    expect(cekCount).toBe(1)
+
+    // Settled helpers & disconnect reset RUNNING turn.
+    st.pendingApprovals = [
+      {
+        approvalId: "ap-1",
+        sid: "sid-B",
+        tool: "edit",
+        summary: "x",
+        canAlways: true,
+        state: "pending",
+        createdAt: 100,
+        expiresAt: 10_000,
+        decidedAt: null,
+      },
+    ]
+    st.pendingAsks = [{ askId: "ask-1", sid: "sid-B", question: "q", createdAt: 100, expiresAt: 10_000 }]
+    applyApprovalSettledToStore(st, "ap-1")
+    applyAskSettledToStore(st, "ask-1")
+    expect(st.pendingApprovals).toHaveLength(0)
+    expect(st.pendingAsks).toHaveLength(0)
+
+    applyDomainEventToStore(st, 4, "LIVE", { type: "turn.started", turnId: 2, ts: 500 })
+    markDaemonDisconnectedInStore(st, {
+      alive: false,
+      cwd: "/tmp/a",
+      port: null,
+      incarnation: null,
+      pid: null,
+      connected: false,
+      reason: "SHUTTING_DOWN",
+    })
+    expect(st.live?.runState.status).toBe("INTERRUPTED")
+    expect(st.turns.find((t) => t.turnId === 2)?.status).toBe("cancelled")
+
+    // Language English labels on format.ts
+    expect(resolveSidebarSessionTitle({ sid: "x99", lang: "en" })).toBe("Session x99")
+    const enGroups = groupSidebarSessions(
+      [
+        { sid: "p1", updatedAt: 1000, title: "Pin", pinned: true },
+        { sid: "t1", updatedAt: new Date(2026, 11, 4, 15, 0, 0).getTime(), title: "Today" },
+        { sid: "a1", updatedAt: 500, title: "Old", archived: true },
+      ],
+      "",
+      new Date(2026, 11, 4, 16, 0, 0).getTime(),
+      { includeArchived: true, lang: "en" },
+    )
+    expect(enGroups.map((g) => g.label)).toEqual(["Pinned", "Today", "Archived"])
+
+    // Array AssistantMessage.content, finding.detected.summary, context.cutoff, dan fallback usageSummary.
+    const stPhase1 = createInitialDesktopStore()
+    hydrateFromSessionState(stPhase1, {
+      daemon: { alive: true, cwd: "/tmp/p1", port: 1234, incarnation: "i1", pid: 1, connected: true },
+      live: {
+        sid: "sid-p1",
+        cwd: "/tmp/p1",
+        workMode: "DISCUSS",
+        permissionMode: "auto",
+        model: "m1",
+        contextTokens: 0,
+        contextWindow: 128_000,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        runState: { runId: null, status: null },
+        toolsCount: 0,
+        openApprovals: [],
+        openAsks: [],
+        startupNotices: [],
+      },
+      messages: [
+        { role: "user", content: "lihat hasil ini" },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Hasil dari part teks" },
+            { type: "image", mime: "image/png" },
+          ],
+        },
+      ],
+      turns: [],
+      usageSummary: {
+        inputTokens: 120,
+        outputTokens: 30,
+        totalTokens: 150,
+        cost: 0.0125,
+        cacheReadTokens: 40,
+        cacheWriteTokens: 10,
+      },
+      lang: "en",
+    })
+    expect(stPhase1.turns[0]?.assistantText).toContain("Hasil dari part teks")
+    expect(stPhase1.turns[0]?.assistantText).toContain("[image]")
+    expect(stPhase1.live?.usage.totalTokens).toBe(150)
+    expect(stPhase1.live?.usage.cost).toBe(0.0125)
+    expect(stPhase1.live?.usage.cacheReadTokens).toBe(40)
+
+    applyDomainEventToStore(stPhase1, 1, "LIVE", {
+      type: "finding.detected",
+      turnId: 1,
+      ts: 100,
+      findingId: "f1",
+      category: "bug",
+      severity: "warn",
+      summary: "Temuan summary kanonik",
+    })
+    applyDomainEventToStore(stPhase1, 2, "LIVE", {
+      type: "context.cutoff",
+      turnId: 1,
+      ts: 101,
+      reason: "context-window-limit",
+    })
+    expect(stPhase1.logs.some((l) => l.includes("Temuan summary kanonik"))).toBe(true)
+    expect(stPhase1.logs.some((l) => l.includes("context-window-limit"))).toBe(true)
+
+    applyLiveDeltaToStore(stPhase1, {
+      sid: "sid-p1",
+      metrics: {
+        contextTokens: 2048,
+        contextWindow: 200_000,
+        inputTokens: 200,
+        outputTokens: 50,
+        totalTokens: 250,
+        cacheReadTokens: 80,
+        cacheWriteTokens: 20,
+        costUsd: 0.045,
+      },
+    })
+    expect(stPhase1.live?.contextTokens).toBe(2048)
+    expect(stPhase1.live?.contextWindow).toBe(200_000)
+    expect(stPhase1.live?.usage.cost).toBe(0.045)
+    expect(stPhase1.live?.usage.cacheReadTokens).toBe(80)
+  })
+})

@@ -151,6 +151,17 @@ test("extractProviderDetail: judul HTML untuk error Cloudflare", () => {
   expect(detail).toBe("gorouter.app | 502: Bad gateway")
 })
 
+test("extractProviderDetail: HTML error terpotong sebelum </title> atau <title> tetap aman tanpa tag mentah", () => {
+  const cutTitle =
+    "server error (502): <!DOCTYPE html><head><title>ciprouter.com | 502: Bad gateway"
+  expect(extractProviderDetail(cutTitle).detail).toBe("ciprouter.com | 502: Bad gateway")
+
+  const cutHead = 'server error (502): <!DOCTYPE html><!--[if lt IE 7]> <html class="no-js ie6">'
+  const parsed = extractProviderDetail(cutHead)
+  expect(parsed.detail).toContain("502")
+  expect(parsed.detail).not.toContain("<")
+})
+
 test("extractProviderDetail: body JSON terpotong tetap menghasilkan detail", () => {
   const truncated =
     'rate limited (429): {"error":{"message":"Provider returned error","metadata":{"raw":"model X limit tercapai'

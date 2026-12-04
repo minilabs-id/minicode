@@ -8,6 +8,7 @@ import type { Server } from "node:net"
 import { createServer, type Socket } from "node:net"
 import type { RuntimeView } from "../runtime/runtime-status.ts"
 import type { ApprovalBroker } from "./approvals.ts"
+import { AskBroker } from "./ask.ts"
 import { type CapabilityPayload, verifyCapability } from "./capability.ts"
 import {
   type ControlActions,
@@ -18,7 +19,13 @@ import {
 } from "./control.ts"
 import { buildSnapshot, REPLAY_PAGE_LIMIT, type SessionFeed } from "./feed.ts"
 import { assertProtocol, encodeFrame, FrameDecoder, isRecord } from "./framing.ts"
-import type { ApprovalView } from "./protocol.ts"
+import {
+  dispatchInteractive,
+  type InteractiveActions,
+  type InteractiveDeps,
+  toInteractiveMessage,
+} from "./interactive.ts"
+import type { ApprovalView, AskView, LiveDeltaKind } from "./protocol.ts"
 import {
   DAEMON_PROTOCOL,
   type DaemonScope,
@@ -46,6 +53,8 @@ export interface DaemonServerDeps {
   feeds: FeedRegistry
   subscriptions?: SubscriptionRegistry
   approvals: ApprovalBroker
+  asks?: AskBroker
+  interactive?: InteractiveActions | null
   control: {
     actions: ControlActions | null
     idem: IdempotencyStore
@@ -101,8 +110,10 @@ const DEFAULT_PRE_AUTH_TIMEOUT_MS = 5_000
 export class DaemonServer {
   readonly #deps: DaemonServerDeps
   readonly #subs: SubscriptionRegistry
+  readonly #asks: AskBroker
   readonly #conns = new Map<number, Conn>()
   readonly #liveUnsub = new Map<string, () => void>()
+  readonly #liveDeltaUnsub = new Map<string, () => void>()
   readonly #revokedNonces = new Map<string, number>()
   #server: Server | null = null
   #port = 0
@@ -112,6 +123,7 @@ export class DaemonServer {
   constructor(deps: DaemonServerDeps) {
     this.#deps = deps
     this.#subs = deps.subscriptions ?? new SubscriptionRegistry()
+    this.#asks = deps.asks ?? new AskBroker({ propose: () => {} })
   }
 
   get port(): number {
@@ -309,11 +321,17 @@ export class DaemonServer {
       case "subscribe":
         this.#onSubscribe(conn, raw)
         return
+      case "unsubscribe":
+        this.#onUnsubscribe(conn, raw)
+        return
       case "ack":
         this.#onAck(conn, raw)
         return
       case "control":
         this.#onControl(conn, raw)
+        return
+      case "interactive":
+        void this.#onInteractive(conn, raw)
         return
       default:
         this.#sendError(
@@ -473,6 +491,24 @@ export class DaemonServer {
     this.#pump(conn)
   }
 
+  #onUnsubscribe(conn: Conn, raw: Record<string, unknown>): void {
+    if (!this.#ensureCapAlive(conn)) return
+    const sid = typeof raw.sid === "string" ? raw.sid : ""
+    if (!sid) return
+    const consumer = conn.consumerId ?? `consumer-${conn.id}`
+    const scope = conn.subscriptionScope ?? consumer
+    const sub = conn.subs.get(sid)
+    if (sub) {
+      sub.close()
+      conn.subs.delete(sid)
+      this.#subs.drop(sid, scope)
+    }
+    if (conn.pendingReplay?.sid === sid) {
+      conn.pendingReplay = undefined
+    }
+    this.#pruneLive()
+  }
+
   /** Replay resumable: saat `write()` false, `#send` menandai `conn.paused`;
    * loop berhenti sebelum buffer tak terbatas, `drain` lanjut dari cursor. */
   #replayRange(conn: Conn, sid: string, consumer: string, fromSeq: number, head: number): boolean {
@@ -564,19 +600,56 @@ export class DaemonServer {
     this.#send(conn, toControlMessage(outcome, String(raw.idem ?? "")))
   }
 
+  async #onInteractive(conn: Conn, raw: Record<string, unknown>): Promise<void> {
+    if (!this.#ensureCapAlive(conn)) return
+    const id = String(raw.id ?? "")
+    const args = isRecord(raw.args) ? (sanitizeJsonObject(raw.args) as Record<string, unknown>) : {}
+    const outcome = await dispatchInteractive(
+      {
+        consumerId: conn.consumerId ?? `consumer-${conn.id}`,
+        scopes: conn.scopes,
+        op: String(raw.op ?? ""),
+        id,
+        args,
+      },
+      {
+        actions: this.#deps.interactive ?? null,
+        approvals: this.#deps.approvals,
+        asks: this.#asks,
+        telemetry: this.#deps.control.telemetry,
+        storageOk: this.#deps.control.storageOk,
+        shuttingDown: this.#deps.control.shuttingDown,
+      } satisfies InteractiveDeps,
+    )
+    if (conn.closed) return
+    this.#send(conn, toInteractiveMessage(outcome, id))
+  }
+
+  /** Segarkan binding live setelah sesi yang sebelumnya store-only menjadi hosted. */
+  refreshLive(sid: string): void {
+    const wanted = [...this.#conns.values()].some((c) => !c.closed && c.subs.has(sid))
+    if (wanted) this.#ensureLive(sid)
+  }
+
   // -------------------------------------------------------------------------
   // Fan-out live
   // -------------------------------------------------------------------------
 
   #ensureLive(sid: string): void {
-    if (this.#liveUnsub.has(sid)) return
     const feed = this.#deps.feeds.get(sid)
-    if (!feed) return
+    if (!feed?.hosted) return
     // Jangan memoize feed non-hosted (liveSubscribe no-op); subscriber saat boot
     // bisa re-bind bila sesi kemudian menjadi hosted.
-    if (!feed.hosted) return
-    const unsub = feed.liveSubscribe((event) => this.#fanout(sid, event))
-    this.#liveUnsub.set(sid, unsub)
+    if (!this.#liveUnsub.has(sid)) {
+      const unsub = feed.liveSubscribe((event) => this.#fanout(sid, event))
+      this.#liveUnsub.set(sid, unsub)
+    }
+    if (feed.liveDeltaSubscribe && !this.#liveDeltaUnsub.has(sid)) {
+      const unsubDelta = feed.liveDeltaSubscribe((delta) =>
+        this.#fanoutLiveDelta(sid, delta.kind, delta.data),
+      )
+      this.#liveDeltaUnsub.set(sid, unsubDelta)
+    }
   }
 
   #pruneLive(): void {
@@ -586,7 +659,21 @@ export class DaemonServer {
       if (!stillWanted) {
         unsub()
         this.#liveUnsub.delete(sid)
+        const unsubDelta = this.#liveDeltaUnsub.get(sid)
+        if (unsubDelta) {
+          unsubDelta()
+          this.#liveDeltaUnsub.delete(sid)
+        }
       }
+    }
+  }
+
+  #fanoutLiveDelta(sid: string, kind: LiveDeltaKind, data: unknown): void {
+    for (const conn of [...this.#conns.values()]) {
+      if (conn.closed || conn.paused) continue
+      const sub = conn.subs.get(sid)
+      if (!sub || sub.closed || sub.phase !== "live") continue
+      this.#send(conn, { t: "live_delta", sid, kind, data })
     }
   }
 
@@ -645,10 +732,49 @@ export class DaemonServer {
 
   /** Usulan persetujuan -> konsumen ber-cakupan approve. */
   broadcastApproval(view: ApprovalView): number {
+    return this.#broadcastApprove({ t: "approval", approval: view })
+  }
+
+  /** Status terminal persetujuan (decide/expired/cancelled) -> konsumen approve. */
+  broadcastApprovalSettled(view: ApprovalView): number {
+    return this.#broadcastApprove({
+      t: "approval_settled",
+      approvalId: view.approvalId,
+      sid: view.sid,
+      state: view.state,
+    })
+  }
+
+  /** Pertanyaan `ask_user` -> konsumen ber-cakupan approve. */
+  broadcastAsk(ask: AskView): number {
+    return this.#broadcastApprove({ t: "ask", ask })
+  }
+
+  /** Status terminal `ask_user` -> konsumen ber-cakupan approve. */
+  broadcastAskSettled(info: {
+    askId: string
+    sid: string
+    reason: "answered" | "declined" | "expired" | "cancelled"
+  }): number {
+    return this.#broadcastApprove({ t: "ask_settled", ...info })
+  }
+
+  #broadcastApprove(
+    msg:
+      | { t: "approval"; approval: ApprovalView }
+      | { t: "ask"; ask: AskView }
+      | Extract<ServerMessage, { t: "approval_settled" | "ask_settled" }>,
+  ): number {
     let n = 0
     for (const conn of [...this.#conns.values()]) {
       if (conn.closed || !conn.scopes.includes("approve")) continue
-      if (this.#send(conn, { t: "approval", consumer: conn.consumerId ?? "", approval: view })) n++
+      const wire: ServerMessage =
+        msg.t === "approval"
+          ? { t: "approval", consumer: conn.consumerId ?? "", approval: msg.approval }
+          : msg.t === "ask"
+            ? { t: "ask", consumer: conn.consumerId ?? "", ask: msg.ask }
+            : msg
+      if (this.#send(conn, wire)) n++
     }
     return n
   }
@@ -668,6 +794,8 @@ export class DaemonServer {
     this.broadcastHalt("SHUTTING_DOWN")
     for (const unsub of this.#liveUnsub.values()) unsub()
     this.#liveUnsub.clear()
+    for (const unsub of this.#liveDeltaUnsub.values()) unsub()
+    this.#liveDeltaUnsub.clear()
     this.#subs.clear()
     for (const conn of [...this.#conns.values()]) this.#teardown(conn)
     const server = this.#server

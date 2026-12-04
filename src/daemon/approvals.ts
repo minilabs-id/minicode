@@ -47,6 +47,7 @@ export interface ApprovalRequestInput {
 }
 
 interface Waiter {
+  sid: string
   resolve: (d: ApprovalDecision) => void
   timer: ReturnType<typeof setTimeout> | null
 }
@@ -96,6 +97,8 @@ export interface ApprovalBrokerDeps {
   cwd?: string
   /** Kirim usulan ke konsumen terhubung (bisa no-op bila tak ada siapa pun). */
   propose: (view: ApprovalView) => void
+  /** Siarkan status terminal approval agar UI konsumen menutup dialog tepat waktu. */
+  onSettled?: (view: ApprovalView) => void
   /** Diagnostik non-fatal (storage gagal, dsb.). */
   warn?: (msg: string) => void
 }
@@ -103,6 +106,7 @@ export interface ApprovalBrokerDeps {
 export class ApprovalBroker {
   readonly #deps: ApprovalBrokerDeps
   readonly #waiters = new Map<string, Waiter>()
+  readonly #alwaysIds = new Set<string>()
 
   constructor(deps: ApprovalBrokerDeps) {
     this.#deps = deps
@@ -116,7 +120,13 @@ export class ApprovalBroker {
    * tak tertangkap di sana mengubah "ditolak" jadi "crash sesi".
    */
   async request(input: ApprovalRequestInput): Promise<ApprovalDecision> {
-    if (input.signal?.aborted) return "deny"
+    return (await this.#requestWithId(input)).decision
+  }
+
+  async #requestWithId(
+    input: ApprovalRequestInput,
+  ): Promise<{ approvalId: string | null; decision: ApprovalDecision }> {
+    if (input.signal?.aborted) return { approvalId: null, decision: "deny" }
     const ttl = Math.max(1_000, input.ttlMs ?? DEFAULT_TTL_MS)
     const approvalId = `apr_${randomUUID()}`
     const now = Date.now()
@@ -146,7 +156,7 @@ export class ApprovalBroker {
       // Gagal mencatat = tak ada bukti yang bisa diaudit. Tolak, jangan lanjut
       // seolah ada yang menyetujui.
       this.#deps.warn?.(`[daemon] approval record failed: ${String((e as Error).message ?? e)}`)
-      return "deny"
+      return { approvalId: null, decision: "deny" }
     }
 
     const decision = await new Promise<ApprovalDecision>((resolve) => {
@@ -160,7 +170,7 @@ export class ApprovalBroker {
         cleanup()
         resolve(d)
       }
-      const waiter: Waiter = { resolve: finish, timer: null }
+      const waiter: Waiter = { sid: input.sid, resolve: finish, timer: null }
       const onAbort = () => {
         this.#settle(approvalId, "deny", "cancelled")
       }
@@ -204,10 +214,10 @@ export class ApprovalBroker {
         this.#deps.warn?.(
           `[daemon] approval binding rejected (${binding.reason}) for ${tool}; denying`,
         )
-        return "deny"
+        return { approvalId, decision: "deny" }
       }
     }
-    return decision
+    return { approvalId, decision }
   }
 
   /**
@@ -289,6 +299,9 @@ export class ApprovalBroker {
       }
     }
     this.#settleWaiter(approvalId, decision === "accept" ? "allow" : "deny")
+    try {
+      this.#deps.onSettled?.(toView(updated))
+    } catch {}
     return { ok: true, row: updated }
   }
 
@@ -303,8 +316,9 @@ export class ApprovalBroker {
 
   /** Pindahkan ke terminal lalu selesaikan waiter (dipakai timer expiry). */
   #settle(approvalId: string, decision: ApprovalDecision, state: "expired" | "cancelled"): boolean {
+    let settledRow: ApprovalRow | null = null
     try {
-      transitionApproval(approvalId, state, { decision: state }, this.#deps.cwd)
+      settledRow = transitionApproval(approvalId, state, { decision: state }, this.#deps.cwd)
     } catch {
       // [RC-6] Transisi gagal: settle waiter HANYA bila baris benar-benar sudah
       // terminal (perorangan decide/kadaluwarsa lain menang). Baris hilang atau
@@ -312,8 +326,15 @@ export class ApprovalBroker {
       const row = getApproval(approvalId, this.#deps.cwd)
       if (!row) return false
       if (row.state === "requested" || row.state === "pending") return false
+      settledRow = row
     }
+    const hadWaiter = this.#waiters.has(approvalId)
     this.#settleWaiter(approvalId, decision)
+    if (hadWaiter && settledRow) {
+      try {
+        this.#deps.onSettled?.(toView(settledRow))
+      } catch {}
+    }
     return true
   }
 
@@ -342,8 +363,32 @@ export class ApprovalBroker {
     }
   }
 
+  /** Varian `accept` + persist grant "always" untuk jalur interactive. */
+  decideAlways(
+    approvalId: string,
+    now = Date.now(),
+  ): { ok: true; row: ApprovalRow } | { ok: false; refusal: RefusalBody } {
+    this.#alwaysIds.add(approvalId)
+    const r = this.decide(approvalId, "accept", now)
+    if (!r.ok) this.#alwaysIds.delete(approvalId)
+    return r
+  }
+
+  /** Batalkan semua approval tertunda milik satu sesi (dipanggil saat sesi ditutup/diganti). */
+  cancelSession(sid: string): number {
+    let n = 0
+    for (const [id, w] of [...this.#waiters.entries()]) {
+      if (w.sid !== sid) continue
+      this.#alwaysIds.delete(id)
+      this.#settle(id, "deny", "cancelled")
+      n++
+    }
+    return n
+  }
+
   /** Tutup semua waiter (daemon shutdown): keputusan tak pernah = izin. */
   shutdownAll(): number {
+    this.#alwaysIds.clear()
     const ids = [...this.#waiters.keys()]
     for (const id of ids) this.#settle(id, "deny", "cancelled")
     return ids.length
@@ -360,7 +405,7 @@ export class ApprovalBroker {
       const sid = opts.sid()
       if (!sid) return "deny"
       const tool = String(call?.name ?? "unknown")
-      const decision = await this.request({
+      const { approvalId, decision } = await this.#requestWithId({
         sid,
         runId: opts.runId ? opts.runId() : null,
         tool,
@@ -374,7 +419,12 @@ export class ApprovalBroker {
         invocationId: typeof call?.id === "string" && call.id !== "" ? call.id : null,
         ...(sig ? { signal: sig } : {}),
       })
-      return decision === "allow" ? "allow" : "deny"
+      if (decision !== "allow") {
+        if (approvalId) this.#alwaysIds.delete(approvalId)
+        return "deny"
+      }
+      if (approvalId && this.#alwaysIds.delete(approvalId)) return "always"
+      return "allow"
     }
   }
 }

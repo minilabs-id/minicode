@@ -28,3 +28,24 @@ test("publish workflow requires matching semver tag and runs release gates on ch
   expect(workflow).toContain("bun run gate:pack")
   expect(workflow).toContain("bun run audit:harness")
 })
+
+test("release-sync check passes and desktop-release workflow covers CLI + Desktop assets", async () => {
+  const rootDir = join(import.meta.dir, "..")
+  const proc = Bun.spawnSync(["bun", "scripts/release-sync.ts", "--check"], {
+    cwd: rootDir,
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+  expect(proc.exitCode).toBe(0)
+
+  const desktopRelease = await readFile(
+    join(rootDir, ".github", "workflows", "desktop-release.yml"),
+    "utf8",
+  )
+  expect(desktopRelease).toContain("bun run release:check")
+  expect(desktopRelease).toContain("bun run gate:pack")
+  expect(desktopRelease).toContain("bun run build:stable")
+  expect(desktopRelease).toContain("windows-latest")
+  expect(desktopRelease).toContain("macos-latest")
+  expect(desktopRelease).toContain("ubuntu-latest")
+})

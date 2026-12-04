@@ -191,7 +191,7 @@ export async function dispatch(
     // exit 2 palsu). subGetArg tak berubah (tetap di atas subArgv penuh).
     const { handleDaemon } = await import("./commands/daemon.ts")
     const cmdArgv = [...subArgv.slice(0, cmdTokenPos), ...args.slice(cmdIndex + 1)]
-    await handleDaemon(cmdArgv, subGetArg, HELP)
+    await handleDaemon(cmdArgv, subGetArg, HELP, prepareAgentRuntime)
     return true
   }
   if (cmd === "memory") {

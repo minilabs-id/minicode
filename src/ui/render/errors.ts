@@ -47,11 +47,18 @@ export function extractProviderDetail(raw: string): { detail?: string; hint?: st
       // Body terpotong (streaming) — jatuh ke regex di bawah.
     }
   }
-  // HTML: judul halaman error biasanya sudah menjelaskan.
-  const title = /<title>([^<]{1,120})<\/title>/i.exec(trimmed)
+  // HTML: judul halaman error biasanya sudah menjelaskan; bila terpotong sebelum </title>,
+  // tetap ekstrak teks aman tanpa meloloskan markup HTML mentah ke layar.
+  const title = /<title>([^<\r\n]{1,120})(?:<\/title>|$)/i.exec(trimmed)
   // Judul HTML dari provider tak terpercaya — sanitasi satu-baris agar tag
   // / escape tak lolos via jalur error.
-  if (title) return { detail: sanitizeAnsiLine(title[1]!.trim()) }
+  if (title?.[1]?.trim()) return { detail: sanitizeAnsiLine(title[1].trim()) }
+  const h1 = /<h1[^>]*>([^<\r\n]{1,100})(?:<\/h1>|$)/i.exec(trimmed)
+  if (h1?.[1]?.trim()) return { detail: sanitizeAnsiLine(h1[1].trim()) }
+  if (/<!doctype\s+html|<html\b|<!--\[if\b/i.test(trimmed)) {
+    const code = /\b(4\d\d|5\d\d)\b/.exec(trimmed)?.[1]
+    return { detail: code ? `HTTP ${code} error page` : "HTML error page" }
+  }
   // Regex terakhir untuk body yang TERPOTONG (stream terputus di tengah JSON).
   // `raw` didahulukan: pada OpenRouter itu yang memuat alasan sebenarnya,
   // sementara `message` hanya "Provider returned error". Kutip penutup dibuat

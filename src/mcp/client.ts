@@ -1012,6 +1012,7 @@ export function mcpInventory(): {
 }
 
 export async function closeAll(opts: { force?: boolean } = {}): Promise<void> {
+  const closers: Promise<void>[] = []
   for (const [id, conn] of [...activeConnections]) {
     if (!opts.force) {
       const refs = (connectionRefs.get(id) ?? 1) - 1
@@ -1022,10 +1023,9 @@ export async function closeAll(opts: { force?: boolean } = {}): Promise<void> {
     }
     connectionRefs.delete(id)
     activeConnections.delete(id)
-    try {
-      await conn.close()
-    } catch {}
+    closers.push(conn.close().catch(() => {}))
   }
+  await Promise.allSettled(closers)
 }
 
 export function getMcpServerIds(): string[] {

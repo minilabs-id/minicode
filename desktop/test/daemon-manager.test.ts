@@ -1,0 +1,318 @@
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { probeDaemon } from "../../src/daemon/client.ts"
+import { readConsumerOffset } from "../../src/daemon/store.ts"
+import { startFakeProvider } from "../../test/helpers/fake-provider.ts"
+import {
+  DaemonManager,
+  discardStagedClipboardImage,
+  formatWindowTitle,
+  loadRecentDesktopWorkspaces,
+  loadWindowFrame,
+  recordRecentDesktopCwd,
+  removeRecentDesktopCwd,
+  resolveDaemonCommand,
+  resolveDefaultDesktopCwd,
+  sanitizeWindowFrame,
+  saveWindowFrame,
+  stageClipboardImage,
+  stagePromptImageAttachments,
+} from "../src/bun/daemon-manager.ts"
+
+setDefaultTimeout(35_000)
+
+const dirs: string[] = []
+const envBackup = new Map<string, string | undefined>()
+
+const ISOLATED_CLEAR_KEYS = [
+  "OPENAI_API_KEY",
+  "AGENT_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "OPENROUTER_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GROQ_API_KEY",
+  "TOKENHARBOR_API_KEY",
+  "TH_API_KEY",
+  "MINICODE_PROVIDER",
+  "MINICODE_MODEL",
+  "MINICODE_API_KEY",
+  "MINICODE_BASE_URL",
+  "MINICODE_ALLOW_LOCAL_CONFIG",
+] as const
+
+function makeEnv(): { dir: string; home: string } {
+  const dir = mkdtempSync(join(tmpdir(), "mc-desktop-dm-"))
+  const home = join(dir, "home")
+  mkdirSync(join(home, ".minicode"), { recursive: true })
+  dirs.push(dir)
+  for (const key of ["HOME", "USERPROFILE", "MINICODE_HOME"]) {
+    envBackup.set(key, process.env[key])
+    process.env[key] = home
+  }
+  // Bersihkan env provider agar uji `noProvider` tetap hermetis di CI maupun saat berjalan pasca-suite penuh.
+  for (const key of ISOLATED_CLEAR_KEYS) {
+    if (!envBackup.has(key)) envBackup.set(key, process.env[key])
+    delete process.env[key]
+  }
+  return { dir, home }
+}
+
+afterEach(() => {
+  for (const [k, v] of envBackup) {
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
+  envBackup.clear()
+  for (const d of dirs.splice(0)) {
+    try {
+      rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    } catch {}
+  }
+})
+
+async function waitUntil(pred: () => boolean, timeoutMs = 8_000): Promise<void> {
+  const end = Date.now() + timeoutMs
+  while (!pred()) {
+    if (Date.now() > end) throw new Error("waitUntil timeout")
+    await Bun.sleep(30)
+  }
+}
+
+describe("DaemonManager — background daemon lifecycle", () => {
+  test("auto-spawn daemon → stream turn → disconnect tetap hidup → reconnect → stop bersih", async () => {
+    const { dir, home } = makeEnv()
+    const provider = startFakeProvider([
+      { kind: "text", text: "Balasan desktop dari background daemon!" },
+    ])
+    writeFileSync(
+      join(home, ".minicode", "config.json"),
+      JSON.stringify({
+        providers: [{ id: "fake", baseUrl: provider.baseUrl, apiKey: "sk-test", models: ["m1"] }],
+      }),
+      "utf8",
+    )
+
+    const sinkEvents: Array<{ kind: string; payload: unknown }> = []
+    const mgr1 = new DaemonManager(
+      {
+        daemonStatus: (info) => sinkEvents.push({ kind: "status", payload: info }),
+        streamReset: (p) => sinkEvents.push({ kind: "reset", payload: p }),
+        domainEvent: (p) => sinkEvents.push({ kind: "event", payload: p }),
+        streamPhase: (p) => sinkEvents.push({ kind: "phase", payload: p }),
+        liveDelta: (p) => sinkEvents.push({ kind: "delta", payload: p }),
+        approvalRequested: (a) => sinkEvents.push({ kind: "approval", payload: a }),
+        askRequested: (a) => sinkEvents.push({ kind: "ask", payload: a }),
+      },
+      dir,
+    )
+
+    try {
+      const state = await mgr1.openWorkspaceAndSession({ cwd: dir })
+      expect(state.daemon.alive).toBe(true)
+      expect(state.daemon.connected).toBe(true)
+      expect(state.live.sid).toBeTruthy()
+      expect(state.meta?.cwd).toBeTruthy()
+      expect(state.meta?.providers).toHaveLength(1)
+      expect(state.sessions?.hosted.some((h) => h.sid === state.live.sid)).toBe(true)
+
+      const sub = await mgr1.submitPrompt({ sid: state.live.sid, prompt: "tes" })
+      expect(sub.ok).toBe(true)
+
+      await waitUntil(() =>
+        sinkEvents.some(
+          (e) =>
+            e.kind === "event" &&
+            (e.payload as { event?: { type?: string } }).event?.type === "turn.completed",
+        ),
+      )
+
+      const deltas = sinkEvents
+        .filter((e) => e.kind === "delta")
+        .map((e) => (e.payload as { textDelta?: string }).textDelta ?? "")
+        .join("")
+      expect(deltas).toContain("Balasan desktop")
+
+      // Tutup jendela desktop (disconnect client) — daemon WAJIB tetap hidup di background & offset ack tersimpan!
+      mgr1.disconnect()
+      await Bun.sleep(60)
+      expect(readConsumerOffset("desktop", state.live.sid, dir)).toBeGreaterThanOrEqual(0)
+      const stillAlive = await probeDaemon(dir)
+      expect(stillAlive.alive).toBe(true)
+
+      // Reconnect dengan manager baru ke daemon yang sama.
+      const replayed: unknown[] = []
+      const mgr2 = new DaemonManager(
+        {
+          daemonStatus: () => {},
+          streamReset: () => {},
+          domainEvent: (p) => replayed.push(p),
+          streamPhase: () => {},
+          liveDelta: () => {},
+          approvalRequested: () => {},
+          askRequested: () => {},
+        },
+        dir,
+      )
+      const state2 = await mgr2.openWorkspaceAndSession({ cwd: dir })
+      expect(state2.live.sid).toBe(state.live.sid)
+      expect(state2.messages.length).toBeGreaterThanOrEqual(2)
+      await waitUntil(() => replayed.length >= 2)
+
+      // Stop eksplisit dari menu Settings mematikan daemon bersih.
+      const stopped = await mgr2.stopBackgroundDaemon()
+      expect(stopped.alive).toBe(false)
+    } finally {
+      try {
+        await mgr1.stopBackgroundDaemon()
+      } catch {}
+      provider.close()
+    }
+  })
+
+  test("resolveDefaultDesktopCwd tidak pernah terjebak di folder build/.../bin", () => {
+    const repoRoot = resolve(import.meta.dir, "..", "..")
+    const fakeBin = join(repoRoot, "desktop", "build", "dev-win-x64", "MiniCode-dev", "bin")
+    expect(resolveDefaultDesktopCwd(fakeBin, undefined, undefined)).toBe(repoRoot)
+    expect(resolveDefaultDesktopCwd(fakeBin, fakeBin, undefined)).toBe(repoRoot)
+  })
+
+  test("windowFrame & judul dinamis disanitasi dan disimpan aman", () => {
+    makeEnv()
+    const bad = sanitizeWindowFrame({ x: -32000, y: -32000, width: 100, height: 9999 })
+    expect(bad).toEqual({ width: 360, height: 2160 })
+
+    saveWindowFrame({ x: 120, y: 80, width: 1280, height: 820 })
+    saveWindowFrame({ x: 0, y: 0, width: 1920, height: 1080, maximized: true })
+    const loaded = loadWindowFrame()
+    expect(loaded).toEqual({ x: 120, y: 80, width: 1280, height: 820, maximized: true })
+    expect(formatWindowTitle("D:\\Github\\minicode")).toBe("Minicode")
+  })
+
+  test("recentWorkspaces tersimpan terdeduplikasi dan pemanggilan paralel tidak men-spawn daemon ganda", async () => {
+    const { dir, home } = makeEnv()
+    const repoA = join(dir, "repo-alpha")
+    const repoB = join(dir, "repo-beta")
+    mkdirSync(repoA, { recursive: true })
+    mkdirSync(repoB, { recursive: true })
+    writeFileSync(
+      join(home, ".minicode", "config.json"),
+      JSON.stringify({
+        providers: [{ id: "fake", baseUrl: "http://127.0.0.1:1/v1", apiKey: "sk-test", models: ["m1"] }],
+      }),
+      "utf8",
+    )
+
+    recordRecentDesktopCwd(repoA)
+    recordRecentDesktopCwd(repoB)
+    recordRecentDesktopCwd(repoA)
+    expect(loadRecentDesktopWorkspaces().map((w) => w.name)).toEqual(["repo-alpha", "repo-beta"])
+    expect(removeRecentDesktopCwd(repoB).map((w) => w.name)).toEqual(["repo-alpha"])
+
+    const mgr = new DaemonManager(
+      {
+        daemonStatus: () => {},
+        streamReset: () => {},
+        domainEvent: () => {},
+        streamPhase: () => {},
+        liveDelta: () => {},
+        approvalRequested: () => {},
+        askRequested: () => {},
+      },
+      repoA,
+    )
+    try {
+      const [opened, listed] = await Promise.all([
+        mgr.openWorkspaceAndSession({ cwd: repoA }),
+        mgr.listSessions(),
+      ])
+      expect(opened.live.sid).toBeTruthy()
+      expect(opened.recentWorkspaces?.some((w) => w.name === "repo-alpha")).toBe(true)
+      expect(Array.isArray(listed.stored)).toBe(true)
+      const p1 = await probeDaemon(repoA)
+      expect(p1.alive).toBe(true)
+
+      const restarted = await mgr.daemonAction("restart")
+      expect(restarted.ok).toBe(true)
+      expect(restarted.daemon.alive).toBe(true)
+      expect(restarted.daemon.incarnation).not.toBe(opened.daemon.incarnation)
+    } finally {
+      try {
+        await mgr.stopBackgroundDaemon()
+      } catch {}
+    }
+  })
+
+  test("stagePromptImageAttachments menyalin lampiran ke .minicode/attachments workspace dan bootstrap tanpa provider mengembalikan noProvider", async () => {
+    const { dir, home } = makeEnv()
+    writeFileSync(join(home, ".minicode", "config.json"), JSON.stringify({ providers: [] }), "utf8")
+
+    const onePxPngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    const staged = stageClipboardImage({ mimeType: "image/png", base64: onePxPngBase64, name: "clip" })
+    expect(staged.ok).toBe(true)
+    expect(staged.path).toBeTruthy()
+
+    const wsInner = join(dir, "in-ws.png")
+    writeFileSync(wsInner, Buffer.from(onePxPngBase64, "base64"))
+
+    const moved = stagePromptImageAttachments(dir, "s-img", [staged.path!, wsInner])
+    expect(moved).toHaveLength(2)
+    expect(resolve(moved[0]!).startsWith(resolve(join(dir, ".minicode", "attachments", "s-img")))).toBe(true)
+    expect(existsSync(moved[0]!)).toBe(true)
+    expect(existsSync(staged.path!)).toBe(false)
+    expect(resolve(moved[1]!)).toBe(resolve(wsInner))
+
+    // discardStagedClipboardImage hanya boleh menghapus berkas di folder temp desktop.
+    expect(discardStagedClipboardImage(wsInner).ok).toBe(false)
+    expect(existsSync(wsInner)).toBe(true)
+
+    const mgr = new DaemonManager(
+      {
+        daemonStatus: () => {},
+        streamReset: () => {},
+        domainEvent: () => {},
+        streamPhase: () => {},
+        liveDelta: () => {},
+        approvalRequested: () => {},
+        askRequested: () => {},
+      },
+      dir,
+    )
+    try {
+      const dto = await mgr.openWorkspaceAndSession({ cwd: dir })
+      expect(dto.noProvider).toBe(true)
+      expect(dto.live.sid).toBe("")
+      expect(dto.daemon.connected).toBe(true)
+    } finally {
+      try {
+        await mgr.stopBackgroundDaemon()
+      } catch {}
+    }
+  })
+
+  test("resolveDaemonCommand mendukung bundled minicode-core/cli/index.ts & resolveDefaultDesktopCwd menolak folder Resources/app", () => {
+    const dir = mkdtempSync(join(tmpdir(), "mc-desktop-core-"))
+    dirs.push(dir)
+    const entry = join(dir, "minicode-core", "cli", "index.ts")
+    mkdirSync(join(dir, "minicode-core", "cli"), { recursive: true })
+    writeFileSync(entry, "// stub\n", "utf8")
+
+    const prevEntry = process.env.MINICODE_CLI_ENTRY
+    try {
+      process.env.MINICODE_CLI_ENTRY = entry
+      const cmd = resolveDaemonCommand(dir)
+      expect(cmd.argsPrefix).toEqual([entry])
+    } finally {
+      if (prevEntry === undefined) delete process.env.MINICODE_CLI_ENTRY
+      else process.env.MINICODE_CLI_ENTRY = prevEntry
+    }
+
+    const appDir = join(dir, "MiniCode", "Resources", "app", "bun")
+    mkdirSync(appDir, { recursive: true })
+    expect(resolveDefaultDesktopCwd(appDir, undefined, "")).not.toBe(resolve(appDir))
+  })
+})

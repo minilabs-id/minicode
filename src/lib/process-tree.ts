@@ -1,4 +1,4 @@
-import { type ChildProcess, type spawn, spawnSync } from "node:child_process"
+import { type ChildProcess, spawnSync, spawn as winSpawn } from "node:child_process"
 import { resolveTrustedExecutable } from "./trusted-exec.ts"
 
 /** Kirim sinyal ke grup proses POSIX (`-pid`, butuh `detached: true`). */
@@ -38,7 +38,7 @@ export function signalProcessGroupGraceful(
 
 /** Hentikan proses beserta subtree: Windows `taskkill /T /F`, POSIX SIGKILL `-pid`. */
 export function killProcessTree(
-  p: ReturnType<typeof spawn>,
+  p: Pick<ChildProcess, "pid" | "kill">,
   opts: { env?: NodeJS.ProcessEnv } = {},
 ): void {
   try {
@@ -62,4 +62,64 @@ export function killProcessTree(
   try {
     p.kill("SIGKILL")
   } catch {}
+}
+
+/**
+ * Hentikan proses beserta subtree secara non-blocking agar teardown paralel
+ * (MCP, LSP, daemon stop) tidak membekukan event loop.
+ */
+export async function killProcessTreeAsync(
+  p: Pick<ChildProcess, "pid" | "kill">,
+  opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+): Promise<void> {
+  const pid = p.pid
+  if (process.platform === "win32" && typeof pid === "number" && pid > 0) {
+    await killWindowsPidTreeAsync(pid, opts)
+    return
+  }
+  if (!signalProcessGroup(p, "SIGKILL")) {
+    try {
+      p.kill("SIGKILL")
+    } catch {}
+  }
+}
+
+/** Hentikan subtree PID Windows lewat `taskkill /T /F` dengan batas tunggu terikat. */
+export async function killWindowsPidTreeAsync(
+  pid: number,
+  opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+): Promise<boolean> {
+  if (process.platform !== "win32" || !Number.isInteger(pid) || pid <= 0) return false
+  const timeoutMs = Math.max(200, opts.timeoutMs ?? 2_000)
+  return await new Promise<boolean>((resolve) => {
+    try {
+      const child = spawnSyncOrAsyncKill(pid, opts.env)
+      let settled = false
+      const finish = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(ok)
+      }
+      const timer = setTimeout(() => {
+        try {
+          child.kill()
+        } catch {}
+        finish(false)
+      }, timeoutMs)
+      timer.unref?.()
+      child.once("exit", (code) => finish(code === 0))
+      child.once("error", () => finish(false))
+    } catch {
+      resolve(false)
+    }
+  })
+}
+
+function spawnSyncOrAsyncKill(pid: number, env?: NodeJS.ProcessEnv): ChildProcess {
+  return winSpawn(resolveTrustedExecutable("taskkill"), ["/pid", String(pid), "/T", "/F"], {
+    stdio: "ignore",
+    windowsHide: true,
+    ...(env ? { env } : {}),
+  })
 }

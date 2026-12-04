@@ -9,6 +9,7 @@ import { encodeFrame, FrameDecoder } from "./framing.ts"
 import {
   DAEMON_PROTOCOL,
   type DaemonStreamPhase,
+  type InteractiveOp,
   type ServerMessage,
   type SubscribeFrom,
 } from "./protocol.ts"
@@ -94,6 +95,7 @@ export class DaemonClient {
   #closed = false
   welcome: Extract<ServerMessage, { t: "welcome" }> | null = null
   #pendingControl = new Map<string, (msg: ServerMessage) => void>()
+  #pendingInteractive = new Map<string, (msg: ServerMessage) => void>()
   /** Fase stream per-sesi dari wire (`subscribed.phase`, lalu
    * `tail_marker.phase`) — badge replay→live tanpa menebak urutan pesan. */
   readonly #phases = new Map<string, DaemonStreamPhase>()
@@ -122,14 +124,25 @@ export class DaemonClient {
             this.#pendingControl.delete(msg.idem)
             waiter(msg)
           }
+        } else if (msg.t === "interactive_result") {
+          const waiter = this.#pendingInteractive.get(msg.id)
+          if (waiter) {
+            this.#pendingInteractive.delete(msg.id)
+            waiter(msg)
+          }
         }
         this.#emit({ kind: "message", msg })
       }
     })
-    sock.on("close", () => this.#emit({ kind: "closed", reason: "socket tertutup" }))
-    sock.on("error", (e) =>
-      this.#emit({ kind: "closed", reason: String((e as Error).message ?? e) }),
-    )
+    sock.on("close", () => this.#markClosed("socket tertutup"))
+    sock.on("error", (e) => this.#markClosed(String((e as Error).message ?? e)))
+  }
+
+  #markClosed(reason: string): void {
+    if (this.#closed) return
+    this.#closed = true
+    this.#phases.clear()
+    this.#emit({ kind: "closed", reason })
   }
 
   static async connect(opts: DaemonClientOptions): Promise<DaemonClient> {
@@ -210,6 +223,12 @@ export class DaemonClient {
     this.#send({ t: "subscribe", sid, from, consumer: this.welcome?.consumer ?? "" })
   }
 
+  /** Berhenti berlangganan sesi agar event sesi lama tidak terus dikirim daemon saat pindah sesi. */
+  unsubscribe(sid: string): void {
+    this.#phases.delete(sid)
+    this.#send({ t: "unsubscribe", sid })
+  }
+
   /** Fase terakhir satu sesi (`replay` sebelum tail_marker, `live` sesudahnya);
    * `undefined` = belum subscribe. */
   phaseOf(sid: string): DaemonStreamPhase | undefined {
@@ -262,6 +281,35 @@ export class DaemonClient {
     )
     this.#send({ t: "control", op, idem, args, consumer: this.welcome?.consumer ?? "" })
     return withTimeout(waiter, timeoutMs, "control timeout").finally(cleanup)
+  }
+
+  interactive(
+    op: InteractiveOp | string,
+    args: Record<string, unknown>,
+    id = `int-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    timeoutMs = 15_000,
+  ): Promise<Extract<ServerMessage, { t: "interactive_result" }>> {
+    let cleanup = (): void => {}
+    const waiter = new Promise<Extract<ServerMessage, { t: "interactive_result" }>>(
+      (resolve, reject) => {
+        const off = this.on((e) => {
+          if (e.kind === "closed") {
+            cleanup()
+            reject(new Error(`koneksi ditutup: ${e.reason}`))
+          }
+        })
+        cleanup = () => {
+          off()
+          this.#pendingInteractive.delete(id)
+        }
+        this.#pendingInteractive.set(id, (m) => {
+          cleanup()
+          resolve(m as Extract<ServerMessage, { t: "interactive_result" }>)
+        })
+      },
+    )
+    this.#send({ t: "interactive", op, id, args, consumer: this.welcome?.consumer ?? "" })
+    return withTimeout(waiter, timeoutMs, "interactive timeout").finally(cleanup)
   }
 
   ping(id: string): Promise<ServerMessage> {

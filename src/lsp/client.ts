@@ -5,7 +5,8 @@ import { dirname, extname, isAbsolute, relative, resolve as resolvePath } from "
 import { pathToFileURL } from "node:url"
 import { LIMITS } from "../constants.ts"
 import { sanitizeIncoming } from "../daemon/sanitize.ts"
-import { resolveSpawnTarget, resolveTrustedExecutable } from "../lib/trusted-exec.ts"
+import { killWindowsPidTreeAsync } from "../lib/process-tree.ts"
+import { resolveSpawnTarget } from "../lib/trusted-exec.ts"
 import { sanitizeSpawnEnv } from "../policy/scrub.ts"
 import type {
   ManagedChild,
@@ -38,34 +39,7 @@ export function setLspProcessSupervisor(supervisor: ProcessSupervision | null): 
   processSupervision = supervisor
 }
 
-async function killWindowsTreeAsync(pid: number): Promise<void> {
-  await new Promise<void>((resolve) => {
-    try {
-      const child = spawn(resolveTrustedExecutable("taskkill"), ["/pid", String(pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-        env: sanitizeSpawnEnv(process.env),
-      })
-      const timer = setTimeout(() => {
-        try {
-          child.kill()
-        } catch {}
-        resolve()
-      }, 2_000)
-      timer.unref?.()
-      child.once("exit", () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      child.once("error", () => {
-        clearTimeout(timer)
-        resolve()
-      })
-    } catch {
-      resolve()
-    }
-  })
-}
+// Cleanup Windows memakai helper terpusat killWindowsPidTreeAsync di lib/process-tree.ts.
 
 const LANG_ID: Record<string, string> = {
   ".ts": "typescript",
@@ -358,7 +332,10 @@ class LspConnection {
       if (dead && dead.exitCode === null && dead.signalCode === null) {
         try {
           if (process.platform === "win32" && dead.pid !== undefined) {
-            await killWindowsTreeAsync(dead.pid)
+            await killWindowsPidTreeAsync(dead.pid, {
+              env: sanitizeSpawnEnv(process.env),
+              timeoutMs: 2_000,
+            })
           } else if (process.platform !== "win32" && dead.pid !== undefined) {
             process.kill(-dead.pid, "SIGKILL")
           } else {
@@ -569,7 +546,7 @@ class LspConnection {
     this.opened.clear()
     this.diagnostics.clear()
     try {
-      await this.request("shutdown", {}, 2_000)
+      await this.request("shutdown", {}, 800)
     } catch {}
     try {
       this.notify("exit")
@@ -579,7 +556,7 @@ class LspConnection {
     } catch {}
     const p = this.proc
     if (process.platform === "win32" && p.pid !== undefined && p.exitCode === null) {
-      await killWindowsTreeAsync(p.pid)
+      await killWindowsPidTreeAsync(p.pid, { env: sanitizeSpawnEnv(process.env), timeoutMs: 1_500 })
     }
     this.killSignal.abort()
     if (p.exitCode === null && p.signalCode === null) {
@@ -594,7 +571,7 @@ class LspConnection {
             } catch {}
           }
           r()
-        }, 2_000)
+        }, 700)
         t.unref?.()
         p.once("exit", () => {
           clearTimeout(t)
@@ -870,11 +847,7 @@ export async function lspCall(
 }
 
 export async function closeAllLsp(): Promise<void> {
-  for (const conn of activeServers.values()) {
-    try {
-      await conn.stop()
-    } catch {}
-  }
+  await Promise.allSettled([...activeServers.values()].map((conn) => conn.stop()))
 }
 
 export interface WorkspaceSymbol {
