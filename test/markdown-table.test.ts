@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { runAcpSession } from "../cli/commands/acp.ts"
 import { attachSimpleLogger } from "../src/ui/assistant/simple.ts"
+import { renderInline } from "../src/ui/render/markdown.ts"
 import {
   MarkdownTableStream,
   parseMarkdownBlocks,
@@ -348,5 +349,98 @@ describe("TUI table transcript", () => {
     bus.emit("turn:completed", {})
     // v0.43: margin 3 milik FRAME, bukan spasi pada teks tabel.
     expect(transcript.view(80, 10, 0).map(stripAnsi)).toContain("| a | b |")
+  })
+
+  test("renderMarkdownTable menggambar garis pemisah antar baris data dan hilang saat rows kosong", () => {
+    tty = installFakeTty({ columns: 80, rows: 24 })
+    const table = parseMarkdownTable(["| A | B |", "| --- | --- |", "| r1 | v1 |", "| r2 | v2 |"])!
+    const out = stripAnsi(renderGridTable(table, { width: 40, box: true, wrap: true }))
+    const dividers = out.split(nl).filter((l) => /^├[─┼]+┤$/.test(l.trim()))
+    // 1 di bawah header + 1 di antara r1 dan r2
+    expect(dividers.length).toBe(2)
+
+    const empty = parseMarkdownTable(["| A | B |", "| --- | --- |"])!
+    const emptyOut = stripAnsi(renderGridTable(empty, { width: 40, box: true, wrap: true }))
+    expect(emptyOut.split(nl).some((l) => /^├/.test(l.trim()))).toBe(false)
+
+    // Fallback ASCII juga menggambar garis baris antar record.
+    process.env.MINICODE_ASCII = "1"
+    try {
+      const ascii = stripAnsi(renderGridTable(table, { width: 40, box: true, wrap: true }))
+      const asciiRows = ascii.split(nl)
+      // Top, header, sep, r1, sep, r2, bottom -> 4 garis horizontal `+---+---+`
+      expect(asciiRows.filter((l) => /^\+(?:-+\+)+$/.test(l.trim())).length).toBe(4)
+    } finally {
+      delete process.env.MINICODE_ASCII
+    }
+  })
+
+  test("tabel 4 kolom di lebar 54 tetap kotak penuh & formatCell markdown link diukur visual", () => {
+    tty = installFakeTty({ columns: 80, rows: 24 })
+    const table = parseMarkdownTable([
+      "| Komponen | Status | Link | Catatan |",
+      "| --- | --- | --- | --- |",
+      "| `table-grid.ts` | OK | [Buka Dokumen Pendek](https://example.com/very/long/url/that/hides) | Ringkasan sel panjang tetap wrap |",
+      "| `transcript.ts` | OK | [Docs](https://example.org/another/very/long/url) | Baris kedua jelas terpisah |",
+    ])!
+    const out = stripAnsi(
+      renderGridTable(table, {
+        width: 54,
+        box: true,
+        wrap: true,
+        fairMinimums: true,
+        outerMargin: 0,
+        formatCell: renderInline,
+      }),
+    )
+    const lines = out.split(nl)
+    for (const l of lines) expect(displayWidth(l)).toBeLessThanOrEqual(54)
+    expect(lines.some((l) => /^┌.*┐$/.test(l))).toBe(true)
+    expect(lines.filter((l) => /^├.*┤$/.test(l)).length).toBe(2)
+  })
+
+  test("fallback kartu vertikal ekstrem me-wrap nilai tanpa kehilangan teks dan memberi garis pemisah", () => {
+    tty = installFakeTty({ columns: 80, rows: 24 })
+    const table = parseMarkdownTable([
+      "| File | Issue | Fix | Owner | Status |",
+      "| --- | --- | --- | --- | --- |",
+      "| a.ts | deskripsi sangat panjang yang harus diwrap | rapikan | alice | open |",
+      "| b.ts | masalah kedua | perbaiki | bob | done |",
+    ])!
+    const out = stripAnsi(
+      renderGridTable(table, {
+        width: 24,
+        box: true,
+        wrap: true,
+        fairMinimums: true,
+        outerMargin: 0,
+      }),
+    )
+    const lines = out.split(nl)
+    for (const l of lines) expect(displayWidth(l)).toBeLessThanOrEqual(24)
+    expect(out).not.toContain(glyphs.ellipsis)
+    expect(lines.some((l) => /^─+$/.test(l.trim()))).toBe(true)
+    expect(out.replace(/\s+/g, " ")).toContain("harus")
+    expect(out.replace(/\s+/g, " ")).toContain("diwrap")
+  })
+
+  test("tabel lebar >50 kolom per sel memakai budget penuh di layar lega", () => {
+    const table = parseMarkdownTable([
+      "| Key | Value |",
+      "| --- | --- |",
+      `| a | ${"w ".repeat(35).trim()} |`,
+    ])!
+    const out = stripAnsi(
+      renderGridTable(table, {
+        width: 90,
+        box: true,
+        wrap: true,
+        fairMinimums: true,
+        outerMargin: 0,
+      }),
+    )
+    const maxW = Math.max(...out.split(nl).map((l) => displayWidth(l)))
+    expect(maxW).toBeGreaterThan(60)
+    expect(maxW).toBeLessThanOrEqual(90)
   })
 })

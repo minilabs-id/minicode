@@ -307,19 +307,20 @@ describe("cli: sesi one-shot dasar", () => {
   })
 
   test("rate limit (429) di-retry lalu memakai redaksi kanonik tanpa body JSON", async () => {
-    // Backoff bawaan kernel: 1s + 2s + 4s sebelum menyerah, jadi test ini
-    // memang lambat. Batasnya dinaikkan eksplisit alih-alih memperpendek
-    // backoff — perilaku retry itu yang ingin dipastikan tetap ada.
+    // Profil default `resilient` memberi kuota 429 lebih panjang (full jitter
+    // + budget 90 dtk) sebelum menyerah, jadi timeout test diperlebar agar tak
+    // balapan dengan RNG jitter/overhead `--coverage`.
     const { run: r } = await runWithProvider(
       [{ kind: "status", status: 429, body: '{"error":{"message":"too many requests"}}' }],
       ["apa saja"],
+      { timeoutMs: 90_000 },
     )
     expect(r.code).toBe(1)
     expect(r.stderr).toContain("Request failed · retry or check the endpoint")
     // Body `{"error":{"message":"too many requests"}}` tak boleh ikut tampil.
     expect(r.stderr).not.toContain("too many requests")
     expect(r.stderr).not.toContain('"error"')
-  }, 30_000)
+  }, 120_000)
 })
 
 describe("cli: exec --json machine envelope", () => {

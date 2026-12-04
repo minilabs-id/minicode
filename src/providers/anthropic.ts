@@ -105,15 +105,20 @@ export function createAnthropicProvider(config: AnthropicConfig): ModelProvider 
 
       // Thinking per model: legacy budget (≤4.5), adaptive (≥4.6/5), atau
       // omit (lainnya + default). `thinking` numerik = back-compat eksplisit.
+      // Panggilan sampingan (`disableThinking`) selalu melewati mode thinking
+      // supaya jatah max_tokens dipakai penuh untuk ringkasan, bukan berpikir.
       const model = request.model ?? config.defaultModel ?? config.models[0]
       const family = thinkingFamily(model ?? "")
+      const suppressThinking = request.disableThinking === true
       const effortBudget =
-        config.reasoningEffort && family === "claude-legacy"
+        !suppressThinking && config.reasoningEffort && family === "claude-legacy"
           ? mapReasoningToThinking(config.reasoningEffort)
           : undefined
       const adaptiveEffort =
-        config.reasoningEffort && family === "claude-adaptive" ? config.reasoningEffort : undefined
-      const legacyBudget = effortBudget ?? config.thinking
+        !suppressThinking && config.reasoningEffort && family === "claude-adaptive"
+          ? config.reasoningEffort
+          : undefined
+      const legacyBudget = suppressThinking ? undefined : (effortBudget ?? config.thinking)
       // `request.maxTokens` (seam aditif) menang atas budget global: panggilan
       // sampingan seperti summarizer kompaksi butuh output pendek walau
       // provider default-nya 8192. Budget thinking tetap harus dipenuhi.
@@ -463,7 +468,7 @@ export function toAnthropicMessages(messages: readonly Message[]): unknown[] {
         content.push({ type: "text", text: m.content })
       else if (Array.isArray(m.content))
         for (const p of m.content)
-          if (p.type === "text") content.push({ type: "text", text: p.text })
+          if (p.type === "text" && p.text.length > 0) content.push({ type: "text", text: p.text })
       for (const tc of m.toolCalls ?? []) {
         content.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.args })
       }
@@ -562,20 +567,28 @@ function capAnthropicImages(messages: unknown[], max: number): void {
 
 function toContent(content: Content): unknown {
   if (typeof content === "string") return content || " "
-  return (
-    content as readonly { type: string; text?: string; data?: Uint8Array; mime?: string }[]
-  ).map((p) =>
-    p.type === "text"
-      ? { type: "text", text: p.text || " " }
-      : {
-          type: "image",
-          source: {
-            type: "base64",
-            media_type: p.mime,
-            data: Buffer.from(p.data as Uint8Array).toString("base64"),
-          },
+  if (!Array.isArray(content)) return " "
+  const blocks: unknown[] = []
+  for (const p of content as readonly {
+    type?: string
+    text?: string
+    data?: Uint8Array
+    mime?: string
+  }[]) {
+    if (p?.type === "text") {
+      blocks.push({ type: "text", text: p.text || " " })
+    } else if (p?.type === "image" && p.data instanceof Uint8Array) {
+      blocks.push({
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: p.mime ?? sniffImageMime(p.data) ?? "image/png",
+          data: Buffer.from(p.data).toString("base64"),
         },
-  )
+      })
+    }
+  }
+  return blocks.length > 0 ? blocks : " "
 }
 
 export function toAnthropicTools(

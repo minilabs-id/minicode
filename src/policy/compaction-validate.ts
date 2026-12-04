@@ -28,10 +28,10 @@ function occurrences(re: RegExp, text: string): string[] {
   return found
 }
 
-// Dua bentuk marker yang dipakai jalur mekanikal maupun LLM. Lebih dari satu
-// = ringkasan lama ikut tersalin (penumpukan tiap siklus kompaksi).
-const PREVIOUS_CONTEXT_OPEN = /Previous context \(/g
-const PREVIOUS_CONTEXT_COLON = /Previous context:\n/g
+// Marker header di awal baris (dipakai jalur mekanikal maupun LLM). Lebih dari satu
+// di awal baris = ringkasan lama ikut tersalin (penumpukan tiap siklus kompaksi).
+const PREVIOUS_CONTEXT_OPEN = /(?:^|\n)Previous context \(/g
+const PREVIOUS_CONTEXT_COLON = /(?:^|\n)Previous context:\r?\n/g
 
 // Path di direktori source/docs paling sering dikarang model. Sengaja sempit:
 // `package.json`, `README.md`, dan path relatif umum lain TIDAK diblokir.
@@ -50,16 +50,25 @@ const FACT_TOKEN_PATTERNS: readonly RegExp[] = [
 ]
 
 // Tag XML tetap dari kontrak prompt kompaksi; boilerplate ini bisa lebih
-// panjang dari prefix sangat pendek walau isi faktanya ringkas.
-const STRUCTURED_XML_RE = /<goal>[\s\S]*<\/open>/i
+// panjang dari prefix sangat pendek walau isi faktanya ringkas — termasuk saat
+// respons terpotong sebelum </open>.
+const XML_SECTION_TAG_RE =
+  /<\/?(?:goal|steering|decisions|files|findings|tasks|observations|open)>/gi
 const XML_BOILERPLATE_RE =
   /<\/?(?:goal|steering|decisions|files|findings|tasks|observations|open)>|\bunknown\b/gi
+const STREAM_NOTE_RE =
+  /\n?\[LLM summary truncated; (?:remaining content elided|partial stream preserved)\]/g
 
 /** Cek apakah satu path relatif terdukung oleh prefix input atau ada di disk (`cwd`). */
 function isPathGrounded(path: string, normalizedPrefix: string, cwd?: string): boolean {
   if (normalizedPrefix.includes(path)) return true
   if (cwd && !isAbsolute(path) && existsSync(join(cwd, path))) return true
   return false
+}
+
+export interface ValidateCompactionOptions {
+  /** Korpus penuh tanpa pemangkasan prompt untuk memverifikasi grounding path nyata. */
+  groundingText?: string
 }
 
 /**
@@ -72,18 +81,25 @@ export function validateCompactionSummary(
   summary: string,
   prefixText: string,
   cwd?: string,
+  opts?: ValidateCompactionOptions,
 ): CompactionValidation {
   // Gerbang tunggal untuk secret: input sudah di-scrub, tapi model bisa
   // membocorkan/mengarang kredensial dari potongan yang ikut terkirim.
   let normalized = scrubSecrets(summary).trim()
 
   // Ringkasan kosong atau bukan ringkasan (dump/echo input) = tak ada gunanya.
-  // Untuk dokumen XML terstruktur, ukur isi efektif tanpa tag/placeholder
-  // "unknown" agar prefix pendek tak ditolak hanya karena boilerplate 8 tag.
+  // Untuk dokumen XML terstruktur (penuh maupun terpotong ≥2 tag seksi), ukur isi
+  // efektif tanpa tag/placeholder "unknown" atau catatan truncasi stream.
   if (normalized.length === 0) return { ok: false, reason: "empty-summary", normalized }
-  const effectiveLen = STRUCTURED_XML_RE.test(normalized)
-    ? normalized.replace(XML_BOILERPLATE_RE, "").replace(/\s+/g, " ").trim().length
-    : normalized.length
+  const xmlTagCount = occurrences(XML_SECTION_TAG_RE, normalized).length
+  const effectiveLen =
+    xmlTagCount >= 2
+      ? normalized
+          .replace(STREAM_NOTE_RE, "")
+          .replace(XML_BOILERPLATE_RE, "")
+          .replace(/\s+/g, " ")
+          .trim().length
+      : normalized.replace(STREAM_NOTE_RE, "").trim().length
   if (effectiveLen >= prefixText.length) {
     return { ok: false, reason: "summary-not-shorter-than-input", normalized }
   }
@@ -96,10 +112,9 @@ export function validateCompactionSummary(
     return { ok: false, reason: "duplicate-previous-context-marker", normalized }
   }
 
-  // Normalisasi `\` → `/` pada prefix agar path Windows (`src\tools\bash.ts`)
-  // yang dinormalisasi model menjadi `src/tools/bash.ts` (termasuk berkas yang
-  // sudah dihapus) tidak salah ditolak sebagai path karangan.
-  const normalizedPrefix = prefixText.replace(/\\/g, "/")
+  // Normalisasi `\` → `/` pada korpus grounding (full prefix + prior bila ada)
+  // agar path Windows atau path panjang dari tool args tetap terverifikasi.
+  const normalizedPrefix = (opts?.groundingText ?? prefixText).replace(/\\/g, "/")
 
   // Path karangan: bila tak disebut di prefix DAN (saat cwd ada) tak ada di
   // disk, itu fakta buatan model — jangan sampai dipersist/di-inject.

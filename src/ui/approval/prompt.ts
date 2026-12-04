@@ -46,6 +46,8 @@ export interface ApprovalRequest {
   canAlways?: boolean
   /** Sinyal abort turn agar modal persetujuan ikut tutup seketika. */
   signal?: AbortSignal
+  /** Callback opsional untuk membedakan batal manual vs idle timeout (F-4). */
+  onCancelReason?: (reason: "user" | "idle" | "abort") => void
 }
 
 // F-APPROVAL-1: label tier risiko yang terlokalisasi — view TIDAK import policy,
@@ -81,6 +83,7 @@ interface ModalRenderState {
   typed: string
   cursor: number
   warned: boolean
+  expanded?: boolean
 }
 
 type ModalCursor =
@@ -127,21 +130,34 @@ function readModalInput<T extends "line" | "choice">(
   mode: T,
   render: (state: ModalRenderState) => void,
   opt: T extends "choice"
-    ? { count: number; quick: Readonly<Record<string, number>> }
-    : { options?: readonly string[] },
+    ? {
+        count: number
+        quick: Readonly<Record<string, number>>
+        expandable?: boolean
+        onCancelReason?: (reason: "user" | "idle" | "abort") => void
+      }
+    : { options?: readonly string[]; onCancelReason?: (reason: "user" | "idle" | "abort") => void },
   signal?: AbortSignal,
 ): Promise<T extends "choice" ? number | null : string | null> {
   type R = T extends "choice" ? number | null : string | null
   return new Promise((resolve, reject) => {
-    const o = opt as { count?: number; quick?: Record<string, number>; options?: readonly string[] }
+    const o = opt as {
+      count?: number
+      quick?: Record<string, number>
+      options?: readonly string[]
+      expandable?: boolean
+      onCancelReason?: (reason: "user" | "idle" | "abort") => void
+    }
     const count = o.count ?? 0
     const quick = o.quick ?? {}
     const lineOptions = o.options ?? []
+    const expandable = o.expandable === true
     let done = false
     let sel = 0
     let optSel = -1
     let lineState: PromptState = createState()
     let warned = false
+    let expanded = false
     let onData!: (chunk: Buffer) => void
     let onResize!: () => void
     const redraw = () => {
@@ -151,6 +167,7 @@ function readModalInput<T extends "line" | "choice">(
           typed: lineState.line,
           cursor: lineState.cursor,
           warned,
+          expanded,
         })
       } catch {}
     }
@@ -166,6 +183,7 @@ function readModalInput<T extends "line" | "choice">(
         for (const k of keys) {
           const key = k.key
           if (key.type === "esc" || key.type === "ctrl-c" || key.type === "ctrl-d") {
+            o.onCancelReason?.("user")
             finish(null as R)
             return true
           }
@@ -196,10 +214,18 @@ function readModalInput<T extends "line" | "choice">(
               sel = count - 1
               changed = true
             } else if (key.type === "char") {
+              const lower = key.ch.toLowerCase()
+              // F-5: tombol `d` (tidak dipakai quickMap) melebarkan/meringkas
+              // preview terpotong di dalam modal yang sama.
+              if (expandable && lower === "d" && quick.d === undefined) {
+                expanded = !expanded
+                changed = true
+                continue
+              }
               // Ketik-cepat: huruf cocok langsung submit. Indeks -1 = sinonim
               // tanpa opsi (mis. `s` saat Always disembunyikan) — abaikan,
               // JANGAN menutup modal sebagai deny.
-              const hit = quick[key.ch.toLowerCase()]
+              const hit = quick[lower]
               if (hit != null && hit >= 0 && hit < count) {
                 finish(hit as R)
                 return true
@@ -246,7 +272,10 @@ function readModalInput<T extends "line" | "choice">(
         warned = true
         redraw()
       },
-      onCancel: () => finish(null as R),
+      onCancel: () => {
+        o.onCancelReason?.("idle")
+        finish(null as R)
+      },
     })
     const finish = (v: R) => {
       if (done) return
@@ -452,20 +481,30 @@ export async function promptAsk(call: ApprovalRequest): Promise<"allow" | "deny"
     // Sisakan ruang vertikal agar header (Tool/Risk) dan seluruh opsi selalu
     // muat terlihat bersama pada terminal pendek (10–14 baris).
     const maxPreviewLines = Math.max(1, Math.min(5, (process.stdout.rows || 24) - 10))
-    const cappedSummary =
-      wrappedSummary.length > maxPreviewLines
+    const expandable = wrappedSummary.length > maxPreviewLines
+    const cappedSummary = expandable
+      ? [
+          ...wrappedSummary.slice(0, maxPreviewLines - 1),
+          `${truncateToWidth(wrappedSummary[maxPreviewLines - 1]!, Math.max(4, previewCols - 1), "")}${glyphs.ellipsis}`,
+        ]
+      : wrappedSummary
+    const summaryLines = cappedSummary.map((ln) => `  ${ln}`)
+    const maxExpandedLines = Math.max(maxPreviewLines, (process.stdout.rows || 24) - 9)
+    const expandedLines = (
+      wrappedSummary.length > maxExpandedLines
         ? [
-            ...wrappedSummary.slice(0, maxPreviewLines - 1),
-            `${truncateToWidth(wrappedSummary[maxPreviewLines - 1]!, Math.max(4, previewCols - 1), "")}${glyphs.ellipsis}`,
+            ...wrappedSummary.slice(0, maxExpandedLines - 1),
+            `${truncateToWidth(wrappedSummary[maxExpandedLines - 1]!, Math.max(4, previewCols - 1), "")}${glyphs.ellipsis}`,
           ]
         : wrappedSummary
-    const summaryLines = cappedSummary.map((ln) => `  ${ln}`)
+    ).map((ln) => `  ${ln}`)
 
     const info = [
       `${c.bold(t("appr.tool"))} ${c.info(toolName)}`,
       ...(riskText ? [`${c.dim(t("appr.risk"))} ${c.info(riskText)}`] : []),
     ]
     const modalBody = [...info, ...summaryLines]
+    const expandedModalBody = [...info, ...expandedLines]
     // Transkrip menyertakan batang judul; modal memakai bar title kotak.
     const block = [
       ``,
@@ -489,12 +528,17 @@ export async function promptAsk(call: ApprovalRequest): Promise<"allow" | "deny"
     quickMap.s = choices.findIndex((ch) => ch.value === "always")
     quickMap.t = choices.findIndex((ch) => ch.value === "deny")
 
-    const choiceHint = hintLine([
-      { key: glyphs.upDown, label: t("hint.move") },
-      { key: `${alwaysAvailable ? "y/a/n/" : "y/n/"}Enter`, label: t("hint.select") },
-    ])
+    const makeChoiceHint = (isExpanded: boolean) =>
+      hintLine([
+        { key: glyphs.upDown, label: t("hint.move") },
+        { key: `${alwaysAvailable ? "y/a/n/" : "y/n/"}Enter`, label: t("hint.select") },
+        ...(expandable
+          ? [{ key: "d", label: t(isExpanded ? "appr.summaryToggle" : "appr.detailToggle") }]
+          : []),
+      ])
     const idleHint = c.error(t("form.idleWarning", { s: Math.ceil(IDLE_CANCEL_MS / 1000) }))
     let pickedIndex: number | null = null
+    let cancelReason: "user" | "idle" | "abort" | null = null
     if (sink) {
       sink.pushBlock(block)
       sink.repaint()
@@ -502,25 +546,33 @@ export async function promptAsk(call: ApprovalRequest): Promise<"allow" | "deny"
       try {
         pickedIndex = await readModalInput(
           "choice",
-          ({ sel, warned }) => {
+          ({ sel, warned, expanded }) => {
             const rendered = choices.map((ch, i) => listRow(ch.label, i === sel))
             paintModal(
               sink,
               {
                 title: t("appr.title"),
-                body: modalBody,
-                footer: warned ? idleHint : choiceHint,
+                body: expanded ? expandedModalBody : modalBody,
+                footer: warned ? idleHint : makeChoiceHint(expanded === true),
                 escHint: true,
               },
               ["", ...rendered],
               { kind: "choice", selected: sel },
             )
           },
-          { count: choices.length, quick: quickMap },
+          {
+            count: choices.length,
+            quick: quickMap,
+            expandable,
+            onCancelReason: (r) => {
+              cancelReason = r
+            },
+          },
           call.signal,
         )
       } catch (e) {
         if (call.signal?.aborted || (e as { name?: string })?.name === "AbortError") {
+          cancelReason = "abort"
           pickedIndex = null
         } else {
           throw e
@@ -542,12 +594,16 @@ export async function promptAsk(call: ApprovalRequest): Promise<"allow" | "deny"
 
     // Batal/indeks di luar rentang = deny (fail-closed).
     const chosen = pickedIndex != null ? choices[pickedIndex] : undefined
+    const reason = cancelReason as "user" | "idle" | "abort" | null
+    if (!chosen && reason) call.onCancelReason?.(reason)
     const decisionKey =
       chosen?.value === "allow"
         ? ("appr.decAllow" as const)
         : chosen?.value === "always"
           ? ("appr.decAlways" as const)
-          : ("appr.decDeny" as const)
+          : reason === "idle"
+            ? ("appr.decIdle" as const)
+            : ("appr.decDeny" as const)
     const decision = t(decisionKey)
     // Keputusan dicatat di transkrip (jejak audit); warisan mengandalkan
     // scrollback askLine yang terhapus repaint.

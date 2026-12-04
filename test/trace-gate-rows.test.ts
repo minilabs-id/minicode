@@ -37,6 +37,7 @@ test("buildGateToolTraceRows: denied/invalid, dedup, args ringkas", () => {
   const traced = new Set(["d"])
   const rows = buildGateToolTraceRows({
     sessionId: "s",
+    runId: "run_1",
     step,
     tracedIds: traced,
     timestamp: "2026-12-02T00:00:00.000Z",
@@ -46,7 +47,9 @@ test("buildGateToolTraceRows: denied/invalid, dedup, args ringkas", () => {
   })
   expect(rows.length).toBe(2)
   expect(rows[0]).toMatchObject({
+    runId: "run_1",
     tool: "bash",
+    toolCallId: "a",
     denied: true,
     denyReason: "bash-guard",
     args: "cmd=x",

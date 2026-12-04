@@ -4,6 +4,7 @@ import { loadConfig, saveLastModel } from "../src/config.ts"
 import type { Usage } from "../src/policy/usage.ts"
 import { refreshProviderModels } from "../src/providers/provision.ts"
 import type { RuntimeProductionMode } from "../src/runtime/production-execution.ts"
+import { describeSessionHolder, isProcessAlive } from "../src/session/authority.ts"
 import { resolveSessionDisplayTarget } from "../src/session/identity.ts"
 import {
   listSessions,
@@ -343,7 +344,11 @@ function printStatus(ctx: CommandContext): void {
 async function resumeById(
   target: string,
   ctx: CommandContext,
-  opts?: { allowEmpty?: boolean; env?: Record<string, string> },
+  opts?: {
+    allowEmpty?: boolean
+    env?: Record<string, string>
+    isRewindFlow?: boolean
+  },
 ): Promise<boolean> {
   const canonical = resolveSessionDisplayTarget(target, ctx.cwd)
   const sess = loadSession(canonical, ctx.cwd)
@@ -351,6 +356,35 @@ async function resumeById(
     printCommandLines([t("sess.notFound", { id: sanitizeAnsiLine(target) })])
     return false
   }
+  // Jangan respawn ke sesi yang sama ketika user memilihnya dari /sessions atau /resume.
+  if (!opts?.isRewindFlow && canonical === ctx.sessionId) {
+    printCommandLines([t("sess.alreadyCurrent", { id: sanitizeAnsiLine(canonical) })])
+    return false
+  }
+  const rawSessCwd = typeof sess.cwd === "string" ? sess.cwd : ""
+  const safeSessCwd =
+    rawSessCwd.length > 0 && !/[\p{Cc}\p{Cf}]/u.test(rawSessCwd) && existsSync(rawSessCwd)
+      ? rawSessCwd
+      : undefined
+  const targetCwd = safeSessCwd ?? ctx.cwd
+
+  // Cek status lease sebelum melepas TUI induk: PID hidup -> tolak rapi di TUI
+  // yang masih hidup; PID mati -> teruskan `--takeover` otomatis.
+  let needsDeadPidTakeover = false
+  try {
+    const holder = describeSessionHolder(canonical, targetCwd)
+    if (holder.active && holder.pid !== process.pid) {
+      if (holder.pid !== null && !isProcessAlive(holder.pid)) {
+        needsDeadPidTakeover = true
+      } else {
+        printCommandLines([t("sess.busy", { id: sanitizeAnsiLine(canonical) })])
+        return false
+      }
+    }
+  } catch {
+    // Biarkan startup anak yang melakukan verifikasi otoritatif bila pembacaan lease gagal.
+  }
+
   // Anak stdio-inherit memakai terminal yang sama; App TUI sudah melepas
   // terminal + menutup lease sesi induk lewat onBeforeSpawn, dan fungsi ini
   // menunggu anak selesai sebelum proses induk keluar (mencegah race app.resume).
@@ -360,18 +394,32 @@ async function resumeById(
     await ctx.onBeforeSpawn?.()
   } catch {}
   const entryPath = resolvePath(import.meta.dir, "index.ts")
+  const childEnv: Record<string, string | undefined> = {
+    ...process.env,
+    MINICODE_RESUME_NEW: "1",
+  }
+  delete childEnv.MINICODE_REWIND_DRAFT
+  delete childEnv.MINICODE_REWIND_NOTICE
+  if (!opts?.isRewindFlow) childEnv.MINICODE_SKIP_ACTIVE_REWIND = "1"
+  else delete childEnv.MINICODE_SKIP_ACTIVE_REWIND
+
+  const permLower = ctx.permissionMode?.toLowerCase()
   const child = spawn(
     process.execPath,
-    buildResumeSpawnArgs(entryPath, canonical, ctx.cwd, ctx.runtimeMode, {
+    buildResumeSpawnArgs(entryPath, canonical, targetCwd, ctx.runtimeMode, {
       allowLocalConfig: ctx.allowLocalConfig,
-      ask: ctx.permissionMode?.toLowerCase() === "ask",
+      ask: permLower === "ask",
+      ...(permLower === "allow_all" ? { allowAll: true } : {}),
       schedulerEnabled: ctx.scheduler?.handle.enabled === true,
-      workMode: ctx.workMode,
+      // Pada /undo & /redo pertahankan workMode sekarang agar keamanan berkas konsisten;
+      // pada /sessions & /resume biarkan sesi tujuan memulihkan work_mode tersimpannya.
+      ...(opts?.isRewindFlow ? { workMode: ctx.workMode } : {}),
       model: ctx.currentModel,
       sandbox: ctx.sandbox,
       budget: ctx.budget,
+      ...(needsDeadPidTakeover ? { takeover: true } : {}),
     }),
-    { stdio: "inherit", env: { ...process.env, MINICODE_RESUME_NEW: "1", ...opts?.env } },
+    { stdio: "inherit", env: { ...childEnv, ...opts?.env } },
   )
   process.stdin.pause()
   const code = await waitChildExit(child)
@@ -395,11 +443,13 @@ export function buildResumeSpawnArgs(
   opts?: {
     allowLocalConfig?: boolean
     ask?: boolean
+    allowAll?: boolean
     schedulerEnabled?: boolean
     workMode?: string
     model?: string
     sandbox?: string
     budget?: number
+    takeover?: boolean
   },
 ): string[] {
   const workModeArg = opts?.workMode ? opts.workMode.toUpperCase() : undefined
@@ -410,6 +460,7 @@ export function buildResumeSpawnArgs(
     ...(runtimeMode ? ["--runtime", runtimeMode] : []),
     ...(opts?.allowLocalConfig ? ["--allow-local-config"] : []),
     ...(opts?.ask ? ["--ask"] : []),
+    ...(opts?.allowAll ? ["--allow-all"] : []),
     ...(opts?.schedulerEnabled ? ["--enable-scheduler"] : []),
     ...(workModeArg ? ["--work-mode", workModeArg] : []),
     ...(opts?.model ? ["--model", opts.model] : []),
@@ -417,6 +468,7 @@ export function buildResumeSpawnArgs(
     ...(opts?.budget !== undefined && Number.isFinite(opts.budget)
       ? ["--budget", String(opts.budget)]
       : []),
+    ...(opts?.takeover ? ["--takeover"] : []),
   ]
 }
 
@@ -621,7 +673,7 @@ async function handleUndoCommand(args: string, ctx: CommandContext): Promise<voi
     printCommandLines(out)
     return
   }
-  let index: number
+  let target: (typeof turns)[number] | undefined
   if (!raw && process.stdin.isTTY && process.stdout.isTTY) {
     const { runPicker } = await import("../src/ui/screens/picker.ts")
     let picked: string | undefined
@@ -631,7 +683,7 @@ async function handleUndoCommand(args: string, ctx: CommandContext): Promise<voi
       filterable: true,
       items: [...turns].reverse().map((turn) => ({
         name: `${turn.ordinal}. ${oneLine(turn.prompt)}`,
-        provider: "",
+        provider: turn.checkpointId && turn.checkpointId !== "none" ? t("undo.filesTag") : "",
         value: String(turn.ordinal),
       })),
       onPick: (value) => {
@@ -640,20 +692,20 @@ async function handleUndoCommand(args: string, ctx: CommandContext): Promise<voi
       onCancel: () => {},
     })
     if (!picked) return
-    index = Number(picked) - 1
+    const ord = Number(picked)
+    target = turns.find((item) => item.ordinal === ord) ?? turns[ord - 1]
   } else if (!raw || raw === "last") {
-    index = turns.length - 1
+    target = turns[turns.length - 1]
   } else {
     const n = Number(raw)
     if (!Number.isInteger(n) || n < 1) {
       printCommandLines([t("undo.usage", { max: turns.length })])
       return
     }
-    index = n - 1
+    target = turns.find((item) => item.ordinal === n) ?? turns[n - 1]
   }
-  const target = turns[index]
   if (!target) {
-    printCommandLines([t("undo.range", { n: raw, max: turns.length })])
+    printCommandLines([t("undo.range", { n: raw || String(turns.length), max: turns.length })])
     return
   }
 
@@ -675,6 +727,7 @@ async function handleUndoCommand(args: string, ctx: CommandContext): Promise<voi
     const notice = encodeEnvText(t("undo.branchNotice", { n: target.ordinal, id: ctx.sessionId }))
     await resumeById(result.branchId, ctx, {
       allowEmpty: true,
+      isRewindFlow: true,
       env: { MINICODE_REWIND_DRAFT: "1", MINICODE_REWIND_NOTICE: notice },
     })
   } catch (error) {
@@ -727,6 +780,7 @@ async function handleRedoCommand(ctx: CommandContext): Promise<void> {
     )
     await resumeById(record.sourceSessionId, ctx, {
       allowEmpty: true,
+      isRewindFlow: true,
       env: { MINICODE_REWIND_NOTICE: notice },
     })
   } catch (error) {
@@ -1017,7 +1071,7 @@ export async function handleBuiltinCommand(
           return sanitizeAnsiLine(id)
         }
       }
-      const rows = listSessions(ctx.cwd).slice(0, 25)
+      const rows = listSessions(ctx.cwd, args ? undefined : { excludeEmpty: true }).slice(0, 25)
       if (rows.length === 0) {
         console.log(`\n${t("cmd.noSessions")}`)
       } else if (!args) {
@@ -1036,7 +1090,7 @@ export async function handleBuiltinCommand(
             showTitle: true,
             items: rows.map((r) => ({
               name: `${humanName(r.id, r.created_at)} · ${r.cwd ? sanitizeAnsiLine(shortDir(r.cwd)) : "(cwd)"} · ${sanitizeAnsiLine(r.id)} · ${new Date(r.created_at).toLocaleString()}`,
-              provider: "",
+              provider: r.id === ctx.sessionId ? t("sess.currentTag") : "",
               value: r.id,
               category: "session",
             })),

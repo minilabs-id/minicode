@@ -75,18 +75,76 @@ function verticalField(header: string, value: string, width: number, ellipsis: s
   return truncateToWidth(`${prefix} ${shown}`, safeWidth, ellipsis)
 }
 
-function renderVertical(table: GridTable, width: number, ellipsis: string): string[] {
+function renderVertical(
+  table: GridTable,
+  width: number,
+  ellipsis: string,
+  opts: { wrap?: boolean; styleHeader?: boolean; formatCell?: (v: string) => string } = {},
+): string[] {
+  const safeWidth = Math.max(1, width)
+  if (opts.wrap) {
+    // Mode markdown sempit (kartu vertikal): wrap isi agar info tidak hilang
+    // dan pisahkan tiap baris record dengan garis tipis agar tetap terbaca.
+    const rule = c.dim(glyphs.hLine.repeat(Math.min(16, safeWidth)))
+    const out: string[] = []
+    const formatField = (header: string, rawVal: string): string[] => {
+      const h = cleanCell(header)
+      const val = opts.formatCell ? opts.formatCell(cleanCell(rawVal)) : cleanCell(rawVal)
+      const plainPrefix = `${truncateToWidth(h, Math.max(1, safeWidth - 2), ellipsis)}:`
+      const styledPrefix = opts.styleHeader ? c.bold(c.accent(plainPrefix)) : plainPrefix
+      const prefixW = displayWidth(plainPrefix)
+      const firstBudget = safeWidth - prefixW - 1
+      if (firstBudget >= 4) {
+        const firstLineBudget = firstBudget
+        const wrapped = wrapByWidth(val, safeWidth, { hangingIndent: "  " })
+        // Jika baris pertama pendek agar muat di samping `Label: `, susun inline;
+        // kalau terlalu sempit, taruh isi di baris bawah dengan indent 2 spasi.
+        if (wrapped.length === 1 && displayWidth(wrapped[0]!) <= firstLineBudget) {
+          return [`${styledPrefix} ${wrapped[0]!}`]
+        }
+        const inlineLines = wrapByWidth(`${plainPrefix} ${val}`, safeWidth, { hangingIndent: "  " })
+        return inlineLines.map((line, idx) => {
+          if (idx === 0 && opts.styleHeader && line.startsWith(plainPrefix)) {
+            return styledPrefix + line.slice(plainPrefix.length)
+          }
+          return line
+        })
+      }
+      const lines = [truncateToWidth(styledPrefix, safeWidth, ellipsis)]
+      if (val) lines.push(...wrapByWidth(val, safeWidth, { hangingIndent: "  " }))
+      return lines
+    }
+    if (table.rows.length === 0) {
+      for (const header of table.headers) {
+        const text = opts.styleHeader
+          ? c.bold(c.accent(truncateToWidth(cleanCell(header), safeWidth, ellipsis)))
+          : truncateToWidth(cleanCell(header), safeWidth, ellipsis)
+        out.push(text)
+      }
+      return out
+    }
+    for (let r = 0; r < table.rows.length; r++) {
+      if (r > 0) out.push(rule)
+      const row = table.rows[r]!
+      const lines: string[] = []
+      for (let i = 0; i < table.headers.length; i++) {
+        lines.push(...formatField(table.headers[i] ?? "", row[i] ?? ""))
+      }
+      if (lines.length) out.push(lines.join("\n"))
+    }
+    return out
+  }
   const out: string[] = []
   for (const row of table.rows) {
     const fields: string[] = []
     for (let i = 0; i < table.headers.length; i++) {
-      fields.push(verticalField(table.headers[i] ?? "", row[i] ?? "", width, ellipsis))
+      fields.push(verticalField(table.headers[i] ?? "", row[i] ?? "", safeWidth, ellipsis))
     }
     if (fields.length) out.push(fields.join("\n"))
   }
   if (out.length === 0) {
     for (const header of table.headers)
-      out.push(truncateToWidth(cleanCell(header), Math.max(1, width), ellipsis))
+      out.push(truncateToWidth(cleanCell(header), safeWidth, ellipsis))
   }
   return out
 }
@@ -96,12 +154,22 @@ function requestedWidth(value: number | undefined): number | undefined {
   return Math.max(0, Math.trunc(value))
 }
 
-function naturalWidths(table: GridTable, maxCellWidth: number): number[] {
+function cellPlainText(value: unknown, formatCell?: (v: string) => string): string {
+  const cleaned = cleanCell(value)
+  return formatCell ? stripSgr(formatCell(cleaned)) : cleaned
+}
+
+function naturalWidths(
+  table: GridTable,
+  maxCellWidth: number,
+  formatCell?: (v: string) => string,
+): number[] {
   return table.headers.map((header, i) => {
     const requested = requestedWidth(table.widths?.[i])
     if (requested != null) return requested
-    let max = displayWidth(cleanCell(header))
-    for (const row of table.rows) max = Math.max(max, displayWidth(cleanCell(row[i])))
+    let max = displayWidth(cellPlainText(header, formatCell))
+    for (const row of table.rows)
+      max = Math.max(max, displayWidth(cellPlainText(row[i], formatCell)))
     return Math.min(max, maxCellWidth)
   })
 }
@@ -112,15 +180,13 @@ function naturalWidths(table: GridTable, maxCellWidth: number): number[] {
  * Lebar kolom 1 memotong grapheme 2 kolom (CJK/emoji) sehingga baris data
  * menjadi lebih lebar dari border — terminal membungkusnya sendiri dan tinggi
  * frame meleset (audit 2026-11-12, MEDIUM-8). Kolom yang isinya memuat
- * grapheme 2 kolom minimal 2 (dibatasi lebar naturalnya).
+ * grapheme 2 kolom minimal 2.
  */
-function atomicMinimums(table: GridTable, natural: readonly number[]): number[] {
+function atomicMinimums(table: GridTable, formatCell?: (v: string) => string): number[] {
   return table.headers.map((_, col) => {
-    const naturalW = natural[col] ?? 1
-    if (naturalW >= 2) return 1
     const cells = [table.headers[col] ?? "", ...table.rows.map((row) => row[col] ?? "")]
     for (const cell of cells) {
-      for (const g of segmentGraphemes(cleanCell(cell))) {
+      for (const g of segmentGraphemes(cellPlainText(cell, formatCell))) {
         if (graphemeWidth(g) >= 2) return 2
       }
     }
@@ -150,12 +216,16 @@ const MAX_MD_FAIR_MINIMUM = 14
  * di satu baris tidak memborong seluruh lebar terminal, dan tak pernah
  * melebihi lebar natural kolom itu sendiri.
  */
-function fairMinimums(table: GridTable, natural: readonly number[]): number[] {
+function fairMinimums(
+  table: GridTable,
+  natural: readonly number[],
+  formatCell?: (v: string) => string,
+): number[] {
   return natural.map((value, col) => {
     let longestToken = Math.min(value, MIN_MD_CONTENT_WIDTH)
     const cells = [table.headers[col] ?? "", ...table.rows.map((row) => row[col] ?? "")]
     for (const cell of cells) {
-      for (const token of cleanCell(cell).split(/\s+/)) {
+      for (const token of cellPlainText(cell, formatCell).split(/\s+/)) {
         longestToken = Math.max(longestToken, displayWidth(token))
       }
     }
@@ -166,33 +236,64 @@ function fairMinimums(table: GridTable, natural: readonly number[]): number[] {
 function fitWidths(
   natural: readonly number[],
   budget: number,
-  minimums: number[],
+  minimums: readonly number[],
+  hardFloors: readonly number[],
 ): number[] | null {
-  const widths = natural.map((value, i) => Math.max(minimums[i]!, value))
-  const naturalTotal = widths.reduce((sum, value) => sum + value, 0)
-  if (naturalTotal <= budget) return widths
-  const floor = minimums.reduce((sum, value) => sum + value, 0)
-  // Minimum bersama lebih besar dari ruang tersedia: susutkan SEMUA minimum
-  // secara proporsional (bukan menyerah ke render vertical) — geometri tabel
-  // dipertahankan dan tiap kolom tetap dapat bagian sebanding lebar isinya.
-  const scale = floor > budget && floor > 0 ? budget / floor : 1
-  const applied =
-    scale >= 1
-      ? minimums
-      : minimums.map((m, i) => Math.max(1, Math.min(natural[i] || 1, Math.floor(m * scale))))
-  const appliedFloor = applied.reduce((sum, value) => sum + value, 0)
-  const room = budget - appliedFloor
-  if (room < 0) return null
-  const extras = widths.map((value, i) => value - applied[i]!)
+  const ideal = natural.map((value, i) => Math.max(hardFloors[i]!, value))
+  const naturalTotal = ideal.reduce((sum, value) => sum + value, 0)
+  if (naturalTotal <= budget) return ideal
+
+  const hardSum = hardFloors.reduce((sum, value) => sum + value, 0)
+  if (budget < hardSum) return null
+
+  const boundedMins = minimums.map((m, i) => Math.max(hardFloors[i]!, Math.min(ideal[i]!, m)))
+  const minSum = boundedMins.reduce((sum, value) => sum + value, 0)
+  let applied: number[]
+  if (minSum <= budget) {
+    applied = boundedMins
+  } else {
+    // Budget lebih sempit dari ideal minimum bersama: susutkan kelebihan di atas
+    // hardFloor secara proporsional agar CJK/emoji tetap aman dan grid tetap muat.
+    const slack = budget - hardSum
+    const flex = boundedMins.map((m, i) => Math.max(0, m - hardFloors[i]!))
+    const flexSum = flex.reduce((sum, value) => sum + value, 0)
+    applied = hardFloors.map((h, i) =>
+      flexSum > 0 ? h + Math.floor((flex[i]! * slack) / flexSum) : h,
+    )
+  }
+
+  const room = budget - applied.reduce((sum, value) => sum + value, 0)
+  if (room <= 0) return applied
+
+  const widths = [...applied]
+  const extras = ideal.map((value, i) => Math.max(0, value - widths[i]!))
   const extraTotal = extras.reduce((sum, value) => sum + value, 0)
-  if (extraTotal <= 0) return null
-  let assigned = 0
+  if (extraTotal <= 0) return widths
+
+  let remaining = room
+  const remainders: { idx: number; rem: number }[] = []
   for (let i = 0; i < widths.length; i++) {
-    const share =
-      i === widths.length - 1 ? room - assigned : Math.floor((extras[i]! * room) / extraTotal)
-    const amount = Math.min(extras[i]!, Math.max(0, share))
-    widths[i] = applied[i]! + amount
-    assigned += amount
+    const share = Math.floor((extras[i]! * room) / extraTotal)
+    const add = Math.min(extras[i]!, share)
+    widths[i] = widths[i]! + add
+    remaining -= add
+    if (widths[i]! < ideal[i]!) {
+      remainders.push({ idx: i, rem: (extras[i]! * room) % extraTotal })
+    }
+  }
+  // Bagi sisa pembulatan 1-per-1 agar ruang layar tidak terbuang.
+  remainders.sort((a, b) => b.rem - a.rem || extras[b.idx]! - extras[a.idx]!)
+  for (let pass = 0; remaining > 0 && remainders.length > 0; pass++) {
+    let progressed = false
+    for (const item of remainders) {
+      if (remaining <= 0) break
+      if (widths[item.idx]! < ideal[item.idx]!) {
+        widths[item.idx]! += 1
+        remaining -= 1
+        progressed = true
+      }
+    }
+    if (!progressed || pass > budget) break
   }
   return widths
 }
@@ -270,7 +371,7 @@ function renderBorderedGrid(
   }
   const headerCols = table.headers.map((v, i) => {
     const rendered = options.formatCell?.(cleanCell(v)) ?? cleanCell(v)
-    const styled = styleHeader ? c.bold(c.accent(rendered)) : rendered
+    const styled = styleHeader ? c.bold(c.accent(stripSgr(rendered))) : rendered
     return wrapByWidth(styled, widths[i]!).map((l) =>
       alignCell(fitCellLine(l, widths[i]!), widths[i]!, aligns[i] ?? "left"),
     )
@@ -285,11 +386,19 @@ function renderBorderedGrid(
   const out: string[] = [horiz(g.tl, g.tm, g.tr)]
   const headerHeight = headerCols.reduce((m, lines) => Math.max(m, lines.length), 1)
   for (let li = 0; li < headerHeight; li++) out.push(rowLine(headerCols, li))
-  out.push(horiz(g.ml, g.mm, g.mr))
-  for (const row of table.rows) {
-    const cols = row.map((_, i) => cellLines(row[i] ?? "", i))
-    const height = cols.reduce((m, lines) => Math.max(m, lines.length), 0)
-    for (let li = 0; li < height; li++) out.push(rowLine(cols, li))
+  if (table.rows.length > 0) {
+    out.push(horiz(g.ml, g.mm, g.mr))
+    for (let r = 0; r < table.rows.length; r++) {
+      // Garis pemisah antar-baris agar baris wrap tidak menyatu secara visual.
+      if (r > 0) out.push(horiz(g.ml, g.mm, g.mr))
+      const row = table.rows[r]!
+      const cols = table.headers.map((_, i) => cellLines(row[i] ?? "", i))
+      const height = Math.max(
+        1,
+        cols.reduce((m, lines) => Math.max(m, lines.length), 1),
+      )
+      for (let li = 0; li < height; li++) out.push(rowLine(cols, li))
+    }
   }
   out.push(horiz(g.bl, g.bm, g.br))
   const pad = margin > 0 ? " ".repeat(margin) : ""
@@ -304,16 +413,6 @@ export function renderGridTable(table: GridTable, options: GridRenderOptions = {
     ? Math.max(1, Math.trunc(requestedTotalWidth))
     : getTerminalWidth()
   const ellipsis = options.ellipsis ?? glyphs.ellipsis
-  const requestedMaxCellWidth = options.maxCellWidth ?? DEFAULT_MAX_CELL_WIDTH
-  const maxCellWidth = Number.isFinite(requestedMaxCellWidth)
-    ? Math.max(1, Math.trunc(requestedMaxCellWidth))
-    : DEFAULT_MAX_CELL_WIDTH
-  const requestedMinCellWidth = options.minCellWidth ?? MIN_CONTENT_WIDTH
-  const minCellWidth = Number.isFinite(requestedMinCellWidth)
-    ? Math.max(1, Math.trunc(requestedMinCellWidth))
-    : MIN_CONTENT_WIDTH
-  // Overhead batas: format kotak `│ c │` memakan 2 kolom lebih banyak per baris
-  // (baris batas `│` + padding) daripada format separator lama ` c ` + spasi.
   // Margin kiri kotak tabel diselaraskan dengan margin area teks asisten,
   // kecuali pemanggil (TUI frame-padded) eksplisit menimpa via `outerMargin`.
   const resolvedMargin =
@@ -325,23 +424,45 @@ export function renderGridTable(table: GridTable, options: GridRenderOptions = {
     ? table.headers.length * 3 + 1 + boxMargin
     : table.headers.length * 3 - 1
   const budget = width - overhead
-  const natural = naturalWidths(table, maxCellWidth)
-  const atomic = atomicMinimums(table, natural).map((m) =>
+  // Tabel dengan wrap (jawaban model) memakai lebar penuh budget pada layar
+  // lega alih-alih terkunci plafon 50 kolom.
+  const defaultMaxCellW = options.wrap
+    ? Math.max(DEFAULT_MAX_CELL_WIDTH, budget)
+    : DEFAULT_MAX_CELL_WIDTH
+  const requestedMaxCellWidth = options.maxCellWidth ?? defaultMaxCellW
+  const maxCellWidth = Number.isFinite(requestedMaxCellWidth)
+    ? Math.max(1, Math.trunc(requestedMaxCellWidth))
+    : defaultMaxCellW
+  const requestedMinCellWidth = options.minCellWidth ?? MIN_CONTENT_WIDTH
+  const minCellWidth = Number.isFinite(requestedMinCellWidth)
+    ? Math.max(1, Math.trunc(requestedMinCellWidth))
+    : MIN_CONTENT_WIDTH
+  const natural = naturalWidths(table, maxCellWidth, options.formatCell)
+  const hardFloors = atomicMinimums(table, options.formatCell)
+  const atomic = hardFloors.map((m) =>
     Math.max(m, Math.min(minCellWidth, ...natural.map((value) => Math.max(1, value)))),
   )
-  // Tabel jawaban model boleh lebih "pintar" memilih minimum: kolom identifier
-  // tak boleh terbelah di tengah token hanya untuk memberi kolom prosa kolam
-  // yang sama. Tabel UI internal (config/sessions/skills) tetap memakai minimum
-  // atomik sempit — kolom pendeknya memang pendek.
-  const minimums = options.fairMinimums ? fairMinimums(table, natural) : atomic
+  // Tabel jawaban model memakai minimum token-aware (`fairMinimums`) serta
+  // menyusut proporsional pada layar sedang alih-alih cepat menyerah ke vertikal.
+  const minimums = options.fairMinimums ? fairMinimums(table, natural, options.formatCell) : atomic
+  const styleHeader = options.styleHeader !== false
+  const boxTooNarrow =
+    options.box === true &&
+    (budget < hardFloors.reduce((sum, value) => sum + value, 0) ||
+      (table.headers.length > 2 && budget < table.headers.length * 4))
+  const flatTooNarrow =
+    !options.box &&
+    ((width < 40 && table.headers.length > 3) ||
+      budget < minimums.reduce((sum, value) => sum + value, 0))
   const widths =
-    (width < 40 && table.headers.length > 3) ||
-    budget < minimums.reduce((sum, value) => sum + value, 0)
-      ? null
-      : fitWidths(natural, budget, minimums)
+    boxTooNarrow || flatTooNarrow ? null : fitWidths(natural, budget, minimums, hardFloors)
   if (!widths) {
     const vMargin = options.box ? resolvedMargin : 0
-    const lines = renderVertical(table, Math.max(1, width - vMargin), ellipsis)
+    const lines = renderVertical(table, Math.max(1, width - vMargin), ellipsis, {
+      wrap: options.wrap,
+      styleHeader,
+      formatCell: options.formatCell,
+    })
       .join("\n")
       .split("\n")
     const pad = vMargin > 0 ? " ".repeat(vMargin) : ""
@@ -349,7 +470,6 @@ export function renderGridTable(table: GridTable, options: GridRenderOptions = {
   }
 
   const aligns = table.aligns ?? table.headers.map(() => "left" as const)
-  const styleHeader = options.styleHeader !== false
 
   if (options.box) return renderBorderedGrid(table, widths, aligns, styleHeader, options, boxMargin)
 

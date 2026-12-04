@@ -6,6 +6,29 @@ import { pipeline, Readable } from "node:stream"
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib"
 import { isPrivateHost } from "./net.ts"
 
+export type PublicHttpErrorCode = "dns_unresolved" | "private_host_blocked"
+
+/**
+ * Error terstruktur jalur HTTP publik agar lapisan atas (web_fetch, MCP HTTP,
+ * pricing) membedakan kegagalan jaringan/DNS dari blokir kebijakan SSRF.
+ */
+export class PublicHttpError extends Error {
+  readonly code: PublicHttpErrorCode
+  readonly hostname: string
+
+  constructor(
+    code: PublicHttpErrorCode,
+    hostname: string,
+    message: string,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options)
+    this.name = "PublicHttpError"
+    this.code = code
+    this.hostname = hostname
+  }
+}
+
 export interface PinnedRequestInit {
   signal: AbortSignal
   headers: Record<string, string>
@@ -26,7 +49,7 @@ export async function fetchPinnedUrl(url: URL, init: PinnedRequestInit): Promise
   const allowPrivate = init.allowPrivateHost === true
   const hostname = url.hostname.replace(/^\[|\]$/g, "")
   if (!allowPrivate && isPrivateHost(hostname)) {
-    throw new Error(`blocked private host: ${hostname}`)
+    throw new PublicHttpError("private_host_blocked", hostname, `blocked private host: ${hostname}`)
   }
   const family = isIP(hostname)
   let addresses: { address: string; family: number }[]
@@ -44,20 +67,40 @@ export async function fetchPinnedUrl(url: URL, init: PinnedRequestInit): Promise
           if (signal.aborted) onAbort()
         }),
       ])
-    } catch {
+    } catch (err) {
       init.signal.throwIfAborted()
-      throw new Error(`blocked private host: ${hostname} (DNS resolution failed)`)
+      const errObj = err as { code?: unknown; name?: unknown } | undefined
+      const code =
+        typeof errObj?.code === "string" && errObj.code
+          ? errObj.code
+          : typeof errObj?.name === "string" && errObj.name && errObj.name !== "Error"
+            ? errObj.name
+            : "DNS_FAILED"
+      // Fail-closed tetap berlaku, tetapi dilaporkan sebagai error jaringan/DNS
+      // agar tidak menuduh host publik melanggar kebijakan SSRF.
+      throw new PublicHttpError(
+        "dns_unresolved",
+        hostname,
+        `dns resolution failed for ${hostname} (${code}); check network/DNS/VPN and retry`,
+        { cause: err },
+      )
     } finally {
       signal.removeEventListener("abort", onAbort)
     }
   }
+  if (!addresses.length) {
+    throw new PublicHttpError(
+      "dns_unresolved",
+      hostname,
+      `dns resolution failed for ${hostname} (empty answer); check network/DNS/VPN and retry`,
+    )
+  }
   if (
-    !addresses.length ||
     addresses.some(
       (entry) => !isIP(entry.address) || (!allowPrivate && isPrivateHost(entry.address)),
     )
   ) {
-    throw new Error(`blocked private host: ${hostname}`)
+    throw new PublicHttpError("private_host_blocked", hostname, `blocked private host: ${hostname}`)
   }
   init.signal.throwIfAborted()
   const target = new URL(url)

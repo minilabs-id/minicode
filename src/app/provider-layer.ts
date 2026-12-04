@@ -2,6 +2,7 @@ import { createOpenAICompatProvider } from "#minicore/providers/openai-compat.ts
 import { loadConfig, type MinicodeConfig } from "../config.ts"
 import { resolveContextWindow } from "../policy/context-window.ts"
 import type { RateLimiter } from "../policy/ratelimit.ts"
+import { getRecoveryProfile, resolveNetworkProfile } from "../policy/recovery-budget.ts"
 import { createAnthropicProvider } from "../providers/anthropic.ts"
 import { buildProviderListAsync } from "../providers/build.ts"
 import { withStreamGuards } from "../providers/guards.ts"
@@ -131,6 +132,7 @@ export async function createProviderLayer(opts: {
   const router = createRouterProvider({
     providers,
     contextWindowTokensForModel: (model) => resolveContextWindow(cfg, model).tokens,
+    maxRetryAfterMs: getRecoveryProfile(resolveNetworkProfile(cfg.networkProfile)).retryAfterMaxMs,
     ...(opts.rateLimiter ? { limiter: opts.rateLimiter } : {}),
   })
   currentRouter = router

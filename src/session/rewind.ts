@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { type FileHandle, mkdir, open, readFile, rm, stat } from "node:fs/promises"
+import { type FileHandle, mkdir, open, readFile, rename, rm, stat } from "node:fs/promises"
 import { hostname, uptime } from "node:os"
 import { join, resolve } from "node:path"
 import { atomicWriteText } from "../lib/atomic-write.ts"
@@ -15,6 +15,7 @@ import {
   type Checkpoint,
   captureWorkspaceSafety,
   loadCheckpointManifest,
+  pinBranchCheckpoints,
   saveCheckpointManifest,
   type WorkspaceSafetySnapshot,
   workspaceChangedPaths,
@@ -23,7 +24,9 @@ import {
   branchSession,
   deleteSession,
   getActiveRun,
+  getRun,
   hasExplicitFileMutationAtOrAfter,
+  hasExplicitFileMutationInRange,
   listSessionTurns,
   loadPresentationEvents,
   loadSession,
@@ -40,6 +43,7 @@ export interface UserTurn {
   eventSeq: number
   beforeSeq?: number
   beforeMessages?: unknown[]
+  beforeMessagesPruned?: boolean
   checkpointId?: string | null
   status?: string
 }
@@ -103,6 +107,7 @@ export function listUserTurns(sessionId: string, cwd?: string): UserTurn[] {
         eventSeq: turn.beforeEventSeq,
         beforeSeq: turn.beforeSeq,
         beforeMessages: turn.beforeMessages,
+        ...(turn.beforeMessagesPruned ? { beforeMessagesPruned: true } : {}),
         checkpointId: turn.checkpointId,
         status: turn.status,
       })),
@@ -195,8 +200,18 @@ async function reclaimRewindLock(path: string): Promise<FileHandle> {
     throw error
   }
   const lock = parseRewindLock(raw)
-  if (!lock) throw new Error("invalid rewind lock; recovery required")
   const now = Date.now()
+  if (!lock) {
+    // Lock kosong/terpotong (crash tepat di antara open("wx") dan writeFile):
+    // tunggu hanya grace pendek agar proses aktif sempat menulis isinya, lalu
+    // izinkan reklamasi supaya rewind tidak terblokir permanen.
+    const emptyGraceMs = 5_000
+    const ageMs = now - mtimeMs
+    const maxWait = raw.trim() === "" ? emptyGraceMs : REWIND_LOCK_MAX_AGE_MS
+    if (ageMs <= maxWait) throw new Error("invalid rewind lock; recovery required")
+    await rm(path, { force: true })
+    return await open(path, "wx", 0o600)
+  }
   // Format lama tak punya createdAt — jangan menyumbang staleness (mtime saja
   // yang dipakai). Sentinel Infinity justru membuat semua lock lama selalu basi.
   const staleByContent =
@@ -316,9 +331,41 @@ async function filePlan(
   const manifest = await loadCheckpointManifest(source, cwd)
   let checkpoints: Checkpoint[]
   if (target.checkpointId !== undefined) {
-    const turns = listSessionTurns(source, cwd).filter((turn) => turn.ordinal >= target.ordinal)
-    if (turns.some((turn) => turn.status === "RUNNING" || turn.checkpointId === null))
+    const allTurns = listSessionTurns(source, cwd)
+    const turns = allTurns.filter((turn) => turn.ordinal >= target.ordinal)
+    const activeRun = getActiveRun(source, cwd)
+    if (activeRun && turns.some((turn) => turn.status === "RUNNING")) {
       throw new Error("turn checkpoint unavailable; refusing partial rewind")
+    }
+    const missingTurns = turns.filter((turn) => turn.checkpointId === null)
+    if (missingTurns.length > 0) {
+      const events = loadPresentationEvents(source, cwd)
+      for (const missing of missingTurns) {
+        const nextTurn = allTurns.find((item) => item.ordinal > missing.ordinal)
+        const endEventSeq = nextTurn?.beforeEventSeq ?? Number.POSITIVE_INFINITY
+        const eventMutated = events.some(
+          (ev) =>
+            ev.type === "file.changed" &&
+            ev.eventSeq >= missing.beforeEventSeq &&
+            ev.eventSeq < endEventSeq,
+        )
+        const msgMutated = hasExplicitFileMutationInRange(
+          source,
+          missing.beforeSeq,
+          nextTurn?.beforeSeq,
+          cwd,
+        )
+        const runPending =
+          (missing.status === "INTERRUPTED" || missing.status === "RUNNING") &&
+          (() => {
+            const run = getRun(missing.runId, cwd)
+            return run !== null && run.pending_tool_ids !== "[]"
+          })()
+        if (eventMutated || msgMutated || runPending) {
+          throw new Error("turn checkpoint unavailable; refusing partial rewind")
+        }
+      }
+    }
     const ids = turns
       .map((turn) => turn.checkpointId)
       .filter((id): id is string => id !== null && id !== "none")
@@ -377,12 +424,12 @@ async function filePlan(
   }
 }
 
-async function applyTransition(
+async function assertTransitionClean(
   plan: RewindFilePlan,
   direction: "undo" | "redo",
   id: string,
   cwd: string,
-): Promise<string[]> {
+): Promise<WorkspaceSafetySnapshot> {
   const expected = direction === "undo" ? plan.original : plan.target
   const target = direction === "undo" ? plan.target : plan.original
   const now = await captureWorkspaceSafety(id, cwd)
@@ -391,7 +438,33 @@ async function applyTransition(
   )
   if (conflict.length)
     throw new Error(`manual changes would be overwritten: ${conflict.join(", ")}`)
+  return target
+}
+
+async function applyTransition(
+  plan: RewindFilePlan,
+  direction: "undo" | "redo",
+  id: string,
+  cwd: string,
+): Promise<string[]> {
+  const target = await assertTransitionClean(plan, direction, id, cwd)
   return applyWorkspacePaths(target, plan.paths, cwd)
+}
+
+function sameWorkspaceCwd(a: string, b: string): boolean {
+  const ra = resolve(a)
+  const rb = resolve(b)
+  return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb
+}
+
+async function quarantineRewindFile(path: string, reason: string): Promise<void> {
+  process.stderr.write(`[warn] rewind: ${reason}; isolating stale state\n`)
+  const dest = `${path}.conflict-${Date.now()}`
+  try {
+    await rename(path, dest)
+  } catch {
+    await rm(path, { force: true }).catch(() => {})
+  }
 }
 
 interface PendingOperation {
@@ -426,37 +499,78 @@ async function rollbackPending(pending: PendingOperation, cwd: string): Promise<
 export async function recoverRewindWorkspace(
   cwd: string,
   requestedSession?: string,
+  opts?: { skipActiveRedirect?: boolean },
 ): Promise<string | undefined> {
+  const pendingPath = join(directory(cwd), "pending.json")
   let pending: PendingOperation | undefined
   try {
-    pending = JSON.parse(await readFile(join(directory(cwd), "pending.json"), "utf8"))
+    pending = JSON.parse(await readFile(pendingPath, "utf8"))
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      await quarantineRewindFile(
+        pendingPath,
+        `unreadable pending.json (${(error as Error).message})`,
+      )
+    }
   }
   if (pending) {
     if (
       !pending.record ||
       (pending.direction !== "undo" && pending.direction !== "redo") ||
       !validRecord(pending.record, cwd)
-    )
-      throw new Error("invalid rewind intent; recovery required")
-    await withOperation(cwd, () => rollbackPending(pending!, cwd))
+    ) {
+      await quarantineRewindFile(pendingPath, "invalid pending.json payload")
+    } else {
+      try {
+        await withOperation(cwd, () => rollbackPending(pending!, cwd))
+      } catch (error) {
+        await quarantineRewindFile(
+          pendingPath,
+          `pending recovery conflicted (${(error as Error).message})`,
+        )
+      }
+    }
   }
+  const activePath = join(directory(cwd), "active-session.json")
   try {
-    const active = JSON.parse(
-      await readFile(join(directory(cwd), "active-session.json"), "utf8"),
-    ) as { source?: unknown; target?: unknown }
+    const active = JSON.parse(await readFile(activePath, "utf8")) as {
+      source?: unknown
+      target?: unknown
+    }
     if (
+      !opts?.skipActiveRedirect &&
       requestedSession &&
       active.source === requestedSession &&
       typeof active.target === "string" &&
       active.target !== requestedSession
     ) {
-      if (!loadSession(active.target, cwd)) throw new Error("active rewind branch is missing")
+      if (!loadSession(active.target, cwd)) {
+        // Cabang rewind sudah dihapus: hapus penunjuk basi agar sesi sumber tetap bisa dibuka.
+        await rm(activePath, { force: true }).catch(() => {})
+        return undefined
+      }
+      const targetRec = await readRewindRecord(active.target, cwd)
+      const branchDiverged =
+        targetRec &&
+        ((targetRec.branchMessageHead !== undefined &&
+          messageHead(active.target, cwd) > targetRec.branchMessageHead) ||
+          (targetRec.branchUserTurns !== undefined &&
+            listUserTurns(active.target, cwd).length > targetRec.branchUserTurns))
+      if (branchDiverged) {
+        // Cabang sudah punya kerja baru (/redo sudah stale): cabut redirect agar
+        // `--resume` ke sesi sumber tetap masuk ke sesi sumber.
+        await rm(activePath, { force: true }).catch(() => {})
+        return undefined
+      }
       return active.target
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      await quarantineRewindFile(
+        activePath,
+        `unreadable active-session.json (${(error as Error).message})`,
+      )
+    }
   }
   return undefined
 }
@@ -484,7 +598,7 @@ export async function rewindToTurn(opts: {
   return withOperation(cwd, async () => {
     if (turnIsRunning(sourceSessionId, cwd)) throw new Error("cannot rewind while a turn is active")
     const source = loadSession(sourceSessionId, cwd)
-    if (!source || (source.cwd && resolve(source.cwd) !== resolve(cwd)))
+    if (!source || (source.cwd && !sameWorkspaceCwd(source.cwd, cwd)))
       throw new Error("session workspace mismatch")
     const epoch = readWriterEpoch(sourceSessionId, cwd)
     const head = messageHead(sourceSessionId, cwd)
@@ -496,31 +610,6 @@ export async function rewindToTurn(opts: {
         ? conversationOnlyPlan(sourceSessionId, target, beforeSeq, cwd)
         : await filePlan(sourceSessionId, target, beforeSeq, cwd)
     const branchId = `rewind_${randomUUID().replace(/-/g, "").slice(0, 24)}`
-    await branchSession(sourceSessionId, branchId, cwd, {
-      beforeSeq,
-      beforeMessages: target.beforeMessages,
-      beforeOrdinal: target.ordinal,
-      ...(target.eventSeq >= 0
-        ? { beforeEventSeq: target.eventSeq, beforeTurnTs: target.ts }
-        : { beforeTurnId: target.turnId }),
-    })
-    const previous = await loadCheckpointManifest(sourceSessionId, cwd)
-    const ids = new Set(
-      listSessionTurns(sourceSessionId, cwd)
-        .filter((turn) => turn.ordinal < target.ordinal)
-        .map((turn) => turn.checkpointId),
-    )
-    const prefix = previous.checkpoints.filter((checkpoint) =>
-      target.checkpointId !== undefined
-        ? ids.has(checkpoint.id)
-        : target.ts > 0
-          ? Date.parse(checkpoint.timestamp) < target.ts
-          : checkpoint.turn < target.ordinal,
-    )
-    await saveCheckpointManifest(
-      { sessionId: branchId, currentIndex: prefix.length - 1, checkpoints: prefix },
-      cwd,
-    )
     const record: RewindRecord = {
       v: 1,
       branchSessionId: branchId,
@@ -532,13 +621,50 @@ export async function rewindToTurn(opts: {
       safety: files.plan?.original ?? null,
       plan: files.plan,
       state: "prepared",
-      branchMessageHead: messageHead(branchId, cwd),
-      branchEventHead: presentationHead(branchId, cwd),
-      branchUserTurns: listUserTurns(branchId, cwd).length,
+      branchMessageHead: 0,
+      branchEventHead: 0,
+      branchUserTurns: 0,
     }
     const pending: PendingOperation = { record, direction: "undo" }
+    // Tulis niat pending.json SEBELUM mutasi DB/manifest sehingga crash/error di
+    // tengah branchSession tetap bisa dibersihkan oleh recoverRewindWorkspace.
     await atomicWriteText(join(directory(cwd), "pending.json"), JSON.stringify(pending))
     try {
+      // Bila before_messages pada turn_ledger sudah dipangkas (>5 turn), pakai
+      // query SQL `messages WHERE seq < beforeSeq` (beforeMessages: undefined).
+      const prunedOrMissing =
+        target.beforeMessagesPruned === true ||
+        (beforeSeq > 0 && (!target.beforeMessages || target.beforeMessages.length === 0))
+      await branchSession(sourceSessionId, branchId, cwd, {
+        beforeSeq,
+        beforeMessages: prunedOrMissing ? undefined : target.beforeMessages,
+        beforeOrdinal: target.ordinal,
+        ...(target.eventSeq >= 0
+          ? { beforeEventSeq: target.eventSeq, beforeTurnTs: target.ts }
+          : { beforeTurnId: target.turnId }),
+      })
+      const previous = await loadCheckpointManifest(sourceSessionId, cwd)
+      const ids = new Set(
+        listSessionTurns(sourceSessionId, cwd)
+          .filter((turn) => turn.ordinal < target.ordinal)
+          .map((turn) => turn.checkpointId),
+      )
+      const prefix = previous.checkpoints.filter((checkpoint) =>
+        target.checkpointId !== undefined
+          ? ids.has(checkpoint.id)
+          : target.ts > 0
+            ? Date.parse(checkpoint.timestamp) < target.ts
+            : checkpoint.turn < target.ordinal,
+      )
+      await saveCheckpointManifest(
+        { sessionId: branchId, currentIndex: prefix.length - 1, checkpoints: prefix },
+        cwd,
+      )
+      await pinBranchCheckpoints(branchId, prefix, cwd).catch(() => {})
+      record.branchMessageHead = messageHead(branchId, cwd)
+      record.branchEventHead = presentationHead(branchId, cwd)
+      record.branchUserTurns = listUserTurns(branchId, cwd).length
+      await atomicWriteText(join(directory(cwd), "pending.json"), JSON.stringify(pending))
       if (
         epoch !== readWriterEpoch(sourceSessionId, cwd) ||
         head !== messageHead(sourceSessionId, cwd)
@@ -643,12 +769,18 @@ export async function restoreRewindTarget(record: RewindRecord, cwd: string): Pr
       listUserTurns(record.branchSessionId, cwd).length !== record.branchUserTurns
     )
       throw new Error("new work makes redo unavailable")
+    // Validasi konflik edit manual SEBELUM menulis pending.json agar penolakan
+    // normal tidak meninggalkan pending.json atau memicu AggregateError palsu.
+    const redoTarget = record.plan
+      ? await assertTransitionClean(record.plan, "redo", record.branchSessionId, cwd)
+      : null
     const pending: PendingOperation = { record, direction: "redo" }
     await atomicWriteText(join(directory(cwd), "pending.json"), JSON.stringify(pending))
     try {
-      const paths = record.plan
-        ? await applyTransition(record.plan, "redo", record.branchSessionId, cwd)
-        : []
+      const paths =
+        record.plan && redoTarget
+          ? await applyWorkspacePaths(redoTarget, record.plan.paths, cwd)
+          : []
       await writeActive(record.sourceSessionId, record.sourceSessionId, cwd)
       record.state = "redone"
       await atomicWriteText(recordPath(record.branchSessionId, cwd), JSON.stringify(record))

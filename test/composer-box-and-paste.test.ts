@@ -189,7 +189,7 @@ describe("word-wrap composer end-to-end", () => {
     await tty!.send("!")
     expect(boxText(tty!.screen()[11]!)).toBe("ter!potong".padEnd(innerW(60)))
 
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -233,14 +233,14 @@ describe("kotak tipis sudut lengkung keliling composer (tanpa blok warna)", () =
 
     // Saat draft > 1 baris, kotak melebar jadi 2 baris isi ([9] atas, [10..11] isi, [12] bawah);
     // bila > 2 baris, indikator ↑/↓ muncul di sisi kanan baris composer.
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send("l0\nl1\nl2\nl3")
     expect(tty!.screen()[9]).toMatch(/^ {3}╭─+╮$/)
     expect(tty!.screen()[10]).toContain("↑")
-    await tty!.send(KEY.home)
+    await tty!.send(KEY.ctrlHome)
     expect(tty!.screen()[11]).toContain("↓")
 
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -297,11 +297,11 @@ describe("kotak tipis sudut lengkung keliling composer (tanpa blok warna)", () =
     expect(atBottom.join("\n")).not.toMatch(/[─▗▄▖▝▀▘╭╮╰╯│]/)
     expect(atBottom[10]).toContain("^")
 
-    await tty!.send(KEY.home)
+    await tty!.send(KEY.ctrlHome)
     const atTop = tty!.screen()
     expect(atTop[11]).toContain("v")
 
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -548,7 +548,7 @@ describe("seleksi teks di dalam blok composer (Ctrl+A & drag mouse)", () => {
     expect(boxText(tty!.screen()[11]!)).toBe("halo kawan baru".padEnd(innerW(60)))
 
     // Uji drag melintasi 2 baris logis composer (`satu\ndua` → kotak melebar 2 baris).
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send("satu\ndua")
     // Baris 0 = y=11 ("satu"), baris 1 = y=12 ("dua"): drag dari 't' baris 0
     // (indeks 2 → x = 3+2+2+1 = 8) ke setelah 'u' baris 1 (indeks 2 → x = 8).
@@ -558,7 +558,8 @@ describe("seleksi teks di dalam blok composer (Ctrl+A & drag mouse)", () => {
     await tty!.send(KEY.ctrlC)
     expect(copied[1]).toBe("tu\ndu")
 
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.esc, 90)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -588,8 +589,8 @@ describe("tinggi dinamis 1–2 baris dan scroll internal composer (>2 baris)", (
     expect(boxText(tty!.screen()[11]!)).toBe("baris kedua".padEnd(innerW(60)))
     expect(tty!.screen()[12]).toMatch(/^ {3}╰─+╯$/)
 
-    // Bersihkan (Ctrl+U): menyusut kembali ke 1 baris isi.
-    await tty!.send(KEY.ctrlU)
+    // Bersihkan seluruh draft (Ctrl+C): menyusut kembali ke 1 baris isi.
+    await tty!.send(KEY.ctrlC)
     expect(tty!.screen()[10]).toMatch(/^ {3}╭─+╮$/)
     expect(tty!.screen()[11]).toBe(boxRow("", 60))
     expect(tty!.screen()[12]).toMatch(/^ {3}╰─+╯$/)
@@ -635,7 +636,7 @@ describe("tinggi dinamis 1–2 baris dan scroll internal composer (>2 baris)", (
     expect(tty!.screen()[11]).toContain("baris-2")
     expect(tty!.screen().slice(0, 9).join("\n")).toContain("CHAT-19")
 
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
   })

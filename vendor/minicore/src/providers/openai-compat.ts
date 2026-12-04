@@ -135,7 +135,7 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
           // MINICORE_THINKING adalah nama resmi; MINICODE_THINKING (brand lama)
           // dipertahankan sebagai fallback kompatibilitas.
           ...((process.env.MINICORE_THINKING ?? process.env.MINICODE_THINKING) === "off" ? { enable_thinking: false } : {}),
-          ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
+          ...(config.reasoningEffort && !request.disableThinking ? { reasoning_effort: config.reasoningEffort } : {}),
         });
       };
       const resolveHeaders = async (forceRefresh = false): Promise<Record<string, string>> => {

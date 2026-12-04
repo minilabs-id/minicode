@@ -11,7 +11,7 @@
 // metadata kapabilitas, kebenaran TIDAK digantungkan ke daftar: keluarga
 // (stabil tahunan) mengatur APA yang dikirim, fail-soft menutup sisanya.
 import { abortError, ProviderError } from "#minicore/core/errors.ts"
-import type { ModelProvider } from "#minicore/core/provider.ts"
+import type { ModelProvider, StreamRequest } from "#minicore/core/provider.ts"
 
 export type ThinkingFamily = "openai-reasoning" | "claude-legacy" | "claude-adaptive" | "none"
 
@@ -82,6 +82,8 @@ export interface StrippedRetryOptions {
    * — langsung ke fallback tanpa request sia-sia.
    */
   skipPrimary?: (model: string) => boolean
+  /** Lewati primary berdasarkan isi StreamRequest (mis. `disableThinking` pada kompaksi). */
+  skipWhen?: (request: StreamRequest) => boolean
   /** Kategori yang memicu ulangi-tanpa-param. Default: invalid_request+server. */
   triggerCategories?: ReadonlySet<string>
   /** Dipanggil tepat sebelum fallback (observability; default: diam). */
@@ -110,7 +112,7 @@ export function withStrippedRetry(
       if (signal.aborted) throw abortError(signal)
       const model = request.model ?? ""
       const key = `${opts.providerId}::${model}`
-      if (strippedModels.has(key) || opts.skipPrimary?.(model)) {
+      if (strippedModels.has(key) || opts.skipPrimary?.(model) || opts.skipWhen?.(request)) {
         yield* fallback.stream(request, signal)
         return
       }
@@ -169,6 +171,7 @@ export function withEffortFallback(
   return withStrippedRetry(primary, fallback, {
     providerId: opts.providerId,
     skipPrimary: opts.shouldSend ? (model) => !opts.shouldSend!(model) : undefined,
+    skipWhen: (req) => req.disableThinking === true,
     onStrip: ({ model }) => {
       try {
         process.stderr.write(

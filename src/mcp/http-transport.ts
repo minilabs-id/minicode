@@ -20,7 +20,7 @@
 
 import { LIMITS } from "../constants.ts"
 import { isPrivateHostWithDns } from "../lib/net.ts"
-import { publicHttp } from "../lib/public-http.ts"
+import { PublicHttpError, publicHttp } from "../lib/public-http.ts"
 
 /**
  * Kemampuan transport yang dipakai `McpConnection` setelah koneksi terbuka.
@@ -166,8 +166,12 @@ export class McpHttpTransport implements McpTransportLike {
       timer.unref?.()
     }
     armTimer()
-    // Pembatalan parent BENAR-BENAR membatalkan fetch HTTP (beda dengan stdio).
-    const onAbort = () => controller.abort(signal?.reason ?? new Error("aborted"))
+    // Pembatalan parent BENAR-BENAR membatalkan fetch HTTP (beda dengan stdio),
+    // sekaligus mengirim notifications/cancelled best-effort ke server.
+    const onAbort = () => {
+      controller.abort(signal?.reason ?? new Error("aborted"))
+      this.notify("notifications/cancelled", { requestId: id, reason: "aborted" })
+    }
     if (signal?.aborted) controller.abort(signal.reason)
     else signal?.addEventListener("abort", onAbort, { once: true })
     let res: Response
@@ -183,7 +187,14 @@ export class McpHttpTransport implements McpTransportLike {
       clearTimeout(timer)
       signal?.removeEventListener("abort", onAbort)
       const msg = (e as Error).message
-      if (msg.startsWith("blocked private host:")) {
+      // Hanya kunci transport bila benar-benar melanggar host privat; gagal DNS
+      // sementara (dns_unresolved) tetap fail-closed untuk request ini saja
+      // tanpa mengunci server MCP HTTP untuk sisa sesi.
+      const isPrivateBlock =
+        e instanceof PublicHttpError
+          ? e.code === "private_host_blocked"
+          : msg.startsWith("blocked private host:")
+      if (isPrivateBlock) {
         this.blockedPrivate = true
         throw new Error(`MCP http: private host rejected: ${this.url.hostname}`)
       }

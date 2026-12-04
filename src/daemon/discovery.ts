@@ -16,9 +16,18 @@
 
 import { execFileSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { userInfo } from "node:os"
-import { isAbsolute, resolve } from "node:path"
+import { isAbsolute, join, resolve } from "node:path"
 import { resolveLocalDbPath } from "../lib/db-path.ts"
 import { resolveTrustedExecutable } from "../lib/trusted-exec.ts"
 import { sanitizeSpawnEnv } from "../policy/scrub.ts"
@@ -140,9 +149,45 @@ function writeAtomic(path: string, value: unknown, opts: { hardenAcl: boolean })
   }
 }
 
+const STALE_TMP_GRACE_MS = 60_000
+const DAEMON_TMP_RE = /^(?:daemon-endpoint|daemon-lease)\.json\.(\d+)\.[0-9a-f]+\.tmp$/
+
+function isPidDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return true
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (e) {
+    return (e as NodeJS.ErrnoException | null)?.code !== "EPERM"
+  }
+}
+
+/**
+ * F-9: sapu file `.tmp` sisa SIGKILL di `.minicode/` (termasuk yang memuat
+ * bootstrap secret) bila pemilik PID-nya sudah mati atau lebih tua dari grace.
+ */
+function sweepStaleDiscoveryTmp(dir: string, now = Date.now()): void {
+  try {
+    for (const name of readdirSync(dir)) {
+      const m = DAEMON_TMP_RE.exec(name)
+      if (!m) continue
+      const full = join(dir, name)
+      const pid = Number(m[1])
+      try {
+        const st = statSync(full)
+        if (now - st.mtimeMs >= STALE_TMP_GRACE_MS || isPidDead(pid)) {
+          unlinkSync(full)
+        }
+      } catch {}
+    }
+  } catch {}
+}
+
 export function writeEndpoint(ep: DaemonEndpoint, cwd?: string): string {
   const p = endpointPath(cwd)
-  mkdirSync(resolve(p, ".."), { recursive: true, mode: 0o700 })
+  const dir = resolve(p, "..")
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  sweepStaleDiscoveryTmp(dir)
   writeAtomic(p, ep, { hardenAcl: true })
   return p
 }
@@ -179,7 +224,9 @@ export function readEndpoint(cwd?: string): DaemonEndpoint | null {
 
 export function writeLease(l: DaemonLease, cwd?: string): string {
   const p = leasePath(cwd)
-  mkdirSync(resolve(p, ".."), { recursive: true, mode: 0o700 })
+  const dir = resolve(p, "..")
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  sweepStaleDiscoveryTmp(dir)
   writeAtomic(p, l, { hardenAcl: false })
   return p
 }

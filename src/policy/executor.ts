@@ -333,7 +333,12 @@ export function parallelExecutor(
   let drained: Promise<void> = Promise.resolve()
   async function dispatch(calls: readonly ToolCall[], deps: ExecutorDeps) {
     if (deps.signal.aborted) throw abortError(deps.signal)
-    const running = drained.then(() => runBatch(calls, deps))
+    const running = drained.then(() => {
+      // Cegah batch yang mengantre pada `drained` menyentuh registry/permission
+      // bila signal sudah dibatalkan sambil menunggu batch sebelumnya (A6 utuh).
+      if (deps.signal.aborted) throw abortError(deps.signal)
+      return runBatch(calls, deps)
+    })
     drained = running.then(
       () => {},
       () => {},

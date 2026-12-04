@@ -805,7 +805,7 @@ describe("TuiApp", () => {
     await tty!.send(KEY.ctrlD)
     await runP
   })
-  test("PgUp/PgDn scroll viewport; ketikan baru kembali ke ekor (I18)", async () => {
+  test("PgUp/PgDn scroll viewport; ketikan TIDAK menggeser baca, submit/End kembali ke ekor", async () => {
     const { app, transcript, screenText } = setup({ rows: 12 })
     const runP = app.run()
     await tty!.ready()
@@ -826,11 +826,14 @@ describe("TuiApp", () => {
     // Satu halaman ke bawah menjauhi kepala…
     await tty!.send(KEY.pgDown)
     expect(screenText()).not.toContain("baris-0")
-    // …ketikan baru kembali ke ekor.
+    // Ketikan baru TIDAK merampas posisi baca user yang sedang scroll ke atas.
+    const posBeforeTyping = screenText()
     await tty!.send("y")
+    expect(screenText()).not.toContain("baris-29")
+    expect(screenText().split("\n")[0]).toBe(posBeforeTyping.split("\n")[0])
+    // Submit (Enter) mengembalikan ke ekor.
+    await tty!.send(KEY.enter)
     expect(screenText()).toContain("baris-29")
-    await tty!.send(KEY.backspace)
-    await tty!.send(KEY.backspace)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -911,7 +914,7 @@ describe("TuiApp", () => {
     // kemunculan "   /help" adalah composer. Absennya berarti navigasi
     // sukses menyeberangi entri command menuju prompt terlama (bukan tersangkut).
     expect(screenText()).not.toContain("   /help")
-    await tty!.send(KEY.esc) // kosongkan baris recall agar Ctrl+D (baris kosong) bisa quit
+    await tty!.send(KEY.ctrlC) // kosongkan baris recall agar Ctrl+D (baris kosong) bisa quit
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -992,7 +995,7 @@ describe("TuiApp", () => {
     await tty!.send("X")
     expect(tty!.screen().join("\n")).toContain("   │ heXllo")
     expect(copied).toEqual([])
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -1464,7 +1467,7 @@ describe("TuiApp", () => {
     await runP
   })
 
-  test("scroll ke atas + stream = indikator, ketikan kembali ke ekor", async () => {
+  test("scroll ke atas + stream = indikator, ketikan tak menggeser, submit kembali ke ekor", async () => {
     const { app, bus, transcript, screenText } = setup({ rows: 12 })
     const runP = app.run()
     await tty!.ready()
@@ -1481,12 +1484,14 @@ describe("TuiApp", () => {
     expect(screenText()).toContain("PgDn")
     // Timer tetap terlihat berdampingan di footer (tidak ditimpa indikator scroll).
     expect(screenText()).toContain("00.00.00")
-    // Ketikan baru kembali ke ekor + indikator hilang.
+    // Ketikan baru tidak membuang posisi baca + indikator tetap muncul sampai submit.
     await tty!.send("y")
+    expect(screenText()).toContain("new · PgDn")
+    expect(screenText()).not.toContain("baru-0")
+    // Submit mengembalikan ke ekor dan menghapus indikator.
+    await tty!.send(KEY.enter)
     expect(screenText()).not.toContain("new · PgDn")
     expect(screenText()).toContain("baru-0")
-    await tty!.send(KEY.backspace)
-    await tty!.send(KEY.backspace)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -1503,14 +1508,14 @@ describe("TuiApp", () => {
     await tty!.send("a".repeat(50))
     for (let i = 0; i < 20; i++) await tty!.send(KEY.left)
     expect(tty!.all()).toContain("\x1b[12;9H")
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
     void app
   })
   test("input panjang: jendela mengikuti kursor (bukan ekor buta)", async () => {
     // 8 baris logis > COMPOSER_MAX_ROWS 2: hanya ekor (l6/l7) yang tampil;
-    // Home → kursor ke atas → jendela gulir ke atas. Composer tak pernah
+    // Ctrl+Home → kursor ke atas draft → jendela gulir ke atas. Composer tak pernah
     // tumbuh lebih dari 2 baris, jadi transkrip tetap di tempatnya.
     const { app, screenText } = setup()
     const runP = app.run()
@@ -1521,10 +1526,10 @@ describe("TuiApp", () => {
     expect(screenText()).toContain("l6")
     expect(screenText()).not.toContain("l3")
     expect(screenText()).not.toContain("l0")
-    await tty!.send(KEY.home)
+    await tty!.send(KEY.ctrlHome)
     expect(screenText()).toContain("l0")
     expect(screenText()).not.toContain("l7")
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
     void app
@@ -1692,10 +1697,13 @@ describe("TuiApp", () => {
     expect(calls).toEqual([])
     // v0.43: teks lengkap tampil di dalam bingkai kotak composer setelah pelengkapan slash.
     expect(screenText()).toContain("   │ /model ")
-    // Dropdown sudah tertutup -> Tab berikutnya memutar WorkMode.
+    // Draft berisi + menu tertutup -> Tab tidak memutar WorkMode.
+    await tty!.send(KEY.tab)
+    expect(cycles).toBe(0)
+    // Setelah draft dikosongkan, Tab memutar WorkMode.
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.tab)
     expect(cycles).toBe(1)
-    await tty!.send(KEY.ctrlU)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -1717,7 +1725,7 @@ describe("TuiApp", () => {
     const joined = tty!.screen().join("\n")
     // Lebar interior 20 → baris lanjutan memuat 3 'a' + 13 'b'; X menyisip jadi 2 'a' + X + 1 'a'.
     expect(joined).toMatch(/aaXab+/)
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -1830,7 +1838,7 @@ describe("TuiApp", () => {
     const ruleIdx = recallFrame.findIndex((l) => /^ {3}╭─+╮$/.test(l))
     expect(ruleIdx).toBeGreaterThanOrEqual(0)
     expect(recallFrame[ruleIdx + 1]).toMatch(/^ {3}│ histori-lama +│$/)
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -1864,7 +1872,7 @@ describe("TuiApp", () => {
     await tty!.send(`\x1b[<0;21;${row0 + 1}M\x1b[<0;21;${row0 + 1}m`)
     await tty!.send("A")
     expect(tty!.screen().join("\n")).toContain(`   │ ${"0".repeat(15)}A${"0".repeat(4)}`)
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -1947,13 +1955,13 @@ describe("TuiApp", () => {
       await tty!.send(KEY.up)
       await tty!.send("X")
       expect(tty!.screen().join("\n")).toContain(`│ ${"b".repeat(10)}X${"b".repeat(3)}`)
-      await tty!.send(KEY.ctrlU)
+      await tty!.send(KEY.ctrlC)
       await tty!.send(`${"a".repeat(cap - 10)}\n${"b".repeat(cap)}\n${"c".repeat(10)}`)
       await tty!.send(KEY.up)
       await tty!.send(KEY.down)
       await tty!.send("Y")
       expect(tty!.screen().join("\n")).toContain(`│ ${"c".repeat(10)}Y`)
-      await tty!.send(KEY.ctrlU)
+      await tty!.send(KEY.ctrlC)
       await tty!.send(KEY.ctrlD)
       await runP
       tty!.restore()
@@ -1982,11 +1990,11 @@ describe("TuiApp", () => {
     expect(positions()).toEqual(before)
 
     // Dropdown '/' adalah overlay: menimpa baris bawah, bukan menambah baris.
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send("/")
     expect(menuNames(screenText())).toContain("model")
     expect(positions()).toEqual(before)
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -2055,7 +2063,7 @@ describe("TuiApp", () => {
     expect(screen()[11]).toMatch(/^ {3}│ baris2 +│$/)
     expect(screen()[12]).toMatch(/^ {3}╰─+╯$/)
     expect(footerRow()).toBe(13)
-    await tty!.send(KEY.ctrlU)
+    await tty!.send(KEY.ctrlC)
     expect(composerRow()).toBe(rowIdle)
 
     await tty!.send(KEY.ctrlD)
@@ -2205,7 +2213,7 @@ describe("TuiApp", () => {
       await tty!.waitForOutput((o) => o.includes("00.00.00"))
       await tty!.send(`${"a".repeat(20)}\n${"b".repeat(20)}`)
       const lines = tty!.screen().filter((l) => l.trim().length > 0)
-      await tty!.send(KEY.ctrlU)
+      await tty!.send(KEY.ctrlC)
       await tty!.send(KEY.ctrlD)
       await runP
       tty!.restore()

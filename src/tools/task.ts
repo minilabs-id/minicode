@@ -1459,6 +1459,8 @@ export const delegateTaskTool: Tool = {
                         ],
                         ...(titleModel ? { model: titleModel } : {}),
                         maxTokens: LIMITS.TITLE_MAX_TOKENS,
+                        disableThinking: true,
+                        purpose: "title",
                       },
                       abort.signal,
                     )) {

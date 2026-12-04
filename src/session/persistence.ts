@@ -54,6 +54,7 @@ import {
 import {
   assertWriterEpochInTxn,
   dbPath,
+  execBusyRetryOrThrow,
   openSessionHandle as open,
   openSessionDb,
   openWorkspaceSessionDb,
@@ -63,6 +64,8 @@ import {
   withBusyRetrySync,
   withSessionDb,
   withSessionDbAsync,
+  withSessionRetryTxn,
+  withSessionTxn,
 } from "./db/schema.ts"
 
 export type { RunRow, RunStatus }
@@ -664,7 +667,7 @@ export async function appendPresentationEvents(
   const __t = perfEnabled() ? performance.now() : 0
   try {
     await withSessionDbAsync(cwd, async (db) => {
-      const txn = db.transaction(() => {
+      const runTxn = () => {
         // P2.2: pagar generasi di dalam txn yang sama dengan tulis (bukan
         // check-then-write terpisah). Absennya baris sesi + ekspektasi 0 =
         // sesi pra-save pertama: diizinkan (baris dibuat oleh saveSession).
@@ -697,8 +700,8 @@ export async function appendPresentationEvents(
           insert.run(id, event.eventSeq, event.type, event.turnId, event.ts, payload)
           stats.written++
         }
-      })
-      await withBusyRetry(() => txn())
+      }
+      await withBusyRetry(() => withSessionTxn(db, runTxn, true))
     })
     return stats
   } finally {
@@ -784,6 +787,44 @@ function sessionBlobBytes(db: Database, sessionId: string): number {
   }
 }
 
+/**
+ * Hitung jumlah turn kanonik sesi berbasis `turn_ledger.ordinal` lebih dulu
+ * (mencakup turn yang gagal cepat sebelum menulis pesan), lalu fallback/max ke
+ * `turns.turn_idx + 1` untuk sesi legacy atau test yang menulis `turns` langsung.
+ */
+function readSessionTurnCount(db: Database, sessionId: string): number {
+  let ledgerMax: number | null = null
+  try {
+    const row = db
+      .prepare("SELECT MAX(ordinal) AS m FROM turn_ledger WHERE session_id = ?")
+      .get(sessionId) as { m: number | null } | null
+    if (row?.m != null && Number.isFinite(row.m) && row.m > 0) ledgerMax = row.m
+  } catch {
+    // DB lama tanpa tabel turn_ledger jatuh ke turns.
+  }
+  const turnRow = db
+    .prepare("SELECT MAX(turn_idx) AS m FROM turns WHERE session_id = ?")
+    .get(sessionId) as { m: number | null } | null
+  const turnsCount = turnRow?.m != null ? turnRow.m + 1 : 0
+  return ledgerMax !== null ? Math.max(ledgerMax, turnsCount) : turnsCount
+}
+
+/**
+ * Hitung `turn_idx` 0-based berikutnya pada tabel `turns`, diselaraskan dengan
+ * `ordinal - 1` dari `turn_ledger` bila tersedia agar turn gagal tidak
+ * menciptakan penyimpangan indeks.
+ */
+function nextTurnIdxInTxn(db: Database, sessionId: string, turnOrdinal?: number): number {
+  const maxRow = db
+    .prepare("SELECT MAX(turn_idx) as m FROM turns WHERE session_id = ?")
+    .get(sessionId) as { m: number | null } | null
+  const seqIdx = (maxRow?.m ?? -1) + 1
+  if (typeof turnOrdinal === "number" && Number.isFinite(turnOrdinal) && turnOrdinal > 0) {
+    return Math.max(seqIdx, Math.floor(turnOrdinal) - 1)
+  }
+  return seqIdx
+}
+
 /** Catat meta+ref untuk marker gambar pada satu baris pesan. */
 function recordBlobRefs(
   db: Database,
@@ -821,6 +862,7 @@ export async function saveSession(
     expectedEpoch?: number
     runId?: string
     workMode?: "DISCUSS" | "EXECUTE"
+    turnOrdinal?: number
   },
 ) {
   const __t = perfEnabled() ? performance.now() : 0
@@ -833,7 +875,7 @@ export async function saveSession(
       const remaining = quota > 0 ? Math.max(0, quota - sessionBlobBytes(db, id)) : Infinity
       await persistMessageBlobs(messages, cwd, remaining)
       const expiredCwds = new Set<string>()
-      const txn = db.transaction(() => {
+      const runTxn = () => {
         // P2.2: CAS generasi + mutasi = SATU transaksi. Lempar di sini → rollback
         // total (tak ada tulis parsial), dan withBusyRetry tak menyentuh error ini
         // (bukan SQLITE_BUSY) sehingga tak ada retry buta.
@@ -1015,10 +1057,7 @@ export async function saveSession(
           // Aturan: tumbuh (pesan baru), susut, atau isi berubah (rewrite
           // pasca-kompaksi) = turn terjadi; sama persis = re-save, bukan turn baru.
           if (changed) {
-            const maxRow = db
-              .prepare("SELECT MAX(turn_idx) as m FROM turns WHERE session_id = ?")
-              .get(id) as { m: number | null } | null
-            const nextIdx = (maxRow?.m ?? -1) + 1
+            const nextIdx = nextTurnIdxInTxn(db, id, opts?.turnOrdinal)
             db.prepare(
               "INSERT INTO turns (session_id, turn_idx, usage, ts) VALUES (?, ?, ?, ?)",
             ).run(id, nextIdx, JSON.stringify(usage), now)
@@ -1034,8 +1073,8 @@ export async function saveSession(
             process.stderr.write(`[warn] persistence: TTL purge failed: ${(e as Error).message}\n`)
           }
         }
-      })
-      await withBusyRetry(() => txn())
+      }
+      await withBusyRetry(() => withSessionTxn(db, runTxn, true))
       // [Audit 2026-12-02] File GC SETELAH commit: jangan lakukan unlink di
       // dalam transaksi tulis. Grace 1 jam melindungi blob proses lain yang
       // belum sempat commit barisnya. Pakai handle DB yang SAMA (bukan buka
@@ -1402,24 +1441,18 @@ export function saveSessionWorkMode(
   cwd?: string,
   opts?: { expectedEpoch?: number },
 ): void {
-  const db = open(cwd)
-  try {
-    const txn = db.transaction(() => {
-      const existing = db.prepare("SELECT id FROM sessions WHERE id = ?").get(id) as {
-        id: string
-      } | null
-      if (!existing) return
-      if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, id, opts.expectedEpoch)
-      db.prepare("UPDATE sessions SET work_mode = ?, updated_at = ? WHERE id = ?").run(
-        workMode,
-        Date.now(),
-        id,
-      )
-    })
-    txn()
-  } finally {
-    db.close()
-  }
+  withSessionRetryTxn(cwd, "saveSessionWorkMode", (db) => {
+    const existing = db.prepare("SELECT id FROM sessions WHERE id = ?").get(id) as {
+      id: string
+    } | null
+    if (!existing) return
+    if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, id, opts.expectedEpoch)
+    db.prepare("UPDATE sessions SET work_mode = ?, updated_at = ? WHERE id = ?").run(
+      workMode,
+      Date.now(),
+      id,
+    )
+  })
 }
 
 export function loadSession(
@@ -1459,10 +1492,7 @@ export function loadSession(
     // DB global bisa memuat sesi dari workspace lain tanpa kehilangan gambar.
     const refs = opts?.hydrate === false ? null : blobRefsForThread(db, id, tid)
     const messages = decodeMessageRows(rows, sess.cwd || cwd, opts?.hydrate !== false, refs)
-    const turnRow = db
-      .prepare("SELECT MAX(turn_idx) as m FROM turns WHERE session_id = ?")
-      .get(id) as { m: number | null } | null
-    const turnCount = turnRow?.m != null ? turnRow.m + 1 : 0
+    const turnCount = readSessionTurnCount(db, id)
     const workMode = parseStoredWorkMode(sess.work_mode)
     return {
       messages,
@@ -1599,18 +1629,27 @@ const FILE_MUTATION_TOOLS = new Set([
  * berpisah. Bash tidak dimasukkan (bisa read-only); event `file.changed`
  * menjadi sinyal tambahan di pemanggil.
  */
-export function hasExplicitFileMutationAtOrAfter(
+export function hasExplicitFileMutationInRange(
   sessionId: string,
-  boundarySeq: number,
+  startSeq: number,
+  endSeqExclusive?: number,
   cwd?: string,
 ): boolean {
   const db = open(cwd)
   try {
-    const rows = db
-      .prepare(
-        "SELECT toolCalls FROM messages WHERE session_id = ? AND seq >= ? AND toolCalls != '' ORDER BY seq",
-      )
-      .all(sessionId, boundarySeq) as { toolCalls: string }[]
+    const rows = (
+      endSeqExclusive === undefined
+        ? db
+            .prepare(
+              "SELECT toolCalls FROM messages WHERE session_id = ? AND seq >= ? AND toolCalls != '' ORDER BY seq",
+            )
+            .all(sessionId, startSeq)
+        : db
+            .prepare(
+              "SELECT toolCalls FROM messages WHERE session_id = ? AND seq >= ? AND seq < ? AND toolCalls != '' ORDER BY seq",
+            )
+            .all(sessionId, startSeq, endSeqExclusive)
+    ) as { toolCalls: string }[]
     for (const row of rows) {
       const calls = parseContent(row.toolCalls)
       if (!Array.isArray(calls)) continue
@@ -1630,6 +1669,14 @@ export function hasExplicitFileMutationAtOrAfter(
   } finally {
     db.close()
   }
+}
+
+export function hasExplicitFileMutationAtOrAfter(
+  sessionId: string,
+  boundarySeq: number,
+  cwd?: string,
+): boolean {
+  return hasExplicitFileMutationInRange(sessionId, boundarySeq, undefined, cwd)
 }
 
 /**
@@ -1656,10 +1703,7 @@ export function loadSessionMeta(
       work_mode: string | null
     } | null
     if (!sess) return null
-    const turnRow = db
-      .prepare("SELECT MAX(turn_idx) AS m FROM turns WHERE session_id = ?")
-      .get(id) as { m: number | null } | null
-    const turnCount = turnRow?.m != null ? turnRow.m + 1 : 0
+    const turnCount = readSessionTurnCount(db, id)
     const workMode = parseStoredWorkMode(sess.work_mode)
     return {
       system: sess.system,
@@ -1730,50 +1774,54 @@ export interface SessionTurnRecord {
   beforeSeq: number
   beforeEventSeq: number
   beforeMessages: unknown[]
+  /** True bila payload `before_messages` sudah dipangkas menjadi `'[]'` saat retensi (>5 turn). */
+  beforeMessagesPruned?: boolean
   checkpointId: string | null
   startedAt: number
   endedAt: number | null
 }
 
 export function listSessionTurns(id: string, cwd?: string): SessionTurnRecord[] {
-  const db = open(cwd)
-  try {
-    const rows = db
-      .prepare("SELECT * FROM turn_ledger WHERE session_id = ? ORDER BY ordinal")
-      .all(id) as {
-      ordinal: number
-      run_id: string
-      prompt: string
-      status: SessionTurnRecord["status"]
-      before_seq: number
-      before_event_seq: number
-      before_messages: string
-      checkpoint_id: string | null
-      started_at: number
-      ended_at: number | null
-    }[]
-    return rows.map((row) => ({
-      ordinal: row.ordinal,
-      runId: row.run_id,
-      prompt: row.prompt,
-      status: row.status,
-      beforeSeq: row.before_seq,
-      beforeEventSeq: row.before_event_seq,
-      beforeMessages: (() => {
-        try {
-          const parsed = JSON.parse(row.before_messages)
-          return Array.isArray(parsed) ? parsed : []
-        } catch {
-          return []
-        }
-      })(),
-      checkpointId: row.checkpoint_id,
-      startedAt: row.started_at,
-      endedAt: row.ended_at,
-    }))
-  } finally {
-    db.close()
-  }
+  return execBusyRetryOrThrow(
+    () =>
+      withSessionDb(cwd, (db) => {
+        const rows = db
+          .prepare("SELECT * FROM turn_ledger WHERE session_id = ? ORDER BY ordinal")
+          .all(id) as {
+          ordinal: number
+          run_id: string
+          prompt: string
+          status: SessionTurnRecord["status"]
+          before_seq: number
+          before_event_seq: number
+          before_messages: string
+          checkpoint_id: string | null
+          started_at: number
+          ended_at: number | null
+        }[]
+        return rows.map((row) => {
+          let parsed: unknown[] = []
+          try {
+            const p = JSON.parse(row.before_messages)
+            if (Array.isArray(p)) parsed = p
+          } catch {}
+          return {
+            ordinal: row.ordinal,
+            runId: row.run_id,
+            prompt: row.prompt,
+            status: row.status,
+            beforeSeq: row.before_seq,
+            beforeEventSeq: row.before_event_seq,
+            beforeMessages: parsed,
+            ...(row.before_seq > 0 && parsed.length === 0 ? { beforeMessagesPruned: true } : {}),
+            checkpointId: row.checkpoint_id,
+            startedAt: row.started_at,
+            endedAt: row.ended_at,
+          }
+        })
+      }),
+    "listSessionTurns",
+  )
 }
 
 export function beginSessionTurn(
@@ -1787,46 +1835,44 @@ export function beginSessionTurn(
   cwd: string,
   opts: { expectedEpoch: number },
 ): SessionTurnRecord {
-  return withSessionDb(cwd, (db) =>
-    db.transaction(() => {
-      assertWriterEpochInTxn(db, id, opts.expectedEpoch)
-      const max = db
-        .prepare("SELECT MAX(ordinal) AS n FROM turn_ledger WHERE session_id = ?")
-        .get(id) as { n: number | null }
-      const legacy = db
-        .prepare(
-          "SELECT COUNT(*) AS n FROM presentation_events WHERE session_id = ? AND type = 'user.message'",
-        )
-        .get(id) as { n: number }
-      const ordinal = Math.max(max.n ?? 0, legacy.n) + 1
-      const record: SessionTurnRecord = {
-        ordinal,
-        runId: info.runId,
-        prompt: String(scrubStoredValue(info.prompt)),
-        status: "RUNNING",
-        beforeSeq: info.beforeMessages.length,
-        beforeEventSeq: info.beforeEventSeq,
-        beforeMessages: [...info.beforeMessages],
-        checkpointId: null,
-        startedAt: Date.now(),
-        endedAt: null,
-      }
-      db.prepare(
-        "INSERT INTO turn_ledger (session_id, ordinal, run_id, prompt, status, before_seq, before_event_seq, before_messages, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      ).run(
-        id,
-        ordinal,
-        info.runId,
-        record.prompt,
-        record.status,
-        record.beforeSeq,
-        record.beforeEventSeq,
-        JSON.stringify(scrubStoredValue(record.beforeMessages)),
-        record.startedAt,
+  return withSessionRetryTxn(cwd, "beginSessionTurn", (db) => {
+    assertWriterEpochInTxn(db, id, opts.expectedEpoch)
+    const max = db
+      .prepare("SELECT MAX(ordinal) AS n FROM turn_ledger WHERE session_id = ?")
+      .get(id) as { n: number | null }
+    const legacy = db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM presentation_events WHERE session_id = ? AND type = 'user.message'",
       )
-      return record
-    })(),
-  )
+      .get(id) as { n: number }
+    const ordinal = Math.max(max.n ?? 0, legacy.n) + 1
+    const record: SessionTurnRecord = {
+      ordinal,
+      runId: info.runId,
+      prompt: String(scrubStoredValue(info.prompt)),
+      status: "RUNNING",
+      beforeSeq: info.beforeMessages.length,
+      beforeEventSeq: info.beforeEventSeq,
+      beforeMessages: [...info.beforeMessages],
+      checkpointId: null,
+      startedAt: Date.now(),
+      endedAt: null,
+    }
+    db.prepare(
+      "INSERT INTO turn_ledger (session_id, ordinal, run_id, prompt, status, before_seq, before_event_seq, before_messages, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      id,
+      ordinal,
+      info.runId,
+      record.prompt,
+      record.status,
+      record.beforeSeq,
+      record.beforeEventSeq,
+      JSON.stringify(scrubStoredValue(record.beforeMessages)),
+      record.startedAt,
+    )
+    return record
+  })
 }
 
 export function settleSessionTurn(
@@ -1837,27 +1883,25 @@ export function settleSessionTurn(
   cwd: string,
   opts: { expectedEpoch: number },
 ): void {
-  withSessionDb(cwd, (db) => {
-    db.transaction(() => {
-      assertWriterEpochInTxn(db, id, opts.expectedEpoch)
-      db.prepare(
-        "UPDATE turn_ledger SET status = ?, checkpoint_id = ?, ended_at = ? WHERE session_id = ? AND ordinal = ?",
-      ).run(status, checkpointId, Date.now(), id, ordinal)
-      // Pangkas payload JSON before_messages pada turn lama yang sudah selesai (sisakan 5 terbaru)
-      // agar sesi ribuan turn tidak membengkakkan SQLite WAL/DB.
-      db.prepare(
-        `UPDATE turn_ledger
-           SET before_messages = '[]'
-         WHERE session_id = ?
-           AND status != 'RUNNING'
-           AND before_messages != '[]'
-           AND ordinal NOT IN (
-             SELECT ordinal FROM turn_ledger
-             WHERE session_id = ? AND status != 'RUNNING'
-             ORDER BY ordinal DESC LIMIT 5
-           )`,
-      ).run(id, id)
-    })()
+  withSessionRetryTxn(cwd, "settleSessionTurn", (db) => {
+    assertWriterEpochInTxn(db, id, opts.expectedEpoch)
+    db.prepare(
+      "UPDATE turn_ledger SET status = ?, checkpoint_id = ?, ended_at = ? WHERE session_id = ? AND ordinal = ?",
+    ).run(status, checkpointId, Date.now(), id, ordinal)
+    // Pangkas payload JSON before_messages pada turn lama yang sudah selesai (sisakan 5 terbaru)
+    // agar sesi ribuan turn tidak membengkakkan SQLite WAL/DB.
+    db.prepare(
+      `UPDATE turn_ledger
+         SET before_messages = '[]'
+       WHERE session_id = ?
+         AND status != 'RUNNING'
+         AND before_messages != '[]'
+         AND ordinal NOT IN (
+           SELECT ordinal FROM turn_ledger
+           WHERE session_id = ? AND status != 'RUNNING'
+           ORDER BY ordinal DESC LIMIT 5
+         )`,
+    ).run(id, id)
   })
 }
 
@@ -1939,7 +1983,7 @@ export function loadSessionUsageSummary(id: string, cwd?: string): SessionUsageS
       }
     }
 
-    const turnCount = maxTurnIdx >= 0 ? maxTurnIdx + 1 : 0
+    const turnCount = readSessionTurnCount(db, id)
     const totalCostUsd = !sawUnpricedTokenSegment && sawPricedSegment ? costSum : undefined
     return {
       inputTokens,
@@ -1957,18 +2001,26 @@ export function loadSessionUsageSummary(id: string, cwd?: string): SessionUsageS
 
 export function listSessions(
   cwd?: string,
+  opts?: { includeSubagents?: boolean; excludeEmpty?: boolean },
 ): { id: string; created_at: number; updated_at?: number; cwd: string }[] {
-  const db = open(cwd)
-  try {
-    const rows = db
-      .prepare(
-        "SELECT id, created_at, updated_at, cwd FROM sessions ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 50",
-      )
-      .all() as { id: string; created_at: number; updated_at: number | null; cwd: string }[]
-    return rows.map((r) => ({ ...r, updated_at: r.updated_at ?? r.created_at }))
-  } finally {
-    db.close()
-  }
+  return execBusyRetryOrThrow(
+    () =>
+      withSessionDb(cwd, (db) => {
+        const clauses: string[] = []
+        if (!opts?.includeSubagents) clauses.push("sessions.parent_session_id IS NULL")
+        if (opts?.excludeEmpty) {
+          clauses.push("EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id)")
+        }
+        const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""
+        const rows = db
+          .prepare(
+            `SELECT id, created_at, updated_at, cwd FROM sessions ${where} ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 50`,
+          )
+          .all() as { id: string; created_at: number; updated_at: number | null; cwd: string }[]
+        return rows.map((r) => ({ ...r, updated_at: r.updated_at ?? r.created_at }))
+      }),
+    "listSessions",
+  )
 }
 
 /**
@@ -2249,55 +2301,50 @@ export function takeoverSessionEpoch(
   boot: string,
   cwd?: string,
 ): TakeoverEpochOutcome {
-  const db = open(cwd)
-  try {
-    return db.transaction(() => {
-      const row = db
+  return withSessionRetryTxn(cwd, "takeoverSessionEpoch", (db) => {
+    const row = db
+      .prepare("SELECT writer_epoch AS epoch FROM sessions WHERE id = ?")
+      .get(sessionId) as {
+      epoch: number
+    } | null
+    if (row === null) return { outcome: "nothing-to-fence", epoch: 0 } as const
+    if (row.epoch !== priorEpoch) {
+      const rec = db
+        .prepare(
+          "SELECT new_epoch AS epoch FROM session_takeovers WHERE session_id = ? AND prior_epoch = ?",
+        )
+        .get(sessionId, priorEpoch) as { epoch: number } | null
+      if (rec) return { outcome: "already-applied", epoch: rec.epoch } as const
+      return { outcome: "epoch-moved-unexpected", epoch: row.epoch } as const
+    }
+    const ins = db
+      .prepare(
+        "INSERT OR IGNORE INTO session_takeovers (session_id, prior_epoch, new_epoch, reason, boot, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(sessionId, priorEpoch, priorEpoch + 1, reason, boot, Date.now())
+    if (ins.changes === 0) {
+      const cur = db
         .prepare("SELECT writer_epoch AS epoch FROM sessions WHERE id = ?")
         .get(sessionId) as {
         epoch: number
-      } | null
-      if (row === null) return { outcome: "nothing-to-fence", epoch: 0 } as const
-      if (row.epoch !== priorEpoch) {
-        const rec = db
-          .prepare(
-            "SELECT new_epoch AS epoch FROM session_takeovers WHERE session_id = ? AND prior_epoch = ?",
-          )
-          .get(sessionId, priorEpoch) as { epoch: number } | null
-        if (rec) return { outcome: "already-applied", epoch: rec.epoch } as const
-        return { outcome: "epoch-moved-unexpected", epoch: row.epoch } as const
       }
-      const ins = db
-        .prepare(
-          "INSERT OR IGNORE INTO session_takeovers (session_id, prior_epoch, new_epoch, reason, boot, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .run(sessionId, priorEpoch, priorEpoch + 1, reason, boot, Date.now())
-      if (ins.changes === 0) {
-        const cur = db
-          .prepare("SELECT writer_epoch AS epoch FROM sessions WHERE id = ?")
-          .get(sessionId) as {
-          epoch: number
-        }
-        return { outcome: "already-applied", epoch: cur.epoch } as const
+      return { outcome: "already-applied", epoch: cur.epoch } as const
+    }
+    const upd = db
+      .prepare(
+        "UPDATE sessions SET writer_epoch = ?, updated_at = ? WHERE id = ? AND writer_epoch = ?",
+      )
+      .run(priorEpoch + 1, Date.now(), sessionId, priorEpoch)
+    if (upd.changes === 0) {
+      const cur = db
+        .prepare("SELECT writer_epoch AS epoch FROM sessions WHERE id = ?")
+        .get(sessionId) as {
+        epoch: number
       }
-      const upd = db
-        .prepare(
-          "UPDATE sessions SET writer_epoch = ?, updated_at = ? WHERE id = ? AND writer_epoch = ?",
-        )
-        .run(priorEpoch + 1, Date.now(), sessionId, priorEpoch)
-      if (upd.changes === 0) {
-        const cur = db
-          .prepare("SELECT writer_epoch AS epoch FROM sessions WHERE id = ?")
-          .get(sessionId) as {
-          epoch: number
-        }
-        return { outcome: "already-applied", epoch: cur.epoch } as const
-      }
-      return { outcome: "advanced", epoch: priorEpoch + 1 } as const
-    })()
-  } finally {
-    db.close()
-  }
+      return { outcome: "already-applied", epoch: cur.epoch } as const
+    }
+    return { outcome: "advanced", epoch: priorEpoch + 1 } as const
+  })
 }
 
 export function listSessionTakeovers(
@@ -2581,74 +2628,78 @@ export function createChildSession(opts: {
     // sessions.db bersamaan → SQLITE_BUSY yang wajar, BUKAN kegagalan durable.
     // Retry sinkron yang sudah ada (pola open() P1).
     const record = withBusyRetrySync<ChildSessionRecord>(() =>
-      db.transaction(() => {
-        if (!sessionRowExistsInTxn(db, opts.parentSessionId)) {
-          // Parent belum punya baris (mis. tool dipanggil sebelum persist parent
-          // selesai). Pola yang SAMA dengan ensureDefaultThreadInTxn P2.4 /
-          // saveSession: materialisasi baris sesi, bukan menolak — lineage child
-          // tetap menunjuk baris `sessions` kanonik. saveSession parent kemudian
-          // menimpanya dengan cwd/system lengkap.
-          db.prepare(
-            "INSERT INTO sessions (id, created_at, updated_at, cwd, system, writer_epoch) VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT(id) DO UPDATE SET cwd = CASE WHEN sessions.cwd = '' THEN excluded.cwd ELSE sessions.cwd END",
-          ).run(opts.parentSessionId, now, now, cwd ?? "", opts.system ?? "")
-        }
-        if (opts.expectedParentEpoch !== undefined) {
-          assertWriterEpochInTxn(db, opts.parentSessionId, opts.expectedParentEpoch)
-        }
-        // Idempotent by id: re-creating an existing child returns its record.
-        const existing = db
-          .prepare("SELECT parent_session_id, parent_run_id FROM sessions WHERE id = ?")
-          .get(childSessionId) as ChildSessionLink | null
-        if (existing) {
-          if (existing.parent_session_id !== opts.parentSessionId) {
-            throw new Error(
-              `child session ${childSessionId} already owned by ${String(existing.parent_session_id)}`,
-            )
+      withSessionTxn(
+        db,
+        () => {
+          if (!sessionRowExistsInTxn(db, opts.parentSessionId)) {
+            // Parent belum punya baris (mis. tool dipanggil sebelum persist parent
+            // selesai). Pola yang SAMA dengan ensureDefaultThreadInTxn P2.4 /
+            // saveSession: materialisasi baris sesi, bukan menolak — lineage child
+            // tetap menunjuk baris `sessions` kanonik. saveSession parent kemudian
+            // menimpanya dengan cwd/system lengkap.
+            db.prepare(
+              "INSERT INTO sessions (id, created_at, updated_at, cwd, system, writer_epoch) VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT(id) DO UPDATE SET cwd = CASE WHEN sessions.cwd = '' THEN excluded.cwd ELSE sessions.cwd END",
+            ).run(opts.parentSessionId, now, now, cwd ?? "", opts.system ?? "")
           }
-          const thread = ensureDefaultThreadInTxn(db, childSessionId, now)
-          const run = db
-            .prepare(
-              "SELECT run_id, thread_id FROM runs WHERE session_id = ? ORDER BY created_at LIMIT 1",
-            )
-            .get(childSessionId) as { run_id: string; thread_id: string } | undefined
-          if (run) {
-            return {
-              sessionId: childSessionId,
-              parentSessionId: opts.parentSessionId,
-              parentRunId: existing.parent_run_id,
-              threadId: thread.thread_id,
-              runId: run.run_id,
+          if (opts.expectedParentEpoch !== undefined) {
+            assertWriterEpochInTxn(db, opts.parentSessionId, opts.expectedParentEpoch)
+          }
+          // Idempotent by id: re-creating an existing child returns its record.
+          const existing = db
+            .prepare("SELECT parent_session_id, parent_run_id FROM sessions WHERE id = ?")
+            .get(childSessionId) as ChildSessionLink | null
+          if (existing) {
+            if (existing.parent_session_id !== opts.parentSessionId) {
+              throw new Error(
+                `child session ${childSessionId} already owned by ${String(existing.parent_session_id)}`,
+              )
+            }
+            const thread = ensureDefaultThreadInTxn(db, childSessionId, now)
+            const run = db
+              .prepare(
+                "SELECT run_id, thread_id FROM runs WHERE session_id = ? ORDER BY created_at LIMIT 1",
+              )
+              .get(childSessionId) as { run_id: string; thread_id: string } | undefined
+            if (run) {
+              return {
+                sessionId: childSessionId,
+                parentSessionId: opts.parentSessionId,
+                parentRunId: existing.parent_run_id,
+                threadId: thread.thread_id,
+                runId: run.run_id,
+              }
             }
           }
-        }
-        db.prepare(
-          "INSERT INTO sessions (id, created_at, updated_at, cwd, system, writer_epoch, parent_session_id, parent_run_id) VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT(id) DO UPDATE SET cwd = CASE WHEN sessions.cwd = '' THEN excluded.cwd ELSE sessions.cwd END, parent_session_id = excluded.parent_session_id, parent_run_id = excluded.parent_run_id",
-        ).run(
-          childSessionId,
-          now,
-          now,
-          cwd ?? "",
-          opts.system ?? "",
-          opts.parentSessionId,
-          opts.parentRunId ?? null,
-        )
-        const thread = ensureDefaultThreadInTxn(db, childSessionId, now)
-        // Durable execution record = P2 Run (P2.6 state machine, no new FSM).
-        const runId = allocateRunId()
-        const epochRow = db
-          .prepare("SELECT writer_epoch AS epoch FROM sessions WHERE id = ?")
-          .get(childSessionId) as { epoch: number }
-        db.prepare(
-          "INSERT INTO runs (run_id, session_id, thread_id, status, started_at, ended_at, last_persisted_seq, pending_tool_ids, recovery_status, takeover_epoch, created_at) VALUES (?, ?, ?, 'CREATED', ?, NULL, 0, '[]', 'NONE', ?, ?)",
-        ).run(runId, childSessionId, thread.thread_id, now, epochRow.epoch, now)
-        return {
-          sessionId: childSessionId,
-          parentSessionId: opts.parentSessionId,
-          parentRunId: opts.parentRunId ?? null,
-          threadId: thread.thread_id,
-          runId,
-        }
-      })(),
+          db.prepare(
+            "INSERT INTO sessions (id, created_at, updated_at, cwd, system, writer_epoch, parent_session_id, parent_run_id) VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT(id) DO UPDATE SET cwd = CASE WHEN sessions.cwd = '' THEN excluded.cwd ELSE sessions.cwd END, parent_session_id = excluded.parent_session_id, parent_run_id = excluded.parent_run_id",
+          ).run(
+            childSessionId,
+            now,
+            now,
+            cwd ?? "",
+            opts.system ?? "",
+            opts.parentSessionId,
+            opts.parentRunId ?? null,
+          )
+          const thread = ensureDefaultThreadInTxn(db, childSessionId, now)
+          // Durable execution record = P2 Run (P2.6 state machine, no new FSM).
+          const runId = allocateRunId()
+          const epochRow = db
+            .prepare("SELECT writer_epoch AS epoch FROM sessions WHERE id = ?")
+            .get(childSessionId) as { epoch: number }
+          db.prepare(
+            "INSERT INTO runs (run_id, session_id, thread_id, status, started_at, ended_at, last_persisted_seq, pending_tool_ids, recovery_status, takeover_epoch, created_at) VALUES (?, ?, ?, 'CREATED', ?, NULL, 0, '[]', 'NONE', ?, ?)",
+          ).run(runId, childSessionId, thread.thread_id, now, epochRow.epoch, now)
+          return {
+            sessionId: childSessionId,
+            parentSessionId: opts.parentSessionId,
+            parentRunId: opts.parentRunId ?? null,
+            threadId: thread.thread_id,
+            runId,
+          }
+        },
+        true,
+      ),
     )
     if (record === null) throw new Error(`child session busy: ${childSessionId}`)
     return record
@@ -2694,41 +2745,36 @@ export function tombstoneOrphanChildRuns(
   cwd?: string,
   opts?: { expectedEpoch?: number },
 ): string[] {
-  const db = open(cwd)
-  try {
-    return db.transaction(() => {
-      if (opts?.expectedEpoch !== undefined) {
-        assertWriterEpochInTxn(db, parentSessionId, opts.expectedEpoch)
-      }
-      // CREATED ikut serta: Run anak yang masih CREATED saat parent jatuh =
-      // sisa dari jendela sinkron createChildSession→RUNNING yang tak pernah
-      // selesai. Meninggalkannya berarti ada eksekusi durable yang tak
-      // terlacak; menombaknya (INTERRUPTED/UNKNOWN) jujur — ia memang tak pernah
-      // berjalan. RUNNING tetap inti aturannya; CREATED hanya memperluas
-      // penutupan, tak pernah melonggarkan.
-      const rows = db
+  return withSessionRetryTxn(cwd, "tombstoneOrphanChildRuns", (db) => {
+    if (opts?.expectedEpoch !== undefined) {
+      assertWriterEpochInTxn(db, parentSessionId, opts.expectedEpoch)
+    }
+    // CREATED ikut serta: Run anak yang masih CREATED saat parent jatuh =
+    // sisa dari jendela sinkron createChildSession→RUNNING yang tak pernah
+    // selesai. Meninggalkannya berarti ada eksekusi durable yang tak
+    // terlacak; menombaknya (INTERRUPTED/UNKNOWN) jujur — ia memang tak pernah
+    // berjalan. RUNNING tetap inti aturannya; CREATED hanya memperluas
+    // penutupan, tak pernah melonggarkan.
+    const rows = db
+      .prepare(
+        "SELECT r.run_id FROM runs r JOIN sessions s ON s.id = r.session_id WHERE s.parent_session_id = ? AND r.status IN ('RUNNING', 'CREATED')",
+      )
+      .all(parentSessionId) as { run_id: string }[]
+    const out: string[] = []
+    for (const row of rows) {
+      // P9.3.1 (D3): laporkan hanya baris yang transisi ini benar-benar
+      // pindahkan. Pemenang race (sudah terminal oleh completeRun/failRun)
+      // cocok 0 baris di WHERE status IN (...) — keamanannya tetap
+      // first-terminal-wins, tapi tak dihitung sebagai tombstone-an kita.
+      const moved = db
         .prepare(
-          "SELECT r.run_id FROM runs r JOIN sessions s ON s.id = r.session_id WHERE s.parent_session_id = ? AND r.status IN ('RUNNING', 'CREATED')",
+          "UPDATE runs SET status = 'INTERRUPTED', recovery_status = 'UNKNOWN' WHERE run_id = ? AND status IN ('RUNNING', 'CREATED')",
         )
-        .all(parentSessionId) as { run_id: string }[]
-      const out: string[] = []
-      for (const row of rows) {
-        // P9.3.1 (D3): laporkan hanya baris yang transisi ini benar-benar
-        // pindahkan. Pemenang race (sudah terminal oleh completeRun/failRun)
-        // cocok 0 baris di WHERE status IN (...) — keamanannya tetap
-        // first-terminal-wins, tapi tak dihitung sebagai tombstone-an kita.
-        const moved = db
-          .prepare(
-            "UPDATE runs SET status = 'INTERRUPTED', recovery_status = 'UNKNOWN' WHERE run_id = ? AND status IN ('RUNNING', 'CREATED')",
-          )
-          .run(row.run_id).changes
-        if (moved > 0) out.push(row.run_id)
-      }
-      return out
-    })()
-  } finally {
-    db.close()
-  }
+        .run(row.run_id).changes
+      if (moved > 0) out.push(row.run_id)
+    }
+    return out
+  })
 }
 
 /**
@@ -2752,13 +2798,10 @@ export function ensureDefaultThread(
   cwd?: string,
   opts?: { expectedEpoch?: number },
 ): ThreadRow {
-  return withSessionDb(cwd, (db) =>
-    db.transaction(() => {
-      if (opts?.expectedEpoch !== undefined)
-        assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
-      return ensureDefaultThreadInTxn(db, sessionId, Date.now())
-    })(),
-  )
+  return withSessionRetryTxn(cwd, "ensureDefaultThread", (db) => {
+    if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
+    return ensureDefaultThreadInTxn(db, sessionId, Date.now())
+  })
 }
 
 // Primitif create untuk P2 branching/sub-agen mendatang. Tanpa CLI/UX.
@@ -2773,87 +2816,81 @@ export function createThread(
     expectedEpoch?: number
   },
 ): ThreadRow {
-  const db = open(cwd)
-  try {
-    return db.transaction(() => {
-      if (opts?.expectedEpoch !== undefined)
-        assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
-      const hasSession = db.prepare("SELECT 1 AS ok FROM sessions WHERE id = ?").get(sessionId) as {
-        ok: number
+  return withSessionRetryTxn(cwd, "createThread", (db) => {
+    if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
+    const hasSession = db.prepare("SELECT 1 AS ok FROM sessions WHERE id = ?").get(sessionId) as {
+      ok: number
+    } | null
+    if (!hasSession) throw new Error(`session not found: ${sessionId}`)
+    if (opts?.parentThreadId !== undefined) {
+      const parent = db
+        .prepare(
+          "SELECT thread_id, fork_event_seq, head_seq, status, read_only FROM threads WHERE session_id = ? AND thread_id = ?",
+        )
+        .get(sessionId, opts.parentThreadId) as {
+        thread_id: string
+        fork_event_seq: number | null
+        head_seq: number
+        status: string
+        read_only: number
       } | null
-      if (!hasSession) throw new Error(`session not found: ${sessionId}`)
-      if (opts?.parentThreadId !== undefined) {
-        const parent = db
-          .prepare(
-            "SELECT thread_id, fork_event_seq, head_seq, status, read_only FROM threads WHERE session_id = ? AND thread_id = ?",
-          )
-          .get(sessionId, opts.parentThreadId) as {
-          thread_id: string
-          fork_event_seq: number | null
-          head_seq: number
-          status: string
-          read_only: number
-        } | null
-        if (!parent) {
-          throw new ThreadParentError(
-            "THREAD_PARENT_INVALID",
-            sessionId,
-            `parent thread not found: ${opts.parentThreadId}`,
-          )
-        }
-        if (parent.read_only === 1) {
-          throw new ThreadParentError(
-            "THREAD_READONLY_PARENT",
-            sessionId,
-            `migrated lineage cannot fork: ${opts.parentThreadId}`,
-          )
-        }
-        if (
-          opts.forkEventSeq !== undefined &&
-          (!Number.isInteger(opts.forkEventSeq) ||
-            opts.forkEventSeq < 0 ||
-            opts.forkEventSeq > parent.head_seq)
-        ) {
-          throw new ThreadParentError(
-            "THREAD_FORK_SEQ_INVALID",
-            sessionId,
-            `fork seq ${opts.forkEventSeq} outside parent head ${parent.head_seq}`,
-          )
-        }
+      if (!parent) {
+        throw new ThreadParentError(
+          "THREAD_PARENT_INVALID",
+          sessionId,
+          `parent thread not found: ${opts.parentThreadId}`,
+        )
       }
-      const now = Date.now()
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const tid =
-          opts?.threadId ??
-          `th_${Math.floor(Math.random() * 0xffffffff)
-            .toString(16)
-            .padStart(8, "0")}`
-        if (opts?.threadId && attempt > 0) {
-          throw new Error(`thread already exists: ${sessionId}/${opts.threadId}`)
-        }
-        const ins = db
-          .prepare(
-            "INSERT OR IGNORE INTO threads (session_id, thread_id, parent_thread_id, fork_event_seq, head_seq, status, read_only, created_at) VALUES (?, ?, ?, ?, -1, 'active', 0, ?)",
-          )
-          .run(sessionId, tid, opts?.parentThreadId ?? null, opts?.forkEventSeq ?? null, now)
-        if (ins.changes === 1) {
-          return rowToThread({
-            session_id: sessionId,
-            thread_id: tid,
-            parent_thread_id: opts?.parentThreadId ?? null,
-            fork_event_seq: opts?.forkEventSeq ?? null,
-            head_seq: -1,
-            status: "active",
-            read_only: 0,
-            created_at: now,
-          })
-        }
+      if (parent.read_only === 1) {
+        throw new ThreadParentError(
+          "THREAD_READONLY_PARENT",
+          sessionId,
+          `migrated lineage cannot fork: ${opts.parentThreadId}`,
+        )
       }
-      throw new Error(`thread id allocation failed: ${sessionId}`)
-    })()
-  } finally {
-    db.close()
-  }
+      if (
+        opts.forkEventSeq !== undefined &&
+        (!Number.isInteger(opts.forkEventSeq) ||
+          opts.forkEventSeq < 0 ||
+          opts.forkEventSeq > parent.head_seq)
+      ) {
+        throw new ThreadParentError(
+          "THREAD_FORK_SEQ_INVALID",
+          sessionId,
+          `fork seq ${opts.forkEventSeq} outside parent head ${parent.head_seq}`,
+        )
+      }
+    }
+    const now = Date.now()
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const tid =
+        opts?.threadId ??
+        `th_${Math.floor(Math.random() * 0xffffffff)
+          .toString(16)
+          .padStart(8, "0")}`
+      if (opts?.threadId && attempt > 0) {
+        throw new Error(`thread already exists: ${sessionId}/${opts.threadId}`)
+      }
+      const ins = db
+        .prepare(
+          "INSERT OR IGNORE INTO threads (session_id, thread_id, parent_thread_id, fork_event_seq, head_seq, status, read_only, created_at) VALUES (?, ?, ?, ?, -1, 'active', 0, ?)",
+        )
+        .run(sessionId, tid, opts?.parentThreadId ?? null, opts?.forkEventSeq ?? null, now)
+      if (ins.changes === 1) {
+        return rowToThread({
+          session_id: sessionId,
+          thread_id: tid,
+          parent_thread_id: opts?.parentThreadId ?? null,
+          fork_event_seq: opts?.forkEventSeq ?? null,
+          head_seq: -1,
+          status: "active",
+          read_only: 0,
+          created_at: now,
+        })
+      }
+    }
+    throw new Error(`thread id allocation failed: ${sessionId}`)
+  })
 }
 
 // Arsip: tetap terbaca, menolak tulis baru. Idempoten.
@@ -2863,25 +2900,20 @@ export function archiveThread(
   cwd?: string,
   opts?: { expectedEpoch?: number },
 ): ThreadRow {
-  const db = open(cwd)
-  try {
-    return db.transaction(() => {
-      if (opts?.expectedEpoch !== undefined)
-        assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
-      const row = db
-        .prepare(
-          "SELECT session_id, thread_id, parent_thread_id, fork_event_seq, head_seq, status, read_only, created_at FROM threads WHERE session_id = ? AND thread_id = ?",
-        )
-        .get(sessionId, threadId) as ThreadRow | null
-      if (!row) throw new Error(`thread not found: ${sessionId}/${threadId}`)
-      db.prepare(
-        "UPDATE threads SET status = 'archived' WHERE session_id = ? AND thread_id = ?",
-      ).run(sessionId, threadId)
-      return rowToThread({ ...row, status: "archived" })
-    })()
-  } finally {
-    db.close()
-  }
+  return withSessionRetryTxn(cwd, "archiveThread", (db) => {
+    if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
+    const row = db
+      .prepare(
+        "SELECT session_id, thread_id, parent_thread_id, fork_event_seq, head_seq, status, read_only, created_at FROM threads WHERE session_id = ? AND thread_id = ?",
+      )
+      .get(sessionId, threadId) as ThreadRow | null
+    if (!row) throw new Error(`thread not found: ${sessionId}/${threadId}`)
+    db.prepare("UPDATE threads SET status = 'archived' WHERE session_id = ? AND thread_id = ?").run(
+      sessionId,
+      threadId,
+    )
+    return rowToThread({ ...row, status: "archived" })
+  })
 }
 
 // ── P2.5 — backfill + append eksplisit ────────────────────────────────────
@@ -2896,32 +2928,26 @@ export function backfillHistoryEventIds(
   cwd?: string,
   opts?: { expectedEpoch?: number },
 ): number {
-  const db = open(cwd)
-  try {
-    return db.transaction(() => {
-      if (opts?.expectedEpoch !== undefined)
-        assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
-      const rows = db
-        .prepare(
-          "SELECT seq, thread_id FROM messages WHERE session_id = ? AND event_id IS NULL ORDER BY seq",
-        )
-        .all(sessionId) as { seq: number; thread_id: string | null }[]
-      let backfilled = 0
-      const upd = db.prepare(
-        "UPDATE messages SET event_id = ?, migrated = 1 WHERE session_id = ? AND seq = ? AND event_id IS NULL",
+  return withSessionRetryTxn(cwd, "backfillHistoryEventIds", (db) => {
+    if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
+    const rows = db
+      .prepare(
+        "SELECT seq, thread_id FROM messages WHERE session_id = ? AND event_id IS NULL ORDER BY seq",
       )
-      for (const r of rows) {
-        // Thread derivasi: kolom thread milik ensure (P2.4); derivasi memakai
-        // nilai resolved agar stabil baik sebelum maupun sesudah backfill-nya.
-        const tid = r.thread_id ?? DEFAULT_THREAD_ID
-        const derived = deriveLegacyHistoryEventId(sessionId, tid, r.seq)
-        backfilled += upd.run(derived, sessionId, r.seq).changes
-      }
-      return backfilled
-    })()
-  } finally {
-    db.close()
-  }
+      .all(sessionId) as { seq: number; thread_id: string | null }[]
+    let backfilled = 0
+    const upd = db.prepare(
+      "UPDATE messages SET event_id = ?, migrated = 1 WHERE session_id = ? AND seq = ? AND event_id IS NULL",
+    )
+    for (const r of rows) {
+      // Thread derivasi: kolom thread milik ensure (P2.4); derivasi memakai
+      // nilai resolved agar stabil baik sebelum maupun sesudah backfill-nya.
+      const tid = r.thread_id ?? DEFAULT_THREAD_ID
+      const derived = deriveLegacyHistoryEventId(sessionId, tid, r.seq)
+      backfilled += upd.run(derived, sessionId, r.seq).changes
+    }
+    return backfilled
+  })
 }
 
 export interface HistoryEventInput {
@@ -2948,97 +2974,91 @@ export function appendHistoryEvent(
   cwd?: string,
   opts?: { eventId?: string; runId?: string; expectedEpoch?: number },
 ): AppendHistoryEventOutcome {
-  const db = open(cwd)
-  try {
-    return db.transaction(() => {
-      if (opts?.expectedEpoch !== undefined)
-        assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
-      const thread = db
-        .prepare("SELECT status FROM threads WHERE session_id = ? AND thread_id = ?")
-        .get(sessionId, threadId) as { status: string } | null
-      if (!thread) throw new Error(`thread not found: ${sessionId}/${threadId}`)
-      if (thread.status === "archived") throw new ThreadArchivedError(sessionId, threadId)
-      let eid: string
-      if (opts?.eventId !== undefined) {
-        if (!isHistoryEventId(opts.eventId)) throw new EventIdInvalidError(opts.eventId)
-        eid = opts.eventId
-      } else {
-        eid = allocateHistoryEventId()
-      }
-      // [Audit #2 B.2] Satu sumber tuple dedup F-05 — pakai helper yang sama
-      // dengan `saveSession` agar logika normalisasi tak menyimpang di dua tempat.
-      const want = normalizeMessageTupleForDedup(event)
-      const existing = db
-        .prepare(
-          "SELECT seq, role, content, toolCalls, toolCallId, name, reasoning, is_error FROM messages WHERE session_id = ? AND thread_id = ? AND event_id = ?",
-        )
-        .get(sessionId, threadId, eid) as {
-        seq: number
-        role: string
-        content: string
-        toolCalls: string
-        toolCallId: string | null
-        name: string | null
-        reasoning: string | null
-        is_error: number | null
-      } | null
-      if (existing) {
-        const same =
-          existing.role === want[0] &&
-          existing.content === want[1] &&
-          existing.toolCalls === want[2] &&
-          (existing.toolCallId ?? null) === want[3] &&
-          (existing.name ?? null) === want[4] &&
-          (existing.reasoning ?? null) === want[5] &&
-          (existing.is_error ?? 0) === want[6]
-        if (!same) throw new EventIdConflictError(sessionId, threadId, eid)
-        return { outcome: "duplicate", seq: existing.seq, eventId: eid } as const
-      }
-      const maxRow = db
-        .prepare("SELECT MAX(seq) AS m FROM messages WHERE session_id = ? AND thread_id = ?")
-        .get(sessionId, threadId) as { m: number | null } | null
-      const seq = (maxRow?.m ?? -1) + 1
-      const now = Date.now()
-      db.prepare(
-        "INSERT INTO messages (session_id, thread_id, seq, role, content, toolCalls, toolCallId, name, reasoning, is_error, ts, event_id, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      ).run(
-        sessionId,
-        threadId,
-        seq,
-        want[0],
-        want[1],
-        want[2],
-        want[3],
-        want[4],
-        want[5],
-        want[6],
-        now,
-        eid,
-        opts?.runId ?? null,
+  return withSessionRetryTxn(cwd, "appendHistoryEvent", (db) => {
+    if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
+    const thread = db
+      .prepare("SELECT status FROM threads WHERE session_id = ? AND thread_id = ?")
+      .get(sessionId, threadId) as { status: string } | null
+    if (!thread) throw new Error(`thread not found: ${sessionId}/${threadId}`)
+    if (thread.status === "archived") throw new ThreadArchivedError(sessionId, threadId)
+    let eid: string
+    if (opts?.eventId !== undefined) {
+      if (!isHistoryEventId(opts.eventId)) throw new EventIdInvalidError(opts.eventId)
+      eid = opts.eventId
+    } else {
+      eid = allocateHistoryEventId()
+    }
+    // [Audit #2 B.2] Satu sumber tuple dedup F-05 — pakai helper yang sama
+    // dengan `saveSession` agar logika normalisasi tak menyimpang di dua tempat.
+    const want = normalizeMessageTupleForDedup(event)
+    const existing = db
+      .prepare(
+        "SELECT seq, role, content, toolCalls, toolCallId, name, reasoning, is_error FROM messages WHERE session_id = ? AND thread_id = ? AND event_id = ?",
       )
-      recomputeThreadHeadInTxn(db, sessionId, threadId)
-      // [T-005 OBSERVATION] `updated_at` sesi ikut maju di sini. Sebelumnya
-      // hanya `saveSession` yang menyentuhnya, padahal turn berjalan pasca-
-      // kompaksi menulis lewat jalur per-event ini — akibatnya `updated_at`
-      // mandek di save terakhir (sesi 17b6a5ff: 10:45 vs jurnal 12:07) dan
-      // setiap konsumen yang memakainya sebagai "terakhir aktif" salah.
-      db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(now, sessionId)
-      // P2.6: event + kursor dalam SATU txn yang sama. Jalur append per-event
-      // tak boleh jadi celah "event durable tapi kursor basi".
-      if (opts?.runId !== undefined) {
-        // Run terminal = kursor beku: event tetap durable (histori tak
-        // dibuang diam-diam), tapi posisi run tak lagi bergerak.
-        const st = db.prepare("SELECT status FROM runs WHERE run_id = ?").get(opts.runId) as {
-          status: string
-        } | null
-        if (!st) throw new Error(`run not found: ${opts.runId}`)
-        if (!RUN_TERMINAL.has(st.status)) advanceRunCursorInTxn(db, opts.runId, seq, sessionId)
-      }
-      return { outcome: "appended", seq, eventId: eid } as const
-    })()
-  } finally {
-    db.close()
-  }
+      .get(sessionId, threadId, eid) as {
+      seq: number
+      role: string
+      content: string
+      toolCalls: string
+      toolCallId: string | null
+      name: string | null
+      reasoning: string | null
+      is_error: number | null
+    } | null
+    if (existing) {
+      const same =
+        existing.role === want[0] &&
+        existing.content === want[1] &&
+        existing.toolCalls === want[2] &&
+        (existing.toolCallId ?? null) === want[3] &&
+        (existing.name ?? null) === want[4] &&
+        (existing.reasoning ?? null) === want[5] &&
+        (existing.is_error ?? 0) === want[6]
+      if (!same) throw new EventIdConflictError(sessionId, threadId, eid)
+      return { outcome: "duplicate", seq: existing.seq, eventId: eid } as const
+    }
+    const maxRow = db
+      .prepare("SELECT MAX(seq) AS m FROM messages WHERE session_id = ? AND thread_id = ?")
+      .get(sessionId, threadId) as { m: number | null } | null
+    const seq = (maxRow?.m ?? -1) + 1
+    const now = Date.now()
+    db.prepare(
+      "INSERT INTO messages (session_id, thread_id, seq, role, content, toolCalls, toolCallId, name, reasoning, is_error, ts, event_id, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      sessionId,
+      threadId,
+      seq,
+      want[0],
+      want[1],
+      want[2],
+      want[3],
+      want[4],
+      want[5],
+      want[6],
+      now,
+      eid,
+      opts?.runId ?? null,
+    )
+    recomputeThreadHeadInTxn(db, sessionId, threadId)
+    // [T-005 OBSERVATION] `updated_at` sesi ikut maju di sini. Sebelumnya
+    // hanya `saveSession` yang menyentuhnya, padahal turn berjalan pasca-
+    // kompaksi menulis lewat jalur per-event ini — akibatnya `updated_at`
+    // mandek di save terakhir (sesi 17b6a5ff: 10:45 vs jurnal 12:07) dan
+    // setiap konsumen yang memakainya sebagai "terakhir aktif" salah.
+    db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(now, sessionId)
+    // P2.6: event + kursor dalam SATU txn yang sama. Jalur append per-event
+    // tak boleh jadi celah "event durable tapi kursor basi".
+    if (opts?.runId !== undefined) {
+      // Run terminal = kursor beku: event tetap durable (histori tak
+      // dibuang diam-diam), tapi posisi run tak lagi bergerak.
+      const st = db.prepare("SELECT status FROM runs WHERE run_id = ?").get(opts.runId) as {
+        status: string
+      } | null
+      if (!st) throw new Error(`run not found: ${opts.runId}`)
+      if (!RUN_TERMINAL.has(st.status)) advanceRunCursorInTxn(db, opts.runId, seq, sessionId)
+    }
+    return { outcome: "appended", seq, eventId: eid } as const
+  })
 }
 
 // ── P2.6 — Run durable + kursor ───────────────────────────────────────────
@@ -3417,22 +3437,17 @@ export function buildProjection(
   if (opts?.expectedEpoch === undefined) {
     throw new ProjectionValidationError("expectedEpoch is required for projection mutation")
   }
-  const db = open(cwd)
-  try {
-    return db.transaction(() => {
-      assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch as number)
-      return buildProjectionInTxn(
-        db,
-        sessionId,
-        threadId,
-        opts?.projectionId ?? SUMMARY_PROJECTION_ID,
-        summaryText,
-        opts?.baseSeq,
-      )
-    })()
-  } finally {
-    db.close()
-  }
+  return withSessionRetryTxn(cwd, "buildProjection", (db) => {
+    assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch as number)
+    return buildProjectionInTxn(
+      db,
+      sessionId,
+      threadId,
+      opts?.projectionId ?? SUMMARY_PROJECTION_ID,
+      summaryText,
+      opts?.baseSeq,
+    )
+  })
 }
 
 // Rebuild eksplisit = build ulang dari messages kanonik (semantik identik,
@@ -3449,22 +3464,17 @@ export function rebuildProjection(
   if (opts?.expectedEpoch === undefined) {
     throw new ProjectionValidationError("expectedEpoch is required for projection mutation")
   }
-  const db = open(cwd)
-  try {
-    return db.transaction(() => {
-      assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch as number)
-      return buildProjectionInTxn(
-        db,
-        sessionId,
-        threadId,
-        opts?.projectionId ?? SUMMARY_PROJECTION_ID,
-        summaryText,
-        opts?.baseSeq,
-      )
-    })()
-  } finally {
-    db.close()
-  }
+  return withSessionRetryTxn(cwd, "rebuildProjection", (db) => {
+    assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch as number)
+    return buildProjectionInTxn(
+      db,
+      sessionId,
+      threadId,
+      opts?.projectionId ?? SUMMARY_PROJECTION_ID,
+      summaryText,
+      opts?.baseSeq,
+    )
+  })
 }
 
 // Jalur shrink EKSPLISIT pengganti cabang DELETE+rewrite implisit saveSession.
@@ -3483,11 +3493,10 @@ export function shrinkThreadHistory(
   if (opts?.expectedEpoch === undefined) {
     throw new ProjectionValidationError("expectedEpoch is required for history shrink")
   }
-  const db = open(cwd)
   const now = Date.now()
   const __t = perfEnabled() ? performance.now() : 0
   try {
-    return db.transaction(() => {
+    return withSessionRetryTxn(cwd, "shrinkThreadHistory", (db) => {
       assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch as number)
       if (!sessionRowExistsInTxn(db, sessionId)) throw new Error(`session not found: ${sessionId}`)
       // Pastikan thread default ada sebelum menulis riwayat.
@@ -3604,14 +3613,13 @@ export function shrinkThreadHistory(
       )
       const newHead = recomputeThreadHeadInTxn(db, sessionId, threadId)
       return { oldHead, newHead }
-    })()
+    })
   } finally {
     perfCount(
       "persist.shrinkThreadHistory",
       perfEnabled() ? performance.now() - __t : 0,
       newMessages.length,
     )
-    db.close()
   }
 }
 
@@ -3623,29 +3631,30 @@ export function recordTurnUsage(
   sessionId: string,
   usage: unknown,
   cwd?: string,
-  opts?: { expectedEpoch?: number },
+  opts?: { expectedEpoch?: number; turnOrdinal?: number },
 ): void {
   if (!usage) return
   const db = open(cwd)
   const now = Date.now()
   try {
     withBusyRetrySync(() =>
-      db.transaction(() => {
-        if (opts?.expectedEpoch !== undefined) {
-          assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
-        }
-        if (!sessionRowExistsInTxn(db, sessionId)) return
-        const maxRow = db
-          .prepare("SELECT MAX(turn_idx) as m FROM turns WHERE session_id = ?")
-          .get(sessionId) as { m: number | null } | null
-        const nextIdx = (maxRow?.m ?? -1) + 1
-        db.prepare("INSERT INTO turns (session_id, turn_idx, usage, ts) VALUES (?, ?, ?, ?)").run(
-          sessionId,
-          nextIdx,
-          JSON.stringify(usage),
-          now,
-        )
-      })(),
+      withSessionTxn(
+        db,
+        () => {
+          if (opts?.expectedEpoch !== undefined) {
+            assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
+          }
+          if (!sessionRowExistsInTxn(db, sessionId)) return
+          const nextIdx = nextTurnIdxInTxn(db, sessionId, opts?.turnOrdinal)
+          db.prepare("INSERT INTO turns (session_id, turn_idx, usage, ts) VALUES (?, ?, ?, ?)").run(
+            sessionId,
+            nextIdx,
+            JSON.stringify(usage),
+            now,
+          )
+        },
+        true,
+      ),
     )
   } finally {
     db.close()
@@ -3701,7 +3710,7 @@ async function deleteSessionCompletely(id: string, cwd?: string): Promise<void> 
   }
   // 3. Session-side rows.
   const db = open(cwd)
-  const txn = db.transaction(() => {
+  const runTxn = () => {
     db.prepare("DELETE FROM messages WHERE session_id = ?").run(id)
     db.prepare("DELETE FROM turns WHERE session_id = ?").run(id)
     db.prepare("DELETE FROM turn_ledger WHERE session_id = ?").run(id)
@@ -3744,9 +3753,9 @@ async function deleteSessionCompletely(id: string, cwd?: string): Promise<void> 
     db.prepare("DELETE FROM history_projections WHERE session_id = ?").run(id)
     // [Audit 2026-12-02] Ref blob ikut mati; file/meta dibersihkan sweep.
     db.prepare("DELETE FROM blob_refs WHERE session_id = ?").run(id)
-  })
+  }
   try {
-    await withBusyRetry(() => txn())
+    await withBusyRetry(() => withSessionTxn(db, runTxn, true))
   } finally {
     db.close()
   }
@@ -3850,7 +3859,7 @@ export async function branchSession(
   const db = open(cwd)
   const now = Date.now()
   let copied = 0
-  const txn = db.transaction(() => {
+  const runTxn = () => {
     if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, dstId, opts.expectedEpoch)
     const src = db
       .prepare("SELECT cwd, system, work_mode FROM sessions WHERE id = ?")
@@ -4032,9 +4041,9 @@ export async function branchSession(
         rebasePresentationPayload(event.payload, srcId, dstId),
       )
     }
-  })
+  }
   try {
-    await withBusyRetry(() => txn())
+    await withBusyRetry(() => withSessionTxn(db, runTxn, true))
   } finally {
     db.close()
   }

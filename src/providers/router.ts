@@ -6,6 +6,32 @@ import { LIMITS } from "../constants.ts"
 import { DEFAULT_FALLBACK_CONTEXT_WINDOW_TOKENS } from "../policy/context-window.ts"
 import { type RateLimiter, waitAbortable } from "../policy/ratelimit.ts"
 
+const STREAM_ACTIVITY_SYMBOL = Symbol.for("minicode.streamActivity")
+
+function notifyCallerActivity(signal: AbortSignal): void {
+  try {
+    const fn = (signal as unknown as Record<symbol, unknown>)[STREAM_ACTIVITY_SYMBOL]
+    if (typeof fn === "function") (fn as () => void)()
+  } catch {}
+}
+
+/** Tunggu `waitMs` secara abort-aware sambil memberi denyut aktivitas ke watchdog pemanggil. */
+async function waitRateLimitWithActivity(waitMs: number, signal: AbortSignal): Promise<void> {
+  if (waitMs <= 0) return
+  notifyCallerActivity(signal)
+  let pulse: ReturnType<typeof setInterval> | undefined
+  if (waitMs > 5_000) {
+    pulse = setInterval(() => notifyCallerActivity(signal), 5_000)
+    pulse.unref?.()
+  }
+  try {
+    await waitAbortable(waitMs, signal)
+  } finally {
+    if (pulse !== undefined) clearInterval(pulse)
+    notifyCallerActivity(signal)
+  }
+}
+
 export interface RouterConfig {
   providers: ModelProvider[]
   defaultProviderId?: string
@@ -14,6 +40,9 @@ export interface RouterConfig {
   maxRetryAfterMs?: number // default LIMITS.RETRY_AFTER_MAX_MS
   // Token bucket rate limiter (opsional) — cegah request beruntun kena 429
   limiter?: RateLimiter
+  // Circuit breaker ringan per provider: gagal transien beruntun → provider
+  // dilewati sementara (provider sehat dicoba dulu). Tak pernah menyentuh pin.
+  circuitBreaker?: { failureThreshold?: number; cooldownMs?: number; now?: () => number }
 }
 
 export type RouterProvider = ModelProvider & {
@@ -92,6 +121,39 @@ export function createRouterProvider(config: RouterConfig): RouterProvider {
     configuredMaxRetry >= 0
       ? configuredMaxRetry
       : LIMITS.RETRY_AFTER_MAX_MS
+  const breakerThreshold = Math.max(1, config.circuitBreaker?.failureThreshold ?? 3)
+  const breakerCooldownMs = Math.max(0, config.circuitBreaker?.cooldownMs ?? 60_000)
+  const breakerNow = config.circuitBreaker?.now ?? Date.now
+  const breaker = new Map<string, { consecutiveFailures: number; openUntilMs: number }>()
+  const isCircuitOpen = (id: string): boolean => {
+    const s = breaker.get(id)
+    return s !== undefined && s.openUntilMs > breakerNow()
+  }
+  const recordFailure = (id: string): void => {
+    const s = breaker.get(id) ?? { consecutiveFailures: 0, openUntilMs: 0 }
+    s.consecutiveFailures += 1
+    if (s.consecutiveFailures >= breakerThreshold) s.openUntilMs = breakerNow() + breakerCooldownMs
+    breaker.set(id, s)
+  }
+  const recordSuccess = (id: string): void => {
+    breaker.delete(id)
+  }
+  /** Pilih dari kandidat: yang sirkuitnya tertutup dulu; bila semua terbuka,
+   * ambil yang paling cepat habis (half-open probe) agar tak buntu. */
+  const pickHealthy = (candidates: ModelProvider[]): ModelProvider | undefined => {
+    const closed = candidates.find((p) => !isCircuitOpen(p.id))
+    if (closed) return closed
+    let best: ModelProvider | undefined
+    let bestUntil = Number.POSITIVE_INFINITY
+    for (const p of candidates) {
+      const until = breaker.get(p.id)?.openUntilMs ?? 0
+      if (until < bestUntil) {
+        best = p
+        bestUntil = until
+      }
+    }
+    return best
+  }
   // byId dan defaultId dihitung per-stream agar provider yang baru ditambah via /provider
   // langsung dikenali tanpa restart. Provider list bisa berubah mid-session.
   const getById = () => new Map(config.providers.map((p) => [p.id, p]))
@@ -154,6 +216,12 @@ export function createRouterProvider(config: RouterConfig): RouterProvider {
       target ??= getById().get(getDefaultId()) ?? config.providers[0]
       if (!target) throw new ProviderError("unknown", "no provider configured")
 
+      // Circuit breaker: target tak-pin yang sirkuitnya terbuka digeser ke
+      // provider sehat. Bila tak ada alternatif sehat, tetap pakai target.
+      if (!pinned && config.providers.length > 1 && isCircuitOpen(target.id)) {
+        const alt = config.providers.find((p) => p.id !== target?.id && !isCircuitOpen(p.id))
+        if (alt) target = alt
+      }
       // Pin: model harus ada di provider itu — bukan substitusi diam-diam
       // (yang dulu melempar user ke model berbayar provider lain).
       if (pinned && model && !target.models.includes(model)) {
@@ -224,9 +292,16 @@ export function createRouterProvider(config: RouterConfig): RouterProvider {
               yield ev
             }
           }
+          recordSuccess(current.id)
           return
         } catch (e) {
           if (e instanceof ProviderError) {
+            if (
+              e.category === "server" ||
+              e.category === "network" ||
+              (e.category === "rate_limit" && e.retryAfterMs == null)
+            )
+              recordFailure(current.id)
             // Stream yang sudah separuh terkirim ke klien tidak boleh di-restart dari awal
             if (hasYieldedContent) throw e
             // cap retryAfter without mutating original
@@ -252,14 +327,14 @@ export function createRouterProvider(config: RouterConfig): RouterProvider {
             ) {
               retried429For.add(current.id)
               if (!pinned) {
-                const next = config.providers.find((p) => !tried.has(p.id))
+                const next = pickHealthy(config.providers.filter((p) => !tried.has(p.id)))
                 if (next) {
                   current = next
                   continue
                 }
               }
               const waitMs = Math.min(err.retryAfterMs, maxRetry)
-              await waitAbortable(waitMs, signal)
+              await waitRateLimitWithActivity(waitMs, signal)
               // Pin: tetap di provider yang dipilih (tunggu lalu ulangi di
               // tempat) — jangan pindah ke provider lain.
               if (pinned) continue
@@ -277,7 +352,7 @@ export function createRouterProvider(config: RouterConfig): RouterProvider {
               err.retryAfterMs == null &&
               tried.size < config.providers.length
             if (canFallback || canFallbackRateLimit) {
-              const next = config.providers.find((p) => !tried.has(p.id))
+              const next = pickHealthy(config.providers.filter((p) => !tried.has(p.id)))
               if (next) {
                 current = next
                 continue

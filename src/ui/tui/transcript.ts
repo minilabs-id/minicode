@@ -223,6 +223,26 @@ function normalizeBlankRuns(rows: TranscriptRow[]): TranscriptRow[] {
   return normalizeBlankRunsFrom(rows, 0).rows
 }
 
+/** Ambil rangkaian SGR (`\x1b[...m`) berurutan di akhir string tanpa regex control-char. */
+function trailingSgr(s: string): string {
+  let end = s.length
+  while (end > 2 && s[end - 1] === "m") {
+    const esc = s.lastIndexOf("\x1b[", end - 2)
+    if (esc < 0) break
+    let valid = true
+    for (let i = esc + 2; i < end - 1; i++) {
+      const ch = s.charCodeAt(i)
+      if (!((ch >= 48 && ch <= 57) || ch === 59)) {
+        valid = false
+        break
+      }
+    }
+    if (!valid) break
+    end = esc
+  }
+  return s.slice(end)
+}
+
 /** Map menjaga urutan sisipan — hapas+set = pindah ke ujung (MRU). */
 function lruGet<T>(map: Map<number, T>, key: number): T | undefined {
   const hit = map.get(key)
@@ -1173,18 +1193,22 @@ export class Transcript {
     // Simpan baris logis utuh tanpa pre-wrap terhadap lebar sesaat supaya resize
     // terminal dan replayHistory() membungkus ulang gema secara dinamis (U4).
     void availableWidth
+    // Warna isi prompt memakai c.info (biru langit lembut) supaya kontras
+    // dan mudah dibedakan dari narasi model (putih/default) tanpa menyilaukan.
+    const paintPrompt = (text: string): string => (text === "" ? "" : c.info(text))
     this.appendWithSource(
-      `${c.accent("minicode")} ${c.muted(arrow)} ${first ?? ""}`,
+      `${c.accent("minicode")} ${c.muted(arrow)} ${paintPrompt(first ?? "")}`,
       { kind: "user" },
       first ?? "",
       prefix,
     )
     const indent = " ".repeat(arrow.length + 1)
     for (const r of rest) {
-      this.appendWithSource(`${indent}${r}`, { kind: "user" }, r, indent)
+      this.appendWithSource(`${indent}${paintPrompt(r)}`, { kind: "user" }, r, indent)
     }
-    // Ritme flat: SATU baris kosong setelah prompt sebelum jawaban model.
-    // Bersama jeda sebelum prompt di atas, tiap blok (turn) dipisah rapi.
+    // Jeda visual: DUA baris kosong setelah prompt sebelum narasi/aktivitas model
+    // agar batas prompt vs narasi tetap tegas di histori yang padat.
+    this.append("", { kind: "system" })
     this.append("", { kind: "system" })
   }
 
@@ -1489,22 +1513,36 @@ export class Transcript {
       // Bila chrome prefix user (`minicode › `) ditinggal sendirian di baris 0
       // karena token pertama lebih panjang dari `w`, tempelkan awalan token itu
       // ke baris 0 supaya tidak ada baris prefix yatim (menjaga U4 + kontrak wrap).
+      // Lepas penutup SGR ujung (`\x1b[39m` dll.) agar pewarnaan prompt c.info
+      // tidak mematahkan deteksi dan tetap terbawa ke seluruh baris pecahannya.
+      const trailingClose = !rendered.endsWith(source) ? trailingSgr(rendered) : ""
+      const renderedWithoutClose = trailingClose
+        ? rendered.slice(0, -trailingClose.length)
+        : rendered
       if (
         !markdown &&
         sourcePrefix !== "" &&
         renderedRows.length > 1 &&
         source.length > 0 &&
-        rendered.endsWith(source) &&
+        renderedWithoutClose.endsWith(source) &&
         stripSgr(sanitizeAnsi(renderedRows[0] ?? "")).trimEnd() === sourcePrefix.trimEnd()
       ) {
         const prefixCols = displayWidth(sourcePrefix)
         const firstWord = /^(\S+)/.exec(source)?.[1] ?? ""
         if (displayWidth(firstWord) > w && w > prefixCols + 4) {
-          const styledPrefix = rendered.slice(0, rendered.length - source.length)
+          const styledPrefix = renderedWithoutClose.slice(
+            0,
+            renderedWithoutClose.length - source.length,
+          )
+          const tailClose = rendered.endsWith(source) ? "" : trailingClose
+          const bodyOpen = tailClose ? trailingSgr(styledPrefix) : ""
           const head = truncateToWidth(firstWord, w - prefixCols, "")
           if (head.length > 0) {
             const tail = source.slice(head.length)
-            renderedRows = [`${styledPrefix}${head}`, ...(tail ? wrapByWidth(tail, w) : [])]
+            renderedRows = [
+              `${styledPrefix}${head}${tailClose}`,
+              ...(tail ? wrapByWidth(`${bodyOpen}${tail}${tailClose}`, w) : []),
+            ]
           }
         }
       }
@@ -1638,23 +1676,35 @@ export class Transcript {
       base += row.length + 1
     }
     const plainRows = renderedRows.map((row) => stripSgr(sanitizeAnsi(row)))
-    // Border Unicode (─/box drawing) DAN fallback ASCII (`+---+`) harus
-    // dikenali. Tanpa varian ASCII, baris `+---+` dianggap data: ia menjadi
-    // selectable dengan offset yang salah dan seleksi tabel kehilangan teks.
+    // Border Unicode (─/box drawing) DAN fallback ASCII (`+---+` / divider `---`)
+    // harus dikenali. `logicalIndex` hanya maju saat keluar dari satu baris logis
+    // ke baris pemisah — bukan tiap baris visual hasil wrap — agar seleksi
+    // teks dan rentang copy tetap tepat walau sel ter-wrap beberapa baris.
     const isBorderRow = (row: string): boolean =>
-      /^[\s─━┌┐└┘├┤┬┴┼]+$/.test(row) || /^[\s+-]+$/.test(row)
-    const horizontal = plainRows.some(isBorderRow)
+      /^[\s─━┌┐└┘├┤┬┴┼]+$/.test(row) ||
+      /^\s*(?:\+[+-]+)+\+\s*$/.test(row) ||
+      /^\s*-{3,}\s*$/.test(row)
+    const isBoxedHorizontal = plainRows.some((r) => /^\s*(?:┌[─┬]+┐|\+[+-]+\+)/.test(r))
+    const hasDivider = plainRows.some(isBorderRow)
     const fields = Math.max(1, table.headers.length)
     // Margin sudah menjadi padding frame; displayStart tabel kembali ke 0.
     // `plainBody` tetap dipakai agar seleksi memakai pemetaan kolom layar.
-    let logicalIndex = 0
+    let logicalIndex = isBoxedHorizontal || !hasDivider ? 0 : table.rows.length === 0 ? 0 : 1
+    let inRow = false
     return renderedRows.map((row, index) => {
       const plain = plainRows[index] ?? ""
       const isBorder = isBorderRow(plain)
       let range = ranges[0] ?? { start: 0, end: 0 }
-      if (horizontal) {
-        if (!isBorder) range = ranges[logicalIndex] ?? range
-        if (!isBorder) logicalIndex++
+      if (isBoxedHorizontal || hasDivider) {
+        if (isBorder) {
+          if (inRow) {
+            logicalIndex++
+            inRow = false
+          }
+        } else {
+          range = ranges[logicalIndex] ?? range
+          inRow = true
+        }
       } else {
         const dataIndex = table.rows.length === 0 ? 0 : Math.floor(index / fields) + 1
         range = ranges[dataIndex] ?? range

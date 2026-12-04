@@ -51,11 +51,13 @@ import {
   type PermissionMode,
 } from "../policy/permission.ts"
 import {
+  getRecoveryProfile,
   isPermanentQuotaMessage,
   isRecoverable,
+  type NetworkProfile,
   planRecovery,
   RECOVERY_ATTEMPT_QUOTA,
-  RECOVERY_BUDGET_MS,
+  type RecoveryProfileConfig,
 } from "../policy/recovery-budget.ts"
 import { DEFAULT_SESSION_MAX_STEPS, nextStepLimit } from "../policy/step-escalation.ts"
 import { getCachedTokenizer, loadTokenizer } from "../policy/tokenizer-registry.ts"
@@ -77,17 +79,21 @@ export function createLiveAuthorizedTools(
   tools: readonly { readonly name: string }[] | undefined,
 ): { hasAuthorizedTool(name: string): boolean; refresh(): void } {
   const authorized = new Set<string>()
+  let snapshot: readonly { readonly name: string }[] = []
   const refresh = (): void => {
     authorized.clear()
-    for (const t of tools ?? []) authorized.add(t.name)
+    snapshot = tools ? [...tools] : []
+    for (const t of snapshot) authorized.add(t.name)
   }
   refresh()
-  // Refresh per-call dihapus: kedua setter mode sudah memanggil `refresh()`,
-  // jadi refresh lagi hanya O(tools) copy per call tanpa manfaat.
   return {
     hasAuthorizedTool: (name: string): boolean => {
-      // Dirty-flag O(1): ukuran beda = refresh (MCP discovery bisa mengubah array di luar setter).
-      if ((tools?.length ?? 0) !== authorized.size) refresh()
+      // Deteksi mutasi in-place walau panjang array sama (F-8): bandingkan
+      // referensi elemen, tidak hanya `.length`.
+      const len = tools?.length ?? 0
+      if (len !== snapshot.length || tools?.some((t, i) => snapshot[i] !== t)) {
+        refresh()
+      }
       return authorized.has(name)
     },
     refresh,
@@ -138,6 +144,8 @@ export const RATE_LIMIT_RETRY_ATTEMPTS = 3
  * kernel (`onError` hanya dapat `attempt`). Satu ledger = satu prompt user,
  * dipakai retry provider + resume turn agar biaya tak berlipat. */
 export interface RecoveryLedger {
+  /** Profil ketahanan jaringan yang mengatur kuota/anggaran ledger ini. */
+  readonly profile: RecoveryProfileConfig
   /** Waktu mulai episode kegagalan aktif (atau waktu buat bila belum ada error). */
   readonly startedAtMs: number
   /** Percobaan yang sudah dipakai (retry provider + resume turn) di episode aktif. */
@@ -169,12 +177,17 @@ function isTimeoutOrStallMessage(message: string): boolean {
 
 /** Buat ledger baru per turn dengan jam episode yang baru menyala saat error pertama
  * dan di-reset ulang ketika langkah berhasil. `now` di-inject untuk uji. */
-export function createRecoveryLedger(now: () => number = Date.now): RecoveryLedger {
+export function createRecoveryLedger(
+  now: () => number = Date.now,
+  networkProfile?: NetworkProfile,
+): RecoveryLedger {
+  const profile = getRecoveryProfile(networkProfile)
   const createdAtMs = now()
   let episodeStartedAtMs: number | null = null
   let used = 0
   let stallUsed = 0
   return {
+    profile,
     get startedAtMs() {
       return episodeStartedAtMs ?? createdAtMs
     },
@@ -205,7 +218,14 @@ export function createRecoveryLedger(now: () => number = Date.now): RecoveryLedg
           attemptsUsed: used,
           stallAttemptsUsed: stallUsed,
         },
-        { hasPrompt: true },
+        {
+          hasPrompt: true,
+          ...(profile.name !== "standard" ? { budgetMs: profile.budgetMs } : {}),
+          attemptQuota: profile.attemptQuota,
+          stallRetryCap: profile.stallRetryCap,
+          maxDelayMs: profile.maxDelayMs,
+          allowRateLimit: profile.name !== "standard",
+        },
       )
       if (decision.action === "stop") return null
       used = decision.attempt
@@ -214,8 +234,8 @@ export function createRecoveryLedger(now: () => number = Date.now): RecoveryLedg
     },
     remainingMs: () =>
       episodeStartedAtMs === null
-        ? RECOVERY_BUDGET_MS
-        : RECOVERY_BUDGET_MS - (now() - episodeStartedAtMs),
+        ? profile.budgetMs
+        : profile.budgetMs - (now() - episodeStartedAtMs),
   }
 }
 
@@ -248,17 +268,20 @@ function evaluateCappedRecovery(
     return { type: "throw" }
   }
   const ra = error.retryAfterMs
+  const retryAfterMax = ledger?.profile.retryAfterMaxMs ?? LIMITS.RETRY_AFTER_MAX_MS
   const saneRetryAfter =
-    ra != null && Number.isFinite(ra) && ra >= 0
-      ? Math.min(ra, LIMITS.RETRY_AFTER_MAX_MS)
-      : undefined
+    ra != null && Number.isFinite(ra) && ra >= 0 ? Math.min(ra, retryAfterMax) : undefined
 
   // 429 pakai plafon lebih ketat; jeda diserahkan anggaran bersama agar biaya tak berlipat.
-  const cap = category === "rate_limit" ? RATE_LIMIT_RETRY_ATTEMPTS : RECOVERY_ATTEMPT_QUOTA
+  const cap =
+    category === "rate_limit"
+      ? (ledger?.profile.rateLimitAttempts ?? RATE_LIMIT_RETRY_ATTEMPTS)
+      : (ledger?.profile.attemptQuota ?? RECOVERY_ATTEMPT_QUOTA)
   if (attempt > cap) return { type: "throw" }
 
   if (ledger) {
-    if (!isRecoverable({ category })) {
+    const rateLimitViaLedger = category === "rate_limit" && ledger.profile.name !== "standard"
+    if (!rateLimitViaLedger && !isRecoverable({ category })) {
       return defaultRecoveryPolicy.onError(sanitizeProviderErrorForFallback(error), attempt)
     }
     const stalled = isTimeoutOrStallMessage(error.message)
@@ -326,6 +349,12 @@ export interface RecoveryRetryTelemetry {
   readonly category?: string
   /** Durasi stall (ms) yang TERCANTUM di pesan error guard; 0 = bukan stall. */
   readonly stalledMs: number
+  /** `outage` = jeda cooldown panjang antar-turn; default `retry`. */
+  readonly phase?: "retry" | "outage"
+  /** Epoch ms kapan percobaan berikutnya jalan (untuk countdown footer). */
+  readonly nextRetryAtMs?: number
+  /** Sisa jendela pemulihan (ms) setelah jeda ini. */
+  readonly remainingWindowMs?: number
   /** Jeda jitter nyata yang dipilih kebijakan sebelum percobaan berikutnya. */
   readonly delayMs: number
 }
@@ -335,7 +364,16 @@ export const RECOVERY_RETRY_EVENT_KIND = "minicode:retry"
 
 /** Kuota riil per kategori: anggaran bersama (6) hanya untuk server/network;
  * kategori lain pakai 3. Mencegah label "x/6" yang berbohong untuk retry 429. */
-export function recoveryQuotaFor(category: string | undefined): number {
+export function recoveryQuotaFor(
+  category: string | undefined,
+  profile?: RecoveryProfileConfig,
+): number {
+  if (profile) {
+    if (category === "rate_limit") return profile.rateLimitAttempts
+    return category === "server" || category === "network"
+      ? profile.attemptQuota
+      : RATE_LIMIT_RETRY_ATTEMPTS
+  }
   return category === "server" || category === "network"
     ? RECOVERY_ATTEMPT_QUOTA
     : RATE_LIMIT_RETRY_ATTEMPTS
@@ -1431,10 +1469,12 @@ export async function createMinicodeSession(
         try {
           retrySink?.({
             attempt,
-            quota: recoveryQuotaFor(error.category),
+            quota: recoveryQuotaFor(error.category, activeRecoveryLedger?.profile),
             category: error.category,
             stalledMs: stalledMsFromMessage(error.message) ?? 0,
             delayMs: action.delayMs,
+            phase: "retry",
+            nextRetryAtMs: Date.now() + action.delayMs,
           })
         } catch {
           // Observability tak boleh menggagalkan turn: bus rusak dibungkam

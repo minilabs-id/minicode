@@ -159,6 +159,42 @@ test("semua keyless gagal + DDG default mati → error actionable", async () => 
   expect(calls.some((url) => url.includes("duckduckgo"))).toBe(false)
 })
 
+test("R5: kegagalan jaringan/timeout tidak menyarankan API key berbayar & menyebut sumber gratis", async () => {
+  delete process.env.TAVILY_API_KEY
+  delete process.env.BRAVE_API_KEY
+  delete process.env.MINICODE_ALLOW_DDG
+  mockFetch(() => {
+    throw Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" })
+  })
+
+  let msg = ""
+  try {
+    await webSearchTool.execute({ query: "network down", count: 1 }, ctx)
+  } catch (e) {
+    msg = (e as Error).message
+  }
+  expect(msg).toContain("network unavailable for search")
+  expect(msg).not.toContain("TAVILY_API_KEY")
+  expect(msg).not.toContain("BRAVE_API_KEY")
+  expect(msg).toMatch(/wikipedia|hn|stackoverflow|crossref|openalex|arxiv/)
+})
+
+test("R5: HTTP 429 tetap boleh menyarankan key dan juga menyebut sumber gratis", async () => {
+  delete process.env.TAVILY_API_KEY
+  delete process.env.BRAVE_API_KEY
+  delete process.env.MINICODE_ALLOW_DDG
+  mockFetch(() => new Response("rate limited", { status: 429 }))
+
+  let msg = ""
+  try {
+    await webSearchTool.execute({ query: "rate limit", count: 1 }, ctx)
+  } catch (e) {
+    msg = (e as Error).message
+  }
+  expect(msg).toContain("TAVILY_API_KEY")
+  expect(msg).toMatch(/wikipedia|hn|stackoverflow/)
+})
+
 test("DDG HTML tetap tersedia hanya bila MINICODE_ALLOW_DDG=1", async () => {
   delete process.env.TAVILY_API_KEY
   delete process.env.BRAVE_API_KEY

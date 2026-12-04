@@ -1,6 +1,11 @@
 import type { Database } from "bun:sqlite"
 import { randomUUID } from "node:crypto"
-import { assertWriterEpochInTxn, sessionRowExistsInTxn, withSessionDb } from "./schema.ts"
+import {
+  assertWriterEpochInTxn,
+  sessionRowExistsInTxn,
+  withSessionDb,
+  withSessionRetryTxn,
+} from "./schema.ts"
 
 export type RunStatus = "CREATED" | "RUNNING" | "COMPLETED" | "INTERRUPTED" | "FAILED"
 
@@ -133,47 +138,44 @@ export function createRun(
   cwd?: string,
   opts?: { runId?: string; pendingToolIds?: unknown; expectedEpoch?: number },
 ): RunRow {
-  return withSessionDb(cwd, (db) =>
-    db.transaction(() => {
-      if (opts?.expectedEpoch !== undefined)
-        assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
-      if (!sessionRowExistsInTxn(db, sessionId)) throw new Error(`session not found: ${sessionId}`)
-      const thread = db
-        .prepare("SELECT thread_id FROM threads WHERE session_id = ? AND thread_id = ?")
-        .get(sessionId, threadId) as { thread_id: string } | null
-      if (!thread) throw new Error(`thread not found: ${sessionId}/${threadId}`)
-      const runId = opts?.runId ?? allocateRunId()
-      if (!isRunId(runId)) throw new Error(`invalid run id: ${opts?.runId}`)
-      const pending =
-        opts?.pendingToolIds !== undefined ? validatePendingToolIds(opts.pendingToolIds) : "[]"
-      const now = Date.now()
-      const headRow = db
-        .prepare("SELECT MAX(seq) AS m FROM messages WHERE session_id = ? AND thread_id = ?")
-        .get(sessionId, threadId) as { m: number | null } | null
-      const head = Math.max(headRow?.m ?? -1, 0)
-      const epochRow = db
-        .prepare("SELECT writer_epoch AS epoch FROM sessions WHERE id = ?")
-        .get(sessionId) as {
-        epoch: number
-      }
-      db.prepare(
-        "INSERT INTO runs (run_id, session_id, thread_id, status, started_at, ended_at, last_persisted_seq, pending_tool_ids, recovery_status, takeover_epoch, created_at) VALUES (?, ?, ?, 'CREATED', ?, NULL, ?, ?, 'NONE', ?, ?)",
-      ).run(runId, sessionId, threadId, now, head, pending, epochRow.epoch, now)
-      return rowToRun({
-        run_id: runId,
-        session_id: sessionId,
-        thread_id: threadId,
-        status: "CREATED",
-        started_at: now,
-        ended_at: null,
-        last_persisted_seq: head,
-        pending_tool_ids: pending,
-        recovery_status: "NONE",
-        takeover_epoch: epochRow.epoch,
-        created_at: now,
-      })
-    })(),
-  )
+  return withSessionRetryTxn(cwd, "createRun", (db) => {
+    if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
+    if (!sessionRowExistsInTxn(db, sessionId)) throw new Error(`session not found: ${sessionId}`)
+    const thread = db
+      .prepare("SELECT thread_id FROM threads WHERE session_id = ? AND thread_id = ?")
+      .get(sessionId, threadId) as { thread_id: string } | null
+    if (!thread) throw new Error(`thread not found: ${sessionId}/${threadId}`)
+    const runId = opts?.runId ?? allocateRunId()
+    if (!isRunId(runId)) throw new Error(`invalid run id: ${opts?.runId}`)
+    const pending =
+      opts?.pendingToolIds !== undefined ? validatePendingToolIds(opts.pendingToolIds) : "[]"
+    const now = Date.now()
+    const headRow = db
+      .prepare("SELECT MAX(seq) AS m FROM messages WHERE session_id = ? AND thread_id = ?")
+      .get(sessionId, threadId) as { m: number | null } | null
+    const head = Math.max(headRow?.m ?? -1, 0)
+    const epochRow = db
+      .prepare("SELECT writer_epoch AS epoch FROM sessions WHERE id = ?")
+      .get(sessionId) as {
+      epoch: number
+    }
+    db.prepare(
+      "INSERT INTO runs (run_id, session_id, thread_id, status, started_at, ended_at, last_persisted_seq, pending_tool_ids, recovery_status, takeover_epoch, created_at) VALUES (?, ?, ?, 'CREATED', ?, NULL, ?, ?, 'NONE', ?, ?)",
+    ).run(runId, sessionId, threadId, now, head, pending, epochRow.epoch, now)
+    return rowToRun({
+      run_id: runId,
+      session_id: sessionId,
+      thread_id: threadId,
+      status: "CREATED",
+      started_at: now,
+      ended_at: null,
+      last_persisted_seq: head,
+      pending_tool_ids: pending,
+      recovery_status: "NONE",
+      takeover_epoch: epochRow.epoch,
+      created_at: now,
+    })
+  })
 }
 
 const RUN_EDGES: Record<RunStatus, readonly RunStatus[]> = {
@@ -195,39 +197,37 @@ export function transitionRun(
   cwd?: string,
   opts?: { expectedEpoch?: number; recoveryStatus?: string },
 ): RunRow {
-  return withSessionDb(cwd, (db) =>
-    db.transaction(() => {
-      const row = db
-        .prepare(`SELECT ${RUN_COLUMNS} FROM runs WHERE run_id = ?`)
-        .get(runId) as RunRow | null
-      if (!row) throw new Error(`run not found: ${runId}`)
-      if (opts?.expectedEpoch !== undefined)
-        assertWriterEpochInTxn(db, row.session_id, opts.expectedEpoch)
-      if (RUN_TERMINAL.has(row.status)) {
-        if (row.status === to) return rowToRun(row)
-        if (RUN_TERMINAL.has(to)) throw new RunTerminalConflictError(runId, row.status, to)
-        throw new RunStatusError(runId, row.status, to)
-      }
-      if (!RUN_EDGES[row.status].includes(to)) throw new RunStatusError(runId, row.status, to)
-      const now = Date.now()
-      const terminal = RUN_TERMINAL.has(to)
-      const recovery = to === "INTERRUPTED" ? (opts?.recoveryStatus ?? "NONE") : "NONE"
-      try {
-        db.prepare(
-          "UPDATE runs SET status = ?, ended_at = ?, recovery_status = ? WHERE run_id = ?",
-        ).run(to, terminal ? now : null, recovery, runId)
-      } catch (e) {
-        if (isRunningUniquenessViolation(e)) throw new RunRunningExistsError(row.session_id)
-        throw e
-      }
-      return rowToRun({
-        ...row,
-        status: to,
-        ended_at: terminal ? now : row.ended_at,
-        recovery_status: recovery,
-      })
-    })(),
-  )
+  return withSessionRetryTxn(cwd, "transitionRun", (db) => {
+    const row = db
+      .prepare(`SELECT ${RUN_COLUMNS} FROM runs WHERE run_id = ?`)
+      .get(runId) as RunRow | null
+    if (!row) throw new Error(`run not found: ${runId}`)
+    if (opts?.expectedEpoch !== undefined)
+      assertWriterEpochInTxn(db, row.session_id, opts.expectedEpoch)
+    if (RUN_TERMINAL.has(row.status)) {
+      if (row.status === to) return rowToRun(row)
+      if (RUN_TERMINAL.has(to)) throw new RunTerminalConflictError(runId, row.status, to)
+      throw new RunStatusError(runId, row.status, to)
+    }
+    if (!RUN_EDGES[row.status].includes(to)) throw new RunStatusError(runId, row.status, to)
+    const now = Date.now()
+    const terminal = RUN_TERMINAL.has(to)
+    const recovery = to === "INTERRUPTED" ? (opts?.recoveryStatus ?? "NONE") : "NONE"
+    try {
+      db.prepare(
+        "UPDATE runs SET status = ?, ended_at = ?, recovery_status = ? WHERE run_id = ?",
+      ).run(to, terminal ? now : null, recovery, runId)
+    } catch (e) {
+      if (isRunningUniquenessViolation(e)) throw new RunRunningExistsError(row.session_id)
+      throw e
+    }
+    return rowToRun({
+      ...row,
+      status: to,
+      ended_at: terminal ? now : row.ended_at,
+      recovery_status: recovery,
+    })
+  })
 }
 
 export function completeRun(
@@ -318,18 +318,16 @@ export function advanceRunCursor(
   cwd?: string,
   opts?: { expectedEpoch?: number; expectedEventId?: string },
 ): RunRow {
-  return withSessionDb(cwd, (db) =>
-    db.transaction(() => {
-      if (opts?.expectedEpoch !== undefined) {
-        const owner = db.prepare("SELECT session_id FROM runs WHERE run_id = ?").get(runId) as {
-          session_id: string
-        } | null
-        if (!owner) throw new Error(`run not found: ${runId}`)
-        assertWriterEpochInTxn(db, owner.session_id, opts.expectedEpoch)
-      }
-      return advanceRunCursorInTxn(db, runId, seq, undefined, opts)
-    })(),
-  )
+  return withSessionRetryTxn(cwd, "advanceRunCursor", (db) => {
+    if (opts?.expectedEpoch !== undefined) {
+      const owner = db.prepare("SELECT session_id FROM runs WHERE run_id = ?").get(runId) as {
+        session_id: string
+      } | null
+      if (!owner) throw new Error(`run not found: ${runId}`)
+      assertWriterEpochInTxn(db, owner.session_id, opts.expectedEpoch)
+    }
+    return advanceRunCursorInTxn(db, runId, seq, undefined, opts)
+  })
 }
 
 export function setRunPendingTools(
@@ -338,19 +336,17 @@ export function setRunPendingTools(
   cwd?: string,
   opts?: { expectedEpoch?: number },
 ): RunRow {
-  return withSessionDb(cwd, (db) =>
-    db.transaction(() => {
-      const row = db
-        .prepare(`SELECT ${RUN_COLUMNS} FROM runs WHERE run_id = ?`)
-        .get(runId) as RunRow | null
-      if (!row) throw new Error(`run not found: ${runId}`)
-      if (opts?.expectedEpoch !== undefined)
-        assertWriterEpochInTxn(db, row.session_id, opts.expectedEpoch)
-      const pending = validatePendingToolIds(pendingToolIds)
-      db.prepare("UPDATE runs SET pending_tool_ids = ? WHERE run_id = ?").run(pending, runId)
-      return rowToRun({ ...row, pending_tool_ids: pending })
-    })(),
-  )
+  return withSessionRetryTxn(cwd, "setRunPendingTools", (db) => {
+    const row = db
+      .prepare(`SELECT ${RUN_COLUMNS} FROM runs WHERE run_id = ?`)
+      .get(runId) as RunRow | null
+    if (!row) throw new Error(`run not found: ${runId}`)
+    if (opts?.expectedEpoch !== undefined)
+      assertWriterEpochInTxn(db, row.session_id, opts.expectedEpoch)
+    const pending = validatePendingToolIds(pendingToolIds)
+    db.prepare("UPDATE runs SET pending_tool_ids = ? WHERE run_id = ?").run(pending, runId)
+    return rowToRun({ ...row, pending_tool_ids: pending })
+  })
 }
 
 export function tombstoneDeadRuns(
@@ -358,19 +354,25 @@ export function tombstoneDeadRuns(
   cwd?: string,
   opts?: { expectedEpoch?: number },
 ): number {
-  return withSessionDb(cwd, (db) =>
-    db.transaction(() => {
-      if (opts?.expectedEpoch !== undefined)
-        assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
-      // `ended_at` SENGAJA dibiarkan NULL: kematian tak terobservasi tidak
-      // punya waktu selesai yang jujur, dan `recovery_status = 'UNKNOWN'`
-      // sudah membawa arti itu (kontrak P2.6, dikunci test run-foundation).
-      const res = db
-        .prepare(
-          "UPDATE runs SET status = 'INTERRUPTED', recovery_status = 'UNKNOWN' WHERE session_id = ? AND status = 'RUNNING'",
-        )
-        .run(sessionId)
-      return res.changes
-    })(),
-  )
+  return withSessionRetryTxn(cwd, "tombstoneDeadRuns", (db) => {
+    if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, sessionId, opts.expectedEpoch)
+    // `ended_at` SENGAJA dibiarkan NULL: kematian tak terobservasi tidak
+    // punya waktu selesai yang jujur, dan `recovery_status = 'UNKNOWN'`
+    // sudah membawa arti itu (kontrak P2.6, dikunci test run-foundation).
+    const res = db
+      .prepare(
+        "UPDATE runs SET status = 'INTERRUPTED', recovery_status = 'UNKNOWN' WHERE session_id = ? AND status = 'RUNNING'",
+      )
+      .run(sessionId)
+    // Tutup juga baris turn_ledger yang tertinggal RUNNING akibat crash/sinyal
+    // agar /undo lintas turn tersebut tidak terblokir selamanya.
+    try {
+      db.prepare(
+        "UPDATE turn_ledger SET status = 'INTERRUPTED', ended_at = ? WHERE session_id = ? AND status = 'RUNNING'",
+      ).run(Date.now(), sessionId)
+    } catch {
+      // DB uji sangat minimal mungkin tidak memiliki tabel turn_ledger.
+    }
+    return res.changes
+  })
 }

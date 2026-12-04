@@ -279,7 +279,7 @@ describe("popup komposit", () => {
     // Wheel menggeser sorotan menu (/help -> /model), dan transkrip tetap di ekor.
     expect(afterTab).toContain("/model")
     expect(afterTab).toContain("chat-line-23")
-    await tty!.send(KEY.esc, 90)
+    await tty!.send(KEY.ctrlC)
     await tty!.send(KEY.ctrlD)
     await runP
   })

@@ -100,3 +100,11 @@ test("resolveMentionContent distinguishes unsafe link rejections from ENOENT", a
     await rm(outsideDir, { recursive: true, force: true }).catch(() => {})
   }
 })
+
+test("expandMentions menghormati AbortSignal sebelum membaca file", async () => {
+  const ctl = new AbortController()
+  ctl.abort(new Error("user cancelled"))
+  await expect(expandMentions("lihat @does-not-exist.txt", dir, ctl.signal)).rejects.toThrow(
+    /user cancelled/,
+  )
+})

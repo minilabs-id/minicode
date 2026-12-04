@@ -29,7 +29,7 @@ Roadmap arsitektur adalah milik pemilik repo. `ROADMAP.md` (dan `PLAN.md` legacy
 
 ## Status checkout
 
-HEAD checkout ini adalah kandidat rilis **v0.53.3** (`package.json` mencatat `0.53.3`). Kontrak terminal aktif: [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md) (entri terbaru 2026-11-28; arsip lama dipindah ke `.audit/TERMINAL_CONTRACT_ARCHIVE.md`). `ROADMAP.md`, `PLAN.md`, `docs/ARCHITECTURE.html`, dan `docs/audit/` tidak ada; status roadmap belum tersedia. Gate repository dapat dijalankan, tetapi checkout tidak boleh disebut hijau atau release-ready sebelum seluruh gate lulus pada kandidat yang sama.
+HEAD checkout ini adalah kandidat rilis **v0.53.4** (`package.json` mencatat `0.53.4`). Kontrak terminal aktif: [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md) (entri terbaru 2026-12-04; arsip lama dipindah ke `.audit/TERMINAL_CONTRACT_ARCHIVE.md`). `ROADMAP.md`, `PLAN.md`, `docs/ARCHITECTURE.html`, dan `docs/audit/` tidak ada; status roadmap belum tersedia. Gate repository dapat dijalankan, tetapi checkout tidak boleh disebut hijau atau release-ready sebelum seluruh gate lulus pada kandidat yang sama.
 
 Peta dokumentasi aktif: [docs/README.md](docs/README.md), navigasi:
 [`docs/SUMMARY.md`](docs/SUMMARY.md), arsitektur: [docs/architecture.md](docs/architecture.md),

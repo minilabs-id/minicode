@@ -171,6 +171,8 @@ export interface JournalRecord {
   newIndex?: number
   /** Marker undo/redo: jumlah file yang berhasil di-apply (info, bukan janji). */
   files?: number
+  /** ID checkpoint spesifik agar marker lama tidak salah mengadopsi checkpoint baru ber-turn sama. */
+  targetCpId?: string
   /** Hanya untuk kind mutation. Terminal immutable (lihat consolidate). */
   state?: JournalState
   outcome?: JournalOutcome
@@ -333,7 +335,7 @@ function sha256Text(text: string): string {
 
 /** Hash pra-efek (+pasca bila bisa diturunkan). Tak pernah melempar: gagal
  * baca = field absen, bukan alasan menggagalkan tool. */
-async function targetHashesFor(
+export async function targetHashesFor(
   name: string,
   args: Record<string, unknown>,
   root: string,
@@ -856,7 +858,73 @@ export async function appendMutationIntent(input: IntentInput): Promise<JournalR
   })
 }
 
-/** Tulis terminal (committed/failed) untuk id intent. Append-only. */
+type TerminalOpts = {
+  dedup?: boolean
+  threadId?: string
+  invocationId?: string
+  providerToolCallId?: string
+  argsHash?: string
+  receipt?: Omit<JournalOutcome, "code" | "note">
+  // M1 correlator passthrough (absent = terminal legacy tanpa korelasi).
+  executionId?: string
+  parentExecutionId?: string
+  rootExecutionId?: string
+  executionKind?: string
+  ownerId?: string
+}
+
+async function appendMutationTerminalLocked(
+  session: string,
+  root: string,
+  key: string,
+  id: string,
+  seq: number,
+  tool: string,
+  state: "committed" | "failed" | "unknown",
+  outcome?: JournalOutcome,
+  childSessionId?: string,
+  opts: TerminalOpts = {},
+): Promise<void> {
+  const path = journalPath(session, root)
+  await stateFor(path, key)
+  const rec: JournalRecord = {
+    v: 1,
+    id,
+    session,
+    seq,
+    tool,
+    state,
+    cwd: root,
+    ...(opts.threadId ? { threadId: opts.threadId } : {}),
+    ...(opts.invocationId ? { invocationId: opts.invocationId } : {}),
+    ...(opts.providerToolCallId ? { providerToolCallId: opts.providerToolCallId } : {}),
+    ...(opts.argsHash ? { argsHash: opts.argsHash } : {}),
+    ...(outcome || opts.receipt
+      ? {
+          outcome: {
+            ...(outcome ?? {}),
+            ...(opts.receipt ?? {}),
+            ...(opts.receipt?.observedAt === undefined ? { observedAt: Date.now() } : {}),
+          },
+        }
+      : {}),
+    // Tautan delegasi diwariskan agar pembaca tak perlu join intent-terminal.
+    ...(childSessionId ? { childSessionId } : {}),
+    // Bukti dedup idempotency (mis. MCP request id): dipertahankan sweep.
+    ...(opts.dedup ? { dedup: true as const } : {}),
+    // M1 correlator passthrough terminal (diwariskan dari intent pemanggil).
+    ...(opts.executionId ? { executionId: opts.executionId } : {}),
+    ...(opts.parentExecutionId ? { parentExecutionId: opts.parentExecutionId } : {}),
+    ...(opts.rootExecutionId ? { rootExecutionId: opts.rootExecutionId } : {}),
+    ...(opts.executionKind ? { executionKind: opts.executionKind } : {}),
+    ...(opts.ownerId ? { ownerId: opts.ownerId } : {}),
+    ts: Date.now(),
+  }
+  const st = writers.get(key)
+  if (!(await appendLine(path, rec)) && st) markDegraded(session, root, "terminal append gagal")
+}
+
+/** Tulis terminal (committed/failed/unknown) untuk id intent. Append-only. */
 export async function appendMutationTerminal(
   session: string,
   cwd: string | undefined,
@@ -866,62 +934,24 @@ export async function appendMutationTerminal(
   state: "committed" | "failed" | "unknown",
   outcome?: JournalOutcome,
   childSessionId?: string,
-  opts: {
-    dedup?: boolean
-    threadId?: string
-    invocationId?: string
-    providerToolCallId?: string
-    argsHash?: string
-    receipt?: Omit<JournalOutcome, "code" | "note">
-    // M1 correlator passthrough (absent = terminal legacy tanpa korelasi).
-    executionId?: string
-    parentExecutionId?: string
-    rootExecutionId?: string
-    executionKind?: string
-    ownerId?: string
-  } = {},
+  opts: TerminalOpts = {},
 ): Promise<void> {
   const root = resolve(cwd ?? process.cwd())
-  const path = journalPath(session, root)
   const key = writerKey(session, root)
-  return withFileLock(key, async () => {
-    await stateFor(path, key)
-    const rec: JournalRecord = {
-      v: 1,
-      id,
+  return withFileLock(key, () =>
+    appendMutationTerminalLocked(
       session,
+      root,
+      key,
+      id,
       seq,
       tool,
       state,
-      cwd: root,
-      ...(opts.threadId ? { threadId: opts.threadId } : {}),
-      ...(opts.invocationId ? { invocationId: opts.invocationId } : {}),
-      ...(opts.providerToolCallId ? { providerToolCallId: opts.providerToolCallId } : {}),
-      ...(opts.argsHash ? { argsHash: opts.argsHash } : {}),
-      ...(outcome || opts.receipt
-        ? {
-            outcome: {
-              ...(outcome ?? {}),
-              ...(opts.receipt ?? {}),
-              ...(opts.receipt?.observedAt === undefined ? { observedAt: Date.now() } : {}),
-            },
-          }
-        : {}),
-      // Tautan delegasi diwariskan agar pembaca tak perlu join intent-terminal.
-      ...(childSessionId ? { childSessionId } : {}),
-      // Bukti dedup idempotency (mis. MCP request id): dipertahankan sweep.
-      ...(opts.dedup ? { dedup: true as const } : {}),
-      // M1 correlator passthrough terminal (diwariskan dari intent pemanggil).
-      ...(opts.executionId ? { executionId: opts.executionId } : {}),
-      ...(opts.parentExecutionId ? { parentExecutionId: opts.parentExecutionId } : {}),
-      ...(opts.rootExecutionId ? { rootExecutionId: opts.rootExecutionId } : {}),
-      ...(opts.executionKind ? { executionKind: opts.executionKind } : {}),
-      ...(opts.ownerId ? { ownerId: opts.ownerId } : {}),
-      ts: Date.now(),
-    }
-    const st = writers.get(key)
-    if (!(await appendLine(path, rec)) && st) markDegraded(session, root, "terminal append gagal")
-  })
+      outcome,
+      childSessionId,
+      opts,
+    ),
+  )
 }
 
 /** Tulis observasi efek eksternal mandiri (VerificationRecord). */
@@ -1023,7 +1053,7 @@ export async function appendUndoMarker(
   cwd: string | undefined,
   kind: "undo" | "redo",
   targetTurn: number,
-  extra?: { newIndex?: number; files?: number },
+  extra?: { newIndex?: number; files?: number; targetCpId?: string },
 ): Promise<void> {
   const root = resolve(cwd ?? process.cwd())
   const path = journalPath(session, root)
@@ -1042,6 +1072,7 @@ export async function appendUndoMarker(
       cwd: root,
       ...(extra?.newIndex !== undefined ? { newIndex: extra.newIndex } : {}),
       ...(extra?.files !== undefined ? { files: extra.files } : {}),
+      ...(extra?.targetCpId !== undefined ? { targetCpId: extra.targetCpId } : {}),
       ts: Date.now(),
     }
     if (await appendLine(path, rec)) st.nextSeq = seq + 1
@@ -1158,7 +1189,7 @@ function isSuperseded(r: JournalRecord, committedKeys: Set<string>): boolean {
   return false
 }
 
-/** Resolusi manual pending → terminal dari verifikasi manusia: `applied` =
+/** Resolusi manual pending/unknown → terminal dari verifikasi manusia: `applied` =
  * efek ada (jangan ulang); `absent` = efek tak ada (boleh dicoba lagi). */
 export async function resolvePending(
   sessionId: string,
@@ -1168,23 +1199,46 @@ export async function resolvePending(
   note?: string,
 ): Promise<boolean> {
   const root = resolve(cwd ?? process.cwd())
-  const loaded = await loadJournal(sessionId, root)
-  const mine = loaded.records.filter(
-    (r) => (!r.kind || r.kind === "mutation") && r.session === sessionId && r.seq === seq,
-  )
-  if (mine.length === 0) return false
-  if (mine.some((r) => isTerminalJournalState(r.state))) return false
-  const first = mine[0]!
-  await appendMutationTerminal(
-    sessionId,
-    root,
-    first.id,
-    seq,
-    first.tool,
-    verdict === "applied" ? "committed" : "failed",
-    { note: `human-verified:${verdict}${note ? ` ${note}` : ""}` },
-  )
-  return true
+  const key = writerKey(sessionId, root)
+  return withFileLock(key, async () => {
+    const loaded = await loadJournal(sessionId, root)
+    const mine = loaded.records.filter(
+      (r) => (!r.kind || r.kind === "mutation") && r.session === sessionId && r.seq === seq,
+    )
+    if (mine.length === 0) return false
+    // Hanya tolak bila sudah final (committed/failed); record `unknown` tetap
+    // boleh diselesaikan oleh verifikasi manusia.
+    if (mine.some((r) => r.state === "committed" || r.state === "failed")) return false
+    const first = mine[0]!
+    // Pertahankan kunci idempotency asli (`outcome.note`) dan metadata korelasi
+    // agar findIdempotentInvocation & sweepJournal tidak kehilangan dedup.
+    const existingKey = mine.find((r) => typeof r.outcome?.note === "string")?.outcome?.note
+    const humanLabel = `human-verified:${verdict}${note ? ` ${note}` : ""}`
+    await appendMutationTerminalLocked(
+      sessionId,
+      root,
+      key,
+      first.id,
+      seq,
+      first.tool,
+      verdict === "applied" ? "committed" : "failed",
+      {
+        note: existingKey ?? humanLabel,
+        ack: humanLabel,
+        ackAuthority: "application-observed",
+        uncertainty: "none",
+      },
+      first.childSessionId,
+      {
+        ...(first.dedup ? { dedup: true } : {}),
+        ...(first.threadId ? { threadId: first.threadId } : {}),
+        ...(first.invocationId ? { invocationId: first.invocationId } : {}),
+        ...(first.providerToolCallId ? { providerToolCallId: first.providerToolCallId } : {}),
+        ...(first.argsHash ? { argsHash: first.argsHash } : {}),
+      },
+    )
+    return true
+  })
 }
 
 function maxFinalizeSeq(records: JournalRecord[]): number {
@@ -2145,10 +2199,39 @@ export async function planRecoveryForSession(
     // Turn durable dipasok pemanggil agar tak bergantung persistence (anti cycle-import).
     const plan = decideRecovery(records, opts.persistedTurns ?? [], { maxItems: opts.maxItems })
     warnings.push(...plan.warnings)
+    let directive = plan.directive
+    // Rekonsiliasi hash target baca-saja untuk pending/unknown yang membawa preTargetHash
+    // agar bukti workspace ikut dilaporkan sebelum model/operator mengambil keputusan.
+    if (!plan.clean) {
+      const unresolvedById = new Map<string, JournalRecord>()
+      for (const r of records) {
+        if (r.kind && r.kind !== "mutation") continue
+        const prev = unresolvedById.get(r.id)
+        if (!prev || isTerminalJournalState(r.state)) unresolvedById.set(r.id, r)
+      }
+      const hashNotes: string[] = []
+      for (const rec of unresolvedById.values()) {
+        if (
+          (rec.state === "pending" || rec.state === "unknown") &&
+          rec.preTargetHash !== undefined
+        ) {
+          const recon = await reconcileWorkspaceMutationIntent(rec, root)
+          hashNotes.push(
+            `${rec.tool}(${recon.targetPath ?? "?"}): ${recon.verdict} (${recon.reason})`,
+          )
+          if (hashNotes.length >= 6) break
+        }
+      }
+      if (hashNotes.length > 0) {
+        const line = `[recovery] rekonsiliasi hash workspace: ${hashNotes.join("; ")}`
+        warnings.push(line)
+        directive = directive ? `${directive}\n${line}` : line
+      }
+    }
     if (!isJournalHealthy(sessionId, root)) {
       warnings.push("journal degraded (tulis gagal sebelumnya) — anggap catatan tak-lengkap")
     }
-    return { directive: plan.directive, warnings, clean: plan.clean, stats: plan.stats }
+    return { directive, warnings, clean: plan.clean, stats: plan.stats }
   } catch (e) {
     return {
       directive: null,

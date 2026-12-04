@@ -124,6 +124,8 @@ export interface MinicodeConfig {
   lspServers?: LspServerEntry[]
   verifyCommand?: string
   bashAllowlist?: string[]
+  /** Profil ketahanan jaringan (`standard` | `resilient` | `patient`). */
+  networkProfile?: "standard" | "resilient" | "patient"
 }
 
 // Diekspor agar lapisan provisioning (src/providers/provision.ts) membaca dan
@@ -287,12 +289,18 @@ export function normalizeConfig(raw: unknown): MinicodeConfig {
   const bashAllowlist = Array.isArray(cfg?.bashAllowlist)
     ? (cfg.bashAllowlist as string[]).filter((s) => typeof s === "string")
     : undefined
+  const rawProfile = (cfg as { networkProfile?: unknown } | null | undefined)?.networkProfile
+  const networkProfile =
+    rawProfile === "standard" || rawProfile === "resilient" || rawProfile === "patient"
+      ? rawProfile
+      : undefined
   return {
     providers,
     ...(mcpServers ? { mcpServers } : {}),
     ...(lspServers ? { lspServers } : {}),
     ...(verifyCommand ? { verifyCommand } : {}),
     ...(bashAllowlist ? { bashAllowlist } : {}),
+    ...(networkProfile ? { networkProfile } : {}),
   }
 }
 
@@ -398,6 +406,9 @@ export async function loadConfig(
       : {}),
     ...((localCfg.bashAllowlist ?? globalCfg.bashAllowlist)
       ? { bashAllowlist: localCfg.bashAllowlist ?? globalCfg.bashAllowlist }
+      : {}),
+    ...((localCfg.networkProfile ?? globalCfg.networkProfile)
+      ? { networkProfile: localCfg.networkProfile ?? globalCfg.networkProfile }
       : {}),
   }
 }

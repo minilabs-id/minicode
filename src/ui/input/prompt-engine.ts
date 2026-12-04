@@ -66,6 +66,16 @@ export type PromptKey =
   | { type: "ctrl-k" } // hapus dari kursor hingga akhir baris
   | { type: "ctrl-u" } // clear line
   | { type: "ctrl-w" } // delete previous word
+  | { type: "ctrl-z" } // undo edit draft (Ctrl+Z / Ctrl+_) — ditangani host TUI
+  | { type: "ctrl-y" } // yank kill-ring — ditangani host TUI
+  | { type: "doc-home" } // Ctrl+Home: awal draft
+  | { type: "doc-end" } // Ctrl+End: akhir draft
+  | { type: "shift-left" } // seleksi keyboard — ditangani host TUI
+  | { type: "shift-right" }
+  | { type: "shift-home" }
+  | { type: "shift-end" }
+  | { type: "shift-word-left" }
+  | { type: "shift-word-right" }
   | { type: "ctrl-o" } // expand detail (TUI)
   | { type: "ctrl-r" } // reverse-i-search history
   | { type: "ctrl-t" } // toggle expand/minimize reasoning (TUI)
@@ -171,7 +181,7 @@ function deletePrevUnit(line: string, cursor: number): { line: string; cursor: n
 }
 
 /** Konversi indeks grapheme -> indeks UTF-16, untuk slice(). */
-function unitIndex(s: string, point: number): number {
+export function unitIndex(s: string, point: number): number {
   const pts = toGraphemes(s)
   let units = 0
   for (let i = 0; i < point && i < pts.length; i++) units += pts[i]!.length
@@ -293,10 +303,25 @@ export function applyKey(
       return { state: { ...state, cursor: i }, action: "render" }
     }
     case "home": {
+      // Awal baris LOGIS (readline C-a); Ctrl+Home = awal draft (doc-home).
+      const at = unitIndex(state.line, state.cursor)
+      const target = pointLength(state.line.slice(0, state.line.lastIndexOf("\n", at - 1) + 1))
+      if (state.cursor === target) return { state, action: "none" }
+      return { state: { ...state, cursor: target }, action: "render" }
+    }
+    case "end": {
+      // Akhir baris LOGIS (readline C-e); Ctrl+End = akhir draft (doc-end).
+      const at = unitIndex(state.line, state.cursor)
+      const nl = state.line.indexOf("\n", at)
+      const target = nl === -1 ? pointLength(state.line) : pointLength(state.line.slice(0, nl))
+      if (state.cursor === target) return { state, action: "none" }
+      return { state: { ...state, cursor: target }, action: "render" }
+    }
+    case "doc-home": {
       if (state.cursor === 0) return { state, action: "none" }
       return { state: { ...state, cursor: 0 }, action: "render" }
     }
-    case "end": {
+    case "doc-end": {
       const max = pointLength(state.line)
       if (state.cursor === max) return { state, action: "none" }
       return { state: { ...state, cursor: max }, action: "render" }
@@ -353,9 +378,25 @@ export function applyKey(
       return { state: withLine(line, state.cursor), action: "render" }
     }
     case "ctrl-u": {
-      if (!state.line.length) return { state, action: "none" }
-      return { state: createState(), action: "render" }
+      // Kill ke awal baris logis (readline unix-line-discard). Kursor sudah di
+      // awal baris setelah "\n" → buang "\n" itu agar tekan ulang naik ke atas.
+      const at = unitIndex(state.line, state.cursor)
+      if (at === 0) return { state, action: "none" }
+      const start =
+        at > 0 && state.line[at - 1] === "\n" ? at - 1 : state.line.lastIndexOf("\n", at - 1) + 1
+      const line = state.line.slice(0, start) + state.line.slice(at)
+      return { state: withLine(line, pointLength(state.line.slice(0, start))), action: "render" }
     }
+    case "ctrl-z":
+    case "ctrl-y":
+    case "shift-left":
+    case "shift-right":
+    case "shift-home":
+    case "shift-end":
+    case "shift-word-left":
+    case "shift-word-right":
+      // Ditangani host TUI (app.ts); no-op di prompt teks.
+      return { state, action: "none" }
     // PgUp/PgDn: scroll viewport transkrip — ditangani App TUI SEBELUM
     // applyKey; engine netral (tanpa ini switch tak exhaustive → tsc merah).
     case "pageup":
@@ -642,6 +683,11 @@ function asciiKey(b: number): DecodedKey | null {
       return { key: { type: "ctrl-u" }, width: 0 }
     case 0x17:
       return { key: { type: "ctrl-w" }, width: 0 }
+    case 0x1a: // Ctrl+Z (raw mode: bukan suspend)
+    case 0x1f: // Ctrl+_ (undo readline)
+      return { key: { type: "ctrl-z" }, width: 0 }
+    case 0x19:
+      return { key: { type: "ctrl-y" }, width: 0 }
     default:
       // Ctrl+V (0x16) sengaja jadi `ignore`: paste DILAKUKAN terminal lewat
       // bracketed paste (ESC[200~ … ESC[201~), bukan dengan membaca Ctrl+V.
@@ -1172,6 +1218,18 @@ export function decodeKey(s: string, i: number): DecodedKey | null {
       if (/^1;[35]C$/.test(csiBody)) {
         return { key: { type: "word-right" }, width: csiWidth }
       }
+      // Seleksi keyboard (Shift) & awal/akhir draft (Ctrl+Home/End).
+      if (csiBody === "1;2D") return { key: { type: "shift-left" }, width: csiWidth }
+      if (csiBody === "1;2C") return { key: { type: "shift-right" }, width: csiWidth }
+      if (/^1;[46]D$/.test(csiBody)) return { key: { type: "shift-word-left" }, width: csiWidth }
+      if (/^1;[46]C$/.test(csiBody)) return { key: { type: "shift-word-right" }, width: csiWidth }
+      if (/^(?:1;2H|1;2~|7;2~)$/.test(csiBody))
+        return { key: { type: "shift-home" }, width: csiWidth }
+      if (/^(?:1;2F|4;2~|8;2~)$/.test(csiBody))
+        return { key: { type: "shift-end" }, width: csiWidth }
+      if (/^(?:1;5H|1;5~|7;5~)$/.test(csiBody))
+        return { key: { type: "doc-home" }, width: csiWidth }
+      if (/^(?:1;5F|4;5~|8;5~)$/.test(csiBody)) return { key: { type: "doc-end" }, width: csiWidth }
       // ESC [ … lainnya -> konsumsi saja
       return { key: { type: "ignore" }, width: csiWidth }
     }
@@ -1201,6 +1259,8 @@ export function decodeKey(s: string, i: number): DecodedKey | null {
   if (code === 0x0b) return { key: { type: "ctrl-k" }, width: 1 }
   if (code === 0x15) return { key: { type: "ctrl-u" }, width: 1 }
   if (code === 0x17) return { key: { type: "ctrl-w" }, width: 1 }
+  if (code === 0x1a || code === 0x1f) return { key: { type: "ctrl-z" }, width: 1 }
+  if (code === 0x19) return { key: { type: "ctrl-y" }, width: 1 }
   // Kontrol C0 lain yang tidak punya arti di sini (Ctrl+L, Ctrl+V,
   // Ctrl+Z, dst.) DIBUANG, bukan diteruskan sebagai karakter. Ctrl+V (0x16)
   // khusus: paste = urusan terminal via bracketed paste, bukan byte Ctrl+V —

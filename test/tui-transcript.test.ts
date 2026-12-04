@@ -234,7 +234,8 @@ describe("Transcript", () => {
     t.pushUser("tanya\nlanjut")
     t.pushError("gagal <x>")
     t.pushInfo(["satu", "dua"])
-    const out = t.view(40, 6, 0).join("\n")
+    // 2 baris user + 2 baris kosong jeda + 1 error + 2 info = 7 baris.
+    const out = t.view(40, 7, 0).join("\n")
     expect(out).toContain(`minicode ${glyphs.arrow} tanya`)
     expect(out).toContain("gagal <x>")
     expect(out).toContain("dua")
@@ -662,11 +663,11 @@ describe("Transcript UI audit regressions (Fase 3.2-3.4)", () => {
       const { t } = setup()
       t.pushInfo(["jawaban"])
       t.pushUser("pertanyaan dua")
-      const rows = t.view(40, 4, 0)
-      // v7.29: prompt kini history — gema `minicode > …` (ASCII) tampil di
-      // transkrip dengan tepat SATU jeda sebelum dan sesudahnya.
+      const rows = t.view(40, 5, 0)
+      // v7.29 + amandemen 2026-12-03: gema `minicode > …` tampil dengan satu jeda
+      // sebelum prompt dan DUA baris kosong sesudahnya agar terpisah jelas dari narasi.
       // v0.43: margin 3 milik FRAME — echo user polos di kolom 0.
-      expect(rows).toEqual(["jawaban", "", "minicode > pertanyaan dua", ""])
+      expect(rows).toEqual(["jawaban", "", "minicode > pertanyaan dua", "", ""])
       // Kill-switch ASCII tetap berlaku: panah '›' tak boleh muncul.
       expect(rows.some((l) => l.includes("›"))).toBe(false)
     } finally {
@@ -785,6 +786,21 @@ describe("Transcript UI audit regressions (Fase 3.2-3.4)", () => {
     expect(colMid).toBeGreaterThan(colStart)
     expect(colMid).toBeLessThan(colEnd)
     expect(colEnd).toBe(headerRow.displayEnd)
+  })
+
+  test("projectTable mempertahankan sourceStart/End benar pada baris multi-wrap dan baris kedua", () => {
+    const { t } = setup()
+    t.pushInfo([
+      "| ColA | ColB |\n| --- | --- |\n| satu dua tiga empat | kanan |\n| baris dua | akhir |",
+    ])
+    const rows = t.viewport(24, 20, 0).rows
+    const selectable = rows.filter((r) => r.selectable)
+    // Header (1+) + baris 1 (ter-wrap >=2 visual rows) + baris 2 (1+ visual row)
+    expect(selectable.length).toBeGreaterThanOrEqual(4)
+    const lastRow = selectable[selectable.length - 1]!
+    const start = t.pointAt(lastRow, 0)!
+    const end = t.pointAt(lastRow, lastRow.displayEnd)!
+    expect(t.selectionText(start, end)).toBe("baris dua\takhir")
   })
 
   test("pushUser menerima lebar chat; wrap tidak memakai process.stdout.columns", () => {
@@ -1371,5 +1387,63 @@ describe("markdown inline/heading/hr tidak membocorkan ##, ***, atau backtick", 
     expect(commOut).not.toContain("##")
     expect(commOut).not.toContain("***")
     expect(commOut).not.toContain("`")
+  })
+})
+
+describe("warna prompt user c.info & jeda 2 baris kosong sebelum narasi", () => {
+  test("isi prompt user (termasuk wrap kata panjang & multi-baris) diwarnai c.info dan terpisah 2 baris kosong", () => {
+    const prevIsTty = process.stdout.isTTY
+    const prevTerm = process.env.TERM
+    const prevColorterm = process.env.COLORTERM
+    const prevNoColor = process.env.NO_COLOR
+    const prevMinicodeColor = process.env.MINICODE_COLOR
+    process.env.TERM = "xterm-256color"
+    process.env.COLORTERM = "truecolor"
+    delete process.env.NO_COLOR
+    delete process.env.MINICODE_COLOR
+    Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true })
+    try {
+      const { bus, t } = setup()
+      t.pushUser("tolong cek repo\nbaris kedua")
+      bus.emit("provider:text", { text: "Siap, saya periksa." })
+      bus.emit("turn:completed", {})
+
+      const rows = t.view(80, 8, 0)
+      expect(rows[0]).toContain(c.accent("minicode"))
+      expect(rows[0]).toContain("38;2;117;190;255")
+      expect(rows[0]).toContain(c.info("tolong cek repo"))
+      expect(rows[1]).toContain("38;2;117;190;255")
+      expect(rows[1]).toContain(c.info("baris kedua"))
+      // Dua baris kosong di antara akhir prompt dan awal narasi model.
+      expect(rows[2]).toBe("")
+      expect(rows[3]).toBe("")
+      expect(stripAnsi(rows[4] ?? "")).toBe("Siap, saya periksa.")
+
+      // Token panjang > lebar kolom tetap memakai prefix + warna c.info di tiap pecahan baris
+      const { t: longT } = setup()
+      longT.pushUser("z".repeat(120), 40)
+      const wrappedRows = longT.viewport(40, 8, 0).rows
+      const withZ = wrappedRows.filter((r) => r.text.includes("z"))
+      expect(withZ.length).toBeGreaterThan(1)
+      expect(withZ[0]!.text).toContain(c.accent("minicode"))
+      expect(withZ[0]!.text).toContain("38;2;117;190;255")
+      expect(withZ[1]!.text).toContain("38;2;117;190;255")
+      // Seleksi melintasi baris pecah tetap mengembalikan teks polos tanpa SGR/prefix
+      const firstZ = withZ[0]!
+      const lastZ = withZ[withZ.length - 1]!
+      const pStart = longT.pointAt(firstZ, firstZ.displayStart)!
+      const pEnd = longT.pointAt(lastZ, lastZ.displayEnd)!
+      expect(longT.selectionText(pStart, pEnd)).toBe("z".repeat(120))
+    } finally {
+      if (prevTerm === undefined) delete process.env.TERM
+      else process.env.TERM = prevTerm
+      if (prevColorterm === undefined) delete process.env.COLORTERM
+      else process.env.COLORTERM = prevColorterm
+      if (prevNoColor === undefined) delete process.env.NO_COLOR
+      else process.env.NO_COLOR = prevNoColor
+      if (prevMinicodeColor === undefined) delete process.env.MINICODE_COLOR
+      else process.env.MINICODE_COLOR = prevMinicodeColor
+      Object.defineProperty(process.stdout, "isTTY", { value: prevIsTty, configurable: true })
+    }
   })
 })

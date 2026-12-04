@@ -14,7 +14,14 @@ import {
 } from "../policy/jail.ts"
 import { sanitizeSpawnEnv } from "../policy/scrub.ts"
 import { appendUndoMarker, loadJournal } from "./journal.ts"
-import { diffTrees, ephemeralTree, isGitRepo, restoreTree, snapshotTree } from "./shadow-git.ts"
+import {
+  diffTrees,
+  ephemeralTree,
+  isGitRepo,
+  pinShadowRef,
+  restoreTree,
+  snapshotTree,
+} from "./shadow-git.ts"
 
 /** Alias back-compat: satu-satunya sanitizer kini di lib/session-id.ts (F-17). */
 export function sanitizeSessionId(id: string): string {
@@ -195,16 +202,12 @@ export async function loadCheckpointManifest(
       throw e
     }
   } catch (e) {
-    // manifest hilang = kondisi normal utk sesi baru; manifest KORUP sudah di-backup di atas
-    // lalu akan jatuh ke sini sebagai SyntaxError — tetap return empty tapi sudah backup
+    // manifest hilang = kondisi normal utk sesi baru; manifest KORUP sudah di-backup di atas.
+    // Error transien lain (EBUSY/EACCES) wajib dilempar agar pemanggil tidak menimpa
+    // manifest.json yang sebenarnya ada dengan manifest kosong.
     const code = (e as NodeJS.ErrnoException).code
     if (code !== "ENOENT" && !(e instanceof SyntaxError)) {
-      process.stderr.write(
-        `[warn] checkpoint: manifest unreadable (${(e as Error).message}) — starting empty\n`,
-      )
-    }
-    if (e instanceof SyntaxError) {
-      // already backed up, return empty
+      throw e
     }
     return { sessionId: sanitizeSessionId(sessionId), currentIndex: -1, checkpoints: [] }
   }
@@ -312,7 +315,10 @@ async function walkFiles(
   const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
   for (const e of entries) {
     if (out.length >= limit || budget.dirs >= WALK_MAX_DIRS) break
-    if (e.name.startsWith(".") || e.name === "node_modules" || e.name === ".git") continue
+    const abs = resolve(dir, e.name)
+    if (e.name === "node_modules" || e.name === ".git" || isOwnedState(abs) || isSensitive(abs)) {
+      continue
+    }
     if (e.isSymbolicLink()) continue
     const r = rel ? `${rel}/${e.name}` : e.name
     if (e.isDirectory()) await walkFiles(root, r, out, limit, depth + 1, visited, budget)
@@ -333,7 +339,7 @@ export async function snapshotWorkspace(
     const neutral = await gitFilterNeutralizers(cwd)
     const r = spawnSync(
       resolveTrustedExecutable("git"),
-      [...GIT_SAFE_BASE, ...neutral, "status", "--porcelain"],
+      [...GIT_SAFE_BASE, ...neutral, "status", "--porcelain", "-z"],
       {
         cwd,
         timeout: 2000,
@@ -342,11 +348,16 @@ export async function snapshotWorkspace(
       },
     )
     if (r.status === 0 && r.stdout) {
-      const dirty = r.stdout
-        .split("\n")
-        .map((l: string) => l.slice(3).trim())
-        .filter(Boolean)
-        .slice(0, limit)
+      const tokens = r.stdout.split("\0")
+      const dirty: string[] = []
+      for (let i = 0; i < tokens.length && dirty.length < limit; i++) {
+        const entry = tokens[i]
+        if (!entry || entry.length < 4) continue
+        const x = entry[0]
+        const path = entry.slice(3)
+        if (path) dirty.push(path)
+        if (x === "R" || x === "C") i += 1
+      }
       if (dirty.length > 0) {
         const snaps: FileSnapshot[] = []
         const seen = new Set<string>()
@@ -397,11 +408,21 @@ export async function beginTurnSnapshot(
   | { mode: "files"; snapshots: FileSnapshot[] }
   | { mode: "unavailable"; reason: string }
 > {
-  const shadow = await snapshotTree(cwd, sessionId, "pre")
-  if (shadow) return { mode: "git", tree: shadow.tree }
-  // Fallback file snapshot dibatasi 200 path. Memakainya saat repo Git gagal
-  // membuat snapshot dapat memberi kesan rollback lengkap padahal parsial.
-  if (await isGitRepo(cwd)) return { mode: "unavailable", reason: "git-snapshot-failed" }
+  try {
+    const shadow = await snapshotTree(cwd, sessionId, "pre")
+    if (shadow) return { mode: "git", tree: shadow.tree }
+    // Fallback file snapshot dibatasi 200 path. Memakainya saat repo Git gagal
+    // membuat snapshot dapat memberi kesan rollback lengkap padahal parsial.
+    if (await isGitRepo(cwd)) return { mode: "unavailable", reason: "git-snapshot-failed" }
+  } catch (error) {
+    try {
+      if (await isGitRepo(cwd)) {
+        return { mode: "unavailable", reason: (error as Error).message || "git-snapshot-failed" }
+      }
+    } catch {
+      return { mode: "unavailable", reason: (error as Error).message || "git-snapshot-failed" }
+    }
+  }
   try {
     return { mode: "files", snapshots: await snapshotCompleteWorkspace(cwd) }
   } catch (error) {
@@ -409,13 +430,42 @@ export async function beginTurnSnapshot(
   }
 }
 
+/** Snapshot non-Git lengkap (dipakai simetris oleh pre-turn & post-turn). */
+export async function snapshotCompleteFilesForTurn(cwd: string): Promise<FileSnapshot[]> {
+  return snapshotCompleteWorkspace(cwd)
+}
+
+/** Pin ref Git `treeBefore`/`treeAfter` milik cabang `/undo` agar aman dari eviksi/hapus sumber. */
+export async function pinBranchCheckpoints(
+  branchId: string,
+  checkpoints: readonly Checkpoint[],
+  cwd: string = process.cwd(),
+): Promise<void> {
+  for (const cp of checkpoints) {
+    if (cp.treeBefore) {
+      await pinShadowRef(cwd, branchId, `pre-${cp.turn}`, cp.treeBefore).catch(() => {})
+    }
+    if (cp.treeAfter) {
+      await pinShadowRef(cwd, branchId, `post-${cp.turn}`, cp.treeAfter).catch(() => {})
+    }
+  }
+}
+
 async function snapshotCompleteWorkspace(cwd: string): Promise<FileSnapshot[]> {
   const snapshots: FileSnapshot[] = []
   let bytes = 0
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
   const visit = async (directory: string): Promise<void> => {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const absolute = resolve(directory, entry.name)
-      if (isOwnedState(absolute) || isSensitive(absolute) || entry.name === "node_modules") continue
+      if (
+        isOwnedState(absolute) ||
+        isSensitive(absolute) ||
+        entry.name === "node_modules" ||
+        entry.name === ".git"
+      ) {
+        continue
+      }
       if (entry.isSymbolicLink() || isRealPathOutsideRoot(absolute, cwd))
         throw new Error("workspace snapshot cannot cover symlinks")
       if (entry.isDirectory()) {
@@ -429,12 +479,20 @@ async function snapshotCompleteWorkspace(cwd: string): Promise<FileSnapshot[]> {
       if (snapshots.length >= 5000 || bytes + st.size > 32 * 1024 * 1024)
         throw new Error("workspace snapshot exceeds safety budget")
       const content = await readFile(absolute)
+      let text: string
+      try {
+        text = decoder.decode(content)
+      } catch {
+        // Lewati berkas biner/non-UTF-8 secara simetris tanpa menggagalkan
+        // seluruh snapshot workspace non-Git.
+        continue
+      }
       bytes += content.length
       if (snapshots.length >= 5000 || bytes > 32 * 1024 * 1024)
         throw new Error("workspace snapshot exceeds safety budget")
       snapshots.push({
         path: relative(cwd, absolute).replace(/\\/g, "/"),
-        content: new TextDecoder("utf-8", { fatal: true }).decode(content),
+        content: text,
       })
     }
   }
@@ -517,7 +575,7 @@ export async function recordCheckpointFromSnapshots(
   cwd: string = process.cwd(),
   redoSnapshots?: FileSnapshot[],
 ): Promise<Checkpoint | null> {
-  if (snapshots.length === 0) return null
+  if (snapshots.length === 0 && !redoSnapshots?.length) return null
   const manifestPath = getManifestPath(sessionId, cwd)
   return withCheckpointLock(manifestPath, async () => {
     const manifest = await loadCheckpointManifest(sessionId, cwd)
@@ -778,6 +836,7 @@ export async function undoLastCheckpoint(
     await appendUndoMarker(sessionId, cwd, "undo", targetCp.turn, {
       newIndex,
       files: restoredFiles.length,
+      targetCpId: targetCp.id,
     }).catch((e) => {
       process.stderr.write(`[warn] journal: undo marker failed: ${(e as Error).message}\n`)
     })
@@ -821,6 +880,7 @@ export async function redoLastCheckpoint(
     await appendUndoMarker(sessionId, cwd, "redo", targetCp.turn, {
       newIndex: targetIndex,
       files: reappliedFiles.length,
+      targetCpId: targetCp.id,
     }).catch((e) => {
       process.stderr.write(`[warn] journal: redo marker failed: ${(e as Error).message}\n`)
     })
@@ -867,6 +927,7 @@ export async function reconcileUndoRedoPointer(
       targetTurn?: number
       newIndex?: number
       files?: number
+      targetCpId?: string
       seq: number
     }[]
     try {
@@ -878,6 +939,7 @@ export async function reconcileUndoRedoPointer(
           targetTurn: r.targetTurn,
           newIndex: r.newIndex,
           files: r.files,
+          targetCpId: r.targetCpId,
           seq: r.seq as number,
         }))
     } catch {
@@ -893,13 +955,17 @@ export async function reconcileUndoRedoPointer(
       )
       return null
     }
-    // Turn harus cocok: marker untuk susunan checkpoints yang berbeda
-    // (eviksi/cabang lain) tak boleh diadopsi buta.
+    // Turn & ID checkpoint harus cocok: marker untuk susunan checkpoints yang berbeda
+    // (eviksi/cabang lain/checkpoint baru bernomor turn sama) tak boleh diadopsi buta.
     // Pada undo: targetCp yang dibatalkan berada di indeks newIndex + 1 (newIndex -1 → checkpoint 0).
     // Pada redo: targetCp yang diaplikasikan kembali berada tepat di latest.newIndex.
     const targetIdx = latest.kind === "undo" ? latest.newIndex + 1 : latest.newIndex
     const pointed = manifest.checkpoints[targetIdx]
-    if (!pointed || (latest.targetTurn !== undefined && pointed.turn !== latest.targetTurn)) {
+    if (
+      !pointed ||
+      (latest.targetTurn !== undefined && pointed.turn !== latest.targetTurn) ||
+      (latest.targetCpId !== undefined && pointed.id !== latest.targetCpId)
+    ) {
       const actualTurn = pointed ? ` (turn ${pointed.turn})` : " (absen)"
       process.stderr.write(
         `[warn] checkpoint: ${latest.kind} marker turn ${latest.targetTurn} tak cocok checkpoint idx ${targetIdx}${actualTurn} — diabaikan\n`,

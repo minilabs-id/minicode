@@ -85,8 +85,9 @@ test("(c) persistensi: tiap fungsi yang di-instrumentasi tetap satu transaksi & 
     return src.slice(start, end)
   }
 
-  // Timer membungkus fungsi, TIDAK menambah transaksi: satu `db.transaction`
-  // per fungsi, seperti sebelum instrumentasi.
+  // Timer membungkus fungsi, TIDAK menambah transaksi: satu transaksi SQLite
+  // (`db.transaction`, `withSessionTxn`, atau `withSessionRetryTxn`) per fungsi,
+  // seperti sebelum instrumentasi.
   const cases: { name: string; sql: string[] }[] = [
     {
       name: "appendPresentationEvents",
@@ -100,7 +101,9 @@ test("(c) persistensi: tiap fungsi yang di-instrumentasi tetap satu transaksi & 
   ]
   for (const { name, sql } of cases) {
     const body = fn(name)
-    expect((body.match(/db\.transaction\(/g) ?? []).length).toBe(1)
+    expect(
+      (body.match(/\b(?:db\.transaction|withSessionTxn|withSessionRetryTxn)\(/g) ?? []).length,
+    ).toBe(1)
     for (const stmt of sql) expect(body).toContain(stmt)
   }
 })

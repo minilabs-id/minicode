@@ -514,6 +514,8 @@ test("decodeKey: kontrol C0 tak dikenal dibuang, bukan jadi karakter", () => {
     // reasoning di REPL) — tidak boleh jatuh ke "char" atau "ignore".
     [0x14, "ctrl+t"],
     [0x1a, "ctrl+z"],
+    [0x19, "ctrl+y"],
+    [0x1c, "ctrl+\\"],
     [0x02, "ctrl+b"],
     [0x06, "ctrl+f"],
     [0x10, "ctrl+p"],
@@ -521,7 +523,16 @@ test("decodeKey: kontrol C0 tak dikenal dibuang, bukan jadi karakter", () => {
   for (const [code, nama] of kontrol) {
     const keys = decodeKeys(new Uint8Array([code]))
     expect(keys.length, nama).toBe(1)
-    const expected = nama === "ctrl+t" ? "ctrl-t" : nama === "ctrl+k" ? "ctrl-k" : "ignore"
+    const expected =
+      nama === "ctrl+t"
+        ? "ctrl-t"
+        : nama === "ctrl+k"
+          ? "ctrl-k"
+          : nama === "ctrl+z"
+            ? "ctrl-z"
+            : nama === "ctrl+y"
+              ? "ctrl-y"
+              : "ignore"
     expect(keys[0]?.key.type, nama).toBe(expected)
   }
 })

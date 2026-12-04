@@ -94,7 +94,7 @@ export async function handleMcp(
       resources: true,
       prompts: true,
       pagination: true,
-      reconnect: { supported: true, maxAttempts: 3, backoff: "exponential+jitter" },
+      reconnect: { supported: true, maxAttempts: 6, backoff: "exponential+jitter" },
       subscriptions: false,
       notifications: false,
       note: "server-initiated notifications/resources-updated are not surfaced by this transport",

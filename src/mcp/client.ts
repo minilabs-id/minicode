@@ -452,7 +452,7 @@ class McpConnection {
    * jitter. Setelah connect, discovery dijalankan ulang; pin skema diverifikasi
    * ulang oleh wrapper sebelum tool benar-benar dipanggil (fail-closed).
    */
-  async reconnect(signal?: AbortSignal, maxAttempts = 3): Promise<void> {
+  async reconnect(signal?: AbortSignal, maxAttempts = 6): Promise<void> {
     if (this.closedByOwner) throw new Error(`MCP server ${this.config.id} is closed`)
     if (this.reconnectInFlight) return this.reconnectInFlight
     const run = (async () => {
@@ -460,7 +460,7 @@ class McpConnection {
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         signal?.throwIfAborted()
         if (attempt > 0) {
-          const backoff = Math.min(2_000, 250 * 2 ** (attempt - 1))
+          const backoff = Math.min(8_000, 250 * 2 ** (attempt - 1))
           const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(backoff / 4)))
           await abortableSleep(backoff + jitter, signal)
         }

@@ -315,9 +315,31 @@ export async function handleExec(
       JSON.stringify({ type: "text", delta, ...(text.length > max ? { truncated: true } : {}) }),
     )
   })
+  const sigCtl = new AbortController()
+  let sigExitCode: number | null = null
+  const onSigInt = () => {
+    sigExitCode ??= 130
+    sigCtl.abort(new Error("signal:SIGINT"))
+  }
+  const onSigTerm = () => {
+    sigExitCode ??= 143
+    sigCtl.abort(new Error("signal:SIGTERM"))
+  }
+  const onSigHup = () => {
+    sigExitCode ??= 129
+    sigCtl.abort(new Error("signal:SIGHUP"))
+  }
+  process.on("SIGINT", onSigInt)
+  process.on("SIGTERM", onSigTerm)
+  process.on("SIGHUP", onSigHup)
+  const detachSignals = () => {
+    process.off("SIGINT", onSigInt)
+    process.off("SIGTERM", onSigTerm)
+    process.off("SIGHUP", onSigHup)
+  }
   try {
     const runPrompt = effectivePrompt.includes("@")
-      ? (await expandMentions(effectivePrompt, cwd ?? process.cwd())).prompt
+      ? (await expandMentions(effectivePrompt, cwd ?? process.cwd(), sigCtl.signal)).prompt
       : effectivePrompt
     if (autoContinue || autonomous) {
       // Lanjutkan sampai selesai / cap tercapai. `isStepLimit` memisahkan
@@ -341,6 +363,7 @@ export async function handleExec(
         : autoContinueBudget
       let prevCost = ctx.usage.getSession(ctx.modelRef.current).cost ?? 0
       for (let i = 0; i <= maxLoops; i++) {
+        if (sigCtl.signal.aborted) break
         let nextPrompt = runPrompt
         if (i > 0) {
           if (loopCtl) {
@@ -359,9 +382,13 @@ export async function handleExec(
         }
         let err: unknown = null
         try {
-          await ctx.runPromptWithVerify(nextPrompt)
+          await ctx.runPromptWithVerify(nextPrompt, sigCtl.signal)
         } catch (e) {
           err = e
+        }
+        if (sigCtl.signal.aborted) {
+          if (err !== null) throw err
+          break
         }
         const curCost = ctx.usage.getSession(ctx.modelRef.current).cost ?? 0
         const stepCostDelta = Math.max(0, curCost - prevCost)
@@ -390,7 +417,10 @@ export async function handleExec(
         )
       }
     } else {
-      await ctx.runPromptWithVerify(runPrompt)
+      await ctx.runPromptWithVerify(runPrompt, sigCtl.signal)
+    }
+    if (sigCtl.signal.aborted) {
+      throw sigCtl.signal.reason ?? new Error("exec aborted by signal")
     }
     // Harness-P1: exec sebelumnya mengabaikan --budget total (flag diteruskan
     // tapi tak pernah diperiksa). Samakan dengan one-shot: over → exit 1.
@@ -403,6 +433,7 @@ export async function handleExec(
           : `[budget] cost unknown (model without pricing) with ${ue.totalTokens} tokens spent - over budget, stopping.`
       unsubMachine()
       unsubText()
+      detachSignals()
       await ctx.persistCurrent(ctx.usage.get(ctx.modelRef.current))
       await ctx.close()
       if (jsonMode)
@@ -412,6 +443,7 @@ export async function handleExec(
     }
     unsubMachine()
     unsubText()
+    detachSignals()
     await ctx.persistCurrent(ctx.usage.get(ctx.modelRef.current))
     // P2.2: histori yang tak durable = kegagalan jujur (bukan exit 0). Diperiksa
     // SEBELUM menulis machineSummary(true) agar stdout JSONL tidak pernah
@@ -474,9 +506,11 @@ export async function handleExec(
         `\n[exec] done model=${ctx.modelRef.current} steps=${ctx.session.state.stepCount} tokens=${ue.totalTokens} ${Date.now() - t0}ms\n`,
       )
     }
+    detachSignals()
     await ctx.close()
     process.exit(0)
   } catch (e) {
+    detachSignals()
     if (jsonMode) writeMachineLine(JSON.stringify(machineFailure(effectivePrompt, e)))
     else process.stderr.write(`\n${formatError(e)}\n`)
     unsubMachine()
@@ -492,6 +526,6 @@ export async function handleExec(
         )
     }
     await ctx.close()
-    process.exit(1)
+    process.exit(sigExitCode ?? 1)
   }
 }

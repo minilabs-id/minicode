@@ -37,10 +37,13 @@ import {
   hashArgs,
   isCanonicalEvidenceCovered,
   isJournalHealthy,
+  isTerminalJournalState,
   isVerificationMethod,
   type JournalOutcome,
   type JournalRecord,
   loadJournal,
+  parseToolOutcomeTag,
+  targetHashesFor,
   type VerificationMethod,
   type VerificationVerdict,
   verifyPaths,
@@ -171,6 +174,8 @@ export interface EffectIntentRequest {
   childOf?: string
   args?: unknown
   paths?: string[]
+  preTargetHash?: string | null
+  postTargetHash?: string | null
   idempotencyKey?: string
   idempotencyScope?: IdempotencyScope
   childSessionId?: string
@@ -259,6 +264,8 @@ export async function persistEffectIntent(
     cwd: root,
     paths: request.paths ?? verifyPaths(tool, request.args ?? {}, root),
     argsHash,
+    ...(request.preTargetHash !== undefined ? { preTargetHash: request.preTargetHash } : {}),
+    ...(request.postTargetHash !== undefined ? { postTargetHash: request.postTargetHash } : {}),
     ...(request.childSessionId ? { childSessionId: request.childSessionId } : {}),
     ...(idempotencyKey ? { note: idempotencyKey } : {}),
   })
@@ -485,7 +492,7 @@ export interface EffectReceiptRequest {
   cwd: string
   invocation: ToolInvocationId
   intent: Pick<JournalRecord, "id" | "seq" | "tool" | "session" | "invocationId" | "argsHash">
-  state: "committed" | "failed"
+  state: "committed" | "failed" | "unknown"
   result?: unknown
   error?: unknown
   signalAborted?: boolean
@@ -515,7 +522,7 @@ function hasTerminalRecord(records: JournalRecord[], request: EffectReceiptReque
     (record) =>
       (!record.kind || record.kind === "mutation") &&
       record.id === request.intent.id &&
-      (record.state === "committed" || record.state === "failed"),
+      isTerminalJournalState(record.state),
   )
 }
 
@@ -526,7 +533,7 @@ export async function persistEffectReceipt(
   const sessionId = asNonEmpty(request.sessionId, "sessionId")
   const threadId = asNonEmpty(request.threadId, "threadId")
   const tool = asNonEmpty(request.tool, "tool")
-  if (request.state !== "committed" && request.state !== "failed") {
+  if (request.state !== "committed" && request.state !== "failed" && request.state !== "unknown") {
     throw new Error("verification: refusing receipt with unsupported state")
   }
   if (request.invocation.sessionId !== sessionId || request.invocation.tool !== tool) {
@@ -672,6 +679,36 @@ export interface IdempotencyLookup {
 }
 
 /** Durable duplicate lookup for one session-scoped idempotency key. */
+/**
+ * Format pesan dedup berbasis fakta outcome record jurnal (bukan menyuruh model
+ * membuat "new key" yang memang tidak dikendalikan oleh parameter tool).
+ */
+function describeDuplicateRecord(
+  record: JournalRecord,
+  kind: "committed" | "failed" | "pending",
+): string {
+  const facts: string[] = []
+  const o = record.outcome
+  if (typeof o?.observedAt === "number" && Number.isFinite(o.observedAt)) {
+    facts.push(`at=${new Date(o.observedAt).toISOString()}`)
+  }
+  if (o?.code !== undefined && o.code !== null) facts.push(`code=${o.code}`)
+  if (o?.ack !== undefined && o.ack !== null && String(o.ack).length > 0) {
+    facts.push(`ack=${String(o.ack).slice(0, 40)}`)
+  }
+  if (o?.uncertainty && o.uncertainty !== "none") facts.push(`uncertainty=${o.uncertainty}`)
+  if (o?.loss && o.loss !== "none") facts.push(`loss=${o.loss}`)
+  if (record.argsHash) facts.push(`args=${record.argsHash.slice(0, 8)}`)
+  const detail = facts.length ? ` (${facts.join(", ")})` : ""
+  if (kind === "committed") {
+    return `duplicate idempotency key: already committed${detail}; identical call is a no-op — change the arguments to request a new effect`
+  }
+  if (kind === "failed") {
+    return `duplicate idempotency key: previous identical attempt failed${detail}; identical retry is refused until the mutation epoch changes`
+  }
+  return `duplicate idempotency key: previous attempt status unknown${detail}; verify the target state before changing arguments`
+}
+
 export async function findIdempotentInvocation(input: {
   sessionId: string
   cwd: string
@@ -731,10 +768,7 @@ export async function findIdempotentInvocation(input: {
       status: state,
       ...(exactTerminal.invocationId ? { invocationId: exactTerminal.invocationId } : {}),
       recordId: exactTerminal.id,
-      message:
-        state === "committed"
-          ? `duplicate idempotency key: already committed — do not execute again blindly; verify state before retrying with a new key`
-          : `duplicate idempotency key: previous attempt failed — inspect state, then retry with a new key`,
+      message: describeDuplicateRecord(exactTerminal, state),
     }
   }
   if (exactPending) {
@@ -742,7 +776,7 @@ export async function findIdempotentInvocation(input: {
       status: "pending",
       ...(exactPending.invocationId ? { invocationId: exactPending.invocationId } : {}),
       recordId: exactPending.id,
-      message: `duplicate idempotency key: previous attempt status unknown — verify state before retrying with a new key`,
+      message: describeDuplicateRecord(exactPending, "pending"),
     }
   }
   if (conflict) {
@@ -782,7 +816,7 @@ export interface ReceiptLossSignal {
   readonly kind: "non-durable-receipt"
   readonly tool: string
   readonly invocationId: string
-  readonly state: "committed"
+  readonly state: "committed" | "unknown"
   readonly loss: "persistence"
 }
 
@@ -862,6 +896,14 @@ export async function executeCanonicalInvocation(
   const baseKey = scope.idempotencyKeyFor?.(tool.name, input)
   const idempotencyKey = baseKey === undefined ? undefined : buildIdempotencyKey(sessionId, baseKey)
   const runOnce = async (): Promise<unknown> => {
+    const hashes = await targetHashesFor(
+      tool.name,
+      (input && typeof input === "object" && !Array.isArray(input) ? input : {}) as Record<
+        string,
+        unknown
+      >,
+      effectRoot,
+    )
     const intent = await writer.writeIntent({
       sessionId,
       threadId,
@@ -870,6 +912,7 @@ export async function executeCanonicalInvocation(
       cwd: evidenceRoot,
       ...(scope.childOf ? { childOf: scope.childOf } : {}),
       args: input,
+      ...hashes,
       // v7.41 (audit #1/#2): kirim KUNCI MENTAH ke writer. `persistEffectIntent`
       // menormalisasi (prefix + scrub) sekali di dalamnya — mengirim kunci yang
       // sudah dibangun di sini membuat `outcome.note` ber-prefix GANDA,
@@ -892,25 +935,50 @@ export async function executeCanonicalInvocation(
     try {
       result = await tool.execute(input, ctx)
     } catch (error) {
-      await writer.writeReceipt({
-        sessionId,
-        threadId,
-        tool: tool.name,
-        cwd: evidenceRoot,
-        invocation: intent.invocation,
-        intent: {
-          id: intent.record.id,
-          seq: intent.record.seq,
-          tool: intent.record.tool,
-          session: intent.record.session,
-          ...(intent.record.invocationId ? { invocationId: intent.record.invocationId } : {}),
-          ...(intent.record.argsHash ? { argsHash: intent.record.argsHash } : {}),
-        },
-        state: "failed",
-        error,
-        signalAborted: isSignalAborted(ctx.signal),
-        ...(idempotencyKey ? { outcome: { note: idempotencyKey }, dedup: true } : {}),
-      })
+      const msg = error instanceof Error ? error.message : String(error)
+      const outcomeTag = parseToolOutcomeTag(msg)
+      const failState = outcomeTag?.state === "UNKNOWN" ? ("unknown" as const) : ("failed" as const)
+      let failReceipt: { durable: boolean } = { durable: false }
+      try {
+        failReceipt = await writer.writeReceipt({
+          sessionId,
+          threadId,
+          tool: tool.name,
+          cwd: evidenceRoot,
+          invocation: intent.invocation,
+          intent: {
+            id: intent.record.id,
+            seq: intent.record.seq,
+            tool: intent.record.tool,
+            session: intent.record.session,
+            ...(intent.record.invocationId ? { invocationId: intent.record.invocationId } : {}),
+            ...(intent.record.argsHash ? { argsHash: intent.record.argsHash } : {}),
+          },
+          state: failState,
+          error,
+          signalAborted: isSignalAborted(ctx.signal),
+          ...(idempotencyKey || failState === "unknown"
+            ? {
+                outcome: {
+                  ...(idempotencyKey ? { note: idempotencyKey } : {}),
+                  ...(failState === "unknown" ? { uncertainty: "ambiguous-effect" as const } : {}),
+                },
+                ...(idempotencyKey ? { dedup: true } : {}),
+              }
+            : {}),
+        })
+      } catch {
+        failReceipt = { durable: false }
+      }
+      if (failState === "unknown" && !failReceipt.durable) {
+        await scope.onReceiptLoss?.({
+          kind: "non-durable-receipt",
+          tool: tool.name,
+          invocationId: intent.invocation.value,
+          state: "unknown",
+          loss: "persistence",
+        })
+      }
       throw error
     }
     const receipt = await writer.writeReceipt({

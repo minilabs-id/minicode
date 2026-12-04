@@ -133,6 +133,14 @@ export function withStreamGuards(
         if (fromWire) {
           receivedActivity = true
           if (extendOnActivity) armTotal()
+          // Teruskan denyut aktivitas wire (termasuk komentar keepalive SSE) ke
+          // watchdog pemanggil (mis. kompaksi) supaya tidak timeout sepihak.
+          try {
+            const parentActivity = (signal as unknown as Record<symbol, unknown>)[
+              STREAM_ACTIVITY_SYMBOL
+            ]
+            if (typeof parentActivity === "function") (parentActivity as () => void)()
+          } catch {}
         }
         const activeMs = receivedActivity ? idleMs : firstMs
         currentLimitMs = activeMs

@@ -672,10 +672,32 @@ if (enterRepl) {
     close,
   } = ctx
   const t0 = Date.now()
+  const sigCtl = new AbortController()
+  let sigExitCode: number | null = null
+  const onSigInt = () => {
+    sigExitCode ??= 130
+    sigCtl.abort(new Error("signal:SIGINT"))
+  }
+  const onSigTerm = () => {
+    sigExitCode ??= 143
+    sigCtl.abort(new Error("signal:SIGTERM"))
+  }
+  const onSigHup = () => {
+    sigExitCode ??= 129
+    sigCtl.abort(new Error("signal:SIGHUP"))
+  }
+  process.on("SIGINT", onSigInt)
+  process.on("SIGTERM", onSigTerm)
+  process.on("SIGHUP", onSigHup)
+  const detachSignals = () => {
+    process.off("SIGINT", onSigInt)
+    process.off("SIGTERM", onSigTerm)
+    process.off("SIGHUP", onSigHup)
+  }
   try {
     let finalPrompt = effectivePrompt
     if (finalPrompt.includes("@")) {
-      finalPrompt = (await expandMentions(finalPrompt, wcwd ?? process.cwd())).prompt
+      finalPrompt = (await expandMentions(finalPrompt, wcwd ?? process.cwd(), sigCtl.signal)).prompt
     }
     if (autonomous) {
       const { createAutonomousLoopController } = await import("../src/policy/autonomous-loop.ts")
@@ -691,6 +713,7 @@ if (enterRepl) {
       const maxLoops = maxEpochs && maxEpochs > 0 ? maxEpochs - 1 : Number.POSITIVE_INFINITY
       let prevCost = usage.getSession(modelRef.current).cost ?? 0
       for (let i = 0; i <= maxLoops; i++) {
+        if (sigCtl.signal.aborted) break
         let stepPrompt = finalPrompt
         if (i > 0) {
           const gate = loopCtl.canStartNextEpoch()
@@ -705,9 +728,13 @@ if (enterRepl) {
         }
         let err: unknown = null
         try {
-          await runPromptWithVerify(stepPrompt)
+          await runPromptWithVerify(stepPrompt, sigCtl.signal)
         } catch (e) {
           err = e
+        }
+        if (sigCtl.signal.aborted) {
+          if (err !== null) throw err
+          break
         }
         const curCost = usage.getSession(modelRef.current).cost ?? 0
         const costDelta = Math.max(0, curCost - prevCost)
@@ -725,7 +752,10 @@ if (enterRepl) {
         }
       }
     } else {
-      await runPromptWithVerify(finalPrompt)
+      await runPromptWithVerify(finalPrompt, sigCtl.signal)
+    }
+    if (sigCtl.signal.aborted) {
+      throw sigCtl.signal.reason ?? new Error("aborted by signal")
     }
     // Total SESI, bukan turn: satu one-shot hanya punya satu turn, tapi
     // --verify/self-heal bisa menjalankan beberapa dan reset() di antaranya.
@@ -755,6 +785,7 @@ if (enterRepl) {
       throw new Error(`[writer] stale writer, history NOT durable: ${ctx.writerStaleNote()}`)
     }
     if (overBudget) {
+      detachSignals()
       await close()
       process.exit(1)
     }
@@ -776,8 +807,11 @@ if (enterRepl) {
     // kolom Status di `minicode providers` jadi selalu "belum dipakai" meski
     // sudah dipakai. Pakai model efektif (hasil substitusi router) bila ada.
     const traceModel = mUsed.effective ?? modelRef.current ?? ctx.effectiveInitialModel
+    const finishedRunId = ctx.runState().runId ?? undefined
     await writeTrace(wcwd, {
       sessionId: sid,
+      ...(finishedRunId ? { runId: finishedRunId } : {}),
+      bootId: ctx.bootId,
       timestamp: new Date().toISOString(),
       prompt: effectivePrompt,
       durationMs: Date.now() - t0,
@@ -792,22 +826,18 @@ if (enterRepl) {
       overBudget,
     })
   } catch (e) {
+    detachSignals()
     // Error provider biasanya sudah dirender ramah oleh event handler
     // (takePendingError) — cetak sekali saja, jangan dua blok error.
     const shown = ctx.uiState.takePendingError()
     process.stderr.write(`\n${cErr.red("failed")} ${shown ?? formatError(e)}\n`)
-    // Audit #04 P1: sama seperti REPL — turn gagal setelah delegasi
-    // committed = efek anak tetap ada. One-shot tak punya retry loop, tapi
-    // user yang menjalankan ulang manual butuh peringatan yang sama.
-    // [AGENT-CONTROL-1] helper yang SAMA dengan jalur interaktif: tiap baris
-    // diperkaya observasi amplop anak (status + preview ringkasan, sudah
-    // disanitasi display di formatter); record legacy/rusak jatuh ke baris
-    // legacy byte-identik. Display-only di catch yang selalu exit — tanpa
-    // retry, tanpa tulis baru.
     await emitDelegateRecoveryLines(sid, wcwd, t0)
     const uErr = usage.getSession(modelRef.current)
+    const errRunId = ctx.runState().runId ?? undefined
     await writeTrace(wcwd, {
       sessionId: sid,
+      ...(errRunId ? { runId: errRunId } : {}),
+      bootId: ctx.bootId,
       timestamp: new Date().toISOString(),
       prompt: effectivePrompt,
       durationMs: Date.now() - t0,
@@ -815,6 +845,7 @@ if (enterRepl) {
       turns: session.state.turnCount,
       inputTokens: uErr.inputTokens,
       outputTokens: uErr.outputTokens,
+      ...(uErr.cost !== undefined ? { cost: uErr.cost } : {}),
       model: usage.modelUsed().effective ?? modelRef.current ?? ctx.effectiveInitialModel,
       ok: false,
       error: formatMachineError(e),
@@ -822,8 +853,9 @@ if (enterRepl) {
       overBudget: b != null && uErr.cost != null && uErr.cost > b,
     })
     await close()
-    process.exit(1)
+    process.exit(sigExitCode ?? 1)
   }
+  detachSignals()
   await new Promise((r) => setTimeout(r, 200))
   await close()
 }

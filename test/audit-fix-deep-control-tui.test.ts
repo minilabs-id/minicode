@@ -87,7 +87,7 @@ function setup(opts: { columns?: number; rows?: number } = {}) {
 }
 
 describe("F1: jendela quit pasca-abort diprogram flag eksplisit", () => {
-  test("draft baru setelah abort: Esc menghapus draft, BUKAN quit", async () => {
+  test("draft baru setelah abort: Esc tidak quit; Esc ganda hapus draft, BUKAN quit", async () => {
     const { boot, releaseSlow, screenText, abortCalls } = setup()
     const { runP } = await boot()
     await tty!.send("awal")
@@ -100,8 +100,12 @@ describe("F1: jendela quit pasca-abort diprogram flag eksplisit", () => {
     // Masih dalam jendela: ketik draft baru → flag quit harus mati.
     await tty!.send("drafbaru")
     expect(screenText()).toContain("drafbaru")
+    // Esc ke-1 idle: draft masih aman (tidak quit, tidak terhapus).
     await tty!.send(KEY.esc, 90)
-    // Gagal-di-kode-lama: lastAbortAt basi mengira ini double-Esc → EXIT.
+    expect(tty!.all()).not.toContain("\x1b[?1049l")
+    expect(screenText()).toContain("drafbaru")
+    // Esc ke-2 idle: draft dihapus, tetap BUKAN quit.
+    await tty!.send(KEY.esc, 90)
     expect(tty!.all()).not.toContain("\x1b[?1049l")
     expect(screenText()).not.toContain("drafbaru")
     await tty!.send(KEY.ctrlD)

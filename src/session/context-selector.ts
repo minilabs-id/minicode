@@ -39,6 +39,7 @@
 
 import { estimateMessage, type TokenEstimator } from "#minicore/core/tokens.ts"
 import type { Message } from "#minicore/core/types.ts"
+import { extractXmlConstraintHeader } from "../policy/compaction.ts"
 import {
   boundaryIsSafe,
   type ContextOnlyArtifact,
@@ -393,17 +394,26 @@ export function selectContext(input: SelectContextInput): ContextSelection {
       const marker = "[older projection prefix omitted for context budget]\n"
       const tailTokens = sumTokens(tail, est)
       if (tailTokens < limit) {
+        const xml = extractXmlConstraintHeader(summaryText)
+        const sourceTail = xml && xml.rest.length > 0 ? xml.rest : summaryText
         let low = 0
-        let high = summaryText.length
+        let high = sourceTail.length
         let best: ContextSelection | undefined
         while (low <= high) {
           const keep = Math.floor((low + high) / 2)
-          let suffix = summaryText.slice(summaryText.length - keep)
+          let suffix = sourceTail.slice(sourceTail.length - keep)
           if (suffix.length > 0) {
             const code = suffix.charCodeAt(0)
             if (code >= 0xdc00 && code <= 0xdfff) suffix = suffix.slice(1)
           }
-          const text = `${marker}${suffix}`
+          // Pertahankan blok kendala XML (`<goal>/<steering>/<decisions>`) di kepala
+          // bila masih muat bersama ekor ringkasan proyeksi.
+          const text =
+            xml && xml.rest.length > 0
+              ? keep >= sourceTail.length
+                ? summaryText
+                : `${xml.head}\n${marker}${suffix}`
+              : `${marker}${suffix}`
           const candidate = makeProjectionSelection(text, true)
           if (candidate.budget.fits) {
             best = candidate
@@ -413,6 +423,27 @@ export function selectContext(input: SelectContextInput): ContextSelection {
           }
         }
         if (best) return best
+        // Jika kepala XML + ekor terlalu besar, jatuh ke pemotongan ekor murni.
+        if (xml && xml.rest.length > 0) {
+          let lo = 0
+          let hi = summaryText.length
+          while (lo <= hi) {
+            const keep = Math.floor((lo + hi) / 2)
+            let suffix = summaryText.slice(summaryText.length - keep)
+            if (suffix.length > 0) {
+              const code = suffix.charCodeAt(0)
+              if (code >= 0xdc00 && code <= 0xdfff) suffix = suffix.slice(1)
+            }
+            const candidate = makeProjectionSelection(`${marker}${suffix}`, true)
+            if (candidate.budget.fits) {
+              best = candidate
+              lo = keep + 1
+            } else {
+              hi = keep - 1
+            }
+          }
+          if (best) return best
+        }
       }
     }
     // batas tak aman / ringkasan kosong → lanjut sebagai histori kanonik penuh.

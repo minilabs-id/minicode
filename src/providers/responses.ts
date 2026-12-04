@@ -5,6 +5,7 @@ import {
   appendToolArgument,
   boundedSseBody,
   parseProviderToolArguments,
+  parseRetryAfterMs,
   readProviderErrorBody,
 } from "./sse-bounds.ts"
 
@@ -57,35 +58,43 @@ function sniffImageMime(bytes: Uint8Array): string | undefined {
   return undefined
 }
 
+function contentPartsToResponses(
+  content: readonly unknown[],
+): { type: string; text?: string; image_url?: string }[] {
+  const parts: { type: string; text?: string; image_url?: string }[] = []
+  for (const part of content) {
+    const p = part as { type?: string; text?: string; mime?: string; data?: Uint8Array }
+    if (p?.type === "text" && typeof p.text === "string") {
+      parts.push({ type: "input_text", text: p.text })
+    } else if (p?.type === "image" && p.data instanceof Uint8Array) {
+      const mime = p.mime ?? sniffImageMime(p.data) ?? "image/png"
+      parts.push({
+        type: "input_image",
+        image_url: `data:${mime};base64,${Buffer.from(p.data).toString("base64")}`,
+      })
+    }
+  }
+  return parts
+}
+
 function toolOutput(
   content: unknown,
   isError: boolean,
 ): string | { type: string; text?: string; image_url?: string }[] {
-  const parts: { type: string; text?: string; image_url?: string }[] = []
   if (content instanceof Uint8Array) {
     const mime = sniffImageMime(content)
     if (mime) {
-      parts.push({
-        type: "input_image",
-        image_url: `data:${mime};base64,${Buffer.from(content).toString("base64")}`,
-      })
-      return parts
+      return [
+        {
+          type: "input_image",
+          image_url: `data:${mime};base64,${Buffer.from(content).toString("base64")}`,
+        },
+      ]
     }
     return `[binary: ${content.byteLength} bytes]`
   }
   if (Array.isArray(content)) {
-    for (const part of content) {
-      const p = part as { type?: string; text?: string; mime?: string; data?: Uint8Array }
-      if (p?.type === "text" && typeof p.text === "string") {
-        parts.push({ type: "input_text", text: p.text })
-      } else if (p?.type === "image" && p.data instanceof Uint8Array) {
-        const mime = p.mime ?? sniffImageMime(p.data) ?? "image/png"
-        parts.push({
-          type: "input_image",
-          image_url: `data:${mime};base64,${Buffer.from(p.data).toString("base64")}`,
-        })
-      }
-    }
+    const parts = contentPartsToResponses(content)
     if (parts.length > 0) {
       return isError
         ? parts.map((p) => (p.type === "input_text" ? { ...p, text: `ERROR: ${p.text}` } : p))
@@ -94,6 +103,18 @@ function toolOutput(
   }
   const text = typeof content === "string" ? content : JSON.stringify(content ?? null)
   return isError ? `ERROR: ${text}` : text
+}
+
+function toResponsesContent(
+  content: unknown,
+): string | { type: string; text?: string; image_url?: string }[] {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) {
+    const parts = contentPartsToResponses(content)
+    return parts.length > 0 ? parts : ""
+  }
+  if (content === null || content === undefined) return ""
+  return JSON.stringify(content)
 }
 
 export function toResponsesInput(
@@ -107,9 +128,14 @@ export function toResponsesInput(
 ): unknown[] {
   const out: unknown[] = []
   for (const m of messages) {
-    const text = typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? null)
     if (m.role === "assistant" && Array.isArray((m as { toolCalls?: unknown }).toolCalls)) {
-      if (text) out.push({ role: "assistant", content: text })
+      const text = toResponsesContent(m.content)
+      if (
+        (typeof text === "string" && text.length > 0) ||
+        (Array.isArray(text) && text.length > 0)
+      ) {
+        out.push({ role: "assistant", content: text })
+      }
       for (const c of (m as unknown as { toolCalls: { id: string; name: string; args: unknown }[] })
         .toolCalls) {
         out.push({
@@ -133,7 +159,7 @@ export function toResponsesInput(
       })
       continue
     }
-    out.push({ role: m.role, content: text })
+    out.push({ role: m.role, content: toResponsesContent(m.content) })
   }
   return out
 }
@@ -163,7 +189,10 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
           )
         : ""
       const msgs = request.messages
-      const prevEntry = lastResponseByModel.get(modelKey)
+      // Panggilan sampingan (kompaksi/judul) terisolasi: jangan membaca, menghapus,
+      // atau menimpa state rantai delta `lastResponseByModel` milik sesi utama.
+      const isSideCall = request.purpose !== undefined
+      const prevEntry = isSideCall ? undefined : lastResponseByModel.get(modelKey)
       let prev: string | undefined
       let inputMessages: readonly {
         role: string
@@ -183,17 +212,20 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
         // Lanjutan rantai: kirim HANYA pesan klien baru pasca output assistant `prevEntry.responseId`.
         prev = prevEntry.responseId
         inputMessages = msgs.slice(prevEntry.sentCount + 1)
-      } else if (prevEntry) {
+      } else if (!isSideCall && prevEntry) {
         lastResponseByModel.delete(modelKey)
       }
       // Effort hanya untuk keluarga OpenAI reasoning dengan level yang
       // didukung model itu (mis. pro = high saja); sisanya omit — default
       // bawaan model yang berlaku. Tanpa ini model non-reasoning 400.
-      const wantEffort = config.reasoningEffort
+      // Saat `disableThinking` aktif (kompaksi), paksa level terendah keluarga
+      // OpenAI reasoning agar token reasoning tidak menghabiskan max_output_tokens.
+      const supportedEfforts =
+        thinkingFamily(modelKey) === "openai-reasoning" ? allowedEfforts(modelKey) : []
+      const wantEffort =
+        request.disableThinking === true ? supportedEfforts[0] : config.reasoningEffort
       const sendEffort =
-        wantEffort &&
-        thinkingFamily(modelKey) === "openai-reasoning" &&
-        allowedEfforts(modelKey).includes(wantEffort as "low" | "medium" | "high")
+        wantEffort && supportedEfforts.includes(wantEffort as "low" | "medium" | "high")
           ? wantEffort
           : undefined
       const body = JSON.stringify({
@@ -272,13 +304,12 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
         // agar turn berikutnya tidak macet permanen pada ID yang kedaluwarsa/ditolak.
         if (prev) lastResponseByModel.delete(modelKey)
         const txt = await readProviderErrorBody(res, signal).catch(() => "")
-        const retryAfter = res.headers.get("retry-after")
         if (res.status === 429) {
-          const ms = retryAfter ? Number(retryAfter) * 1000 : undefined
+          const ms = parseRetryAfterMs(res.headers.get("retry-after"))
           throw new ProviderError(
             "rate_limit",
             `rate limited (${res.status}): ${txt.slice(0, 500)}`,
-            Number.isFinite(ms) ? ms : undefined,
+            ms,
           )
         }
         // Samakan dengan adapter lain: 401/403 = auth (fail-fast, tanpa
@@ -289,13 +320,12 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
         // Samakan dengan adapter lain: konteks kepanjangan = compact-and-retry
         // di loop, bukan retry-buta 3x lalu throw. Frasa diselaraskan dengan
         // openai-compat/anthropic (`context_length`, `maximum context`,
-        // `prompt is too long`) + `context window`. Sengaja TANPA kata
-        // telanjang `token`/`too long`/`context`: "invalid token" atau
-        // "tokenizer error" bukan kepanjangan konteks — mengklasifikasikannya
-        // sebagai context_length_exceeded menghancurkan riwayat sia-sia.
+        // `prompt is too long`, `input is too long`) + `context window`.
         if (
           (res.status === 400 || res.status === 422) &&
-          /context_length|maximum context|prompt is too long|context window/i.test(txt)
+          /context_length|maximum context|prompt is too long|input is too long|context window/i.test(
+            txt,
+          )
         ) {
           throw new ProviderError(
             "context_length_exceeded",
@@ -418,17 +448,19 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
                   | { id?: unknown; usage?: unknown; incomplete_details?: { reason?: unknown } }
                   | undefined
                 const rid = resp?.id ?? data.id
-                if (dtype === "response.incomplete") {
-                  // Respons terpotong/terfilter tidak boleh menjadi jangkar delta turn berikutnya.
-                  lastResponseByModel.delete(modelKey)
-                } else if (typeof rid === "string" && rid) {
-                  lastResponseByModel.set(modelKey, {
-                    responseId: rid,
-                    sentCount: msgs.length,
-                    prefix: [...msgs],
-                    systemHash,
-                    toolsHash,
-                  })
+                if (!isSideCall) {
+                  if (dtype === "response.incomplete") {
+                    // Respons terpotong/terfilter tidak boleh menjadi jangkar delta turn berikutnya.
+                    lastResponseByModel.delete(modelKey)
+                  } else if (typeof rid === "string" && rid) {
+                    lastResponseByModel.set(modelKey, {
+                      responseId: rid,
+                      sentCount: msgs.length,
+                      prefix: [...msgs],
+                      systemHash,
+                      toolsHash,
+                    })
+                  }
                 }
                 const u = resp?.usage as
                   | {

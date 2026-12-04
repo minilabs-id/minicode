@@ -73,14 +73,18 @@ export async function resolveMentionContent(
 export async function expandMentions(
   line: string,
   cwd: string,
+  signal?: AbortSignal,
 ): Promise<{ prompt: string; notes: string[] }> {
+  signal?.throwIfAborted()
   const spans = collectMentionSpans(line)
   if (spans.length === 0) return { prompt: line, notes: [] }
   const cache = new Map<string, Awaited<ReturnType<typeof resolveMentionContent>>>()
   const notes: string[] = []
   for (const span of spans) {
+    signal?.throwIfAborted()
     if (cache.has(span.path)) continue
     const r = await resolveMentionContent(span.path, cwd)
+    signal?.throwIfAborted()
     cache.set(span.path, r)
     if (!r.ok) notes.push(`@${span.path}: ${r.reason}`)
   }

@@ -11,7 +11,6 @@ import {
   deleteMemoryByQuery,
   invokeMemoryWriteFaultForTest,
   MemorySupersessionError,
-  memoryEntryText,
   recordCandidateLesson,
   resolveEnvEmbeddingAuth,
   searchHybrid,
@@ -280,17 +279,8 @@ export function createWriteMemoryTool(runtimeSessionId?: string): Tool {
         } catch {}
         throw supersessionErr
       }
-      // [Area E / D6] Fakta lama yang digantikan harus hilang dari MEMORY.md —
-      // jalur retrieval file membaca berkas mentah, jadi menambah fakta baru
-      // saja membuat fakta lama tetap "benar". Hanya dilakukan bila store vektor
-      // benar-benar menerapkan supersession (added=true); bila tidak, baris lama
-      // tetap valid dan tidak boleh dihapus.
-      if (added && supersedesId) {
-        try {
-          const oldText = await memoryEntryText(supersedesId, cwd)
-          if (oldText) await deleteMemoryEntry(oldText, cwd)
-        } catch {}
-      }
+      // Sinkronisasi penghapusan fakta lama + catatan supersession di MEMORY.md
+      // kini dijalankan konsisten oleh `addMemory(..., { supersedesId })`.
       // P1.3: bila store menolak (mis. DB terkunci/gagal dengan supersedesId), tarik
       // kembali baris file yang sudah ditulis agar tidak ada fakta "file-only"
       // yang tetap terbaca sementara relasi supersession gagal.

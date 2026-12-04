@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto"
 import { sanitizeSessionPart } from "../lib/session-id.ts"
 import {
   findFsKeyConflicts,
+  listSessions,
   lookupSessionAlias,
   sessionRowExists,
   tryRecordSessionAlias,
@@ -201,5 +202,26 @@ export function resolveSessionIdentity(opts: {
 export function resolveSessionDisplayTarget(input: string, cwd?: string): string {
   const exact = lookupSessionAlias(input, cwd)
   if (exact && sessionRowExists(exact.canonical, cwd)) return exact.canonical
-  return sanitizeSessionPart(input)
+  const direct = sanitizeSessionPart(input)
+  if (sessionRowExists(direct, cwd)) return direct
+  const stamp = /^minicode(\d{2})(\d{2})(\d{4})(\d{2})(\d{2})(\d{2})$/i.exec(input.trim())
+  if (stamp) {
+    const [, dd, mm, yyyy, hh, mi, ss] = stamp
+    const matchesStamp = (row: { created_at: number }): boolean => {
+      const dt = new Date(row.created_at)
+      return (
+        dt.getDate() === Number(dd) &&
+        dt.getMonth() + 1 === Number(mm) &&
+        dt.getFullYear() === Number(yyyy) &&
+        dt.getHours() === Number(hh) &&
+        dt.getMinutes() === Number(mi) &&
+        dt.getSeconds() === Number(ss)
+      )
+    }
+    const nonEmpty = listSessions(cwd, { excludeEmpty: true }).filter(matchesStamp)
+    if (nonEmpty.length === 1 && nonEmpty[0]) return nonEmpty[0].id
+    const all = listSessions(cwd).filter(matchesStamp)
+    if (all.length === 1 && all[0]) return all[0].id
+  }
+  return direct
 }

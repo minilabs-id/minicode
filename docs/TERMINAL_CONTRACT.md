@@ -22,6 +22,10 @@
 >
 > **Pointer per versi** (rincian di entri `## Perubahan v…` di bawah):
 >
+> - **Amandemen render tabel markdown & adaptivitas lebar (disetujui pemilik 2026-12-04)** — (1) `renderBorderedGrid()` (`renderMarkdownTable`) menambahkan garis pemisah baris horizontal (`├─┼─┤` / `+---+---+`) di antara setiap baris data agar sel yang ter-wrap tidak menyatu, dan tidak menggambar `├─┼─┤` ganda bila `rows` kosong; (2) lebar kolom diukur dari teks **visual** pasca-`formatCell` (`stripSgr`), tidak membatasi tabel wrap di plafon 50 kolom saat ruang layar tersedia, serta menyusutkan kolom proporsional di `fitWidths()` agar tabel sedang (3–4 kolom di lebar chat 54 kolom) tetap tampil berbingkai alih-alih jatuh ke vertikal polos; (3) fallback kartu vertikal untuk lebar ekstrem me-wrap nilai dengan indentasi gantung & pemisah baris tipis `─`; (4) `Transcript.projectTable()` memajukan `logicalIndex` hanya per batas baris logis agar seleksi/copy mouse pada baris ter-wrap tetap akurat. Peta proteksi: `test/markdown-table.test.ts`, `test/tui-transcript.test.ts`, `test/tui-table.test.ts`, `test/render-audit-2026-11.test.ts`.
+> - **Amandemen ergonomi composer & isolasi scroll transkrip (disetujui pemilik 2026-12-03)** — (1) edit composer (`applyEngine`, paste, `deleteComposerSelection`, `completeMention`, `setLine`) memakai `repinIfAtTail()` agar tidak menggeser posisi baca user yang sedang scroll ke atas (hanya submit, resume, `/clear`, dan `End`/`PgDn` sampai dasar yang memanggil `followTail()`); (2) `Esc` tunggal saat idle+draft berisi tidak menghapus draft melainkan menampilkan toast hint (`msg.escClearDraftHint`), sedangkan `Esc Esc` (< 1 dtk) atau `Ctrl+C` menyimpan draft ke histori + stack undo lalu mengosongkan composer; (3) undo multi-langkah via `Ctrl+Z`/`Ctrl+_` (memulihkan teks, kursor, dan `pastedBlocks`) serta yank kill-ring via `Ctrl+Y`; (4) `Home`/`End` bergerak per **baris logis** (`Ctrl+Home`/`Ctrl+End` ke awal/akhir draft), `Ctrl+U` menghapus ke awal baris logis aktif (ulang menembus `\n`), dan `Ctrl+K`/`Ctrl+U`/`Ctrl+W` menghormati `composerSelection` serta mengisi kill-ring; (5) `Tab` saat menu tertutup hanya memutar `WorkMode` jika composer kosong (`Shift+Tab` tetap toggle `PermissionMode`), ditambah seleksi keyboard `Shift+←/→/Home/End` & `Shift+Ctrl+←/→`; (6) `composerScrollOffset` manual dipertahankan selama kursor masih di dalam jendela composer. Peta proteksi: `test/composer-ergonomics.test.ts`, `test/tui-app.test.ts`, `test/prompt-engine.test.ts`, `test/composer-box-and-paste.test.ts`.
+> - **Amandemen micro-toast retry: cooldown outage (disetujui pemilik 2026-12-03)** — event `provider:extension` kind `minicode:retry` kini boleh membawa `phase: "outage"` + `nextRetryAtMs`. Untuk fase ini footer menampilkan SATU baris `Reconnecting #n · next in Ns · Esc cancel` (i18n `msg.retryOutage`) dengan countdown live, TTL toast diperpanjang hingga `nextRetryAtMs + 2 dtk` (bukan 4 dtk), tetap ditimpa tiap event (tidak menumpuk baris di chat), dan Esc/Ctrl+C memutus jeda seketika. Fase `retry` biasa tidak berubah. Peta proteksi: `test/network-resilience.test.ts`, `test/audit-fix-retry-visibility.test.ts`.
+> - **Amandemen warna & jeda gema prompt user di transkrip (disetujui pemilik 2026-12-03)** — di `Transcript.pushUser()`, isi prompt user (`first` dan baris lanjutan `rest`) diwarnai `c.info` (biru lembut `#75BEFF` di truecolor; patuh `NO_COLOR`/`MINICODE_COLOR=0`, `minicode` tetap `c.accent`, `›` tetap `c.muted`) agar langsung terbaca berbeda dari narasi model (putih/default), dan jeda kosong setelah prompt sebelum thinking/aktivitas/narasi model ditambah dari 1 menjadi **2 baris kosong**. Guard *orphan-prefix* di `projectText` menjaga pewarnaan SGR tetap utuh pada kata panjang yang terpotong lintas baris, sementara `sourceTexts` untuk seleksi & `/copy` tetap teks polos. Peta proteksi: `test/tui-transcript.test.ts`.
 > - **Perbaikan parser markdown & pemisah horizontal (disetujui pemilik 2026-11-28)** — `renderInline()` memakai stack delimiter ala CommonMark + pencocokan run backtick `N`-panjang + parser tautan seimbang + `paintWithRestore()` sehingga penekanan bersarang (`**… *…***`, `***…***`), span multi-backtick (```` ```…``` ````), dan SGR di dalam heading/tautan tidak menyisakan `**`/`***`/`` ` `` mentah; helper bersama `renderMarkdownContentLine()` di `markdown.ts` & `Transcript.renderAssistantLine()` juga membuang `#` pada heading berindentasi maupun di dalam list/kutipan dan merender garis pemisah horizontal mandiri (`***`/`---`/`___`) dengan `c.dim(glyphs.hLine.repeat(…))`. Peta proteksi: `test/tui-format.test.ts`, `test/tui-transcript.test.ts`, `test/tui-theme-highlight.test.ts`.
 > - **Amandemen tampilan live & agregat sub-agent (disetujui pemilik 2026-11-28)** — baris agregat `✦` menghapus jumlah live/selesai dalam kurung (`(R running)` / `(R running · D done)`) sehingga selalu ringkas `✦ N sub agent · T tool · F failed` (plus perincian gagal bila `F > 0`). Baris live sub-agent (`delegate_task`) hanya menampilkan `› <nama>` dengan pulse warna halus (`c.info` terang ↔ `c.gray` redup tiap `600 ms`, statis `c.info` bila `MINICODE_MOTION=0`) dan timer `MM:SS` (`HH:MM:SS` bila `≥ 1 jam`) berwarna redup `c.faint` setelah `≥ 2 dtk`, tanpa teks status `… running`/`… berjalan`; tool non-sub-agent tetap memakai format `› <label> … running/berjalan (<Ns>)`.
 > - **Amandemen durasi akhir turn bersama rekap (disetujui pemilik 2026-11-28)** — di akhir setiap turn TUI (`turn:completed`/`turn.completed`/`turn.failed`/`turn.cancelled`, serta `--resume` bila `summary.durationMs` tersedia), `flushTurnTotal()` selalu mencatat lama turn berjalan dengan `formatElapsed` berspasi antara menit dan detik (`14s`, `1m 05s`, `1h 02m`) terlepas dari ada-tidaknya tool: jika ada tool digabung di baris rekap kumulatif (`2 command · 118 read · 1m 05s`, tetap ber-`rekap:true` untuk `/copy` dan menimpa rekap segmen terakhir via `replaceEntry`), sedangkan turn tanpa tool (`0` tool) menampilkan baris durasi saja (`1m 05s`, `kind:"system"` tanpa `rekap:true` agar `/copy` tetap menyalin narasi bersih). Rekap segmen tengah turn (`flushActivityFold`) tidak menyertakan durasi turn.
@@ -335,9 +339,10 @@ saat baris live hilang**, sehingga posisi baris committed berubah di layar.
       `composerBoxWidth()` dengan warna garis lebih halus dari `faint`
       (`38;2;54;56;62` truecolor, `38;5;236` 256-warna, `90` 16-warna, polos di
       `MINICODE_COLOR=0` / `NO_COLOR`), tanpa latar warna. Baris tepi atas &
-      bawah menggantikan dua baris pemisah kosong, sehingga `viewH = height - 5`,
-      `composerTop`, tinggi frame, dan **I1 (satu write per frame) tidak
-      berubah**. Lebar isi composer = `composerBoxWidth() - 4`
+      bawah menggantikan dua baris pemisah kosong, sehingga `viewH = height - 3 - inputH`
+      (`height - 4` saat 1 baris isi, `height - 5` saat 2 baris isi — sesuai tinggi
+      dinamis 1–2 baris; `composerTop`, tinggi frame, dan **I1 (satu write per frame)**
+      tetap konsisten). Lebar isi composer = `composerBoxWidth() - 4`
       (`COMPOSER_BOX_LEFT_COLS = 2` untuk `│ `, `COMPOSER_BOX_RIGHT_COLS = 2`
       untuk sel indikator gulir `↑`/`↓` (ASCII `^`/`v`) + `│`).
     - **Margin kanan frame simetris:** baris chat & composer kini punya margin
@@ -358,7 +363,7 @@ saat baris live hilang**, sehingga posisi baris committed berubah di layar.
       menghapus draft.
     - **Word-wrap composer:** `wrapComposerLine()` (`src/ui/render/composer-wrap.ts`)
       membungkus di batas spasi/tab sehingga kata tidak terpotong di tengah,
-      menjaga prefix `minicode ›` serta token placeholder paste tetap atomik,
+      menjaga token placeholder paste tetap atomik (composer tampil tanpa prefix),
       dan hanya memotong per grapheme bila satu kata tunggal melampaui lebar
       composer (atau pada baris pertama sebelum ada badan kata). Konservasi
       grapheme (`rows.join("") === prefix + body`) dijaga demi sinkronisasi
@@ -376,15 +381,21 @@ saat baris live hilang**, sehingga posisi baris committed berubah di layar.
 
 13. **Amendemen kenyamanan input, navigasi, antrean, & ketahanan dialog.**
     - **Atomik paste & navigasi kata:** token placeholder paste dijaga atomik
-      oleh `←`/`→`, `Ctrl+←`/`Ctrl+→`/`Alt+B`/`Alt+F`, `Ctrl+W`/`Alt+Backspace`,
-      klik mouse, seleksi drag, dan kursor vertikal; `Ctrl+K` menghapus ke
-      akhir baris; `Ctrl+Enter` menyisipkan `ctrl-j` newline.
-    - **Konsistensi `Esc` / `Ctrl+C` / `Ctrl+R`:** `Esc` di idle membatalkan
-      seleksi atau menutup dropdown tanpa memicu `/undo` diam-diam; state
+      oleh `←`/`→`, `Shift+←/→/Home/End`, `Ctrl+←`/`Ctrl+→`/`Alt+B`/`Alt+F`, `Ctrl+W`/`Alt+Backspace`,
+      klik mouse, seleksi drag, dan kursor vertikal; `Home`/`End` bergerak per
+      baris logis (`Ctrl+Home`/`Ctrl+End` untuk awal/akhir draft); `Ctrl+K`
+      menghapus ke akhir baris, `Ctrl+U` menghapus ke awal baris logis aktif,
+      keduanya (bersama `Ctrl+W`) menghapus seleksi bila aktif serta menyimpan ke
+      kill-ring (`Ctrl+Y` yank); `Ctrl+Enter` menyisipkan `ctrl-j` newline.
+    - **Konsistensi `Esc` / `Ctrl+C` / `Ctrl+Z` / `Ctrl+R`:** `Esc` di idle
+      membatalkan seleksi atau menutup dropdown tanpa memicu `/undo` diam-diam,
+      dan `Esc` tunggal saat draft berisi mempertahankannya sambil memberi hint
+      (`Esc Esc` dalam 1 dtk baru menyimpan ke histori & menghapus draft); state
       fast-abort `Esc Esc` saat busy di-reset saat turn selesai. `Ctrl+C`
-      berantai: salin selection → abort saat busy → bersihkan draft → toast
-      hint keluar. `Ctrl+R` mendukung pencarian substring interaktif dan
-      `Esc` mengembalikan draft pra-pencarian.
+      berantai: salin selection → abort saat busy → simpan ke histori & bersihkan
+      draft → toast hint keluar; semua penghapusan & suntingan draft dapat
+      dibatalkan lewat `Ctrl+Z`/`Ctrl+_`. `Ctrl+R` mendukung pencarian substring
+      interaktif dan `Esc` mengembalikan draft pra-pencarian.
     - **Dropdown `/`, `@file`, & `/logs`:** `/` dicocokkan case-insensitive;
       `@` membuka autocomplete file workspace (`Tab`/`Enter` mengganti token);
       klik item pertama kali memilih lalu klik ulang pada item aktif

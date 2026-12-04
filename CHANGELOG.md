@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.53.4] - 2026-12-04
+
+### Fixed — ketahanan LLM compaction/summary & rute provider
+- Routing kompaksi LLM default kini memakai provider aktif (`router`) dan resolver model runtime alih-alih membajak `DEEPSEEK_API_KEY` secara implisit; override kompaksi terdedikasi tersedia eksplisit via `MINICODE_COMPACTION_*` atau `MINICODE_COMPACTION_USE_DEEPSEEK=1`.
+- Penekanan mode *thinking* (`disableThinking: true`) + tanda panggilan sampingan (`purpose: "compaction" | "title"`) di `StreamRequest` (OpenAI-compat, Anthropic, effort-fallback, dan Responses API): mencegah *reasoning budget* menghabiskan kuota token ringkasan sekaligus mengisolasi rantai `previous_response_id` agar kompaksi tidak merusak state percakapan utama.
+- Penambahan headroom `wireMaxTokens` (minimal `4_096` token untuk model *reasoning*, `1_536` untuk non-*reasoning*) plus jeda pengurasan event `usage` pasca-`finish`, agar balasan ringkasan tidak terpotong kosong atau kehilangan metrik token.
+- Timeout kompaksi LLM dinaikkan proporsional (`120 dtk` total, `60 dtk` byte pertama, `30 dtk` idle, anggaran total `180 dtk`), keepalive aktivitas `STREAM_ACTIVITY_SYMBOL` diteruskan lintas guard & backoff `Retry-After` router, retry terhubung ke `recoveryProfile`, retry stall mengecilkan input ke `60%` (lantai `4_000` karakter), dan kegagalan `empty summary` terminal gagal cepat tanpa berputar penuh.
+- Pemangkasan input summarizer memakai komposisi 25% head + 75% tail, validasi anti-halusinasi memakai `groundingText` penuh (hingga `200k` karakter) + pengecualian XML terpotong, perhitungan anti-thrash menormalkan denominator ke panjang prefix, serta `splitCompactionParts()` menurunkan `keepRecentTurns` bertahap ke `1` pada sesi 2–3 turn panjang agar kompaksi LLM tidak terlewati diam-diam.
+
+### Added & Improved — ketahanan jaringan, ergonomi composer, tabel markdown, & sesi/rewind
+- **Ketahanan jaringan & cooldown outage:** profil `resilient`/`standard` (`networkProfile`), circuit breaker router (`3` gagal + probe sehat), tangga retry cooldown outage interaktif hingga `30 menit` dengan countdown satu baris di footer (`Reconnecting #n · next in Ns · Esc cancel`) yang dapat dibatalkan seketika lewat `Esc`/`Ctrl+C`.
+- **Render tabel markdown adaptif:** garis pemisah baris horizontal (`├─┼─┤` / `+---+---+`), pengukuran lebar visual pasca-`formatCell`, penyusutan kolom proporsional di `fitWidths()`, fallback kartu vertikal dengan indentasi gantung di pane sempit, serta akurasi `logicalIndex` seleksi mouse pada baris ter-wrap.
+- **Ergonomi composer & isolasi scroll:** `repinIfAtTail()` saat mengetik agar scroll pembacaan tidak meloncat, `Esc Esc` bertahap untuk menghapus draft berisi, multi-step undo/redo (`Ctrl+Z`/`Ctrl+_`) + kill-ring (`Ctrl+K`/`Ctrl+U`/`Ctrl+W`/`Ctrl+Y`), navigasi baris logis (`Home`/`End`, `Ctrl+Home`/`Ctrl+End`), seleksi `Shift`, dan `Tab` work-mode hanya saat composer kosong.
+- **Hardening sesi, `/undo`/`/redo`/rewind, HTTP/DNS, & rekonsiliasi turn:** pemisahan error jaringan `PublicHttpError` (`dns_unresolved` vs `private_host_blocked`), konsolidasi keamanan DB WAL/shadow-git/checkpoint/rewind/ordinal turn & penutupan status yatim across shutdown/resume.
+
 ## [0.53.3] - 2026-12-02
 
 ### Fixed — gambar, blob durable, dan estimasi konteks

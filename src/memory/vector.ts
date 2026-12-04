@@ -767,6 +767,8 @@ export async function addMemory(
   const parentId = randomUUID()
   const now = Date.now()
   const db = open(opts.cwd)
+  let supersededHeadId: string | null = null
+  let supersededHeadText: string | null = null
   // E-23: chmod duplikat dihapus — `openAt` sudah menjalankan
   // chmodMemoryDbSync di `finally` setiap open (termasuk sidecar WAL/SHM).
   try {
@@ -783,9 +785,12 @@ export async function addMemory(
           // (kepala + sibling tetap hidup → split-brain dengan MEMORY.md), dan
           // target yang sudah di-supersede dulu ditimpa diam-diam (dua penerus
           // hidup). Keduanya kini throw → rollback penuh, nol tulisan parsial.
-          const oldHeadId = opts.supersedesId
-            ? requireActiveSupersessionTarget(db, opts.supersedesId as string).headId
+          const oldRow = opts.supersedesId
+            ? requireActiveSupersessionTarget(db, opts.supersedesId as string)
             : null
+          const oldHeadId = oldRow?.headId ?? null
+          supersededHeadId = oldHeadId
+          supersededHeadText = oldRow?.headText ?? null
           for (let i = 0; i < chunks.length; i++) {
             const v = vecs?.[i]
             const embedding = v ? toBlob(v) : null
@@ -833,6 +838,13 @@ export async function addMemory(
     // → menghasilkan entri vector-only (split-brain arah 2). Panggil SEBELUM
     // prune agar baris vector yang baru di-commit tetap utuh saat crash.
     invokeMemoryWriteFaultForTest("after_vector_before_file")
+    // Sinkronkan MEMORY.md setelah DB commit & boundary fault-injection agar
+    // pemanggil addMemory(..., { supersedesId }) langsung konsisten dengan file.
+    if (supersededHeadId) {
+      try {
+        await syncMemoryFileToSupersession(opts.cwd, supersededHeadId, parentId, supersededHeadText)
+      } catch {}
+    }
     // P13 P1: prune TTL HIERARKIS per kategori (best-effort, jangan gagalkan write).
     // Fakta/keputusan awet 180 hari, ringkasan 90, snippet 14 — snippet basi
     // (mis. "test X lolos") menyesatkan bila dibiarkan selama fakta.

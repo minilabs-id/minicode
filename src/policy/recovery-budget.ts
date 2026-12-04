@@ -191,14 +191,12 @@ export function recoveryDelay(
   attempt: number,
   retryAfterMs?: number,
   random: () => number = Math.random,
+  maxDelayMs: number = RECOVERY_MAX_DELAY_MS,
 ): number {
-  const exponential = Math.min(
-    RECOVERY_BASE_DELAY_MS * 2 ** Math.max(0, attempt - 1),
-    RECOVERY_MAX_DELAY_MS,
-  )
+  const exponential = Math.min(RECOVERY_BASE_DELAY_MS * 2 ** Math.max(0, attempt - 1), maxDelayMs)
   const floor =
     retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > 0
-      ? Math.min(retryAfterMs, RECOVERY_MAX_DELAY_MS)
+      ? Math.min(retryAfterMs, maxDelayMs)
       : 0
   const target = Math.max(exponential, floor)
   return fullJitterDelay(target, random)
@@ -220,6 +218,84 @@ export const AUTONOMOUS_OUTAGE_MAX_WAIT_MS = 14_400_000
 const AUTONOMOUS_COOLDOWN_STEPS_MS: readonly number[] = [
   15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 900_000,
 ]
+
+/** Jendela tunggu gangguan berkelanjutan untuk sesi interaktif profil `resilient` (30 mnt). */
+export const INTERACTIVE_OUTAGE_MAX_WAIT_MS = 1_800_000
+/** Tangga cooldown interaktif: lebih pendek dari otonom agar pemulihan terasa cepat. */
+export const INTERACTIVE_COOLDOWN_STEPS_MS: readonly number[] = [
+  15_000, 30_000, 60_000, 120_000, 300_000,
+]
+
+/** Profil ketahanan jaringan. `standard` = perilaku lama (gagal cepat). */
+export type NetworkProfile = "standard" | "resilient" | "patient"
+
+export interface RecoveryProfileConfig {
+  name: NetworkProfile
+  budgetMs: number
+  attemptQuota: number
+  stallRetryCap: number
+  rateLimitAttempts: number
+  maxDelayMs: number
+  retryAfterMaxMs: number
+  /** 0 = tanpa Tier-2 cooldown di sesi non-otonom. */
+  outageMaxWaitMs: number
+  outageStepsMs: readonly number[]
+}
+
+export const RECOVERY_PROFILES: Record<NetworkProfile, RecoveryProfileConfig> = {
+  standard: {
+    name: "standard",
+    budgetMs: RECOVERY_BUDGET_MS,
+    attemptQuota: RECOVERY_ATTEMPT_QUOTA,
+    stallRetryCap: RECOVERY_STALL_RETRY_CAP,
+    rateLimitAttempts: 3,
+    maxDelayMs: RECOVERY_MAX_DELAY_MS,
+    retryAfterMaxMs: 30_000,
+    outageMaxWaitMs: 0,
+    outageStepsMs: INTERACTIVE_COOLDOWN_STEPS_MS,
+  },
+  resilient: {
+    name: "resilient",
+    budgetMs: 90_000,
+    attemptQuota: 8,
+    stallRetryCap: 4,
+    rateLimitAttempts: 6,
+    maxDelayMs: 12_000,
+    retryAfterMaxMs: 90_000,
+    outageMaxWaitMs: INTERACTIVE_OUTAGE_MAX_WAIT_MS,
+    outageStepsMs: INTERACTIVE_COOLDOWN_STEPS_MS,
+  },
+  patient: {
+    name: "patient",
+    budgetMs: 120_000,
+    attemptQuota: 10,
+    stallRetryCap: 5,
+    rateLimitAttempts: 8,
+    maxDelayMs: 15_000,
+    retryAfterMaxMs: 120_000,
+    outageMaxWaitMs: AUTONOMOUS_OUTAGE_MAX_WAIT_MS,
+    outageStepsMs: AUTONOMOUS_COOLDOWN_STEPS_MS,
+  },
+}
+
+export function getRecoveryProfile(profile?: NetworkProfile): RecoveryProfileConfig {
+  return RECOVERY_PROFILES[profile ?? "standard"] ?? RECOVERY_PROFILES.standard
+}
+
+function isNetworkProfile(v: unknown): v is NetworkProfile {
+  return v === "standard" || v === "resilient" || v === "patient"
+}
+
+/** env `MINICODE_NETWORK_PROFILE` menang atas config; tak valid → `resilient`. */
+export function resolveNetworkProfile(
+  configured?: string,
+  envValue: string | undefined = process.env.MINICODE_NETWORK_PROFILE,
+): NetworkProfile {
+  const env = envValue?.trim().toLowerCase()
+  if (isNetworkProfile(env)) return env
+  if (isNetworkProfile(configured)) return configured
+  return "resilient"
+}
 
 export function isPermanentQuotaMessage(message?: string): boolean {
   if (!message) return false
@@ -249,6 +325,7 @@ export function planAutonomousOutageCooldown(input: {
   hasPrompt: boolean
   costBudgetExhausted?: boolean
   maxWaitMs?: number
+  stepsMs?: readonly number[]
   random?: () => number
 }): RecoveryDecision {
   const { failure } = input
@@ -276,8 +353,12 @@ export function planAutonomousOutageCooldown(input: {
   const remainingMs = maxWaitMs - Math.max(0, input.elapsedOutageMs)
   if (remainingMs <= 1_000) return { action: "stop", reason: "budget-exhausted" }
 
-  const idx = Math.min(Math.max(0, input.cooldownAttempt), AUTONOMOUS_COOLDOWN_STEPS_MS.length - 1)
-  const baseStep = AUTONOMOUS_COOLDOWN_STEPS_MS[idx] ?? 900_000
+  const steps =
+    input.stepsMs !== undefined && input.stepsMs.length > 0
+      ? input.stepsMs
+      : AUTONOMOUS_COOLDOWN_STEPS_MS
+  const idx = Math.min(Math.max(0, input.cooldownAttempt), steps.length - 1)
+  const baseStep = steps[idx] ?? 900_000
   const maxStep = Math.max(baseStep, 900_000)
   const retryFloor =
     failure.retryAfterMs !== undefined &&
@@ -310,6 +391,12 @@ export function planRecovery(
      * detik per percobaan secara sah — tanpa melonggarkan anggaran pemulihan
      * turn biasa. */
     budgetMs?: number
+    /** Override profil (default = konstanta standar). */
+    attemptQuota?: number
+    stallRetryCap?: number
+    maxDelayMs?: number
+    /** Izinkan 429 sementara (pesan kuota permanen tetap ditolak pemanggil). */
+    allowRateLimit?: boolean
     /** Di-inject untuk uji deterministik. */
     random?: () => number
   },
@@ -318,12 +405,18 @@ export function planRecovery(
   if (failure.abortedByUser === true || failure.kind === "aborted")
     return { action: "stop", reason: "user-abort" }
   if (opts.costBudgetExhausted === true) return { action: "stop", reason: "cost-budget" }
-  if (!isRecoverable(failure)) return { action: "stop", reason: "not-transient" }
+  const rateLimitAllowed =
+    opts.allowRateLimit === true &&
+    failure.category === "rate_limit" &&
+    !(failure.kind !== undefined && TERMINAL_KINDS.has(failure.kind))
+  if (!rateLimitAllowed && !isRecoverable(failure))
+    return { action: "stop", reason: "not-transient" }
 
+  const quota = opts.attemptQuota ?? RECOVERY_ATTEMPT_QUOTA
+  const stallCap = opts.stallRetryCap ?? RECOVERY_STALL_RETRY_CAP
   // Kuota dulu, lalu waktu: kuota adalah pagar yang jauh lebih murah untuk
   // diperiksa dan mencegah 45 dtk terpakai untuk pola "gagal terus".
-  if (state.attemptsUsed >= RECOVERY_ATTEMPT_QUOTA)
-    return { action: "stop", reason: "attempts-exhausted" }
+  if (state.attemptsUsed >= quota) return { action: "stop", reason: "attempts-exhausted" }
 
   const elapsed = state.nowMs - state.startedAtMs
   const hasExplicitBudget =
@@ -331,14 +424,13 @@ export function planRecovery(
   const budgetMs = hasExplicitBudget ? opts.budgetMs! : RECOVERY_BUDGET_MS
   const remainingMs = budgetMs - elapsed
   const attempt = state.attemptsUsed + 1
-  const delayMs = recoveryDelay(attempt, failure.retryAfterMs, opts.random)
+  const delayMs = recoveryDelay(attempt, failure.retryAfterMs, opts.random, opts.maxDelayMs)
   if (failure.stalled === true) {
     // Stall/timeout baru terdeteksi setelah menunggu >= 60–90 dtk, jadi jam
     // 45 dtk untuk gangguan cepat tidak boleh memblokir retry ke-1..2; pagarnya
     // adalah RECOVERY_STALL_RETRY_CAP (2×) + kuota bersama (6).
     const stallUsed = state.stallAttemptsUsed ?? 0
-    if (stallUsed >= RECOVERY_STALL_RETRY_CAP)
-      return { action: "stop", reason: "attempts-exhausted" }
+    if (stallUsed >= stallCap) return { action: "stop", reason: "attempts-exhausted" }
     if (hasExplicitBudget && delayMs >= remainingMs)
       return { action: "stop", reason: "budget-exhausted" }
     return {

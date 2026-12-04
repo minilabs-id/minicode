@@ -325,4 +325,45 @@ describe("checkpoint: fallback non-git tetap jalan", () => {
       await rm(plain, { recursive: true, force: true }).catch(() => {})
     }
   })
+
+  test("monorepo subdirektori memakai --relative & mengecualikan .minicode saat snapshot/restore", async () => {
+    const repo = join(
+      tmpdir(),
+      `minicode-subdir-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    )
+    const pkg = join(repo, "packages", "app")
+    try {
+      await mkdir(pkg, { recursive: true })
+      git(["init", "-q"], repo)
+      git(["config", "user.email", "t@t"], repo)
+      git(["config", "user.name", "t"], repo)
+      await writeFile(join(repo, "root.txt"), "root\n", "utf8")
+      await writeFile(join(pkg, "mod.ts"), "export const v = 1\n", "utf8")
+      git(["add", "-A"], repo)
+      git(["commit", "-qm", "init"], repo)
+
+      await mkdir(join(pkg, ".minicode"), { recursive: true })
+      await writeFile(join(pkg, ".minicode", "state.tmp"), "before", "utf8")
+
+      const pre = await beginTurnSnapshot("sess-subdir", pkg)
+      if (pre.mode !== "git") throw new Error("harus mode git")
+
+      await writeFile(join(pkg, "mod.ts"), "export const v = 2\n", "utf8")
+      await writeFile(join(pkg, "added.ts"), "new file\n", "utf8")
+      await writeFile(join(pkg, ".minicode", "state.tmp"), "after", "utf8")
+      const post = await snapshotTree(pkg, "sess-subdir", "post")
+      expect(post).not.toBeNull()
+
+      const changes = await diffTrees(pkg, pre.tree, post!.tree, true)
+      expect(changes.map((c) => c.path).sort()).toEqual(["added.ts", "mod.ts"])
+
+      const res = await restoreTree(pkg, pre.tree, { strict: true })
+      expect(res.skipped).toEqual([])
+      expect(await readFile(join(pkg, "mod.ts"), "utf8")).toBe("export const v = 1\n")
+      expect(existsSync(join(pkg, "added.ts"))).toBe(false)
+      expect(await readFile(join(pkg, ".minicode", "state.tmp"), "utf8")).toBe("after")
+    } finally {
+      await rm(repo, { recursive: true, force: true }).catch(() => {})
+    }
+  })
 })

@@ -38,6 +38,14 @@ export interface StreamRequest {
    * every wall-clock guard then aborts.
    */
   readonly maxTokens?: number;
+  /**
+   * Nonaktifkan extended thinking / kurangi reasoning effort untuk panggilan
+   * sampingan (kompaksi ringkasan, judul sub-agent) supaya anggaran token dan
+   * waktu tidak habis di token berpikir tersembunyi. Seam aditif host.
+   */
+  readonly disableThinking?: boolean;
+  /** Penanda tujuan panggilan sampingan agar adapter menjaga isolasi state rantai. */
+  readonly purpose?: "compaction" | "title";
 }
 
 /** A model provider: normalized, stateless, and swappable. */

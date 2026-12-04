@@ -88,6 +88,7 @@ export type ApprovalOutcome =
         | "prompt-error"
         | "parent-aborted"
         | "approval-stale"
+        | "idle-timeout"
     }
   | {
       decision: "cancelled"

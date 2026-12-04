@@ -392,7 +392,7 @@ describe("Esc saat busy vs idle", () => {
     await runP
   })
 
-  test("Esc saat idle menghapus draft tanpa mengirim abort", async () => {
+  test("Esc saat idle: tunggal tahan draft + hint, ganda hapus draft tanpa abort", async () => {
     const h = setup()
     const runP = h.app.run()
     await tty!.ready()
@@ -400,8 +400,14 @@ describe("Esc saat busy vs idle", () => {
     await tty!.send("draf")
     expect(h.screenText()).toContain("draf")
 
+    // Esc ke-1: draft TETAP aman, hint tampil.
     await tty!.send(KEY.esc, 90)
+    expect(h.abortCalls()).toBe(0)
+    expect(h.screenText()).toContain("draf")
+    expect(h.screenText()).toContain(tSystem("msg.escClearDraftHint"))
 
+    // Esc ke-2 dalam 1 dtk: draft dibersihkan tanpa abort/keluar.
+    await tty!.send(KEY.esc, 90)
     expect(h.abortCalls()).toBe(0)
     expect(h.screenText()).not.toContain("draf")
     // Composer v0.43+ memakai bingkai kotak tipis `╭─...╰─` (tanpa label `minicode`).

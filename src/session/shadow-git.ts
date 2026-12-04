@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import { readFileSync, statSync } from "node:fs"
 import { rm } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve } from "node:path"
+import { StringDecoder } from "node:string_decoder"
 import { LIMITS } from "../constants.ts"
 import { GIT_NO_DIFF_DRIVERS, GIT_SAFE_BASE, gitFilterNeutralizers } from "../lib/git-hardening.ts"
 import { killProcessTree } from "../lib/process-tree.ts"
@@ -67,11 +68,17 @@ function gitMarkerStamp(cwd: string): string {
   }
 }
 
-/** Stamp konfigurasi filter: `.git/config`, `.git/config.worktree`, dan marker `.git`. */
-function gitConfigStamp(cwd: string): string {
+/** Stamp konfigurasi filter: `config`, `config.worktree`, commondir `config`, dan `.git`. */
+function gitConfigStamp(cwd: string, resolvedGitDir?: string): string {
   const parts: string[] = []
-  const configPath = join(cwd, ".git", "config")
-  for (const p of [configPath, join(cwd, ".git", "config.worktree"), join(cwd, ".git")]) {
+  const gdir = resolvedGitDir ?? join(cwd, ".git")
+  const configPath = join(gdir, "config")
+  const candidates = [configPath, join(gdir, "config.worktree"), join(cwd, ".git")]
+  try {
+    const common = readFileSync(join(gdir, "commondir"), "utf8").trim()
+    if (common) candidates.push(resolve(gdir, common, "config"))
+  } catch {}
+  for (const p of candidates) {
     try {
       const st = statSync(p)
       parts.push(`${st.mtimeMs}:${st.size}`)
@@ -79,23 +86,24 @@ function gitConfigStamp(cwd: string): string {
       parts.push("-")
     }
   }
-  // Bila `.git/config` memuat `[include` / `[includeIf`, file target include
-  // bisa berubah tanpa mengubah mtime `.git/config` — jangan pakai cache lama.
-  try {
-    const raw = readFileSync(configPath, "utf8")
-    if (/\[include(?:If)?[\s"\]]/i.test(raw)) {
-      parts.push(`inc:${Date.now()}:${Math.random()}`)
-    }
-  } catch {}
+  for (const cp of [configPath, candidates[3]].filter((v): v is string => !!v)) {
+    try {
+      const raw = readFileSync(cp, "utf8")
+      if (/\[include(?:If)?[\s"\]]/i.test(raw)) {
+        parts.push(`inc:${Date.now()}:${Math.random()}`)
+      }
+    } catch {}
+  }
   return parts.join("|")
 }
 
 /** Seam uji: ganti eksekutor git (tanpa menyentuh hardening di produksi). */
+type GitResult = { code: number; stdout: string; stderr: string; stdoutTruncated?: boolean }
 type ShadowGitRunner = (
   args: string[],
   cwd: string,
   opts?: { env?: Record<string, string>; timeoutMs?: number },
-) => Promise<{ code: number; stdout: string; stderr: string }>
+) => Promise<GitResult>
 let gitRunnerOverride: ShadowGitRunner | null = null
 
 export function __setShadowGitRunnerForTest(fn: ShadowGitRunner | null): void {
@@ -112,7 +120,7 @@ function git(
   args: string[],
   cwd: string,
   opts: { env?: Record<string, string>; timeoutMs?: number } = {},
-): Promise<{ code: number; stdout: string; stderr: string }> {
+): Promise<GitResult> {
   if (gitRunnerOverride) return gitRunnerOverride(args, cwd, opts)
   return new Promise((resolveOut) => {
     // `core.autocrlf=false` WAJIB: di Windows default-nya `true`, sehingga
@@ -151,18 +159,27 @@ function git(
     })
     let stdout = ""
     let stderr = ""
+    let stdoutTruncated = false
+    const outDec = new StringDecoder("utf8")
+    const errDec = new StringDecoder("utf8")
     let settled = false
-    const finish = (out: { code: number; stdout: string; stderr: string }) => {
+    const finish = (out: GitResult) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
       resolveOut(out)
     }
     p.stdout.on("data", (d: Buffer) => {
-      if (stdout.length < 4_000_000) stdout += d.toString()
+      const piece = outDec.write(d)
+      if (stdout.length + piece.length <= 4_000_000) {
+        stdout += piece
+      } else {
+        stdoutTruncated = true
+      }
     })
     p.stderr.on("data", (d: Buffer) => {
-      if (stderr.length < 100_000) stderr += d.toString()
+      const piece = errDec.write(d)
+      if (stderr.length < 100_000) stderr += piece
     })
     const timer = setTimeout(() => {
       killProcessTree(p, { env: sanitizeSpawnEnv(process.env) })
@@ -172,14 +189,20 @@ function git(
       } catch {}
       // Pastikan promise selalu selesai saat timeout meski cucu mewarisi pipe
       // sehingga event `close` tidak kunjung datang.
-      finish({ code: -1, stdout, stderr: stderr || "git timed out" })
+      finish({ code: -1, stdout, stderr: stderr || "git timed out", stdoutTruncated })
     }, opts.timeoutMs ?? LIMITS.SHADOW_GIT_TIMEOUT_MS)
     timer.unref?.()
     p.on("error", () => {
       finish({ code: -1, stdout: "", stderr: "git not available" })
     })
     p.on("close", (code) => {
-      finish({ code: code ?? -1, stdout, stderr })
+      const remOut = outDec.end()
+      if (!stdoutTruncated && remOut) {
+        if (stdout.length + remOut.length <= 4_000_000) stdout += remOut
+        else stdoutTruncated = true
+      }
+      if (stderr.length < 100_000) stderr += errDec.end()
+      finish({ code: code ?? -1, stdout, stderr, stdoutTruncated })
     })
   })
 }
@@ -199,7 +222,10 @@ export async function gitDir(cwd: string): Promise<string | null> {
 
 /** E-27: filter driver git di-discover sekali per cwd, bukan tiap snapshot. */
 async function cachedGitFilterNeutralizers(cwd: string): Promise<string[]> {
-  const stamp = gitConfigStamp(cwd)
+  // Pakai gitDir() agar linked worktree (di mana `.git` adalah file) ikut
+  // memeriksa `config` dan `config.worktree` di direktori git yang sebenarnya.
+  const gdir = await gitDir(cwd)
+  const stamp = gitConfigStamp(cwd, gdir ?? undefined)
   const hit = filterNeutralizerCache.get(cwd)
   if (hit && hit.stamp === stamp) return hit.args
   const args = await gitFilterNeutralizers(cwd)
@@ -209,6 +235,58 @@ async function cachedGitFilterNeutralizers(cwd: string): Promise<string[]> {
 
 export async function isGitRepo(cwd: string): Promise<boolean> {
   return (await gitDir(cwd)) !== null
+}
+
+const SHADOW_BATCH_MAX_CHARS = 18_000
+
+/** Pecah daftar path dengan batas item (`SHADOW_GIT_PATH_BATCH`) dan batas panjang cmdline Windows. */
+function batchPathArgs(
+  paths: readonly string[],
+  maxCount = LIMITS.SHADOW_GIT_PATH_BATCH,
+  maxChars = SHADOW_BATCH_MAX_CHARS,
+): string[][] {
+  const out: string[][] = []
+  let cur: string[] = []
+  let chars = 0
+  for (const p of paths) {
+    const cost = p.length + 3
+    if (cur.length > 0 && (cur.length >= maxCount || chars + cost > maxChars)) {
+      out.push(cur)
+      cur = []
+      chars = 0
+    }
+    cur.push(p)
+    chars += cost
+  }
+  if (cur.length > 0) out.push(cur)
+  return out
+}
+
+const SHADOW_ADD_ARGS = [
+  "add",
+  "-A",
+  "--",
+  ".",
+  ":(exclude).minicode",
+  ":(exclude).minicode/**",
+] as const
+
+/** Pin object tree dengan ref namespace `refs/minicode/<sessionId>/...` agar aman dari `git gc`. */
+export async function pinShadowRef(
+  cwd: string,
+  sessionId: string,
+  label: string,
+  tree: string,
+): Promise<string | null> {
+  if (!/^[0-9a-f]{40,64}$/.test(tree)) return null
+  const safeId = sanitizeRefPart(sessionId)
+  const ref = `${REF_NAMESPACE}/${safeId}/${sanitizeRefPart(label)}-${tree.slice(0, 8)}`
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const upd = await git(["update-ref", ref, tree], cwd)
+    if (upd.code === 0) return ref
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 50))
+  }
+  return null
 }
 
 /**
@@ -225,10 +303,9 @@ export async function snapshotTree(
   const dir = await gitDir(cwd)
   if (!dir) return null
   // Index sementara per-snapshot: unik agar dua sesi paralel tidak saling
-  // menimpa, dan dibuang setelah dipakai. Nama disanitasi karena sessionId
-  // datang dari `--session` dan bisa memuat karakter yang ilegal sebagai nama
-  // berkas (mis. `:` atau `..` di Windows → git gagal membuat file .lock).
-  const safeId = sanitizeRefPart(sessionId)
+  // menimpa, dan dibuang setelah dipakai. Potong safeId di nama berkas index
+  // agar tetap jauh di bawah Windows MAX_PATH (260).
+  const safeId = sanitizeRefPart(sessionId).slice(0, 24)
   const idx = join(dir, `minicode-idx-${safeId}-${Date.now()}-${randomUUID().slice(0, 6)}`)
   const env = { GIT_INDEX_FILE: idx }
   try {
@@ -237,10 +314,8 @@ export async function snapshotTree(
     // byte): snapshot butuh byte worktree apa adanya, bukan hasil konversi.
     // Index user tak tersentuh (temp), jadi semantik clean milik user aman.
     const neutral = await cachedGitFilterNeutralizers(cwd)
-    // `-- .` membatasi ke cwd; tanpa ini `add -A` memakai toplevel repo.
-    // Flag -c harus sebelum subcommand: helper git() menaruh hardened base
-    // di depan, neutral di sini tepat setelahnya, sebelum "add".
-    const add = await git([...neutral, "add", "-A", "--", "."], cwd, { env })
+    // `-- .` membatasi ke cwd dan mengecualikan `.minicode/` (SQLite WAL & .tmp).
+    const add = await git([...neutral, ...SHADOW_ADD_ARGS], cwd, { env })
     if (add.code !== 0) return null
     // Audit #10 P0: `git write-tree` MENERAPKAN ULANG clean filter pada
     // entri index (trace: run_command node setelah write-tree). Override
@@ -250,10 +325,8 @@ export async function snapshotTree(
     const tree = write.stdout.trim()
     if (!/^[0-9a-f]{40,64}$/.test(tree)) return null
 
-    // Pin tree dengan ref supaya `git gc` tidak membuang objectnya. Ref
-    // menunjuk ke tree (bukan commit) sehingga tak pernah tampil di git log.
-    const ref = `${REF_NAMESPACE}/${safeId}/${sanitizeRefPart(label)}-${tree.slice(0, 8)}`
-    await git(["update-ref", ref, tree], cwd)
+    const ref = await pinShadowRef(cwd, sessionId, label, tree)
+    if (!ref) return null
     return { tree, ref }
   } finally {
     await rm(idx, { force: true }).catch(() => {})
@@ -275,7 +348,7 @@ function sanitizeRefPart(s: string): string {
   return sanitizeSessionPart(s)
 }
 
-/** Perubahan antara dua tree, dibatasi ke path di dalam workspace. */
+/** Perubahan antara dua tree, dibatasi ke path di dalam `cwd` (`--relative`). */
 export async function diffTrees(
   cwd: string,
   from: string,
@@ -283,13 +356,23 @@ export async function diffTrees(
   strict = false,
 ): Promise<ShadowChange[]> {
   // --no-ext-diff/--no-textconv: diff tak menjalankan driver konten repo.
-  // (Flag diff harus sebelum revisi `from`/`to`, bukan di ekor.)
+  // --relative menjaga path konsisten di subdirektori monorepo terhadap cwd.
   const r = await git(
-    ["diff", ...GIT_NO_DIFF_DRIVERS, "--name-status", "-z", "--find-renames", from, to],
+    [
+      "diff",
+      ...GIT_NO_DIFF_DRIVERS,
+      "--relative",
+      "--name-status",
+      "-z",
+      "--find-renames",
+      from,
+      to,
+    ],
     cwd,
   )
-  if (r.code !== 0) {
-    if (strict) throw new Error(`git diff failed: ${r.stderr.trim()}`)
+  if (r.code !== 0 || r.stdoutTruncated) {
+    const reason = r.stdoutTruncated ? "diff output exceeded 4 MB limit" : r.stderr.trim()
+    if (strict) throw new Error(`git diff failed: ${reason}`)
     return []
   }
   const parts = r.stdout.split("\0").filter((s) => s.length > 0)
@@ -323,7 +406,7 @@ export async function ephemeralTree(cwd: string): Promise<string | null> {
     // Netralisasi sama seperti snapshotTree (lihat di atas): write-tree juga
     // menerapkan ulang clean filter — override wajib ikut ke kedua subcommand.
     const neutral = await cachedGitFilterNeutralizers(cwd)
-    if ((await git([...neutral, "add", "-A", "--", "."], cwd, { env })).code !== 0) return null
+    if ((await git([...neutral, ...SHADOW_ADD_ARGS], cwd, { env })).code !== 0) return null
     const w = await git([...neutral, "write-tree"], cwd, { env })
     if (w.code !== 0) return null
     const tree = w.stdout.trim()
@@ -347,6 +430,20 @@ export function isPathWithinWorkspace(root: string, p: string): boolean {
   const abs = resolve(root, p)
   const rel = relative(root, abs)
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
+}
+
+async function rmFileWithRetry(absPath: string): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await rm(absPath, { force: true, recursive: false })
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      const transient = code === "EBUSY" || code === "EPERM" || code === "EACCES"
+      if (!transient || attempt === 2) throw error
+      await new Promise((r) => setTimeout(r, 20 * 2 ** attempt))
+    }
+  }
 }
 
 /**
@@ -390,8 +487,7 @@ export async function restoreTree(
   const inside = (p: string): boolean => isPathWithinWorkspace(root, p)
   if (opts) {
     // E-26: jail/sensitive check TETAP duluan (sebelum lookup), dan `change.from`
-    // ikut divalidasi. Baru setelah semua path aman, lookup di-batch: satu
-    // `git ls-tree -r -z` per 200 path, bukan satu spawn per path.
+    // ikut divalidasi. Baru setelah semua path aman, lookup di-batch.
     const toVerify = new Set<string>()
     for (const change of changes) {
       for (const path of [change.path, ...(change.from ? [change.from] : [])]) {
@@ -406,13 +502,16 @@ export async function restoreTree(
         toVerify.add(path)
       }
     }
-    const paths = [...toVerify]
-    for (let i = 0; i < paths.length; i += LIMITS.SHADOW_GIT_PATH_BATCH) {
-      const chunk = paths.slice(i, i + LIMITS.SHADOW_GIT_PATH_BATCH)
+    for (const chunk of batchPathArgs([...toVerify])) {
       const r = await git(["ls-tree", "-r", "-z", tree, "--", ...chunk], cwd)
       // Chunk gagal = jangan lanjut: restore partial lebih berbahaya daripada
       // undo yang gagal total.
-      if (r.code !== 0) throw new Error(`ls-tree failed: ${r.stderr.trim().slice(0, 200)}`)
+      if (r.code !== 0 || r.stdoutTruncated) {
+        const msg = r.stdoutTruncated
+          ? "ls-tree output exceeded 4 MB limit"
+          : r.stderr.trim().slice(0, 200)
+        throw new Error(`ls-tree failed: ${msg}`)
+      }
       // Format: `mode SP type SP object TAB path NUL`.
       for (const rec of r.stdout.split("\0")) {
         if (!rec) continue
@@ -460,15 +559,22 @@ export async function restoreTree(
         skipped.push(`(read-tree failed: ${rt.stderr.trim().slice(0, 120)})`)
       } else {
         // checkout-index per batch: daftar path bisa panjang, dan Windows
-        // punya batas panjang command line. Netralisasi smudge (audit #10):
-        // restore wajib byte-exact + tanpa eksekusi filter repo. Pasangan -c
-        // WAJIB sebelum subcommand (git berhenti parsing global di sana).
+        // punya batas panjang command line. Netralisasi smudge (audit #10).
         const neutral = await cachedGitFilterNeutralizers(cwd)
-        for (let i = 0; i < toCheckout.length; i += LIMITS.SHADOW_GIT_PATH_BATCH) {
-          const batch = toCheckout.slice(i, i + LIMITS.SHADOW_GIT_PATH_BATCH)
+        for (const batch of batchPathArgs(toCheckout)) {
           const co = await git([...neutral, "checkout-index", "-f", "--", ...batch], cwd, { env })
-          if (co.code === 0) applied.push(...batch.map((p) => `${p} (restored)`))
-          else skipped.push(...batch.map((p) => `${p} (checkout failed)`))
+          if (co.code === 0) {
+            applied.push(...batch.map((p) => `${p} (restored)`))
+          } else if (batch.length > 1) {
+            // Fallback per berkas bila satu file terkunci EBUSY di Windows
+            for (const p of batch) {
+              const single = await git([...neutral, "checkout-index", "-f", "--", p], cwd, { env })
+              if (single.code === 0) applied.push(`${p} (restored)`)
+              else skipped.push(`${p} (checkout failed)`)
+            }
+          } else {
+            skipped.push(...batch.map((p) => `${p} (checkout failed)`))
+          }
         }
       }
     } finally {
@@ -477,12 +583,12 @@ export async function restoreTree(
   }
 
   if (opts && skipped.length) throw new Error(`restore failed: ${skipped.join(", ")}`)
-  // v0.33 (audit MEDIUM-HIGH): gagal hapal (EBUSY/EPERM di Windows) dulu tetap
+  // v0.33 (audit MEDIUM-HIGH): gagal hapus (EBUSY/EPERM di Windows) dulu tetap
   // dicatat "(removed)" → receipt bohong, file selamat dari undo. Sekarang
-  // kegagalan masuk `skipped` dan dilaporkan ke pemanggil/UI (atau lempar di mode strict).
+  // di-retry singkat lalu kegagalan tetap masuk `skipped` dan dilaporkan.
   for (const p of toDelete) {
     try {
-      await rm(resolve(root, p), { force: true, recursive: false })
+      await rmFileWithRetry(resolve(root, p))
       applied.push(`${p} (removed)`)
     } catch (error) {
       const reason =

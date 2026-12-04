@@ -22,6 +22,7 @@ import {
   type PromptState,
   pointLength,
   toGraphemes,
+  unitIndex,
 } from "../input/prompt-engine.ts"
 import {
   chatColumnGeometry,
@@ -99,6 +100,11 @@ export interface TuiHost {
   enqueue?(text: string, displayText?: string): boolean
   /** Batalkan turn yang berjalan (Esc saat busy). */
   abort(): void
+  /**
+   * Hook sinkron opsional sebelum `process.exit()` pada jalur sinyal (SIGTERM/SIGHUP)
+   * agar status Run di SQLite dapat ditutup jujur tanpa mengimpor modul non-UI.
+   */
+  onTeardown?(): void
   copySelection(text: string): boolean
   /** Putar WorkMode DISCUSS→PLAN→BUILD (Tab). */
   cycleWorkMode(dir: 1 | -1): void
@@ -128,6 +134,8 @@ export interface TuiRunResult {
 interface RetryIndicatorState {
   attempt: number
   quota: number
+  phase?: "retry" | "outage"
+  nextRetryAtMs?: number
 }
 
 /**
@@ -179,7 +187,33 @@ const BUSY_TYPING_KEYS = new Set([
   "down",
   "home",
   "end",
+  "doc-home",
+  "doc-end",
+  "ctrl-z",
+  "ctrl-y",
+  "shift-left",
+  "shift-right",
+  "shift-home",
+  "shift-end",
+  "shift-word-left",
+  "shift-word-right",
 ])
+/** Peta key seleksi keyboard → gerak kursor dasarnya. */
+const SHIFT_SELECT_BASE = {
+  "shift-left": "left",
+  "shift-right": "right",
+  "shift-home": "home",
+  "shift-end": "end",
+  "shift-word-left": "word-left",
+  "shift-word-right": "word-right",
+} as const
+/** Kedalaman maksimum undo draft & kill-ring (memori terikat). */
+const MAX_UNDO_DEPTH = 50
+const MAX_KILL_RING = 16
+/** Ketikan beruntun dalam jeda ini digabung jadi satu langkah undo. */
+const UNDO_COALESCE_MS = 1_500
+/** Jendela Esc kedua untuk menghapus draft (terpisah dari jendela abort-quit). */
+const DRAFT_ESC_WINDOW_MS = 1_000
 /** Tinggi maksimum dropdown — sisa ruang di atas transcript minimum 3 baris. */
 const MAX_DROPDOWN_ROWS = 8
 const MIN_ROWS = 10
@@ -530,6 +564,14 @@ export class TuiApp {
   private releaseBackdrop: (() => void) | null = null
   private selection: SelectionState | null = null
   private composerSelection: ComposerSelectionState | null = null
+  /** Undo draft (teks + kursor + peta paste). Dikosongkan saat submit. */
+  private undoStack: { line: string; cursor: number; pastes: Map<string, string> }[] = []
+  private lastUndoAt = 0
+  private lastUndoWasChar = false
+  /** Kill-ring Ctrl+K/U/W; Ctrl+Y menempel entri terakhir. */
+  private killRing: string[] = []
+  /** Waktu Esc pertama (hapus draft). Terpisah dari awaitingSecondEsc/lastAbortAt. */
+  private lastDraftEscAt = 0
   private lastLayout: FrameLayout | null = null
   /**
    * Lebar chat dari frame terakhir. Dipakai oleh semua jalur scroll/indikator
@@ -692,6 +734,11 @@ export class TuiApp {
         this.finish?.()
         this.cleanupRun(stdin, stdout, screen)
         forceRestoreScreenForSignal()
+        // Finalisasi sinkron state host (mis. status Run) sebelum exit agar
+        // SIGTERM/SIGHUP tidak meninggalkan baris RUNNING yatim.
+        try {
+          this.host.onTeardown?.()
+        } catch {}
         // exit() eksplisit memicu handler "exit" yang tersisa (spinner,
         // turn-status) — best-effort sinkron. 128+n = konvensi "mati oleh
         // sinyal n" (SIGTERM=15 → 143, SIGHUP=1 → 129) agar automation
@@ -794,9 +841,18 @@ export class TuiApp {
           quota?: unknown
           category?: unknown
           stalledMs?: unknown
+          phase?: unknown
+          nextRetryAtMs?: unknown
         } | null
         const attempt = d?.attempt
-        const quota = d?.quota
+        const outage = d?.phase === "outage"
+        const quota =
+          outage &&
+          typeof attempt === "number" &&
+          Number.isSafeInteger(attempt) &&
+          !(typeof d?.quota === "number" && Number.isSafeInteger(d.quota) && d.quota >= attempt)
+            ? attempt
+            : d?.quota
         if (
           typeof attempt !== "number" ||
           !Number.isSafeInteger(attempt) ||
@@ -807,9 +863,25 @@ export class TuiApp {
           attempt > quota
         )
           return
-        this.retryInfo = { attempt, quota }
+        const nextAt =
+          typeof d?.nextRetryAtMs === "number" &&
+          Number.isFinite(d.nextRetryAtMs) &&
+          d.nextRetryAtMs > 0
+            ? d.nextRetryAtMs
+            : undefined
+        this.retryInfo = {
+          attempt,
+          quota,
+          ...(outage ? { phase: "outage" as const } : {}),
+          ...(outage && nextAt !== undefined ? { nextRetryAtMs: nextAt } : {}),
+        }
         this.retrySince = Date.now()
-        this.retryToastUntil = this.retrySince + RETRY_TOAST_MS
+        // Outage: toast bertahan sepanjang jendela cooldown (countdown live),
+        // tetap satu baris footer yang ditimpa — bukan baris baru di chat.
+        this.retryToastUntil = Math.max(
+          this.retrySince + RETRY_TOAST_MS,
+          outage && nextAt !== undefined ? nextAt + 2_000 : 0,
+        )
       })
       // v7.29: reasoning tidak lagi punya baris status khusus; transkrip
       // tetap menerima event reasoning lewat subscription Transcript sendiri.
@@ -1104,7 +1176,99 @@ export class TuiApp {
     this.paintCurrent()
   }
 
+  /** Bungkus handler: catat snapshot undo + kill-ring dari perubahan draft yang
+   * terjadi, tanpa menyebar pencatatan ke tiap jalur edit. */
   private handleKey(key: PromptKey, pasted = false): void {
+    if (key.type !== "esc") this.lastDraftEscAt = 0
+    if (key.type === "ctrl-z") {
+      if (!this.tooSmall()) this.undoDraft()
+      return
+    }
+    const before = {
+      line: this.state.line,
+      cursor: this.state.cursor,
+      pastes: new Map(this.pastedBlocks),
+    }
+    const hadSearch = this.historySearchState !== null
+    this.handleKeyCore(key, pasted)
+    if (this.state.line === before.line) {
+      if (key.type !== "ignore") this.lastUndoWasChar = false
+      return
+    }
+    if (key.type === "enter" || key.type === "up" || key.type === "down" || key.type === "ctrl-r")
+      return
+    if (key.type === "esc" && hadSearch) return
+    const now = Date.now()
+    const singleGraph = key.type === "char" && !pasted && !/\s/.test(key.ch)
+    const coalesce = singleGraph && this.lastUndoWasChar && now - this.lastUndoAt < UNDO_COALESCE_MS
+    this.lastUndoAt = now
+    this.lastUndoWasChar = singleGraph
+    if (!coalesce) {
+      const top = this.undoStack[this.undoStack.length - 1]
+      if (!top || top.line !== before.line || top.cursor !== before.cursor) {
+        this.undoStack.push(before)
+        if (this.undoStack.length > MAX_UNDO_DEPTH) this.undoStack.shift()
+      }
+    }
+  }
+
+  /** Simpan potongan teks hasil Ctrl+K/U/W (atau seleksi yang dibunuh) ke kill-ring. */
+  private pushKillRing(
+    rawSlice: string,
+    pastes: ReadonlyMap<string, string> = this.pastedBlocks,
+  ): void {
+    if (!rawSlice) return
+    this.killRing.push(expandPasteTokens(rawSlice, pastes))
+    if (this.killRing.length > MAX_KILL_RING) this.killRing.shift()
+  }
+
+  /** Ctrl+Z / Ctrl+_: kembalikan draft ke snapshot sebelumnya. */
+  private undoDraft(): void {
+    const snap = this.undoStack.pop()
+    if (!snap) return
+    this.historySearchState = null
+    this.pastedBlocks = new Map(snap.pastes)
+    const menu = this.computeMenuState(snap.line, snap.cursor, -1)
+    this.state = { line: snap.line, cursor: snap.cursor, ...menu }
+    this.composerSelection = null
+    this.selection = null
+    this.composerScrollOffset = null
+    this.composerCache = null
+    this.preferredCol = null
+    this.histIdx = -1
+    this.lastUndoWasChar = false
+    this.editing = true
+    this.disarmAbortQuit()
+    this.repinIfAtTail()
+    this.paintCurrent()
+  }
+
+  /** Perluas seleksi composer dengan gerak kursor bermodifier Shift. */
+  private extendComposerSelection(
+    base: (typeof SHIFT_SELECT_BASE)[keyof typeof SHIFT_SELECT_BASE],
+  ) {
+    if (!this.state.line) return
+    const anchor = this.composerSelection ? this.composerSelection.anchor : this.state.cursor
+    const moved = applyKey({ ...this.state, menuOpen: false, sel: -1 }, { type: base }, () => [])
+    let cursor = moved.state.cursor
+    if (this.pastedBlocks.size > 0) {
+      const bias =
+        base === "left" || base === "word-left"
+          ? "left"
+          : base === "home" || base === "end"
+            ? "nearest"
+            : "right"
+      cursor = snapCursorOutOfPasteToken(this.state.line, cursor, this.pastedBlocks, bias)
+    }
+    this.state = { ...this.state, cursor, menuOpen: false, sel: -1 }
+    this.composerSelection = anchor === cursor ? null : { anchor, focus: cursor, dragging: false }
+    this.selection = null
+    this.preferredCol = null
+    this.editing = true
+    this.paintCurrent()
+  }
+
+  private handleKeyCore(key: PromptKey, pasted = false): void {
     if (
       key.type !== "ctrl-r" &&
       key.type !== "esc" &&
@@ -1210,6 +1374,9 @@ export class TuiApp {
         return
       }
       if (this.state.line.length > 0) {
+        if (this.state.line.trim().length > 0) {
+          this.rememberHistory(this.state.line, this.pastedBlocks)
+        }
         this.state = createState()
         this.pastedBlocks.clear()
         this.composerSelection = null
@@ -1227,6 +1394,7 @@ export class TuiApp {
     }
     // Esc saat ada seleksi teks composer = batalkan seleksi dulu (baik idle maupun busy).
     if (key.type === "esc" && this.composerSelectionRange()) {
+      this.lastDraftEscAt = 0
       this.composerSelection = null
       this.paintCurrent()
       return
@@ -1237,6 +1405,7 @@ export class TuiApp {
     // atau Ctrl+D baris-kosong, = abort + quit. Tanpa ini sesi hanya bisa
     // dibunuh kill -9 (kontrak I14).
     if (key.type === "esc" && this.selection) {
+      this.lastDraftEscAt = 0
       this.selection = null
       this.paintCurrent()
       return
@@ -1251,11 +1420,13 @@ export class TuiApp {
         return
       }
       if (this.isBusy()) {
+        this.lastDraftEscAt = 0
         this.requestAbort()
         return
       }
       if (this.tooSmall()) return
       if (this.historySearchState) {
+        this.lastDraftEscAt = 0
         const saved = this.historySearchState
         this.historySearchState = null
         this.statusToast = ""
@@ -1263,13 +1434,22 @@ export class TuiApp {
         return
       }
       if (this.state.menuOpen) {
+        this.lastDraftEscAt = 0
         this.applyEngine(key)
         return
       }
       if (!this.state.line) {
+        this.lastDraftEscAt = 0
         return
       }
-      if (this.state.line || this.editing) {
+      // Esc tunggal TIDAK membuang draft; Esc kedua dalam 1 dtk menyimpan draft
+      // ke riwayat lalu mengosongkan composer (juga bisa dipulihkan via Ctrl+Z).
+      const now = Date.now()
+      if (now - this.lastDraftEscAt < DRAFT_ESC_WINDOW_MS) {
+        this.lastDraftEscAt = 0
+        if (this.state.line.trim().length > 0) {
+          this.rememberHistory(this.state.line, this.pastedBlocks)
+        }
         this.state = createState()
         this.pastedBlocks.clear()
         this.composerSelection = null
@@ -1277,11 +1457,12 @@ export class TuiApp {
         this.composerCache = null
         this.preferredCol = null
         this.histIdx = -1
-        // Prompt TETAP tampil setelah Esc: kontrak I13 mensyaratkan prompt
-        // ada saat idle, dan menyembunyikannya membuat layar terlihat mati
-        // sampai user menekan tombol berikutnya (audit 2026-11-12, MEDIUM-4).
         this.editing = true
+        this.showToast(tSystem("msg.draftCleared"))
         this.paintCurrent()
+      } else {
+        this.lastDraftEscAt = now
+        this.showToast(tSystem("msg.escClearDraftHint"), 1500)
       }
       return
     }
@@ -1333,6 +1514,8 @@ export class TuiApp {
           return
         }
       }
+      // Draft berisi: Tab tidak memutar WorkMode (Shift+Tab tetap memutar PermissionMode).
+      if (this.state.line.length > 0) return
       this.host.cycleWorkMode(1)
       // Pembaruan WorkMode langsung mengubah label di bar footer tanpa
       // menutup footer dengan toast sementara.
@@ -1400,12 +1583,42 @@ export class TuiApp {
       this.paintCurrent()
       return
     }
+    if (key.type in SHIFT_SELECT_BASE) {
+      this.extendComposerSelection(SHIFT_SELECT_BASE[key.type as keyof typeof SHIFT_SELECT_BASE])
+      return
+    }
     if ((key.type === "backspace" || key.type === "delete") && this.deleteComposerSelection()) {
       this.selection = null
       this.editing = true
       this.disarmAbortQuit()
-      this.followTail()
+      this.repinIfAtTail()
       this.paintCurrent()
+      return
+    }
+    if (
+      (key.type === "ctrl-k" || key.type === "ctrl-u" || key.type === "ctrl-w") &&
+      this.deleteComposerSelection(true)
+    ) {
+      this.selection = null
+      this.editing = true
+      this.disarmAbortQuit()
+      this.repinIfAtTail()
+      this.paintCurrent()
+      return
+    }
+    if (key.type === "ctrl-y") {
+      const yanked = this.killRing[this.killRing.length - 1]
+      if (!yanked) return
+      const cleaned = cleanPastedText(yanked)
+      if (!cleaned) return
+      this.deleteComposerSelection()
+      if (shouldCollapsePaste(cleaned)) {
+        const token = allocatePasteToken(countPastedLines(cleaned), this.pastedBlocks)
+        this.pastedBlocks.set(token, cleaned)
+        this.applyEngine({ type: "char", ch: token })
+        return
+      }
+      this.applyEngine({ type: "char", ch: cleaned })
       return
     }
     if (pasted && key.type === "char") {
@@ -1441,13 +1654,13 @@ export class TuiApp {
           ...menu,
         }
         this.pruneUnusedPasteBlocks()
-        this.composerScrollOffset = null
+        if (!nextLine) this.composerScrollOffset = null
         this.composerCache = null
         this.selection = null
         this.preferredCol = null
         this.editing = true
         this.disarmAbortQuit()
-        this.followTail()
+        this.repinIfAtTail()
         this.paintCurrent()
         return
       }
@@ -1461,6 +1674,8 @@ export class TuiApp {
       )
       if (hit) {
         const units = toGraphemes(this.state.line)
+        const removed = units.slice(hit.gStart, this.state.cursor).join("")
+        this.pushKillRing(removed)
         units.splice(hit.gStart, this.state.cursor - hit.gStart)
         const nextLine = units.join("")
         const menu = this.computeMenuState(nextLine, hit.gStart, this.state.sel)
@@ -1470,15 +1685,31 @@ export class TuiApp {
           ...menu,
         }
         this.pruneUnusedPasteBlocks()
-        this.composerScrollOffset = null
+        if (!nextLine) this.composerScrollOffset = null
         this.composerCache = null
         this.selection = null
         this.preferredCol = null
         this.editing = true
         this.disarmAbortQuit()
-        this.followTail()
+        this.repinIfAtTail()
         this.paintCurrent()
         return
+      }
+    }
+    if (key.type === "ctrl-k" || key.type === "ctrl-u" || key.type === "ctrl-w") {
+      const at = unitIndex(this.state.line, this.state.cursor)
+      if (key.type === "ctrl-k" && at < this.state.line.length) {
+        const nl = this.state.line.indexOf("\n", at)
+        const cutEnd =
+          this.state.line[at] === "\n" ? at + 1 : nl === -1 ? this.state.line.length : nl
+        this.pushKillRing(this.state.line.slice(at, cutEnd))
+      } else if (key.type === "ctrl-u" && at > 0) {
+        const start =
+          this.state.line[at - 1] === "\n" ? at - 1 : this.state.line.lastIndexOf("\n", at - 1) + 1
+        this.pushKillRing(this.state.line.slice(start, at))
+      } else if (key.type === "ctrl-w" && at > 0) {
+        const trimmed = this.state.line.slice(0, at).replace(/\S+\s*$/, "")
+        this.pushKillRing(this.state.line.slice(trimmed.length, at))
       }
     }
     this.applyEngine(key)
@@ -1491,9 +1722,12 @@ export class TuiApp {
     if (busy && this.state.menuOpen) this.closeMenu()
     const hadComposerSelection = this.composerSelection !== null
     this.composerSelection = null
-    this.composerScrollOffset = null
     this.preferredCol = null
-    if (["char", "backspace", "delete", "enter", "ctrl-j", "ctrl-k", "ctrl-w"].includes(key.type)) {
+    if (
+      ["char", "backspace", "delete", "enter", "ctrl-j", "ctrl-k", "ctrl-u", "ctrl-w"].includes(
+        key.type,
+      )
+    ) {
       this.selection = null
     }
     const hints = (line: string) =>
@@ -1514,7 +1748,9 @@ export class TuiApp {
       key.type === "word-left" ||
       key.type === "word-right" ||
       key.type === "home" ||
-      key.type === "end"
+      key.type === "end" ||
+      key.type === "doc-home" ||
+      key.type === "doc-end"
     const prevVisIdx =
       cursorOnly && this.editing && this.currentScreen?.ok ? this.composerLayout().visIdx : -1
     const result = applyKey(this.state, key, hints)
@@ -1567,11 +1803,12 @@ export class TuiApp {
         this.paintCursorOnly(prevVisIdx)
         return
       }
-      // Ketikan baru = kembali ke ekor (I18); stream turn TIDAK me-reset
-      // (user yang sedang membaca ke atas tak dirampas).
-      if (key.type === "char" || key.type === "backspace" || key.type === "delete") {
-        this.followTail()
+      // Ketikan baru = hanya ikuti ekor bila memang di ekor (`repinIfAtTail`);
+      // stream maupun ketikan tidak boleh menarik pembaca yang scroll ke atas.
+      if (!lineUnchanged) {
+        this.repinIfAtTail()
       }
+      if (!state.line) this.composerScrollOffset = null
       this.paintCurrent()
     }
   }
@@ -1635,6 +1872,9 @@ export class TuiApp {
   private async doSubmit(rawLine: string): Promise<void> {
     const activePastes = new Map(this.pastedBlocks)
     this.pastedBlocks.clear()
+    this.undoStack = []
+    this.lastUndoWasChar = false
+    this.lastDraftEscAt = 0
     this.composerSelection = null
     this.composerScrollOffset = null
     this.composerCache = null
@@ -1815,6 +2055,17 @@ export class TuiApp {
     try {
       if (this.onData) this.stdin?.removeListener("data", this.onData)
     } catch {}
+    // Lepas listener sinyal proses selama terminal dikuasai anak (mis. /sessions
+    // atau /undo): induk yang menunggu waitChildExit tak boleh mencegat sinyal anak.
+    try {
+      if (this.onSignalTerm) process.removeListener("SIGTERM", this.onSignalTerm)
+    } catch {}
+    try {
+      if (this.onSignalHup) process.removeListener("SIGHUP", this.onSignalHup)
+    } catch {}
+    try {
+      if (this.onSignalInt) process.removeListener("SIGINT", this.onSignalInt)
+    } catch {}
     try {
       this.stdin?.setRawMode(false)
     } catch {}
@@ -1841,6 +2092,22 @@ export class TuiApp {
     if (!screen.ok) return false
     this.currentScreen = screen
     this.released = false
+    if (!this.cleanupDone) {
+      try {
+        if (this.onSignalTerm) {
+          process.removeListener("SIGTERM", this.onSignalTerm)
+          process.on("SIGTERM", this.onSignalTerm)
+        }
+        if (this.onSignalHup) {
+          process.removeListener("SIGHUP", this.onSignalHup)
+          process.on("SIGHUP", this.onSignalHup)
+        }
+        if (this.onSignalInt) {
+          process.removeListener("SIGINT", this.onSignalInt)
+          process.on("SIGINT", this.onSignalInt)
+        }
+      } catch {}
+    }
     this.setBracketedPaste(true, true)
     this.setMouseMode(!mouseSelectionEnabled() ? "off" : this.suspended > 0 ? "wheel" : "drag")
     try {
@@ -2104,7 +2371,7 @@ export class TuiApp {
     // berubah = kembali ke ekor (paritas ketikan — viewport tidak diam).
     // Recall/history juga mengubah draft → matikan jendela quit pasca-abort.
     this.disarmAbortQuit()
-    this.followTail()
+    this.repinIfAtTail()
     const { state } = applyKey(
       createState(),
       { type: "char", ch: stripSgr(sanitizeAnsi(line)) },
@@ -2206,7 +2473,15 @@ export class TuiApp {
     this.paintCurrent()
   }
 
-  /** Kembali ke ekor (bawah): dipakai tiap ketikan/submit baru (I18). */
+  /** Edit composer TIDAK boleh menggeser posisi baca: ekor hanya diikuti bila
+   * pembaca memang sudah di ekor (pinnedToTail). Submit/clear/End tetap
+   * memakai `followTail()`. */
+  private repinIfAtTail(): void {
+    if (!this.pinnedToTail) return
+    this.followTail()
+  }
+
+  /** Kembali ke ekor (bawah): dipakai submit/resume/clear/End (I18). */
   private followTail(): void {
     const cols = process.stdout.columns || 80
     const viewH = this.viewportHeight(process.stdout.rows || 24, cols, this.isBusy())
@@ -2480,6 +2755,10 @@ export class TuiApp {
   private retryIndicatorText(): string {
     const state = this.retryInfo
     if (!state) return ""
+    if (state.phase === "outage" && state.nextRetryAtMs !== undefined) {
+      const left = Math.max(1, Math.ceil((state.nextRetryAtMs - Date.now()) / 1000))
+      return tSystem("msg.retryOutage", { n: state.attempt, s: left })
+    }
     const secs = Math.max(1, Math.round((Date.now() - this.retrySince) / 1000))
     return tSystem("msg.retry", { n: state.attempt, total: state.quota, s: secs })
   }
@@ -2550,7 +2829,6 @@ export class TuiApp {
     if (targetIdx < 0 || targetIdx >= visual.length) return false
     const desiredCol = this.preferredCol ?? Math.max(0, col - 1)
     this.preferredCol = desiredCol
-    this.composerScrollOffset = null
     const rawCursor = cursorAtVisualRowColumn(visual[targetIdx]!, desiredCol)
     const cursor =
       this.pastedBlocks.size > 0
@@ -2587,7 +2865,9 @@ export class TuiApp {
     const nextOff = Math.max(0, Math.min(maxOff, curOff + dir))
     this.composerScrollOffset = nextOff
     if (visIdx < nextOff || visIdx >= nextOff + shown) {
-      const targetRow = dir < 0 ? nextOff : nextOff + shown - 1
+      // Kursor dijepit ke tepi jendela TERDEKAT tempat ia keluar (invarian Emacs):
+      // keluar atas (< nextOff) -> baris teratas; keluar bawah (>= nextOff+shown) -> terbawah.
+      const targetRow = visIdx < nextOff ? nextOff : nextOff + shown - 1
       const desiredCol = this.preferredCol ?? Math.max(0, col - 1)
       const rawCursor = cursorAtVisualRowColumn(visual[targetRow]!, desiredCol)
       const cursor =
@@ -2775,12 +3055,11 @@ export class TuiApp {
       menuOpen: false,
     }
     this.composerSelection = null
-    this.composerScrollOffset = null
     this.composerCache = null
     this.preferredCol = null
     this.editing = true
     this.disarmAbortQuit()
-    this.followTail()
+    this.repinIfAtTail()
     this.paintCurrent()
   }
 
@@ -3170,13 +3449,16 @@ export class TuiApp {
       : { start: lo, end: hi }
   }
 
-  private deleteComposerSelection(): boolean {
+  private deleteComposerSelection(saveToKillRing = false): boolean {
     const range = this.composerSelectionRange()
     if (!range) {
       this.composerSelection = null
       return false
     }
     const units = toGraphemes(this.state.line)
+    if (saveToKillRing) {
+      this.pushKillRing(units.slice(range.start, range.end).join(""))
+    }
     units.splice(range.start, range.end - range.start)
     const nextLine = units.join("")
     const menu = this.computeMenuState(nextLine, range.start, this.state.sel)
@@ -3186,7 +3468,7 @@ export class TuiApp {
       ...menu,
     }
     this.composerSelection = null
-    this.composerScrollOffset = null
+    if (!nextLine) this.composerScrollOffset = null
     this.pruneUnusedPasteBlocks()
     this.composerCache = null
     this.preferredCol = null
@@ -3403,6 +3685,8 @@ export class TuiApp {
       let winStart: number
       if (this.composerScrollOffset !== null && maxOff > 0) {
         winStart = Math.max(0, Math.min(maxOff, this.composerScrollOffset))
+        if (cursor.visIdx < winStart) winStart = cursor.visIdx
+        else if (cursor.visIdx >= winStart + composerH) winStart = cursor.visIdx - composerH + 1
         this.composerScrollOffset = winStart
       } else {
         this.composerScrollOffset = null

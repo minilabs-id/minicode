@@ -22,7 +22,7 @@ afterEach(async () => {
   resetLocaleState()
 })
 
-function bootApp() {
+function bootApp(onTeardown?: () => void) {
   tty = installFakeTty({ columns: 60, rows: 14 })
   const bus = createFakeBus()
   const transcript = new Transcript(bus as never)
@@ -33,6 +33,7 @@ function bootApp() {
     submit: async () => undefined,
     copySelection: () => true,
     abort: () => {},
+    ...(onTeardown ? { onTeardown } : {}),
     cycleWorkMode: () => {},
     togglePermissionMode: () => {},
     toggleCompact: () => {},
@@ -128,5 +129,35 @@ describe.serial("TUI-001: sinyal fatal me-restore terminal", () => {
     await finishLastSession()
     expect(process.listenerCount("SIGTERM")).toBe(0)
     expect(process.listenerCount("SIGHUP")).toBe(0)
+  })
+
+  test("R3: onTeardown dipanggil tepat sekali pada SIGTERM, tidak pada quit normal", async () => {
+    let calls = 0
+    const runP = bootApp(() => {
+      calls++
+    })
+    await tty!.ready()
+    await tty!.waitForOutput((o) => o.includes("00.00.00"))
+    const { exits, restore } = stubExit()
+    try {
+      process.emit("SIGTERM")
+      process.emit("SIGTERM")
+      await new Promise((r) => setTimeout(r, 10))
+    } finally {
+      restore()
+    }
+    expect(exits).toEqual([143])
+    expect(calls).toBe(1)
+    appForQuit().requestQuit()
+    await runP
+
+    let normalCalls = 0
+    const runNormal = bootApp(() => {
+      normalCalls++
+    })
+    await tty!.ready()
+    appForQuit().requestQuit()
+    await runNormal
+    expect(normalCalls).toBe(0)
   })
 })

@@ -96,6 +96,8 @@ export type PermissionAsk = (call: {
   riskTier?: SideEffectTierDisplay
   /** F-APPROVAL-1: pratinjau diff ringkas (sudah di-scrub secret). */
   diffPreview?: string
+  /** Callback opsional untuk membedakan batal manual vs idle timeout (F-4). */
+  onCancelReason?: (reason: "user" | "idle" | "abort") => void
   /** P1.2: `always` tersedia hanya bila args dapat dipersist (≤ 2 KB JSON). */
   canAlways?: boolean
   /** Sinyal abort turn agar dialog approval ikut gugur seketika saat dibatalkan. */
@@ -1182,7 +1184,7 @@ export function createPermissionHandler(
   // tanpa prompt (mantan early-return noTty): pemanggil memetakan ke
   // keputusan deny-nya sendiri agar alasan deny tak berubah.
   // "stale" = user menyetujui, tapi target berubah selama prompt → fail-closed.
-  type GatedAnswer = "allow" | "deny" | "always" | "aborted" | "headless" | "stale"
+  type GatedAnswer = "allow" | "deny" | "always" | "aborted" | "headless" | "stale" | "idle"
 
   // Counter id persetujuan per handler (= per sesi): deterministik dan
   // test-friendly (tak perlu randomUUID untuk observability).
@@ -1314,6 +1316,7 @@ export function createPermissionHandler(
       }
       const ans = await gatedPrompt(call, signal, askUser, false)
       if (ans === "headless") return "deny"
+      if (ans === "idle") return deny(call, "cancelled automatically due to idle timeout")
       // [Area B] "stale" = target berubah saat prompt → deny; alasan sudah
       // dicatat di `deny()` (jangan timpa dengan "declined by user").
       if (ans === "stale") return "deny"
@@ -1600,6 +1603,7 @@ export function createPermissionHandler(
       ...(diffPreview ? { diffPreview } : {}),
     })
     let ans: "allow" | "deny" | "always" | "aborted"
+    let cancelReason: "user" | "idle" | "abort" | null = null
     try {
       // Headless = tanpa prompt (ask tak tersedia / [gated: bukan TTY] / sudah
       // abort): jawaban "deny" tanpa memanggil view — pemanggil memetakan ke
@@ -1620,6 +1624,9 @@ export function createPermissionHandler(
                 // [AGENT-CONTROL-4] `delegate_task` tak pernah menawarkan
                 // "Always" — tiap delegasi butuh persetujuan tersendiri.
                 canAlways: canAlwaysForCall(call),
+                onCancelReason: (r) => {
+                  cancelReason = r
+                },
                 ...(signal ? { signal } : {}),
               }),
               signal,
@@ -1698,6 +1705,15 @@ export function createPermissionHandler(
       if (capturedBinding) approvalBindings?.grant(capturedBinding)
       return ans
     }
+    if (ans === "deny" && cancelReason === "idle") {
+      emitApprovalSafe({
+        kind: "settled",
+        approvalId,
+        call: callInfo,
+        outcome: { decision: "deny", by: "system", reason: "idle-timeout" },
+      })
+      return "idle"
+    }
     emitApprovalSafe({
       kind: "settled",
       approvalId,
@@ -1733,6 +1749,7 @@ export function createPermissionHandler(
     const ans = await gatedPrompt(call, signal, askUser, true)
     if (ans === "headless") return noTty()
     if (ans === "aborted") return "deny"
+    if (ans === "idle") return deny(call, "cancelled automatically due to idle timeout")
     // [Area B] "stale" = target berubah saat prompt → deny; alasan sudah
     // dicatat di `deny()` (jangan timpa dengan "declined by user").
     if (ans === "stale") return "deny"

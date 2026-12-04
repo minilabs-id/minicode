@@ -26,6 +26,7 @@ The variables that most determine behaviour (the rest are referenced below):
 | `MINICODE_SESSION_TTL_DAYS` | Session TTL (default 30; `0` = forever) |
 | `MINICODE_REWIND_DRAFT` | Internal `/undo` handoff: `1` -> the TUI loads the target prompt from the rewind record into the branch composer |
 | `MINICODE_REWIND_NOTICE` | Internal `/undo`/`/redo` handoff: base64 notice shown once in the child session transcript |
+| `MINICODE_SKIP_ACTIVE_REWIND` | Internal: `1` -> skip automatic redirect to an active rewind branch at session startup (cleared after reading) |
 | `MINICODE_SUB_AGENT_TIMEOUT_MS` | Default per-delegation sub-agent timeout (ms, finite >0; default 3600000 / 1 hour). Overridable per delegation with `timeoutMs` on `delegate_task` |
 | `MINICODE_SUB_AGENT_POOL_SIZE` | Number of parallel sub-agent execution slots (1..16, default 5). Raise it when you routinely fan out more than 5 agents at once |
 | `MINICODE_SUBAGENT_LLM_TITLE` | `1` -> enable parallel lightweight LLM title generation for unnamed `delegate_task` sub-agents; off by default (uses deterministic label derived from `prompt`) |
@@ -145,7 +146,8 @@ TUI; non-TTY/one-shot/ACP answer "not available" without spawning any updater.
 | `MINICODE_MINIMIZE_ACTIVITY` | ON by default in the TUI; `0` -> transparent (one line per tool). Folds per-turn tool activity into one summary in the chat — this fold toggle still applies in v0.34. Tool/`✦`/finding lines themselves returned to the chat (v0.33 routed them to a Live panel + `Ctrl+O`, now revoked), not to `/view expand` |
 | `MINICODE_ACTIVITY_PANEL` | **Legacy/deprecated (D3)** since v0.34: `0`/`1` are still accepted so old configs do not error, but the value no longer changes the display. It used to control the sidebar Activity/Live panel (active when `cols ≥ 100` and `rows ≥ 20`); the sidebar has been removed entirely |
 | `MINICODE_AUTORESUME_BG` | `0` -> disable TUI turn auto-resume when a background job finishes (enabled by default; once per job, only when no turn is running) |
-| `MINICODE_TURN_AUTO_RESUME` | `0` -> disable automatic turn resume after a **transient** provider failure (`server`/`network`; enabled by default). Provider retry and turn resume share **one recovery budget** (`src/policy/recovery-budget.ts`): 45 s total and a quota of 6 attempts for one logical call, with full jitter and `Retry-After` as a floor. Sharing one budget prevents *retry amplification* (separate per-layer counts multiply the cost: ~82 s for a dead provider). Terminal failures are not recovered: `rate_limit` (a permanent 429/spend-cap does not recover), `auth`, `invalid_request`, `context_length_exceeded`, `budget_exceeded`, `max_steps_exceeded`, and user abort |
+| `MINICODE_TURN_AUTO_RESUME` | `0` -> disable automatic turn resume after a **transient** provider failure (`server`/`network`; enabled by default). Provider retry and turn resume share **one recovery budget** (`src/policy/recovery-budget.ts`) controlled by the active network profile (`standard`: 45 s / 6 attempts; `resilient`: 90 s / 8 attempts). Terminal failures are not recovered: permanent 429/402 quota errors, `auth`, `invalid_request`, `context_length_exceeded`, `budget_exceeded`, `max_steps_exceeded`, and user abort |
+| `MINICODE_NETWORK_PROFILE` | `standard` \| `resilient` \| `patient` -> network & provider recovery profile (overrides `networkProfile` in `config.json`; default `resilient`). Controls retry attempts, stall retry cap, transient `429` retries, and interactive outage cooldown windows (`resilient`: up to 30 m in REPL; `patient`: up to 4 h; `standard`: fail fast with no Tier-2 cooldown) |
 | `MINICORE_THINKING` | `off` -> send `enable_thinking:false` to OpenAI-compat (DeepSeek). The old `MINICODE_THINKING` alias is still honoured |
 | `MINICODE_STARTUP_PROGRESS` | `0` -> disable the startup progress line (ACTIVE by default). Without a logo: one `start NN%` line overwritten with `\r`, using real figures from the 9 phases of `createCliSession`; `update NN%` for auto-update. Closes with `start 100%` once the session is ready |
 | `MINICODE_SESSION_SUMMARY` | `0` -> disable the closing session block (ACTIVE by default). Written to the scrollback AFTER the alt-screen closes: the `minicode` wordmark + `Session : minicode<DDMMYYYYHHMMSS>` + turn/tool/file/other counts + tokens/cost/duration + version, with the model, mode, per-category tool breakdown, agent count, and token in/out. Unavailable data is reported honestly (`0` / `$—`); the transcript stays intact |
@@ -157,8 +159,9 @@ TUI; non-TTY/one-shot/ACP answer "not available" without spawning any updater.
 | Variable | Function |
 |---|---|
 | `AGENT_API_KEY`, `AGENT_BASE_URL`, `AGENT_MODEL` | Generic OpenAI-compat fallback (used by the provider layer, memory, tasks) |
-| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY` | API key fallbacks |
-| `DEEPSEEK_BASE_URL` | DeepSeek base URL (default `https://api.deepseek.com/v1`, for compaction) |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY` | API key fallbacks (no longer hijacks session compaction unless `MINICODE_COMPACTION_USE_DEEPSEEK=1`) |
+| `DEEPSEEK_BASE_URL` | DeepSeek base URL (default `https://api.deepseek.com/v1`, for opt-in compaction / vector) |
+| `MINICODE_COMPACTION_API_KEY`, `MINICODE_COMPACTION_BASE_URL`, `MINICODE_COMPACTION_MODEL`, `MINICODE_COMPACTION_USE_DEEPSEEK` | Opt-in model/endpoint override for LLM compaction (`=1` re-enables `DEEPSEEK_API_KEY` for compaction) |
 | `ANTHROPIC_MODEL` | Anthropic model when not set explicitly |
 
 ## Next

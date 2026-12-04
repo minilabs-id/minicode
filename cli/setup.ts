@@ -18,7 +18,7 @@ import type { MinicodeConfig } from "../src/config.ts"
 import { loadLang, loadLastModel, localConfigNotice } from "../src/config.ts"
 import { LIMITS } from "../src/constants.ts"
 import { runRunHooks, shouldRunHooks } from "../src/hooks/run.ts"
-import { homeDir } from "../src/lib/db-path.ts"
+import { homeDir, resolveLocalDbPath } from "../src/lib/db-path.ts"
 import { type ActivityDeadline, createActivityDeadline } from "../src/lib/liveness-clock.ts"
 // [Audit F-04 2026-11-22] Catat ukuran batch flush; nonaktif = no-op O(1).
 import { perfCount, perfEnabled } from "../src/lib/perf-debug.ts"
@@ -45,10 +45,13 @@ import type { NoProgressDetector } from "../src/policy/no-progress.ts"
 import type { PermissionAsk } from "../src/policy/permission.ts"
 import type { RateLimiter } from "../src/policy/ratelimit.ts"
 import {
+  AUTONOMOUS_OUTAGE_MAX_WAIT_MS,
   type FailureSignal,
+  getRecoveryProfile,
   planAutonomousOutageCooldown,
   planRecovery,
   type RecoveryDecision,
+  resolveNetworkProfile,
 } from "../src/policy/recovery-budget.ts"
 import { isDangerousShellVerb, splitShellSegments } from "../src/policy/shell-tokenize.ts"
 import { WRITE_TOOLS } from "../src/policy/tool-contract.ts"
@@ -128,7 +131,7 @@ import {
   reconcileUndoRedoPointer,
   recordCheckpointFromSnapshots,
   recordCheckpointFromTrees,
-  snapshotWorkspace,
+  snapshotCompleteFilesForTurn,
   validateResumeWorkspace,
   workspaceChangedPaths,
 } from "../src/session/checkpoint.ts"
@@ -557,6 +560,11 @@ export interface CliSession {
     status: "RUNNING" | "COMPLETED" | "FAILED" | "INTERRUPTED" | null
   }
   /**
+   * Finalisasi sinkron `currentRunId` pada jalur sinyal (SIGTERM/SIGHUP) tepat
+   * sebelum `process.exit`, tanpa menyentuh pelepasan lease (kontrak 6AD S7).
+   */
+  finalizeRunOnSignal?: () => void
+  /**
    * P11.1 — ringkasan hasil verify terakhir, read-only untuk summary mesin
    * (`exec --json`). Null bila verify belum pernah jalan di sesi ini.
    * Hanya ok+command (output verify tetap di stderr/stream, tak ikut
@@ -882,8 +890,12 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // (jurnal, checkpoint, todos, runtime journal, scheduler) memakai sid.
   // --resume tak dikenal melempar SessionNotFoundError (eksplisit, bukan
   // sesi baru diam-diam).
-  const rewindResume = await recoverRewindWorkspace(cwd ?? process.cwd(), resumeId)
-  if (rewindResume) startupWrite(`[rewind] resuming active branch ${rewindResume}\n`)
+  const skipActiveRewind = process.env.MINICODE_SKIP_ACTIVE_REWIND === "1"
+  delete process.env.MINICODE_SKIP_ACTIVE_REWIND
+  const rewindResume = await recoverRewindWorkspace(cwd ?? process.cwd(), resumeId, {
+    skipActiveRedirect: skipActiveRewind,
+  })
+  if (verbose && rewindResume) startupWrite(`[rewind] resuming active branch ${rewindResume}\n`)
   const identity = resolveSessionIdentity({
     sessionFlag: sessionFlag,
     resumeFlag: rewindResume ?? resumeId,
@@ -900,6 +912,11 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // selama hidupnya (token milik boot ini, dibagi dengan scheduler-nya
   // sendiri) dan melepasnya saat close. Penulis asing yang hidup →REFUSED
   // di sini (fail-closed); penulis basi ditolak di tiap mutasi (CAS).
+  // Pastikan scope DB sesi terkunci SEBELUM TaskStore membuat `<cwd>/.minicode/`,
+  // supaya sesi resume di DB global tak tiba-tiba pindah ke DB lokal kosong.
+  if (!identity.hasStoredSession && !resumeId) {
+    resolveLocalDbPath("sessions.db", cwd)
+  }
   let dbScopeReleased = false
   beginSessionDbScope(cwd)
   const releaseDbScope = () => {
@@ -983,6 +1000,9 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   if (verify && effectiveWorkMode !== "EXECUTE") {
     releaseSessionWriter(sessionId, writerToken, cwd)
     releaseDbScope()
+    try {
+      TaskStore.close(cwd ?? process.cwd())
+    } catch {}
     throw new VerifyWorkModeConflictError(effectiveWorkMode)
   }
   // P2.6 — kubur residu crash: RUNNING tanpa holder hidup (admission di atas
@@ -1292,6 +1312,9 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       setupWhenEmpty: runSetupWizard,
     }),
   )
+  // Profil ketahanan jaringan: env MINICODE_NETWORK_PROFILE > config > resilient.
+  const networkProfile = resolveNetworkProfile(cfg.networkProfile)
+  const recoveryProfile = getRecoveryProfile(networkProfile)
   // Operator wajib tahu saat config repo dipercaya — cetak sekali di awal.
   // localConfigNotice mengembalikan undefined bila flag mati atau berkas tak
   // ada, jadi tak ada noise pada alur normal.
@@ -2011,21 +2034,36 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     }
   }
   let compactionCtl: { noteTurnCompleted(): void; resetThrash(): void } | undefined
+  const explicitCompactionApiKey = process.env.MINICODE_COMPACTION_API_KEY?.trim()
+  const useDeepSeekCompaction =
+    process.env.MINICODE_COMPACTION_USE_DEEPSEEK === "1" && Boolean(process.env.DEEPSEEK_API_KEY)
+  const compactionModelOverride = process.env.MINICODE_COMPACTION_MODEL?.trim()
   const compaction = createLlmCompaction({
-    // LLM compaction DIUTAMAKAN supaya fakta tak hilang lewat fallback mekanikal
-    // yang lossy. Provider: summarizer murah khusus (DEEPSEEK_API_KEY) ATAU
-    // pakai ulang provider sesi (router) — jangan diam-diam jatuh ke mekanikal
-    // bila sesi punya provider.
-    ...(process.env.DEEPSEEK_API_KEY
+    // LLM compaction memakai provider & router sesi secara default agar
+    // mengikuti model aktif, OAuth, rate limiter, dan circuit breaker.
+    // Env key terpisah (`MINICODE_COMPACTION_API_KEY` atau opt-in
+    // `MINICODE_COMPACTION_USE_DEEPSEEK=1`) hanya aktif bila diminta eksplisit —
+    // jangan membajak sesi hanya karena `DEEPSEEK_API_KEY` ada di environment.
+    ...(explicitCompactionApiKey
       ? {
-          apiKey: process.env.DEEPSEEK_API_KEY,
-          baseUrl: process.env.DEEPSEEK_BASE_URL ?? "https://api.deepseek.com/v1",
-          model: "deepseek-chat",
+          apiKey: explicitCompactionApiKey,
+          baseUrl:
+            process.env.MINICODE_COMPACTION_BASE_URL ??
+            process.env.DEEPSEEK_BASE_URL ??
+            "https://api.deepseek.com/v1",
+          model: compactionModelOverride ?? "deepseek-chat",
         }
-      : {
-          provider: router,
-          getModel: () => modelRef.current ?? cfg.providers[0]?.models[0] ?? "deepseek-chat",
-        }),
+      : useDeepSeekCompaction
+        ? {
+            apiKey: process.env.DEEPSEEK_API_KEY!,
+            baseUrl: process.env.DEEPSEEK_BASE_URL ?? "https://api.deepseek.com/v1",
+            model: compactionModelOverride ?? "deepseek-chat",
+          }
+        : {
+            provider: router,
+            getModel: () => compactionModelOverride || effectiveDefaultModel() || router.models[0],
+          }),
+    recoveryProfile,
     cwd: cwd ?? process.cwd(),
     getContextWindowTokens,
     getTaskStateFallback: () =>
@@ -2060,7 +2098,9 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // runPromptWithVerify), TETAP selama retry dalam loop recovery yang sama.
   // Dibaca oleh closure idempotencyKeyFor di bawah — lihat
   // productionIdempotencyKey untuk penalaran lengkapnya.
-  let recoveryGeneration = 0
+  // Seed dari jumlah turn terdahulu (turn_ledger/turns) agar --resume tidak
+  // mengulang ke gen1 dan bertabrakan dengan record dedup dari proses lama.
+  let recoveryGeneration = resumeTurnCount ?? 0
   // Naik tiap kali tool mutasi berkas berhasil agar verifikasi ulang bash
   // (mis. `bun test` sebelum dan sesudah edit) dalam turn sama tidak ditolak
   // sebagai duplikat, sementara retry tanpa perubahan tetap ter-dedup.
@@ -2089,6 +2129,10 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         sessionId,
         threadId: DEFAULT_THREAD_ID,
         cwd: cwd ?? process.cwd(),
+        // Selaras dengan turnCount di attachMutationJournal & lastVerify.turn (0 saat
+        // baseline pra-turn; 1-based begitu turn dimulai) agar mutasi di turn
+        // yang sama (1 > 0) terbaca stale oleh mutationsSinceTurn().
+        getTurnIndex: () => activeTurnOrdinal ?? lastTurnOrdinal ?? resumeTurnCount ?? 0,
         // v7.41 (audit #1): sebelum perbaikan scope produksi tak punya
         // idempotencyKeyFor → executeCanonicalInvocation jatuh ke `runOnce()`
         // dan seluruh dedup durabel MATI di produksi (hanya dipanggil test).
@@ -2492,6 +2536,10 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   let preTurnPromise: Promise<TurnSnapshot> | null = null
   let activeTurnOrdinal: number | null = null
   let logicalTurn: SessionTurnRecord | null = null
+  // Disimpan melewati blok `finally` turn agar persistCurrent() pada turn sukses
+  // (yang dipanggil caller setelah runPromptWithVerify selesai) tetap tahu
+  // ordinal turn_ledger terakhir untuk menyelaraskan `turns.turn_idx`.
+  let lastTurnOrdinal: number | null = null
   const postEditSnapshots = new Map<string, { path: string; content: string | null }>()
 
   // ── Kepemilikan pekerjaan checkpoint (Stage 5B) ──
@@ -2560,8 +2608,10 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       const st = statSync(abs)
       if (st.size > POST_EDIT_SNAPSHOT_MAX_BYTES) return
       postEditSnapshots.set(p, { path: p.replace(/\\/g, "/"), content: readFileSync(abs, "utf8") })
-    } catch {
-      postEditSnapshots.set(p, { path: p.replace(/\\/g, "/"), content: null })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+        postEditSnapshots.set(p, { path: p.replace(/\\/g, "/"), content: null })
+      }
     }
   })
   /**
@@ -2622,13 +2672,14 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         }
         return checkpoint?.id ?? "none"
       }
-      if (pre.snapshots.length === 0) return "none"
+      // Mode non-Git: pakai walker/encoding yang SIMETRIS dengan pre-turn
+      // (`snapshotCompleteFilesForTurn`) supaya dotfile, BOM, dan limit >200
+      // tidak memicu konflik palsu di `filePlan`.
       let redo = redoSnapshots
       try {
-        const { LIMITS } = await import("../src/constants.ts")
-        const post = await snapshotWorkspace(cwd ?? ".", LIMITS.WORKSPACE_SNAPSHOT_LIMIT)
-        if (post.length) redo = post
+        redo = await snapshotCompleteFilesForTurn(cwd ?? ".")
       } catch {}
+      if (pre.snapshots.length === 0 && redo.length === 0) return "none"
       const checkpoint = await recordCheckpointFromSnapshots(
         sessionId,
         turn,
@@ -2673,6 +2724,17 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     tracedToolIds.add(id)
     return true
   }
+  const childSessionFromEvent = (ev: unknown): string | undefined => {
+    const fc = (ev as { forwardedChild?: unknown } | undefined)?.forwardedChild
+    if (typeof fc === "string" && fc) return fc
+    if (fc && typeof fc === "object") {
+      const sid =
+        (fc as { sessionId?: unknown; childSessionId?: unknown }).sessionId ??
+        (fc as { childSessionId?: unknown }).childSessionId
+      if (typeof sid === "string" && sid) return sid
+    }
+    return undefined
+  }
   session.events.on("execution:started", (e) => {
     try {
       toolStarts.set(e.execution.call.id, Date.now())
@@ -2687,33 +2749,30 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       const requestInputTokens = usage.lastProviderTokens()?.inputTokens
       const kind = classifyToolResult(result)
       const reason = kind === "denied" ? denyReasonOf(result) : undefined
+      const childSid = childSessionFromEvent(e)
       void writeStepTrace(cwd, {
         sessionId,
+        ...(currentRunId ? { runId: currentRunId } : {}),
+        ...(childSid ? { childSessionId: childSid } : {}),
         timestamp: new Date().toISOString(),
         kind: "tool",
         step: session.state.stepCount,
         tool: call.name,
+        toolCallId: call.id,
         ok: kind === "ok",
         ...(kind === "denied" ? { denied: true } : {}),
         ...(reason ? { denyReason: reason } : {}),
         ...(t0 !== undefined ? { durationMs: Date.now() - t0 } : {}),
         args: summarizeArgs(call.args),
         sandbox: process.env.MINICODE_SANDBOX ?? "none",
-        // F1.2: token kumulatif sesi saat tool selesai — bahan kurva token.
-        // `usage` dideklarasikan di bawah, tapi callback ini baru jalan setelah
-        // createCliSession selesai — aman dari TDZ.
-        // [Audit #2 B.5] `.catch` di sini redundan: writeStepTrace sudah
-        // menelan seluruh error async di dalamnya (trace.ts), dan argumen
-        // dibangun sinkron di bawah guard `try/catch` di atas.
         totalTokens: usage.getSession().totalTokens,
-        // [Audit 2026-12-01] Ukuran prompt request yang menghasilkan tool ini;
-        // `totalTokens` kumulatif tidak bisa menjawab "berapa konteks per step".
         ...(requestInputTokens !== undefined ? { requestInputTokens } : {}),
       })
     } catch {}
   })
   session.events.on("step:completed", (e) => {
     try {
+      const childSid = childSessionFromEvent(e)
       if ((e as { forwardedChild?: unknown }).forwardedChild == null) {
         bashObservationEpoch++
       }
@@ -2721,24 +2780,21 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       const requestInputTokens = usage.lastProviderTokens()?.inputTokens
       void writeStepTrace(cwd, {
         sessionId,
+        ...(currentRunId ? { runId: currentRunId } : {}),
+        ...(childSid ? { childSessionId: childSid } : {}),
         timestamp: new Date().toISOString(),
         kind: "step",
         step: s.index,
         tools: s.toolCalls.length,
         errors: s.results.filter((r) => r.isError).length,
         sandbox: process.env.MINICODE_SANDBOX ?? "none",
-        // F1.2: sama seperti baris tool — kumulatif sesi saat step selesai.
-        // [Audit #2 B.5] `.catch` di sini redundan: writeStepTrace sudah
-        // menelan seluruh error async di dalamnya (trace.ts), dan argumen
-        // dibangun sinkron di bawah guard `try/catch` di atas.
         totalTokens: usage.getSession().totalTokens,
         ...(requestInputTokens !== undefined ? { requestInputTokens } : {}),
       })
-      // [Audit 2026-12-01/02] Baris tool untuk hasil gate yang tidak punya
-      // execution:* — deny permission dan invalid-args. Helper murni agar bisa
-      // diuji tanpa createCliSession.
       const rows = buildGateToolTraceRows({
         sessionId,
+        ...(currentRunId ? { runId: currentRunId } : {}),
+        ...(childSid ? { childSessionId: childSid } : {}),
         step: s,
         tracedIds: tracedToolIds,
         sandbox: process.env.MINICODE_SANDBOX ?? "none",
@@ -3230,7 +3286,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       // menahan user ~82 dtk untuk provider yang mati. Satu ledger per prompt
       // berarti satu anggaran waktu dan satu kuota percobaan dipakai bersama,
       // sehingga biaya total konstan berapa pun lapisannya.
-      const ledger = createRecoveryLedger()
+      const ledger = createRecoveryLedger(Date.now, networkProfile)
       for (;;) {
         try {
           return await runPromptWithVerifyImpl(p, runSignal, ledger)
@@ -3242,7 +3298,19 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
           })
           let decision = decideTurnResume(failure, ledger, p.trim().length > 0)
           let tier2Cooldown = false
-          if (decision.action !== "retry" && autonomous) {
+          // Tier-2 cooldown outage panjang (hingga 30 mnt / 4 jam) hanya untuk
+          // `--autonomous` ATAU sesi interaktif REPL/TUI (`enterRepl`, yang punya
+          // countdown Esc cancel) — one-shot/headless CLI gagal bersih pasca Tier-1.
+          const outageMaxWaitMs = autonomous
+            ? Math.max(AUTONOMOUS_OUTAGE_MAX_WAIT_MS, recoveryProfile.outageMaxWaitMs)
+            : enterRepl
+              ? recoveryProfile.outageMaxWaitMs
+              : 0
+          if (
+            decision.action !== "retry" &&
+            (autonomous || process.env.MINICODE_TURN_AUTO_RESUME !== "0") &&
+            outageMaxWaitMs > 0
+          ) {
             if (outageStartedAtMs === null) outageStartedAtMs = Date.now()
             const cooldown = planAutonomousOutageCooldown({
               failure: {
@@ -3252,6 +3320,10 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
               elapsedOutageMs: Date.now() - outageStartedAtMs,
               cooldownAttempt: outageCooldownAttempt,
               hasPrompt: p.trim().length > 0,
+              maxWaitMs: outageMaxWaitMs,
+              ...(!autonomous && networkProfile !== "patient"
+                ? { stepsMs: recoveryProfile.outageStepsMs }
+                : {}),
             })
             if (cooldown.action === "retry") {
               outageCooldownAttempt = cooldown.attempt
@@ -3261,6 +3333,25 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
             }
           }
           if (decision.action !== "retry") throw error
+          // Satu baris footer TUI (micro-toast) membaca event ini; countdown live.
+          try {
+            session.events.emit({
+              type: "provider:extension",
+              kind: "minicode:retry",
+              data: {
+                attempt: decision.attempt,
+                quota: tier2Cooldown ? decision.attempt : ledger.profile.attemptQuota,
+                ...(failure.category !== undefined ? { category: failure.category } : {}),
+                stalledMs: 0,
+                delayMs: decision.delayMs,
+                phase: tier2Cooldown ? "outage" : "retry",
+                nextRetryAtMs: Date.now() + decision.delayMs,
+                remainingWindowMs: decision.remainingMs,
+              },
+            })
+          } catch {
+            // Observability tak boleh menggagalkan pemulihan.
+          }
           // Tunda timer inaktivitas selama jeda retry/outage terencana agar
           // tidur pemulihan panjang tak langsung diputus watchdog inaktivitas.
           deadline.suspendInactivity()
@@ -3276,7 +3367,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
                 `(percobaan ${decision.attempt}, jeda ${secs} dtk, sisa anggaran ${left} dtk)\n`,
             )
           }
-          // Tidur sadar-abort agar Esc/Ctrl+C atau deadline memutus jeda seketika
+          // Esc/Ctrl+C atau deadline memutus jeda seketika
           // alih-alih menahan giliran sampai delayMs selesai.
           try {
             await new Promise<void>((resolve) => {
@@ -3443,11 +3534,12 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
           beforeMessages: loadThreadHistoryWithSeq(sessionId, thread.thread_id, cwd).map(
             (row) => row.message,
           ),
-          beforeEventSeq: presentationHead(sessionId, cwd),
+          beforeEventSeq: presentationHead(sessionId, cwd) + 1,
         },
         cwd ?? process.cwd(),
         { expectedEpoch },
       )
+      lastTurnOrdinal = logicalTurn.ordinal
     } catch (error) {
       lastTurnOutcome = "failed"
       try {
@@ -3509,7 +3601,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
             sessionId,
             logicalTurn.ordinal,
             status,
-            checkpointId === null || checkpointId === "none" ? null : checkpointId,
+            checkpointId === "none" ? "none" : checkpointId,
             cwd ?? process.cwd(),
             { expectedEpoch },
           )
@@ -3987,6 +4079,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
           expectedEpoch,
           workMode: workModeControl?.getWorkMode() ?? effectiveWorkMode,
           ...(currentRunId ? { runId: currentRunId } : {}),
+          ...(lastTurnOrdinal !== null ? { turnOrdinal: lastTurnOrdinal } : {}),
         })
       } catch (e) {
         // P2.7: histori menyusut/berubah (kompaksi kernel di RAM) — saveSession
@@ -4009,7 +4102,10 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
           shrinkThreadHistory(sessionId, thread.thread_id, durableHistory, cwd, {
             expectedEpoch,
           })
-          recordTurnUsage(sessionId, usageData, cwd, { expectedEpoch })
+          recordTurnUsage(sessionId, usageData, cwd, {
+            expectedEpoch,
+            ...(lastTurnOrdinal !== null ? { turnOrdinal: lastTurnOrdinal } : {}),
+          })
         } else {
           throw e
         }
@@ -4254,6 +4350,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
                 cwd: spec.cwd,
                 contextWindowTokensForModel,
                 getContextModel,
+                recoveryProfile,
               }),
               ...(contextWindowTokensForModel
                 ? {
@@ -4404,6 +4501,48 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // runtime journal at all, the journal is created fresh AT THAT PATH — never at a
   // new path derived from the new session id, which would strand the old history
   // and invent a second file for one resume.
+  function finalizeActiveRunSync(): void {
+    try {
+      if (currentRunId !== null && lastTurnOutcome !== null) {
+        const runId = currentRunId
+        const outcome = lastTurnOutcome
+        currentRunId = null
+        lastTurnOutcome = null
+        if (outcome === "completed") completeRun(runId, cwd, { expectedEpoch })
+        else if (outcome === "interrupted") interruptRun(runId, cwd, { expectedEpoch })
+        else failRun(runId, cwd, { expectedEpoch })
+      } else if (currentRunId !== null) {
+        const runId = currentRunId
+        currentRunId = null
+        lastTurnOutcome = null
+        interruptRun(runId, cwd, { expectedEpoch })
+      }
+      // P2.9 — parent terminal ⇒ anak tak boleh tetap RUNNING. Sweep yang sama
+      // dengan orphan (INTERRUPTED + UNKNOWN): kita tak boleh mengklaim anak
+      // selesai, dan tak boleh meninggalkan eksekusi durable tanpa pelacak.
+      terminalizeChildRuns(sessionId, cwd, { expectedEpoch })
+    } catch (e) {
+      warnLine(`run terminal mark failed: ${(e as Error).message}`)
+    }
+  }
+
+  /** Teardown sinkron jalur sinyal (`SIGTERM`/`SIGHUP`): tutup run & lepas lease. */
+  function finalizeRunOnSignal(): void {
+    finalizeActiveRunSync()
+    try {
+      process.off("exit", cleanupWriterOnStartupFailure)
+    } catch {}
+    stopWriterRenewTimer()
+    if (!writerClosed) {
+      writerClosed = true
+      releaseSessionWriter(sessionId, writerToken, cwd)
+    }
+    releaseDbScope()
+    try {
+      TaskStore.close(cwd ?? process.cwd())
+    } catch {}
+  }
+
   async function close(): Promise<void> {
     // [PHASE 6U] SHUTDOWN ORDERING. Stop autonomous work FIRST, before the
     // presentation layer is detached and before background jobs are killed.
@@ -4500,28 +4639,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     // P2.6 — tutup Run live dari outcome terakhir (shutdown bersih =
     // INTERRUPTED/FAILED/COMPLETED eksplisit, BUKAN residu RUNNING untuk
     // kuburan resume). Best-effort + warn (bukan throw teardown).
-    try {
-      if (currentRunId !== null && lastTurnOutcome !== null) {
-        const runId = currentRunId
-        const outcome = lastTurnOutcome
-        currentRunId = null
-        lastTurnOutcome = null
-        if (outcome === "completed") completeRun(runId, cwd, { expectedEpoch })
-        else if (outcome === "interrupted") interruptRun(runId, cwd, { expectedEpoch })
-        else failRun(runId, cwd, { expectedEpoch })
-      } else if (currentRunId !== null) {
-        const runId = currentRunId
-        currentRunId = null
-        lastTurnOutcome = null
-        interruptRun(runId, cwd, { expectedEpoch })
-      }
-      // P2.9 — parent terminal ⇒ anak tak boleh tetap RUNNING. Sweep yang sama
-      // dengan orphan (INTERRUPTED + UNKNOWN): kita tak boleh mengklaim anak
-      // selesai, dan tak boleh meninggalkan eksekusi durable tanpa pelacak.
-      terminalizeChildRuns(sessionId, cwd, { expectedEpoch })
-    } catch (e) {
-      warnLine(`run terminal mark failed: ${(e as Error).message}`)
-    }
+    finalizeActiveRunSync()
     // v7.40: jangan biarkan safety-net `exit` menumpuk pada host yang
     // membangun banyak sesi; ditutupnya sesi ini sudah melepas lease di bawah.
     process.off("exit", cleanupWriterOnStartupFailure)
@@ -4529,6 +4647,9 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     stopWriterRenewTimer()
     releaseSessionWriter(sessionId, writerToken, cwd)
     releaseDbScope()
+    try {
+      TaskStore.close(cwd ?? process.cwd())
+    } catch {}
     // SATU-SATUNYA pause() mid-process yang tersisa: teardown sesi. stdin
     // TTY kini mengalir seumur proses (tanpa pause per prompt) agar siklus
     // pause→resume tak membunuh 'data' di Bun Windows; tanpa pause di sini
@@ -4617,6 +4738,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     runtimeContextMetadata,
     permissions,
     close,
+    finalizeRunOnSignal,
     // [PHASE 6AB] The two objects the operator control surface needs. Exposed on
     // the session, not through a registry: whoever holds a CliSession can operate
     // the Scheduler of exactly that session and no other.

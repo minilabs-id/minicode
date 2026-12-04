@@ -87,7 +87,7 @@ kegagalan konten.
   (`src/policy/compaction.ts`) mempertahankan hasil tool pembawa fakta ~800 char
   dan prosa ~250/180 char (TIDAK lagi `<result omitted>` seperti folder mekanis
   kernel), plus reasoning dan tail lama.
-- *What if compaction fails?* — LLM gagal/timeout (`COMPACTION_LLM_TIMEOUT_MS` 60 dtk, first-byte 25 dtk, idle 15 dtk) → fallback sync mekanis; async compactor tak pernah bisa crash loop.
+- *What if compaction fails?* — LLM gagal/timeout (`COMPACTION_LLM_TIMEOUT_MS` 120 dtk, first-byte 60 dtk, idle 30 dtk, budget ≥180 dtk sesuai `networkProfile`) → fallback sync mekanis; async compactor tak pernah bisa crash loop.
 - *Can it retry?* — budget: tidak (flag); recovery: sekali per turn (flag).
 - *Can another occur in the same turn?* — budget + recovery boleh co-exist
   (flag terpisah); sesama kind tidak.

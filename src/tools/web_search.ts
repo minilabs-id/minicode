@@ -55,10 +55,11 @@ interface MarginaliaResponse {
 async function withKeylessRequest<T>(
   signal: AbortSignal,
   fn: (controller: AbortController) => Promise<T>,
+  timeoutMs = 8000,
 ): Promise<T> {
   signal.throwIfAborted()
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(new Error("timeout")), 8000)
+  const timer = setTimeout(() => controller.abort(new Error("timeout")), Math.max(1, timeoutMs))
   const onAbort = () => controller.abort(signal.reason)
   // Pasang listener DULU, baru cek `aborted` (pola web_fetch.ts): kalau cek
   // lebih dulu, abort yang mendarat di celah check→addEventListener hilang
@@ -97,96 +98,115 @@ async function firecrawlKeylessSearch(
   query: string,
   count: number,
   signal: AbortSignal,
+  timeoutMs = 8000,
 ): Promise<string> {
-  return withKeylessRequest(signal, async (controller) => {
-    const res = await fetch("https://api.firecrawl.dev/v2/search", {
-      method: "POST",
-      headers: keylessHeaders({ "content-type": "application/json" }),
-      body: JSON.stringify({ query, limit: count }),
-      signal: controller.signal,
-      redirect: "manual",
-    })
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {})
-      throw new Error(`HTTP ${res.status}`)
-    }
-    const data = await readJsonCapped<FirecrawlKeylessResponse>(res, controller, "Firecrawl")
-    if (data.success === false) throw new Error("request failed")
-    const rows = data.data?.web ?? []
-    const results = rows.filter((r) => r.url).slice(0, count)
-    if (results.length === 0) throw new Error("no results")
-    const out = results
-      .map(
-        (r, i) =>
-          `${i + 1}. ${r.title ?? r.url}\n   ${r.url}\n   ${cutSnippet(r.description ?? "")}`,
+  return withKeylessRequest(
+    signal,
+    async (controller) => {
+      const res = await fetch("https://api.firecrawl.dev/v2/search", {
+        method: "POST",
+        headers: keylessHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ query, limit: count }),
+        signal: controller.signal,
+        redirect: "manual",
+      })
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new Error(`HTTP ${res.status}`)
+      }
+      const data = await readJsonCapped<FirecrawlKeylessResponse>(res, controller, "Firecrawl")
+      if (data.success === false) throw new Error("request failed")
+      const rows = data.data?.web ?? []
+      const results = rows.filter((r) => r.url).slice(0, count)
+      if (results.length === 0) throw new Error("no results")
+      const out = results
+        .map(
+          (r, i) =>
+            `${i + 1}. ${r.title ?? r.url}\n   ${r.url}\n   ${cutSnippet(r.description ?? "")}`,
+        )
+        .join("\n\n")
+      return fenceKeyless(
+        capTotal(`[firecrawl ${results.length} results for "${query}"]\n${out}`, 16000),
       )
-      .join("\n\n")
-    return fenceKeyless(
-      capTotal(`[firecrawl ${results.length} results for "${query}"]\n${out}`, 16000),
-    )
-  })
+    },
+    timeoutMs,
+  )
 }
 
-async function mwmblSearch(query: string, count: number, signal: AbortSignal): Promise<string> {
-  return withKeylessRequest(signal, async (controller) => {
-    const url = `https://api.mwmbl.org/api/v1/search/?s=${encodeURIComponent(query)}`
-    const res = await fetch(url, {
-      headers: keylessHeaders(),
-      signal: controller.signal,
-      redirect: "manual",
-    })
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {})
-      throw new Error(`HTTP ${res.status}`)
-    }
-    const data = await readJsonCapped<unknown>(res, controller, "Mwmbl")
-    if (!Array.isArray(data)) throw new Error("unexpected response")
-    const rows = (data as MwmblRow[]).filter((r) => r?.url).slice(0, count)
-    if (rows.length === 0) throw new Error("no results")
-    const joinSegments = (parts?: MwmblSegment[]): string =>
-      (parts ?? [])
-        .map((p) => p.value ?? "")
-        .join("")
-        .trim()
-    const out = rows
-      .map(
-        (r, i) =>
-          `${i + 1}. ${joinSegments(r.title) || r.url}\n   ${r.url}\n   ${cutSnippet(joinSegments(r.extract))}`,
-      )
-      .join("\n\n")
-    return fenceKeyless(capTotal(`[mwmbl ${rows.length} results for "${query}"]\n${out}`, 12000))
-  })
+async function mwmblSearch(
+  query: string,
+  count: number,
+  signal: AbortSignal,
+  timeoutMs = 8000,
+): Promise<string> {
+  return withKeylessRequest(
+    signal,
+    async (controller) => {
+      const url = `https://api.mwmbl.org/api/v1/search/?s=${encodeURIComponent(query)}`
+      const res = await fetch(url, {
+        headers: keylessHeaders(),
+        signal: controller.signal,
+        redirect: "manual",
+      })
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new Error(`HTTP ${res.status}`)
+      }
+      const data = await readJsonCapped<unknown>(res, controller, "Mwmbl")
+      if (!Array.isArray(data)) throw new Error("unexpected response")
+      const rows = (data as MwmblRow[]).filter((r) => r?.url).slice(0, count)
+      if (rows.length === 0) throw new Error("no results")
+      const joinSegments = (parts?: MwmblSegment[]): string =>
+        (parts ?? [])
+          .map((p) => p.value ?? "")
+          .join("")
+          .trim()
+      const out = rows
+        .map(
+          (r, i) =>
+            `${i + 1}. ${joinSegments(r.title) || r.url}\n   ${r.url}\n   ${cutSnippet(joinSegments(r.extract))}`,
+        )
+        .join("\n\n")
+      return fenceKeyless(capTotal(`[mwmbl ${rows.length} results for "${query}"]\n${out}`, 12000))
+    },
+    timeoutMs,
+  )
 }
 
 async function marginaliaSearch(
   query: string,
   count: number,
   signal: AbortSignal,
+  timeoutMs = 8000,
 ): Promise<string> {
-  return withKeylessRequest(signal, async (controller) => {
-    const url = `https://api2.marginalia-search.com/search?query=${encodeURIComponent(query)}&count=${count}`
-    const res = await fetch(url, {
-      headers: keylessHeaders({ "API-Key": "public" }),
-      signal: controller.signal,
-      redirect: "manual",
-    })
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {})
-      throw new Error(`HTTP ${res.status}`)
-    }
-    const data = await readJsonCapped<MarginaliaResponse>(res, controller, "Marginalia")
-    const rows = (data.results ?? []).filter((r) => r.url).slice(0, count)
-    if (rows.length === 0) throw new Error("no results")
-    const out = rows
-      .map(
-        (r, i) =>
-          `${i + 1}. ${r.title ?? r.url}\n   ${r.url}\n   ${cutSnippet(r.description ?? "")}`,
+  return withKeylessRequest(
+    signal,
+    async (controller) => {
+      const url = `https://api2.marginalia-search.com/search?query=${encodeURIComponent(query)}&count=${count}`
+      const res = await fetch(url, {
+        headers: keylessHeaders({ "API-Key": "public" }),
+        signal: controller.signal,
+        redirect: "manual",
+      })
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new Error(`HTTP ${res.status}`)
+      }
+      const data = await readJsonCapped<MarginaliaResponse>(res, controller, "Marginalia")
+      const rows = (data.results ?? []).filter((r) => r.url).slice(0, count)
+      if (rows.length === 0) throw new Error("no results")
+      const out = rows
+        .map(
+          (r, i) =>
+            `${i + 1}. ${r.title ?? r.url}\n   ${r.url}\n   ${cutSnippet(r.description ?? "")}`,
+        )
+        .join("\n\n")
+      return fenceKeyless(
+        capTotal(`[marginalia ${rows.length} results for "${query}"]\n${out}`, 12000),
       )
-      .join("\n\n")
-    return fenceKeyless(
-      capTotal(`[marginalia ${rows.length} results for "${query}"]\n${out}`, 12000),
-    )
-  })
+    },
+    timeoutMs,
+  )
 }
 
 interface DeveloperResult {
@@ -807,16 +827,24 @@ export const webSearchTool: Tool = {
       }
     }
     // Fallback keyless: Firecrawl -> Mwmbl -> Marginalia. Semua tanpa API key;
-    // provider ber-key di atas tetap diprioritaskan sehingga perilaku pengguna
-    // lama tidak berubah.
-    const keylessProviders: Array<{ name: string; run: () => Promise<string> }> = [
-      { name: "firecrawl", run: () => firecrawlKeylessSearch(q, n, ctx.signal) },
-      { name: "mwmbl", run: () => mwmblSearch(q, n, ctx.signal) },
-      { name: "marginalia", run: () => marginaliaSearch(q, n, ctx.signal) },
+    // beri batas waktu total 12 dtk agar jaringan mati tidak menunggu 3 x 8 dtk.
+    const keylessDeadlineMs = Date.now() + 12_000
+    const keylessProviders: Array<{
+      name: string
+      run: (sig: AbortSignal, timeoutMs: number) => Promise<string>
+    }> = [
+      { name: "firecrawl", run: (sig, ms) => firecrawlKeylessSearch(q, n, sig, ms) },
+      { name: "mwmbl", run: (sig, ms) => mwmblSearch(q, n, sig, ms) },
+      { name: "marginalia", run: (sig, ms) => marginaliaSearch(q, n, sig, ms) },
     ]
     for (const provider of keylessProviders) {
+      const remainingMs = keylessDeadlineMs - Date.now()
+      if (remainingMs <= 0) {
+        providerErrors.push(`${provider.name}: skipped (keyless chain timeout 12s)`)
+        continue
+      }
       try {
-        return await provider.run()
+        return await provider.run(ctx.signal, Math.min(8000, remainingMs))
       } catch (e) {
         ctx.signal.throwIfAborted()
         providerErrors.push(`${provider.name}: ${scrubSecrets((e as Error).message).slice(0, 200)}`)
@@ -890,8 +918,19 @@ export const webSearchTool: Tool = {
     }
 
     const detail = providerErrors.length ? ` (${providerErrors.join("; ")})` : ""
+    const freeSources = 'source="wikipedia"|"hn"|"stackoverflow"|"crossref"|"openalex"|"arxiv"'
+    const networkFailureRe =
+      /\b(?:timeout|timed out|enotfound|eai_again|econnrefused|econnreset|etimedout|fetch failed|network|aborted)\b/i
+    const allNetworkErrors =
+      providerErrors.length > 0 &&
+      providerErrors.every((err) => !/\bHTTP \d{3}\b/i.test(err) && networkFailureRe.test(err))
+    if (allNetworkErrors) {
+      throw new Error(
+        `web_search failed: network unavailable for search${detail}; retry later. Free targeted sources without API key: ${freeSources}.`,
+      )
+    }
     throw new Error(
-      `web_search failed: no provider succeeded${detail}. Set TAVILY_API_KEY (1,000 free/month) or BRAVE_API_KEY for reliable results; DuckDuckGo is disabled by default because it is blocked in Indonesia (set MINICODE_ALLOW_DDG=1 to opt in).`,
+      `web_search failed: no provider succeeded${detail}. Free targeted sources: ${freeSources}. Or set TAVILY_API_KEY (1,000 free/month) or BRAVE_API_KEY for reliable general web results; DuckDuckGo is disabled by default because it is blocked in Indonesia (set MINICODE_ALLOW_DDG=1 to opt in).`,
     )
   },
 }

@@ -1,4 +1,5 @@
 import { createLlmCompaction } from "../../src/policy/compaction.ts"
+import { getRecoveryProfile, resolveNetworkProfile } from "../../src/policy/recovery-budget.ts"
 import type { DomainEvent } from "../../src/presentation/events.ts"
 import type { UiPresentationEvent } from "../../src/ui/contract.ts"
 
@@ -397,13 +398,17 @@ export function createChildCompaction(opts: {
   cwd?: string
   contextWindowTokensForModel?: (model?: string) => number
   getContextModel?: () => string | undefined
+  recoveryProfile?: import("../../src/policy/recovery-budget.ts").RecoveryProfileConfig
 }) {
   const getWindow = opts.contextWindowTokensForModel
   return createLlmCompaction({
     provider: opts.provider as never,
     getModel: () => opts.getContextModel?.() ?? opts.model,
     cwd: opts.cwd ?? process.cwd(),
-    ...(getWindow ? { getContextWindowTokens: () => getWindow(opts.model) } : {}),
+    ...(getWindow
+      ? { getContextWindowTokens: () => getWindow(opts.getContextModel?.() ?? opts.model) }
+      : {}),
+    recoveryProfile: opts.recoveryProfile ?? getRecoveryProfile(resolveNetworkProfile()),
     canPersistMemory: () => false,
   })
 }

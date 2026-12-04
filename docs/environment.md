@@ -26,6 +26,7 @@ Variabel yang paling menentukan perilaku (sisanya referensi di bawah):
 | `MINICODE_SESSION_TTL_DAYS` | TTL sesi (default 30; `0` = selamanya) |
 | `MINICODE_REWIND_DRAFT` | Internal handoff `/undo`: `1` → TUI memuat prompt target dari record rewind ke composer cabang |
 | `MINICODE_REWIND_NOTICE` | Internal handoff `/undo`/`/redo`: notice base64 yang ditampilkan sekali di transkrip sesi anak |
+| `MINICODE_SKIP_ACTIVE_REWIND` | Internal: `1` → lewati pengalihan otomatis ke cabang rewind aktif saat startup sesi (dibersihkan setelah dibaca) |
 | `MINICODE_SUB_AGENT_TIMEOUT_MS` | Timeout default per turn sub-agent (ms, finite >0; default 3600000 / 1 jam). Bisa ditimpa per delegasi lewat argumen `timeoutMs` pada `delegate_task` |
 | `MINICODE_SUB_AGENT_POOL_SIZE` | Jumlah slot eksekusi sub-agent paralel (1..16, default 5). Naikkan bila sering menjalankan fan-out lebih banyak sekaligus |
 | `MINICODE_SUBAGENT_LLM_TITLE` | `1` → aktifkan panggilan LLM paralel singkat untuk membuat judul sub-agent `delegate_task` yang tidak diberi `name`; default mati (memakai ringkasan deterministik dari `prompt`) |
@@ -141,7 +142,8 @@ Runner menjalankan `bun` langsung tanpa shell dengan timeout 60 dtk (`bun update
 | `MINICODE_MINIMIZE_ACTIVITY` | ON secara default di TUI; `0` → transparan (baris per-tool). Lipat aktivitas tool per turn jadi satu ringkasan di chat — toggle fold ini TETAP berlaku sejak v0.34; baris tool/`✦`/finding sendiri kembali ke chat (v0.33 pernah memindahkannya ke panel Live + `Ctrl+O`, sekarang dicabut), bukan `/view expand` |
 | `MINICODE_ACTIVITY_PANEL` | **Legacy/deprecate (D3)** sejak v0.34: nilai `0`/`1` tetap diterima agar konfigurasi lama tidak error, tetapi tidak lagi mengubah tampilan. Dulu mengontrol panel aktivitas/sidebar (aktif bila `cols ≥ 100` dan `rows ≥ 20`); sidebar sudah dihapus total, jadi variabel ini tidak ada efeknya |
 | `MINICODE_AUTORESUME_BG` | `0` → nonaktifkan auto-resume turn TUI saat job background selesai (default aktif; sekali per job, hanya bila tidak ada turn berjalan) |
-| `MINICODE_TURN_AUTO_RESUME` | `0` → nonaktifkan resume otomatis turn setelah kegagalan provider **transien** (`server`/`network`; default aktif). Retry provider dan resume turn berbagi **satu anggaran pemulihan** (`src/policy/recovery-budget.ts`): total 45 dtk dan kuota 6 percobaan untuk satu panggilan logis, dengan full jitter dan `Retry-After` sebagai floor. Berbagi satu anggaran mencegah *retry amplification* (angka terpisah per lapisan membuat biaya berkali: ≈82 dtk untuk provider mati). Kegagalan terminal tidak dipulihkan: `rate_limit` (429 permanen/spend-cap tidak pulih), `auth`, `invalid_request`, `context_length_exceeded`, `budget_exceeded`, `max_steps_exceeded`, dan abort user |
+| `MINICODE_TURN_AUTO_RESUME` | `0` → nonaktifkan resume otomatis turn setelah kegagalan provider **transien** (`server`/`network`; default aktif). Retry provider dan resume turn berbagi **satu anggaran pemulihan** (`src/policy/recovery-budget.ts`) sesuai profil jaringan (`standard`: 45 dtk / 6 percobaan; `resilient`: 90 dtk / 8 percobaan). Kegagalan terminal tidak dipulihkan: kuota permanen/spend-cap 429/402, `auth`, `invalid_request`, `context_length_exceeded`, `budget_exceeded`, `max_steps_exceeded`, dan abort user |
+| `MINICODE_NETWORK_PROFILE` | `standard` \| `resilient` \| `patient` → profil ketahanan jaringan & provider (menang atas `networkProfile` di `config.json`; default `resilient`). Menentukan kuota retry, jendela stall, batas `429` sementara, dan jendela cooldown outage interaktif (`resilient`: hingga 30 mnt di REPL; `patient`: hingga 4 jam; `standard`: gagal cepat tanpa cooldown Tier-2) |
 | `MINICORE_THINKING` | `off` → kirim `enable_thinking:false` ke OpenAI-compat (DeepSeek). Alias lama `MINICODE_THINKING` masih dihormati |
 | `MINICODE_STARTUP_PROGRESS` | `0` → matikan baris progres startup (default AKTIF). Tanpa logo: satu baris `start 57%` yang ditimpa dengan `\r`, angka nyata dari 9 fase `createCliSession`; `update 57%` untuk auto-update. Tutup `start 100%` sekali saat sesi siap |
 | `MINICODE_SESSION_SUMMARY` | `0` → matikan blok penutup sesi (default AKTIF). Ditulis ke scrollback SETELAH alt-screen ditutup: logo asli + `Session : minicode<DDMMYYYYHHMMSS>` + Model + Mode + hitungan turn/tool/file/other dengan rincian tool per kategori + jumlah agent + token in/out + biaya/durasi + versi. Data tak tersedia jujur (`0` / `$—`), transkrip tetap utuh |
@@ -153,8 +155,9 @@ Runner menjalankan `bun` langsung tanpa shell dengan timeout 60 dtk (`bun update
 | Variabel | Fungsi |
 |---|---|
 | `AGENT_API_KEY`, `AGENT_BASE_URL`, `AGENT_MODEL` | Fallback generik OpenAI-compat (dipakai provider-layer, memory, task) |
-| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY` | Fallback API key |
-| `DEEPSEEK_BASE_URL` | Base URL DeepSeek (default `https://api.deepseek.com/v1`, untuk compaction) |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY` | Fallback API key (tidak lagi membajak compaction sesi tanpa `MINICODE_COMPACTION_USE_DEEPSEEK=1`) |
+| `DEEPSEEK_BASE_URL` | Base URL DeepSeek (default `https://api.deepseek.com/v1`, untuk opt-in compaction / vector) |
+| `MINICODE_COMPACTION_API_KEY`, `MINICODE_COMPACTION_BASE_URL`, `MINICODE_COMPACTION_MODEL`, `MINICODE_COMPACTION_USE_DEEPSEEK` | Override opt-in model/endpoint khusus LLM compaction (`=1` mengaktifkan `DEEPSEEK_API_KEY` untuk compaction) |
 | `ANTHROPIC_MODEL` | Model Anthropic bila tidak diset eksplisit |
 
 ## Lanjut

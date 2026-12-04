@@ -14,3 +14,12 @@ Berkas yang dipertahankan:
 - `2026-12-02-evaluasi-implementasi.md` — evaluasi pasca-implementasi R1–R10 + R2b: test, replay, risiko residual.
 - `2026-12-02-rencana-eksekusi-rekomendasi.md` — rencana eksekusi R8/R9/R1/R7/R10 (blob store) berikutnya.
 - `2026-12-02-riset-agent-provider-agnostic.md` — riset OpenCode/Cline/Continue/OpenHands/Aider: kontrak tool, coercion, capability, image encoding, loop guard.
+- `2026-12-02-sisa-cacat-v0533.md` — register sisa cacat v0.53.3 (R1–R5): bukti sesi `56136f35`, akar, jangkauan, usulan perbaikan, dan test; plus daftar temuan yang sudah ditutup 0.53.3.
+- `2026-12-03-rencana-eksekusi-sisa-cacat.md` — evaluasi kelayakan + rencana eksekusi PR-1..PR-5 untuk R1–R5 (urutan, file, test, risiko, acceptance, keputusan pemilik).
+- `2026-12-03-evaluasi-mendalam-audit.md` — evaluasi menyeluruh `catatan audit sekilas.txt` + seluruh `.audit/` terhadap kode sumber v0.53.3 (`19ac77b`).
+- `2026-12-03-rencana-perbaikan-menyeluruh.md` — rencana perbaikan Gelombang A–D + matriks mitigasi risiko + pagar test/arsitektur.
+- `2026-12-03-audit-undo-redo-session.md` — audit mendalam `/undo`, `/redo`, rewind, checkpoint/shadow-git, dan perpindahan/`--resume` sesi (akar masalah sukses-lalu-gagal).
+- `2026-12-03-rencana-penyempurnaan-undo-session.md` — rencana perbaikan Gelombang S1–S3 (`/undo`, `/redo`, rewind, checkpoint/shadow-git, & sesi) + pagar test + keputusan pemilik.
+- `2026-12-03-audit-kolom-pengetikan.md` — audit ergonomi & stabilitas kolom pengetikan/composer.
+- `2026-12-04-audit-llm-summary-compaction.md` — audit akar masalah kegagalan & timeout LLM summary / LLM compaction.
+- `2026-12-04-plan-perbaikan-llm-compaction.md` — rencana perbaikan 4-batch ketahanan LLM summary / LLM compaction + verifikasi uji regresi.

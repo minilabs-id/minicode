@@ -6,7 +6,7 @@ import * as https from "node:https"
 import { Readable } from "node:stream"
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib"
 import { LIMITS } from "../src/constants.ts"
-import { fetchPublicUrl } from "../src/lib/public-http.ts"
+import { fetchPublicUrl, PublicHttpError } from "../src/lib/public-http.ts"
 import { readBodyCapped } from "../src/tools/web_fetch.ts"
 
 const restores: Array<() => void> = []
@@ -184,8 +184,55 @@ test("caller abort during DNS lookup preserves its reason and opens no socket", 
   expect(request).not.toHaveBeenCalled()
 })
 
+test("rejects empty DNS answer as dns_unresolved (not private_host_blocked)", async () => {
+  const lookup = spyOn(dns, "lookup").mockResolvedValue([] as never)
+  const request = spyOn(https, "request")
+  restores.push(
+    () => lookup.mockRestore(),
+    () => request.mockRestore(),
+  )
+  let caught: unknown
+  try {
+    await fetchPublicUrl(new URL("https://public.example/"), {
+      signal: new AbortController().signal,
+      headers: {},
+    })
+  } catch (e) {
+    caught = e
+  }
+  expect(caught).toBeInstanceOf(PublicHttpError)
+  expect((caught as PublicHttpError).code).toBe("dns_unresolved")
+  expect((caught as PublicHttpError).message).toContain("dns resolution failed")
+  expect(request).not.toHaveBeenCalled()
+})
+
+test("rejects lookup ENOTFOUND/EAI_AGAIN as dns_unresolved while keeping fail-closed", async () => {
+  for (const code of ["ENOTFOUND", "EAI_AGAIN"] as const) {
+    const err = Object.assign(new Error(`getaddrinfo ${code}`), { code })
+    const lookup = spyOn(dns, "lookup").mockRejectedValue(err as never)
+    const request = spyOn(https, "request")
+    restores.push(
+      () => lookup.mockRestore(),
+      () => request.mockRestore(),
+    )
+    let caught: unknown
+    try {
+      await fetchPublicUrl(new URL("https://id.wikipedia.org/"), {
+        signal: new AbortController().signal,
+        headers: {},
+      })
+    } catch (e) {
+      caught = e
+    }
+    expect(caught).toBeInstanceOf(PublicHttpError)
+    expect((caught as PublicHttpError).code).toBe("dns_unresolved")
+    expect((caught as PublicHttpError).message).toContain(`(${code})`)
+    expect((caught as PublicHttpError).message).not.toContain("blocked private host")
+    expect(request).not.toHaveBeenCalled()
+  }
+})
+
 for (const addresses of [
-  [],
   [{ address: "127.0.0.1", family: 4 }],
   [
     { address: "8.8.8.8", family: 4 },

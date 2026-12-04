@@ -132,7 +132,16 @@ export function partitionStartupNotices(notices: readonly string[]): {
  * - undo/redo: memutar balik workspace (bisa bertabrakan dengan tulisan turn).
  * - update: install/restart proses tepat pada batas turn.
  */
-const BUSY_REJECTED_COMMANDS = new Set(["exit", "quit", "clear", "undo", "redo", "update"])
+const BUSY_REJECTED_COMMANDS = new Set([
+  "exit",
+  "quit",
+  "clear",
+  "undo",
+  "redo",
+  "update",
+  "sessions",
+  "resume",
+])
 /** Pengaman anti-infinite-loop: command yang memicu command lain dibatasi. */
 const MAX_DEFERRED_COMMANDS_PER_CYCLE = 32
 
@@ -1213,6 +1222,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     // Replay best-effort: gagal membaca histori bukan alasan membatalkan TUI.
   }
 
+  let sessionClosedForSpawn = false
   const commandCtx: CommandContext = {
     cwd,
     sessionId,
@@ -1279,6 +1289,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     // Spawn anak stdio-inherit (/sessions <id>): keluar alt-screen + cooked
     // mode DULU dan tutup lease sesi induk agar anak tidak ditolak WRITER_REFUSED.
     onBeforeSpawn: async () => {
+      sessionClosedForSpawn = true
       app.releaseTerminal()
       await close().catch(() => {})
     },
@@ -1584,12 +1595,16 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       lines = res.lines
       shouldExit = res.shouldExit
     } catch (e) {
-      // Spawn anak gagal (terminal sudah dilepas onBeforeSpawn): hidupkan
-      // kembali atau keluar bersih — jangan biarkan TUI mati tanpa layar.
-      if (!app.reacquireTerminal()) app.requestQuit()
+      // Bila onBeforeSpawn sudah menutup sesi/lease induk sebelum spawn gagal,
+      // JANGAN bangkitkan ulang sesi mati tanpa lease — keluar jujur.
+      if (sessionClosedForSpawn) {
+        app.requestQuit()
+      } else if (!app.reacquireTerminal()) {
+        app.requestQuit()
+      }
       throw e
     } finally {
-      app.resume()
+      if (!sessionClosedForSpawn) app.resume()
     }
     const clean = lines.filter((l) => l.trim().length > 0)
     if (clean.length > 0) {
@@ -1626,19 +1641,6 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       transcript.pushError(t("tui.budgetUnknown", { tokens: spent.totalTokens }))
       return
     }
-    let finalPrompt = prompt
-    if (prompt.includes("@")) {
-      const expanded = await expandMentions(prompt, cwd ?? process.cwd())
-      // Pengguna menekan Esc selama ekspansi @mention asinkron → batalkan
-      // sebelum menyalakan turn agar tidak muncul turn hantu.
-      if (turnState.abortRequested || myGen !== turnGen) {
-        app.showToast(t("tui.stopped"))
-        return
-      }
-      finalPrompt = expanded.prompt
-      if (expanded.notes.length)
-        transcript.pushInfo(expanded.notes.map((n) => c.muted(`  [@mention] ${n}`)))
-    }
     const ctrl = new AbortController()
     abort = ctrl
     // v7.41: turn yang mengonsumsi prompt rekap ditandai supaya tool.completed
@@ -1655,6 +1657,28 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     // membuka runTurn kedua yang menguras antrean/flag yang sama.
     let turnPausedOnMaxSteps = false
     try {
+      let finalPrompt = prompt
+      if (prompt.includes("@")) {
+        let expanded: { prompt: string; notes: string[] } | null = null
+        try {
+          expanded = await expandMentions(prompt, cwd ?? process.cwd(), ctrl.signal)
+        } catch (err) {
+          if (ctrl.signal.aborted || turnState.abortRequested || myGen !== turnGen) {
+            app.showToast(t("tui.stopped"))
+            return
+          }
+          throw err
+        }
+        // Pengguna menekan Esc selama ekspansi @mention asinkron → batalkan
+        // sebelum menyalakan turn agar tidak muncul turn hantu.
+        if (ctrl.signal.aborted || turnState.abortRequested || myGen !== turnGen) {
+          app.showToast(t("tui.stopped"))
+          return
+        }
+        finalPrompt = expanded.prompt
+        if (expanded.notes.length)
+          transcript.pushInfo(expanded.notes.map((n) => c.muted(`  [@mention] ${n}`)))
+      }
       let turnError: unknown = null
       try {
         await runPromptWithVerify(finalPrompt, ctrl.signal)
@@ -2505,8 +2529,9 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
         // Ekspansi `@mention` asinkron sebelum menyuntik steer (atau antre bila
         // turn berakhir lebih dulu), lalu gema placeholder ke transkrip.
         const gen = turnGen
+        const mentionSignal = abort?.signal
         pendingMentionSteers++
-        void expandMentions(line, cwd ?? process.cwd())
+        void expandMentions(line, cwd ?? process.cwd(), mentionSignal)
           .then(
             (expanded) => ({ ok: true as const, expanded }),
             (err) => ({ ok: false as const, err }),
@@ -2514,7 +2539,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
           .then((res) => {
             pendingMentionSteers = Math.max(0, pendingMentionSteers - 1)
             // Buang bila turn dibatalkan atau sudah berpindah ke generasi baru.
-            if (turnState.abortRequested || gen !== turnGen) return
+            if (turnState.abortRequested || mentionSignal?.aborted || gen !== turnGen) return
             const promptToSend = res.ok ? res.expanded.prompt : line
             if (!res.ok) {
               const msg = res.err instanceof Error ? res.err.message : String(res.err)
@@ -2581,6 +2606,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       contextTokens.invalidate()
       abort?.abort()
     },
+    onTeardown: () => ctx.finalizeRunOnSignal?.(),
     cycleWorkMode: (dir) => {
       cycleWorkMode(dir)
     },

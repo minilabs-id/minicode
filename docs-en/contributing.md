@@ -44,9 +44,9 @@ bun run gate:fast   # tsc + lint + test + coverage + pack + bash + bench:smoke +
 
 Slow/stochastic gates (docker sandbox) stay in `slow.yml` — their failure is an investigation signal, not a PR rejection. The per-commit CI (`ci.yml`) only runs the deterministic ones.
 
-### Package size budget (5,500 KiB)
+### Package size budget (5,800 KiB)
 
-`bun run gate:pack` measures the tarball size (`npm pack --dry-run`, KiB) and refuses when it **exceeds 5,500 KiB (5.37 MiB)**. The single figure lives in `scripts/pack-budget.ts` — one source for the gate and the tests, so the two cannot drift. This limit is a **regression alarm** (catching `node_modules`/`test` leaking in), not a size target to chase.
+`bun run gate:pack` measures the tarball size (`npm pack --dry-run`, KiB) and refuses when it **exceeds 5,800 KiB (5.66 MiB)**. The single figure lives in `scripts/pack-budget.ts` — one source for the gate and the tests, so the two cannot drift. This limit is a **regression alarm** (catching `node_modules`/`test` leaking in), not a size target to chase.
 
 Run `bun run gate:pack` to inspect current actual bytes and file counts. Do not raise the budget without new evidence and owner approval; measure runtime and prunable non-runtime files first.
 

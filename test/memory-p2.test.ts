@@ -12,7 +12,10 @@ import { LIMITS } from "../src/constants.ts"
 import { resolveDbPath } from "../src/lib/db-path.ts"
 import { addMemory, getMemoryStats, searchHybrid, splitMemoryChunks } from "../src/memory/vector.ts"
 import { writeTrace } from "../src/telemetry/trace.ts"
+import { isolateHomeForTests } from "./helpers/hermetic-home.ts"
 import { withoutGlobalSkills } from "./helpers/without-global-skills.ts"
+
+isolateHomeForTests("minicode-mem-p2-home-")
 
 async function makeCwd(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "minicode-mem-p2-"))

@@ -532,4 +532,35 @@ describe("M1: idle guard approval di-reset tiap keypress", () => {
     await tty.send(KEY.enter)
     expect(await p).toBe("ya")
   })
+
+  test("F-4 & F-5: Esc melaporkan reason='user' dan tombol 'd' melebarkan preview terpotong", async () => {
+    tty = installFakeTty({ columns: 80, rows: 24 })
+    const paints: string[] = []
+    let reason: string | undefined
+    setApprovalSink({
+      pushBlock: () => {},
+      repaint: () => {},
+      suspend: () => {},
+      resume: () => {},
+      paintRegion: (lines) => paints.push(stripAnsi(lines.join("\n"))),
+      clearRegion: () => {},
+    })
+    const longDiff = Array.from({ length: 10 }, (_, i) => `line-${i + 1}-detail`).join("\n")
+    const p = promptAsk({
+      name: "edit",
+      diffPreview: longDiff,
+      onCancelReason: (r) => {
+        reason = r
+      },
+    })
+    await tty.ready()
+    expect(paints.at(-1)).toContain("details")
+    expect(paints.at(-1)).not.toContain("line-9-detail")
+    await tty.send("d")
+    expect(paints.at(-1)).toContain("line-9-detail")
+    expect(paints.at(-1)).toContain("compact")
+    await tty.send(KEY.esc, 90)
+    expect(await p).toBe("deny")
+    expect(reason).toBe("user")
+  })
 })

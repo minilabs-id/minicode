@@ -497,4 +497,36 @@ describe("MCP http: balasan yang tak menjawab request", () => {
     await t.connect()
     await expect(t.request("ping")).rejects.toThrow(/returned no response/)
   })
+
+  test("R1: gagal DNS sementara tidak mengunci blockedPrivate permanen pada transport", async () => {
+    const url = serve(async (req) => {
+      const body = (await req.json()) as { id: number }
+      return new Response(jsonRpc(body.id, { ok: true }), {
+        headers: { "content-type": "application/json" },
+      })
+    })
+    const t = mk(url)
+    await t.connect()
+    const origReq = (await import("../src/lib/public-http.ts")).publicHttp.request
+    const { PublicHttpError, publicHttp } = await import("../src/lib/public-http.ts")
+    let failOnce = true
+    publicHttp.request = (async (...args: Parameters<typeof origReq>) => {
+      if (failOnce) {
+        failOnce = false
+        throw new PublicHttpError(
+          "dns_unresolved",
+          "example.com",
+          "dns resolution failed for example.com (ENOTFOUND); check network/DNS/VPN and retry",
+        )
+      }
+      return origReq(...args)
+    }) as typeof publicHttp.request
+    try {
+      await expect(t.request("ping")).rejects.toThrow(/dns resolution failed/)
+      // Transport tidak terkunci: panggilan berikutnya berhasil.
+      await expect(t.request("ping")).resolves.toEqual({ ok: true })
+    } finally {
+      publicHttp.request = origReq
+    }
+  })
 })

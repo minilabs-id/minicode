@@ -135,6 +135,13 @@ export class McpTransport {
         if (!this.pending.has(id)) return
         this.pending.delete(id)
         clearTimeout(entry.timer)
+        // Beri tahu server MCP agar bisa membatalkan kerja in-flight;
+        // best-effort tanpa memblokir atau menutupi penolakan abort.
+        try {
+          if (!this.closed && this.proc) {
+            this.notify("notifications/cancelled", { requestId: id, reason: "aborted" })
+          }
+        } catch {}
         const reason = signal?.reason
         reject(reason instanceof Error ? reason : new Error(`MCP request ${method} aborted`))
       }

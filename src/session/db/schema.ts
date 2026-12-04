@@ -1,11 +1,22 @@
 import { Database } from "bun:sqlite"
 import { chmodSync, statSync } from "node:fs"
+import { resolve } from "node:path"
 import { LIMITS } from "../../constants.ts"
 import { resolveDbPath, resolveLocalDbPath, withSqliteBusyRetrySync } from "../../lib/db-path.ts"
 import { collectImageMarkers } from "../blobs.ts"
 
-export const dbPath = (cwd?: string, local = false): string =>
-  local ? resolveLocalDbPath("sessions.db", cwd) : resolveDbPath("sessions.db", cwd)
+const pinnedSessionDbScopes = new Map<string, { path: string; refs: number }>()
+
+function cwdScopeKey(cwd?: string): string {
+  const abs = resolve(cwd ?? process.cwd())
+  return process.platform === "win32" ? abs.toLowerCase() : abs
+}
+
+export const dbPath = (cwd?: string, local = false): string => {
+  if (local) return resolveLocalDbPath("sessions.db", cwd)
+  const pinned = pinnedSessionDbScopes.get(cwdScopeKey(cwd))
+  return pinned ? pinned.path : resolveDbPath("sessions.db", cwd)
+}
 
 const initializedSessionPaths = new Set<string>()
 // Simpan sidik file + `PRAGMA schema_version` untuk path yang sudah lulus
@@ -171,6 +182,58 @@ export function withBusyRetrySync<T>(fn: () => T, attempts = DB_INIT_ATTEMPTS): 
   })
 }
 
+const sessionTxDepth = new WeakMap<Database, number>()
+
+/**
+ * Jalankan transaksi SQLite memakai `BEGIN IMMEDIATE` pada kedalaman 0 agar
+ * upgrade read→write dalam mode WAL tidak langsung gagal `SQLITE_BUSY` tanpa
+ * menghormati `busy_timeout`; pemanggil bersarang memakai SAVEPOINT normal.
+ */
+export function withSessionTxn<T>(db: Database, fn: () => T, immediate = true): T {
+  const depth = sessionTxDepth.get(db) ?? 0
+  sessionTxDepth.set(db, depth + 1)
+  try {
+    const txn = db.transaction(fn)
+    return immediate && depth === 0 ? txn.immediate() : txn()
+  } finally {
+    if (depth === 0) sessionTxDepth.delete(db)
+    else sessionTxDepth.set(db, depth)
+  }
+}
+
+/** Jalankan operasi SQLite dengan retry kontensi dan lempar error bila tetap gagal. */
+export function execBusyRetryOrThrow<T>(
+  fn: () => T,
+  context: string,
+  attempts = DB_INIT_ATTEMPTS,
+): T {
+  let lastError: unknown
+  const res = withSqliteBusyRetrySync(
+    () => {
+      try {
+        return fn()
+      } catch (e) {
+        lastError = e
+        throw e
+      }
+    },
+    { attempts, deterministicJitter: true },
+  )
+  if (res === null) {
+    throw new Error(
+      `[persistence] ${context} failed after ${attempts} busy-retry attempts: ${String((lastError as Error)?.message ?? lastError ?? "SQLITE_BUSY")}`,
+    )
+  }
+  return res
+}
+
+function execDdlRequired(db: Database, sql: string, label: string): void {
+  execBusyRetryOrThrow(() => {
+    db.exec(sql)
+    return true
+  }, `DDL ${label}`)
+}
+
 function threadsTableNeedsP24Rebuild(db: Database): boolean {
   try {
     const cols = db.prepare("PRAGMA table_info(threads)").all() as { name: string; pk: number }[]
@@ -237,14 +300,14 @@ function backfillBlobRefs(db: Database): void {
     "INSERT OR IGNORE INTO blob_refs(session_id, thread_id, seq, hash) VALUES (?, ?, ?, ?)",
   )
   const now = Date.now()
-  db.transaction(() => {
+  withSessionTxn(db, () => {
     for (const row of rows) {
       for (const marker of collectImageMarkers(row.content)) {
         insMeta.run(marker.hash, marker.bytes, marker.mime, now)
         insRef.run(row.session_id, row.thread_id, row.seq, marker.hash)
       }
     }
-  })()
+  })
 }
 
 export function openSessionHandle(cwd?: string, local = false): Database {
@@ -289,8 +352,9 @@ export function openSessionHandle(cwd?: string, local = false): Database {
       // open berikutnya mengulang (tidak ada partial migration permanen).
       let ddlError: Error | null = null
       sessionDdlCallCount = 0
-      withBusyRetrySync(() => {
-        db.exec(`
+      execDdlRequired(
+        db,
+        `
     CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, created_at INTEGER, cwd TEXT, system TEXT, writer_epoch INTEGER NOT NULL DEFAULT 0, default_thread_id TEXT NULL, work_mode TEXT NULL);
     CREATE TABLE IF NOT EXISTS messages (session_id TEXT, seq INTEGER, role TEXT, content TEXT, toolCalls TEXT, toolCallId TEXT, name TEXT, reasoning TEXT, is_error INTEGER, ts INTEGER, thread_id TEXT NULL, event_id TEXT NULL, run_id TEXT NULL, migrated INTEGER NOT NULL DEFAULT 0, migrated_compacted INTEGER NOT NULL DEFAULT 0, projection_note TEXT NULL, PRIMARY KEY(session_id, seq));
     CREATE TABLE IF NOT EXISTS turns (session_id TEXT, turn_idx INTEGER, usage TEXT, ts INTEGER, PRIMARY KEY(session_id, turn_idx));
@@ -329,15 +393,24 @@ export function openSessionHandle(cwd?: string, local = false): Database {
     CREATE INDEX IF NOT EXISTS idx_presentation_events_session ON presentation_events(session_id, event_seq);
     CREATE INDEX IF NOT EXISTS idx_blob_refs_hash ON blob_refs(hash);
     CREATE INDEX IF NOT EXISTS idx_blob_refs_session ON blob_refs(session_id, thread_id);
-  `)
-      })
+  `,
+        "core tables",
+      )
       try {
         const cols = db.prepare("PRAGMA table_info(sessions)").all() as { name: string }[]
         if (!cols.some((c) => c.name === "updated_at")) {
           execAlter(db, "ALTER TABLE sessions ADD COLUMN updated_at INTEGER")
-          db.exec("UPDATE sessions SET updated_at = created_at WHERE updated_at IS NULL")
+          execDdlRequired(
+            db,
+            "UPDATE sessions SET updated_at = created_at WHERE updated_at IS NULL",
+            "backfill updated_at",
+          )
         }
-        db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC)`)
+        execDdlRequired(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC)`,
+          "idx_sessions_updated",
+        )
         if (!cols.some((c) => c.name === "parent_session_id")) {
           execAlter(db, "ALTER TABLE sessions ADD COLUMN parent_session_id TEXT NULL")
         }
@@ -347,7 +420,11 @@ export function openSessionHandle(cwd?: string, local = false): Database {
         if (!cols.some((c) => c.name === "work_mode")) {
           execAlter(db, "ALTER TABLE sessions ADD COLUMN work_mode TEXT NULL")
         }
-        db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id)`)
+        execDdlRequired(
+          db,
+          `CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id)`,
+          "idx_sessions_parent",
+        )
       } catch (e) {
         if (!ddlError) ddlError = e as Error
         process.stderr.write(
@@ -372,13 +449,15 @@ export function openSessionHandle(cwd?: string, local = false): Database {
           `[warn] persistence: messages migration skipped: ${(e as Error).message}\n`,
         )
       }
-      withBusyRetrySync(() => {
-        db.exec(`
+      execDdlRequired(
+        db,
+        `
     CREATE TABLE IF NOT EXISTS session_aliases (alias TEXT PRIMARY KEY, fs_key TEXT NOT NULL, canonical TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_session_aliases_fs ON session_aliases(fs_key);
     CREATE INDEX IF NOT EXISTS idx_session_aliases_canonical ON session_aliases(canonical);
-  `)
-      })
+  `,
+        "session_aliases",
+      )
       try {
         const sessCols = db.prepare("PRAGMA table_info(sessions)").all() as { name: string }[]
         if (!sessCols.some((c) => c.name === "writer_epoch")) {
@@ -416,36 +495,45 @@ export function openSessionHandle(cwd?: string, local = false): Database {
         } catch (e) {
           if (!ddlError) ddlError = e as Error
         }
-        db.exec("DROP INDEX IF EXISTS idx_messages_thread")
-        withBusyRetrySync(() => {
-          db.exec(`
+        execDdlRequired(db, "DROP INDEX IF EXISTS idx_messages_thread", "drop idx_messages_thread")
+        execDdlRequired(
+          db,
+          `
       CREATE UNIQUE INDEX IF NOT EXISTS udx_messages_thread_seq ON messages(session_id, thread_id, seq);
       CREATE UNIQUE INDEX IF NOT EXISTS udx_messages_event_id ON messages(session_id, thread_id, event_id);
       CREATE INDEX IF NOT EXISTS idx_messages_run ON messages(run_id);
-    `)
-        })
+    `,
+          "messages indexes",
+        )
       } catch (e) {
         if (!ddlError) ddlError = e as Error
         process.stderr.write(
           `[warn] persistence: writer_epoch migration skipped: ${(e as Error).message}\n`,
         )
       }
-      withBusyRetrySync(() => {
-        db.exec(`
+      execDdlRequired(
+        db,
+        `
     CREATE TABLE IF NOT EXISTS session_takeovers (session_id TEXT NOT NULL, prior_epoch INTEGER NOT NULL, new_epoch INTEGER NOT NULL, reason TEXT NOT NULL, boot TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(session_id, prior_epoch));
     CREATE INDEX IF NOT EXISTS idx_session_takeovers_session ON session_takeovers(session_id);
-  `)
-      })
+  `,
+        "session_takeovers",
+      )
       if (threadsTableNeedsP24Rebuild(db)) {
         assertEmptyTableForRebuild(db, "threads")
-        db.exec("DROP TABLE IF EXISTS threads")
+        execDdlRequired(db, "DROP TABLE IF EXISTS threads", "drop empty legacy threads")
       }
       if (projectionsTableNeedsP24Rebuild(db)) {
         assertEmptyTableForRebuild(db, "history_projections")
-        db.exec("DROP TABLE IF EXISTS history_projections")
+        execDdlRequired(
+          db,
+          "DROP TABLE IF EXISTS history_projections",
+          "drop empty legacy projections",
+        )
       }
-      withBusyRetrySync(() => {
-        db.exec(`
+      execDdlRequired(
+        db,
+        `
     CREATE TABLE IF NOT EXISTS threads (session_id TEXT NOT NULL, thread_id TEXT NOT NULL, parent_thread_id TEXT NULL, fork_event_seq INTEGER NULL, head_seq INTEGER NOT NULL DEFAULT -1, status TEXT NOT NULL DEFAULT 'active', read_only INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, PRIMARY KEY(session_id, thread_id), CHECK(head_seq >= -1), CHECK(fork_event_seq IS NULL OR fork_event_seq >= 0));
     CREATE INDEX IF NOT EXISTS idx_threads_session ON threads(session_id);
     CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, thread_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'CREATED', started_at INTEGER NOT NULL, ended_at INTEGER NULL, last_persisted_seq INTEGER NOT NULL DEFAULT 0, pending_tool_ids TEXT NOT NULL DEFAULT '[]', recovery_status TEXT NULL, takeover_epoch INTEGER NULL, created_at INTEGER NOT NULL, CHECK(last_persisted_seq >= 0));
@@ -464,10 +552,12 @@ export function openSessionHandle(cwd?: string, local = false): Database {
     -- Tabel ini ditulis oleh produsen proyeksi (batas tepercaya yang MEMANG
     -- tahu teks itu ringkasan), tanpa menebak dari isi pesan.
     CREATE TABLE IF NOT EXISTS history_summaries (session_id TEXT NOT NULL, thread_id TEXT NOT NULL, covered_seq INTEGER NOT NULL, summary_text TEXT NOT NULL, built_at INTEGER NOT NULL, canonical_first_text TEXT NULL, PRIMARY KEY(session_id, thread_id), CHECK(covered_seq >= 0));
-  `)
-      })
-      withBusyRetrySync(() => {
-        db.exec(`
+  `,
+        "threads/runs/projections",
+      )
+      execDdlRequired(
+        db,
+        `
     CREATE TABLE IF NOT EXISTS consumer_offsets (
       consumer_id TEXT NOT NULL,
       session_id TEXT NOT NULL,
@@ -494,8 +584,9 @@ export function openSessionHandle(cwd?: string, local = false): Database {
     );
     CREATE INDEX IF NOT EXISTS idx_daemon_approvals_session ON daemon_approvals(session_id, requested_at);
     CREATE INDEX IF NOT EXISTS idx_daemon_approvals_state ON daemon_approvals(state);
-  `)
-      })
+  `,
+        "consumer_offsets/daemon_approvals",
+      )
       try {
         const approvalCols = db.prepare("PRAGMA table_info(daemon_approvals)").all() as {
           name: string
@@ -554,13 +645,32 @@ export function openSessionHandle(cwd?: string, local = false): Database {
 const scopedSessionRefs = new Map<string, number>()
 const scopedSessionHandles = new Map<string, { db: Database; ino: bigint | null }>()
 
-export function beginSessionDbScope(cwd?: string, local = false): void {
-  const p = dbPath(cwd, local)
+export function beginSessionDbScope(cwd?: string, local = false, pinnedPath?: string): void {
+  let p: string
+  if (local) {
+    p = dbPath(cwd, true)
+  } else {
+    const key = cwdScopeKey(cwd)
+    const curPin = pinnedSessionDbScopes.get(key)
+    p = curPin ? curPin.path : (pinnedPath ?? resolveDbPath("sessions.db", cwd))
+    pinnedSessionDbScopes.set(key, { path: p, refs: (curPin?.refs ?? 0) + 1 })
+  }
   scopedSessionRefs.set(p, (scopedSessionRefs.get(p) ?? 0) + 1)
 }
 
 export function endSessionDbScope(cwd?: string, local = false): void {
-  const p = dbPath(cwd, local)
+  let p: string
+  if (local) {
+    p = dbPath(cwd, true)
+  } else {
+    const key = cwdScopeKey(cwd)
+    const curPin = pinnedSessionDbScopes.get(key)
+    p = curPin ? curPin.path : resolveDbPath("sessions.db", cwd)
+    if (curPin) {
+      if (curPin.refs <= 1) pinnedSessionDbScopes.delete(key)
+      else pinnedSessionDbScopes.set(key, { path: curPin.path, refs: curPin.refs - 1 })
+    }
+  }
   const cur = scopedSessionRefs.get(p) ?? 0
   if (cur <= 1) {
     scopedSessionRefs.delete(p)
@@ -638,6 +748,20 @@ export async function withSessionDbAsync<T>(
   } finally {
     if (owned) db.close()
   }
+}
+
+/** Jalankan transaksi `BEGIN IMMEDIATE` dalam `withSessionDb` dengan retry kontensi. */
+export function withSessionRetryTxn<T>(
+  cwd: string | undefined,
+  context: string,
+  fn: (db: Database) => T,
+  immediate = true,
+  local = false,
+): T {
+  return execBusyRetryOrThrow(
+    () => withSessionDb(cwd, (db) => withSessionTxn(db, () => fn(db), immediate), local),
+    context,
+  )
 }
 
 export function openSessionDb(cwd?: string): Database {

@@ -33,6 +33,8 @@ export function readTraceRows<T = RunTrace>(
 
 export interface RunTrace {
   sessionId: string
+  runId?: string
+  bootId?: string
   timestamp: string
   prompt: string
   durationMs: number
@@ -55,10 +57,13 @@ export interface RunTrace {
 // tiap eksekusi tool (termasuk deny) + ringkasan tiap step tercatat.
 export interface StepTrace {
   sessionId: string
+  runId?: string
+  childSessionId?: string
   timestamp: string
   kind: "tool" | "step"
   step: number
   tool?: string
+  toolCallId?: string
   ok?: boolean
   /** true bila hasil diawali "permission denied"/"permission error". */
   denied?: boolean
@@ -170,6 +175,8 @@ export function denyReasonOf(result: { isError?: boolean; content: unknown }): s
 // timestamp default) agar bisa diuji tanpa createCliSession.
 export function buildGateToolTraceRows(input: {
   sessionId: string
+  runId?: string
+  childSessionId?: string
   step: {
     index: number
     toolCalls: readonly { id: string; name: string; args?: unknown }[]
@@ -204,10 +211,13 @@ export function buildGateToolTraceRows(input: {
     const call = calls.get(id)
     rows.push({
       sessionId: input.sessionId,
+      ...(input.runId ? { runId: input.runId } : {}),
+      ...(input.childSessionId ? { childSessionId: input.childSessionId } : {}),
       timestamp: input.timestamp ?? new Date().toISOString(),
       kind: "tool",
       step: input.step.index,
       tool: result.name,
+      toolCallId: id,
       ok: false,
       ...(denied ? { denied: true } : {}),
       denyReason: denied ? denyReasonOf({ isError: true, content }) : "invalid-arguments",
@@ -272,9 +282,12 @@ function rotationThreshold(): number {
 
 async function ensureChmodOnce(file: string): Promise<void> {
   if (chmodDone.has(file)) return
-  chmodDone.add(file)
   rotationStats.chmods++
-  await chmod(file, 0o600).catch(() => {})
+  try {
+    await chmod(file, 0o600)
+    // F-10: tandai selesai HANYA setelah chmod berhasil agar gagal I/O tetap diulang.
+    chmodDone.add(file)
+  } catch {}
 }
 
 /** Catat satu append; kembalikan true bila rotasi perlu dipicu. */
@@ -316,6 +329,7 @@ async function rotateFileUnlocked(file: string): Promise<void> {
     const lines = txt.split("\n").filter(Boolean)
     if (lines.length > LIMITS.TRACE_MAX_LINES) {
       await atomicWriteText(file, `${lines.slice(-LIMITS.TRACE_MAX_LINES).join("\n")}\n`)
+      chmodDone.delete(file)
     }
   } catch {}
 }

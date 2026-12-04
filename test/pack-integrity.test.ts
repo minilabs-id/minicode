@@ -176,11 +176,11 @@ describe("audit #11: permukaan pack tepat", () => {
 //   3. gate `pack-check` memakai budget yang sama (tak ada angka liar di
 //      dua tempat).
 describe("budget ukuran paket", () => {
-  test("budget = 5.500 KiB (5,37 MiB) sesuai keputusan owner 2026-11-28", () => {
-    // Re-baseline 5.250 -> 5.500 KiB disetujui pemilik via Gate G2 (2026-11-28;
-    // pra-Wave 1 sudah 5.324 KiB, pasca Wave 1-5 ~5.379 KiB / 348 file).
-    expect(PACK_SIZE_BUDGET_KIB).toBe(5500)
-    expect(PACK_SIZE_BUDGET_KIB / 1024).toBeCloseTo(5.37109375, 6)
+  test("budget = 5.800 KiB (5,66 MiB) sesuai keputusan owner 2026-12-04", () => {
+    // Re-baseline 5.500 -> 5.800 KiB disetujui pemilik 2026-12-04 (rilis v0.53.4;
+    // baseline v0.53.3 sudah 5.469,5 KiB, aktual kandidat v0.53.4 = 5.569 KB / 352 file).
+    expect(PACK_SIZE_BUDGET_KIB).toBe(5800)
+    expect(PACK_SIZE_BUDGET_KIB / 1024).toBeCloseTo(5.6640625, 6)
   })
 
   test("ukuran tepat di bawah budget lolos; di atas budget GAGAL", () => {

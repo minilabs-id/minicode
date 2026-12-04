@@ -33,7 +33,7 @@ for (const redirect of [false, true]) {
         { url: redirect ? "https://8.8.8.8/" : "https://unresolved-audit.invalid/" },
         ctx,
       ),
-    ).rejects.toThrow(/blocked private host/)
+    ).rejects.toThrow(/dns resolution failed/)
     expect(fetch).toHaveBeenCalledTimes(redirect ? 2 : 1)
   })
 }
