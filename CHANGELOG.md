@@ -8,7 +8,8 @@
 - Desktop grants use a native folder picker plus a short-lived, session-bound, one-use selection ticket. While an additional root is active, `bash` and `code_run` are denied; without additional roots, legacy UNRESTRICTED retains its broad-shell behavior.
 - Daemon grants are control-scoped, session-bound, serialized, capped, and validated again after asynchronous filesystem checks. The core forwards live roots per turn and refuses late grants after mode revocation.
 
-### Fixed — Daemon lifecycle and tool-result visibility
+### Fixed — Daemon lifecycle, clean CI typecheck, and tool-result visibility
+- Desktop typecheck now falls back to repository-owned typed Electrobun declarations when the local Hutch devkit is absent from a clean CI checkout; when present, the pinned devkit remains the preferred type source.
 - Wait for terminal turns to finish checkpoint/persist settling before session switch, archive/delete, or rewind operations.
 - Preserve actionable failed-exit results for shell/Git tools instead of reporting them as successful completion.
 

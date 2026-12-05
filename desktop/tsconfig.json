@@ -14,11 +14,11 @@
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
     "paths": {
-      "electrobun": ["./.hutch/devkit/api/sdks/main/index.ts"],
-      "electrobun/bun": ["./.hutch/devkit/api/sdks/main/index.ts"],
-      "electrobun/main": ["./.hutch/devkit/api/sdks/main/index.ts"],
-      "electrobun/view": ["./.hutch/devkit/api/browser/index.ts"],
-      "electrobun/rpc": ["./.hutch/devkit/api/sdks/main/entries/rpc.ts"],
+      "electrobun": ["./.hutch/devkit/api/sdks/main/index.ts", "./types/electrobun/index.d.ts"],
+      "electrobun/bun": ["./.hutch/devkit/api/sdks/main/index.ts", "./types/electrobun/bun.d.ts"],
+      "electrobun/main": ["./.hutch/devkit/api/sdks/main/index.ts", "./types/electrobun/bun.d.ts"],
+      "electrobun/view": ["./.hutch/devkit/api/browser/index.ts", "./types/electrobun/view.d.ts"],
+      "electrobun/rpc": ["./.hutch/devkit/api/sdks/main/entries/rpc.ts", "./types/electrobun/rpc.d.ts"],
       "#minicore": ["../vendor/minicore/src/core/index.ts"],
       "#minicore/*": ["../vendor/minicore/src/*"]
     }
