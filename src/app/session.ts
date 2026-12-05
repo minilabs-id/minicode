@@ -1,3 +1,4 @@
+import { realpath, stat } from "node:fs/promises"
 import { resolve } from "node:path"
 import type { RecoveryAction } from "#minicore/core/errors.ts"
 import { AgentError, ProviderError } from "#minicore/core/errors.ts"
@@ -38,6 +39,7 @@ import {
 import { nextLadderStep } from "../policy/context-escalation.ts"
 import { DEFAULT_FALLBACK_CONTEXT_WINDOW_TOKENS } from "../policy/context-window.ts"
 import { parallelExecutor } from "../policy/executor.ts"
+import { isPathOutsideRoot, isSensitive } from "../policy/jail.ts"
 import {
   canonicalArgsHash,
   createNoProgressDetector,
@@ -393,6 +395,10 @@ export type PermissionControl = {
     m: "auto" | "readonly" | "plan" | "allow-all" | "ask" | "allowlist" | "unrestricted",
   ): void
   getMode(): "auto" | "readonly" | "plan" | "allow-all" | "ask" | "allowlist" | "unrestricted"
+  setWorkspaceRoots?(
+    roots: readonly { readonly id: string; readonly path: string }[],
+  ): Promise<void>
+  getWorkspaceRoots?(): readonly { readonly id: string; readonly path: string }[]
   /** Bila true, bash dibatasi ke allow-list (lapis kapabilitas, terpisah mode). */
   getRestrictBash?(): boolean
 }
@@ -596,12 +602,59 @@ export function visibleWireToolSchemas<T extends WireToolSchema>(
   return projectedRefs
 }
 
+export async function validateWorkspaceRoots(
+  roots: readonly { readonly id: string; readonly path: string }[],
+  primaryRoot: string,
+  permissionMode: string | undefined,
+  workMode: WorkMode,
+): Promise<Array<{ id: string; path: string }>> {
+  if (roots.length > 4)
+    throw new Error("at most 4 additional workspace roots are allowed per session")
+  if (roots.length > 0 && (permissionMode !== "unrestricted" || workMode !== "EXECUTE")) {
+    throw new Error("workspaceRoots require unrestricted permission mode with EXECUTE work mode")
+  }
+  const primary = await realpath(resolve(primaryRoot))
+  const normalized: Array<{ id: string; path: string }> = []
+  const ids = new Set<string>()
+  const paths = new Set<string>()
+  for (const entry of roots) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(entry.id) || ids.has(entry.id)) {
+      throw new Error(
+        "workspace root IDs must be unique and use letters, numbers, underscore, or hyphen",
+      )
+    }
+    const path = await realpath(resolve(entry.path))
+    const st = await stat(path)
+    if (!st.isDirectory()) throw new Error(`workspace root is not a directory: ${entry.id}`)
+    if (isSensitive(path))
+      throw new Error(`sensitive locations cannot be added as workspace roots: ${entry.id}`)
+    const key = process.platform === "win32" ? path.toLowerCase() : path
+    const primaryKey = process.platform === "win32" ? primary.toLowerCase() : primary
+    const overlapsPrimary = !isPathOutsideRoot(path, primary) || !isPathOutsideRoot(primary, path)
+    const overlapsExisting = normalized.some(
+      (existing) =>
+        !isPathOutsideRoot(path, existing.path) || !isPathOutsideRoot(existing.path, path),
+    )
+    if (paths.has(key) || key === primaryKey || overlapsPrimary || overlapsExisting) {
+      throw new Error(
+        "workspace root paths must be unique, non-overlapping, and distinct from the primary workspace",
+      )
+    }
+    ids.add(entry.id)
+    paths.add(key)
+    normalized.push({ id: entry.id, path })
+  }
+  return normalized
+}
+
 export async function createMinicodeSession(
   opts: Partial<
     Omit<SessionConfig, "permissions" | "estimator" | "recovery" | "system" | "executor">
   > & {
     systemExtra?: string
     cwd?: string
+    /** Root filesystem tambahan yang disetujui operator untuk sesi ini. */
+    workspaceRoots?: readonly { readonly id: string; readonly path: string }[]
     /** Identitas model live untuk kalibrasi token per-model. */
     getContextModel?: () => string | undefined
     permissionMode?:
@@ -689,9 +742,22 @@ export async function createMinicodeSession(
 ): Promise<Session> {
   // Normalisasi root sekali di composition agar ToolContext selalu memiliki path tepercaya.
   const defaultCwd = resolve(opts.cwd ?? process.cwd())
+  const resolvedWorkMode: WorkMode = normalizeWorkMode(opts.workMode ?? "EXECUTE")
+  const initialWorkspaceRoots = await validateWorkspaceRoots(
+    opts.workspaceRoots ?? [],
+    defaultCwd,
+    opts.permissionMode,
+    resolvedWorkMode,
+  )
+  const workspaceRootsById = new Map(initialWorkspaceRoots.map((entry) => [entry.id, entry]))
+  const currentWorkspaceRoots = () => [...workspaceRootsById.values()]
   // Fail-closed lebih awal: WorkMode non-EXECUTE + handler terinjeksi belum
   // terbukti aman — jangan membungkus policy 6S.
-  const resolvedWorkMode: WorkMode = normalizeWorkMode(opts.workMode ?? "EXECUTE")
+  if (opts.workspaceRoots?.length && opts.permissionHandler !== undefined) {
+    throw new Error(
+      "workspaceRoots are unsupported with injected permission handlers (fail-closed)",
+    )
+  }
   if (opts.permissionHandler !== undefined && resolvedWorkMode !== "EXECUTE") {
     throw new Error(
       `createMinicodeSession: workMode ${resolvedWorkMode} dengan permissionHandler terinjeksi belum didukung (fail-closed S2.1)`,
@@ -784,6 +850,7 @@ export async function createMinicodeSession(
       base: createPermissionHandler({
         mode: permissionMode ?? "auto",
         root: defaultCwd,
+        workspaceRoots: currentWorkspaceRoots,
         ask,
         allowNonTtyAsk,
         allowLocalConfig: allowLocalConfig === true,
@@ -956,10 +1023,30 @@ export async function createMinicodeSession(
       setMode: (m) => {
         if (withMode.__getMode() !== m) authorizationVersion++
         withMode.__setMode(m)
-        // Segarkan otorisasi saat PM berganti (defense-in-depth; predikat juga refresh per-call).
+        if (m !== "unrestricted") workspaceRootsById.clear()
         authorized.refresh()
       },
       getMode: () => withMode.__getMode(),
+      setWorkspaceRoots: async (roots) => {
+        if (
+          withMode.__getMode() !== "unrestricted" ||
+          (wmCtl.__getWorkMode?.() ?? resolvedWorkMode) !== "EXECUTE"
+        ) {
+          throw new Error("additional workspace roots require unrestricted EXECUTE mode")
+        }
+        const validated = await validateWorkspaceRoots(roots, defaultCwd, "unrestricted", "EXECUTE")
+        if (
+          withMode.__getMode() !== "unrestricted" ||
+          (wmCtl.__getWorkMode?.() ?? resolvedWorkMode) !== "EXECUTE"
+        ) {
+          throw new Error("workspace mode changed while validating additional roots")
+        }
+        workspaceRootsById.clear()
+        for (const entry of validated) workspaceRootsById.set(entry.id, entry)
+        authorizationVersion++
+        authorized.refresh()
+      },
+      getWorkspaceRoots: () => currentWorkspaceRoots(),
       // restrictBash = opsi tetap dari closure, bukan state handler WorkMode.
       getRestrictBash: () => restrictBash === true,
     })
@@ -1512,6 +1599,18 @@ export async function createMinicodeSession(
     systemForContext: computeLiveSystem,
     permissions: withEffectBarrier,
     permissionMode: livePermissionMode,
+    workspaceRoots: () => {
+      const getMode = (withMode as { __getMode?: () => string }).__getMode
+      if (
+        injected ||
+        typeof getMode !== "function" ||
+        getMode() !== "unrestricted" ||
+        (wmCtl.__getWorkMode?.() ?? resolvedWorkMode) !== "EXECUTE"
+      ) {
+        return []
+      }
+      return currentWorkspaceRoots()
+    },
     // Timer estimator kernel tanpa mengubah identitas/perilaku fungsi.
     estimator: Object.assign(
       (text: string): number => {

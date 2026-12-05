@@ -8,8 +8,15 @@ import { ApprovalBroker } from "./approvals.ts"
 import { AskBroker } from "./ask.ts"
 import { mintCapability } from "./capability.ts"
 import { ChildSupervisor } from "./children.ts"
+import { probeDaemon } from "./client.ts"
 import { type ControlActions, IdempotencyStore } from "./control.ts"
-import { clearDiscovery, type DaemonEndpoint, writeEndpoint, writeLease } from "./discovery.ts"
+import {
+  clearDiscovery,
+  type DaemonEndpoint,
+  discover,
+  writeEndpoint,
+  writeLease,
+} from "./discovery.ts"
 import type { InteractiveActions } from "./interactive.ts"
 import type { DaemonScope } from "./protocol.ts"
 import { ResourceMonitor } from "./resource.ts"
@@ -44,6 +51,8 @@ export interface DaemonHostOptions {
   /** Kanal diagnostik host: test/pengendali non-interaktif menangkap pesan
    * tanpa menempel di stderr proses; satu kanal = semua tulis diaudit. */
   warn?: (msg: string) => void
+  /** Seam penyimpanan lease untuk host teruji/integrasi. */
+  writeLease?: typeof writeLease
   /** Seam penutup sesi yang di-host (bukan dependensi `cli/`): daemon hanya
    * tahu ada lifecycle yang harus ditunggu. Tanpa ini, anak proses bisa yatim
    * dan jurnal tak ditutup rapi saat daemon berhenti. */
@@ -148,11 +157,23 @@ export class DaemonHost {
 
   static async start(opts: DaemonHostOptions): Promise<DaemonHost> {
     const host = new DaemonHost(opts)
-    await host.#boot()
-    return host
+    try {
+      await host.#boot()
+      return host
+    } catch (error) {
+      await host.server.close().catch(() => {})
+      throw error
+    }
   }
 
   async #boot(): Promise<void> {
+    const existing = discover(this.#opts.cwd)
+    if (existing.endpoint && (await probeDaemon(this.#opts.cwd, 500)).alive) {
+      throw new Error(
+        `daemon sudah berjalan untuk workspace ini (incarnation ${existing.endpoint.incarnation}); hubungkan ke daemon yang ada atau hentikan dahulu`,
+      )
+    }
+
     const { port } = await this.server.start()
     this.#port = port
 
@@ -169,7 +190,14 @@ export class DaemonHost {
     this.#endpointPath = writeEndpoint(ep, this.#opts.cwd)
     this.#beatLease()
     const interval = Math.max(1_000, this.#opts.leaseIntervalMs ?? 5_000)
-    this.#leaseTimer = setInterval(() => this.#beatLease(), interval)
+    this.#leaseTimer = setInterval(() => {
+      try {
+        this.#beatLease()
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        this.#warn(`[daemon] heartbeat lease gagal: ${sanitizeLabel(detail, 240)}`)
+      }
+    }, interval)
     this.#leaseTimer.unref?.()
 
     // Tandai approval menggantung = UNKNOWN sebelum konsumen melihat (jangan
@@ -191,7 +219,7 @@ export class DaemonHost {
 
   #beatLease(): void {
     if (this.#closing) return
-    writeLease(
+    ;(this.#opts.writeLease ?? writeLease)(
       {
         version: 1,
         incarnation: this.incarnation,

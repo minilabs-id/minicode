@@ -73,6 +73,12 @@ export interface DaemonInteractiveContext {
   getHost: () => DaemonHost | null
   getSession: () => CliSession | null
   isRunning: () => boolean
+  /**
+   * Tunggu singkat bila turn sudah selesai (`runState().status !== "RUNNING"`) namun
+   * proses persist/checkpoint di blok `finally` masih menyelesaikan penulisan (menghilangkan
+   * jendela race ~300ms pasca `turn.completed`).
+   */
+  waitIfSettling?: () => Promise<void>
   buildSession: (opts: {
     sessionId: string
     resumeId?: string
@@ -196,6 +202,7 @@ function liveSessionSummary(session: CliSession, host: DaemonHost | null) {
     cwd: session.cwd ?? process.cwd(),
     workMode: displayWorkMode(session.workMode),
     permissionMode: pm,
+    workspaceRoots: session.permissions?.getWorkspaceRoots?.() ?? [],
     model: session.modelRef.current ?? session.effectiveInitialModel,
     contextTokens: session.session.contextTokens,
     contextWindow: session.getContextWindowTokens?.() ?? session.contextWindowTokens ?? 0,
@@ -402,6 +409,14 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
     }
   }
 
+  let workspaceRootsMutation: Promise<void> = Promise.resolve()
+
+  const awaitSettlingIfDone = async (session: CliSession | null): Promise<void> => {
+    if (session && dctx.isRunning() && session.runState().status !== "RUNNING") {
+      await dctx.waitIfSettling?.()
+    }
+  }
+
   return {
     async openSession(args) {
       return withSessionLock(async () => {
@@ -420,6 +435,7 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
           return ok(liveSessionSummary(current, dctx.getHost()))
         }
 
+        await awaitSettlingIfDone(current)
         if (current && (dctx.isRunning() || current.runState().status === "RUNNING")) {
           return err(
             "RUN_TERMINAL",
@@ -480,6 +496,9 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       }
       const current = dctx.getSession()
       const isCur = Boolean(current && current.sessionId === sid)
+      if (isCur && (action === "delete" || action === "archive")) {
+        await awaitSettlingIfDone(current)
+      }
       const isCurRunning = isCur && (dctx.isRunning() || current?.runState().status === "RUNNING")
       if (isCurRunning && (action === "delete" || action === "archive")) {
         return err(
@@ -553,6 +572,7 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       if (sid !== current.sessionId) {
         return err("SESSION_MISMATCH", "sid tidak cocok dengan sesi aktif daemon")
       }
+      await awaitSettlingIfDone(current)
       if (dctx.isRunning() || current.runState().status === "RUNNING") {
         return err("RUN_TERMINAL", "turn sedang berjalan; gunakan turn.steer atau interrupt dulu")
       }
@@ -601,10 +621,16 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       }
       if (typeof args.permissionMode === "string" && args.permissionMode) {
         const pm = args.permissionMode.toLowerCase()
-        if (pm !== "auto" && pm !== "ask" && pm !== "readonly" && pm !== "plan") {
+        if (
+          pm !== "auto" &&
+          pm !== "ask" &&
+          pm !== "readonly" &&
+          pm !== "plan" &&
+          pm !== "unrestricted"
+        ) {
           return err(
             "PROTOCOL_ERROR",
-            "permissionMode hanya mendukung auto | ask | readonly | plan",
+            "permissionMode hanya mendukung auto | ask | readonly | plan | unrestricted",
           )
         }
         if (!current.permissions) {
@@ -613,6 +639,69 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         current.permissions.setMode(pm)
       }
       return ok(liveSessionSummary(current, dctx.getHost()))
+    },
+
+    async setWorkspaceRoots(args) {
+      const current = dctx.getSession()
+      if (!current) return err("NOT_FOUND", "belum ada sesi aktif")
+      const sid = typeof args.sid === "string" && args.sid ? args.sid : current.sessionId
+      if (sid !== current.sessionId) return err("SESSION_MISMATCH", "sid tidak cocok")
+      if (current.permissions?.getMode() !== "unrestricted" || current.workMode !== "EXECUTE") {
+        return err(
+          "SCOPE_DENIED",
+          "workspace roots hanya dapat diubah pada sesi UNRESTRICTED + EXECUTE",
+        )
+      }
+      if (!Array.isArray(args.roots) || args.roots.length > 4) {
+        return err("PROTOCOL_ERROR", "roots harus berupa daftar maksimal 4 folder")
+      }
+      const roots: { id: string; path: string }[] = []
+      for (const raw of args.roots) {
+        if (!raw || typeof raw !== "object") return err("PROTOCOL_ERROR", "root harus objek")
+        const item = raw as Record<string, unknown>
+        if (typeof item.id !== "string" || typeof item.path !== "string") {
+          return err("PROTOCOL_ERROR", "setiap root wajib memiliki id dan path string")
+        }
+        roots.push({ id: item.id, path: item.path })
+      }
+      if (!current.permissions?.setWorkspaceRoots) {
+        return err("SCOPE_DENIED", "sesi tidak mendukung workspace roots")
+      }
+      let response: InteractiveHandlerResult = ok({})
+      const mutation = workspaceRootsMutation.then(async () => {
+        const live = dctx.getSession()
+        if (!live || live.sessionId !== sid) {
+          response = err("SESSION_MISMATCH", "sesi berubah sebelum grant diterapkan")
+          return
+        }
+        if (live.permissions?.getMode() !== "unrestricted" || live.workMode !== "EXECUTE") {
+          response = err("SCOPE_DENIED", "mode sesi berubah sebelum grant diterapkan")
+          return
+        }
+        const setRoots = live.permissions?.setWorkspaceRoots
+        if (!setRoots) {
+          response = err("SCOPE_DENIED", "sesi tidak mendukung workspace roots")
+          return
+        }
+        const existing = live.permissions.getWorkspaceRoots?.() ?? []
+        const nextRoots = roots.length === 0 ? [] : [...existing, ...roots]
+        if (nextRoots.length > 4) {
+          response = err("PROTOCOL_ERROR", "maksimal 4 workspace tambahan per sesi")
+          return
+        }
+        try {
+          await setRoots(nextRoots)
+          response = ok({ workspaceRoots: live.permissions.getWorkspaceRoots?.() ?? [] })
+        } catch (error) {
+          response = err("PROTOCOL_ERROR", String((error as Error).message ?? error))
+        }
+      })
+      workspaceRootsMutation = mutation.then(
+        () => undefined,
+        () => undefined,
+      )
+      await mutation
+      return response
     },
 
     async setModel(args) {
@@ -641,6 +730,7 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       if (!current) return err("NOT_FOUND", "belum ada sesi aktif")
       const sid = typeof args.sid === "string" && args.sid ? args.sid : current.sessionId
       if (sid !== current.sessionId) return err("SESSION_MISMATCH", "sid tidak cocok")
+      await awaitSettlingIfDone(current)
       if (dctx.isRunning() || current.runState().status === "RUNNING") {
         return err("RUN_TERMINAL", "tidak dapat rewind saat turn berjalan")
       }

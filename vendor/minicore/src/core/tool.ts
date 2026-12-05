@@ -31,6 +31,8 @@ export interface ToolContext {
    * turn from SessionConfig (plain string or live getter).
    */
   readonly permissionMode?: string;
+  /** Explicit additional filesystem roots; tools must still validate each path. */
+  readonly workspaceRoots?: readonly { readonly id: string; readonly path: string }[];
   emit(event: AgentEvent): void;
 }
 

@@ -574,8 +574,14 @@ test("mcp-server: todo ter-skop namespace unik server; BUKAN 'mcp-server'", asyn
     expect(new Set(after).size).toBe(2)
     for (const n of after) expect(n).toMatch(/^mcp-.+\.json$/)
   } finally {
-    const code = await c.exited().catch(() => null)
-    expect([0, null]).toContain(code)
+    const [code1, code2] = await Promise.all([
+      c.exited().catch(() => null),
+      c2.exited().catch(() => null),
+    ])
+    expect([0, null]).toContain(code1)
+    expect([0, null]).toContain(code2)
+    c.kill()
+    c2.kill()
     await cleanup(dir)
   }
 })

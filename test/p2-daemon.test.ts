@@ -913,6 +913,50 @@ describe("host daemon end-to-end", () => {
     expect(dead.alive).toBe(false)
   })
 
+  test("start kedua pada workspace yang sama ditolak tanpa mengganti endpoint daemon hidup", async () => {
+    const first = await startHost()
+    const firstEndpoint = readEndpoint(dir)
+    try {
+      await expect(
+        DaemonHost.start({ cwd: dir, feeds: { get: () => undefined, known: () => [] } }),
+      ).rejects.toThrow(/daemon sudah berjalan/)
+      expect(readEndpoint(dir)?.incarnation).toBe(firstEndpoint?.incarnation)
+      expect((await probeDaemon(dir)).alive).toBe(true)
+    } finally {
+      await first.shutdown("test")
+    }
+  })
+
+  test("kegagalan heartbeat dicatat dan tidak mematikan daemon", async () => {
+    const warnings: string[] = []
+    let writeCount = 0
+    const host = await DaemonHost.start({
+      cwd: dir,
+      feeds: { get: () => undefined, known: () => [] },
+      leaseIntervalMs: 1_000,
+      warn: (message) => warnings.push(message),
+      writeLease: (lease, cwd) => {
+        writeCount++
+        if (writeCount === 2) throw new Error("EPERM simulated")
+        return writeLease(lease, cwd)
+      },
+    })
+    try {
+      await Bun.sleep(1_100)
+      expect(
+        warnings.some(
+          (message) => message.includes("heartbeat lease gagal") && message.includes("EPERM"),
+        ),
+      ).toBe(true)
+      expect((await probeDaemon(dir)).alive).toBe(true)
+      await Bun.sleep(1_000)
+      expect(writeCount).toBe(3)
+      expect((await probeDaemon(dir)).alive).toBe(true)
+    } finally {
+      await host.shutdown("test")
+    }
+  })
+
   test("handshake: frontiers -> snapshot -> cursor -> replay -> penanda tail", async () => {
     await appendPresentationEvents("s1", dir, [toolStarted(1)])
     await appendPresentationEvents("s1", dir, [toolCompleted(2)])

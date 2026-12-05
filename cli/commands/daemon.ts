@@ -596,6 +596,20 @@ export async function startDaemonHostedRuntime(opts: {
     getHost: () => hostRef,
     getSession: () => sessionRef,
     isRunning: () => activeRunCtl !== null,
+    waitIfSettling: async () => {
+      // Hanya tunggu bila runState sudah keluar dari RUNNING (turn tuntas dan tinggal checkpoint/persist).
+      if (
+        activeRunCtl !== null &&
+        sessionRef &&
+        sessionRef.runState().status !== "RUNNING" &&
+        activeTurnPromise
+      ) {
+        await Promise.race([
+          activeTurnPromise.catch(() => {}),
+          new Promise<void>((r) => setTimeout(r, 3_000)),
+        ])
+      }
+    },
     buildSession: (bOpts) =>
       buildSession({
         ...bOpts,

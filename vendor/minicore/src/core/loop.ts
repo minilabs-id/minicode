@@ -400,6 +400,11 @@ export async function executeTurn(
       // Resolved per turn so a live getter reflects runtime mode changes
       // in the next tool context. Failed resolution is undefined (safe).
       permissionMode: resolvePermissionMode(s.permissionMode),
+      ...(typeof s.workspaceRoots === "function"
+        ? { workspaceRoots: s.workspaceRoots() }
+        : s.workspaceRoots
+          ? { workspaceRoots: s.workspaceRoots }
+          : {}),
     };
     let rawResults: readonly ToolResult[];
     try {

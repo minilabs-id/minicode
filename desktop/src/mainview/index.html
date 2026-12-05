@@ -21,7 +21,7 @@
             class="icon-btn tb-btn"
             title="Sembunyikan sidebar (Ctrl+B)"
             aria-label="Sembunyikan sidebar"
-          ><span class="ms-icon" aria-hidden="true">left_panel_close</span></button>
+          ><span class="ms-icon" aria-hidden="true">chevron_left</span></button>
           <span class="tb-brand">
             <img class="brand-icon" src="./icons/app-icon.svg" width="15" height="15" alt="" />
             <span>Minicode</span>
@@ -34,21 +34,7 @@
             aria-label="Sesi baru"
           ><span class="ms-icon" aria-hidden="true">add</span></button>
         </div>
-        <div id="tb-drag" class="tb-drag electrobun-webkit-app-region-drag">
-          <button
-            id="tb-repo"
-            type="button"
-            class="tb-repo-btn electrobun-webkit-app-region-no-drag hidden"
-            title="Pindah repositori (Ctrl+Shift+O)"
-            aria-label="Pindah repositori"
-            aria-haspopup="menu"
-            aria-expanded="false"
-          >
-            <span class="ms-icon" aria-hidden="true">folder</span>
-            <span id="tb-repo-label" class="tb-repo-label">—</span>
-            <span class="ms-icon tb-repo-caret" aria-hidden="true">expand_more</span>
-          </button>
-        </div>
+        <div id="tb-drag" class="tb-drag electrobun-webkit-app-region-drag"></div>
         <div class="tb-right electrobun-webkit-app-region-no-drag">
           <button
             id="win-min"
@@ -80,38 +66,67 @@
         <aside id="sidebar" class="app-sidebar" aria-label="Sidebar Minicode">
 
         <div class="sidebar-controls">
-          <button id="sb-new-session" type="button" class="sb-primary-btn" title="Mulai sesi baru (/new)">
-            <span class="ms-icon" aria-hidden="true">add</span>
-            <span>Sesi Baru</span>
-          </button>
-          <button
-            id="sb-workspace"
-            type="button"
-            class="sb-workspace-btn"
-            title="Pindah repositori (Ctrl+Shift+O)"
-            aria-haspopup="menu"
-            aria-expanded="false"
-          >
-            <span class="ms-icon sb-ws-icon" aria-hidden="true">folder</span>
-            <span class="sb-ws-info">
-              <span id="sb-cwd-label" class="sb-ws-name">—</span>
-              <span id="sb-cwd-path" class="sb-ws-path"></span>
-            </span>
-            <span class="ms-icon sb-ws-caret" aria-hidden="true">unfold_more</span>
-          </button>
-          <div class="sb-search-wrap">
-            <span class="ms-icon" aria-hidden="true">search</span>
-            <input
-              id="sb-search"
-              type="search"
-              class="sb-search-input"
-              placeholder="Cari riwayat sesi..."
-              spellcheck="false"
-            />
+          <div class="sb-workspace-box">
+            <button
+              id="sb-workspace"
+              type="button"
+              class="sb-workspace-btn"
+              title="Pindah repositori (Ctrl+Shift+O)"
+              aria-haspopup="menu"
+              aria-expanded="false"
+            >
+              <span class="ms-icon sb-ws-icon" aria-hidden="true">folder</span>
+              <span class="sb-ws-info">
+                <span id="sb-cwd-label" class="sb-ws-name">—</span>
+                <span id="sb-cwd-path" class="sb-ws-path"></span>
+              </span>
+              <span class="ms-icon sb-ws-caret" aria-hidden="true">keyboard_arrow_down</span>
+            </button>
+            <div id="repo-menu" class="repo-menu hidden" role="menu" aria-label="Pilih repositori"></div>
           </div>
         </div>
 
-        <div id="sb-sessions" class="sidebar-sessions" role="list" aria-label="Riwayat Sesi"></div>
+        <div id="sb-history" class="sb-history">
+          <div id="sb-head" class="sb-sessions-head">
+            <span id="sb-head-label" class="sb-group-title sb-head-label">Riwayat Sesi</span>
+            <div id="sb-head-actions" class="sb-head-actions">
+              <button
+                id="sb-new-session"
+                type="button"
+                class="sb-head-icon-btn"
+                title="Mulai sesi baru (/new)"
+                aria-label="Sesi baru"
+              ><span class="ms-icon" aria-hidden="true">add</span></button>
+              <button
+                id="sb-search-toggle"
+                type="button"
+                class="sb-head-icon-btn"
+                title="Cari riwayat sesi"
+                aria-label="Cari riwayat sesi"
+                aria-expanded="false"
+              ><span class="ms-icon" aria-hidden="true">search</span></button>
+            </div>
+            <div id="sb-search-wrap" class="sb-search-wrap hidden">
+              <span class="ms-icon" aria-hidden="true">search</span>
+              <input
+                id="sb-search"
+                type="search"
+                class="sb-search-input"
+                placeholder="Cari riwayat sesi..."
+                spellcheck="false"
+              />
+              <button
+                id="sb-search-close"
+                type="button"
+                class="sb-search-close"
+                title="Tutup pencarian (Esc)"
+                aria-label="Tutup pencarian"
+              ><span class="ms-icon" aria-hidden="true">close</span></button>
+            </div>
+          </div>
+
+          <div id="sb-sessions" class="sidebar-sessions" role="list" aria-label="Riwayat Sesi"></div>
+        </div>
 
         <div class="sidebar-footer">
           <button
@@ -128,6 +143,10 @@
           role="separator"
           aria-orientation="vertical"
           aria-label="Ubah lebar sidebar"
+          aria-valuemin="180"
+          aria-valuemax="440"
+          aria-valuenow="248"
+          tabindex="0"
           title="Seret untuk ubah lebar sidebar (klik ganda untuk reset)"
         ></div>
       </aside>
@@ -164,13 +183,13 @@
                   type="button"
                   class="icon-btn"
                   title="Lampirkan gambar (atau Ctrl+V screenshot)"
-                ><span class="ms-icon" aria-hidden="true">attach_file</span></button>
+                ><span class="ms-icon" aria-hidden="true">add</span></button>
                 <button
                   id="btn-send-stop"
                   type="button"
                   class="send-btn"
                   title="Kirim pesan (Enter)"
-                ><span class="ms-icon" aria-hidden="true">arrow_upward</span></button>
+                ><span class="ms-icon" aria-hidden="true">play_arrow</span></button>
               </div>
             </div>
           </div>
@@ -193,7 +212,6 @@
     </div>
 
     <div id="sb-menu" class="sb-menu hidden" role="menu" aria-label="Menu sesi"></div>
-    <div id="repo-menu" class="sb-menu repo-menu hidden" role="menu" aria-label="Pilih repositori"></div>
     <div id="modal-backdrop" class="modal-backdrop hidden"></div>
     <div id="runtime-backdrop" class="modal-backdrop runtime hidden"></div>
     <script type="module" src="./index.js"></script>

@@ -1,4 +1,4 @@
-import { resolve } from "node:path"
+import { isAbsolute, resolve } from "node:path"
 import { cwd } from "node:process"
 import type { PermissionHandler, ToolCall } from "#minicore"
 import type {
@@ -141,6 +141,13 @@ const INTERNAL_WRITE_TOOLS: ReadonlySet<string> = INTERNAL_WRITE_TOOL_NAMES
 
 // Tool tulis workspace (path-serialized) yang dijail path-nya & auto-allowed.
 const FILE_WRITE_TOOLS: ReadonlySet<string> = FILE_WRITE_TOOL_NAMES
+const ADDITIONAL_ROOT_FILE_TOOLS = new Set([
+  "read_file",
+  "read_image",
+  "write_file",
+  "edit",
+  "apply_patch",
+])
 
 // Subset internal-write tanpa prompt di mode `ask`. `write_memory`/`forget_memory`
 // dikecualikan (MEMORY.md persist lintas sesi); `submit_result` termasuk (tanpa efek samping).
@@ -866,6 +873,10 @@ export function createPermissionHandler(
   opts: {
     mode?: PermissionMode
     root?: string
+    /** Tambahan root filesystem yang hanya berlaku saat unrestricted. */
+    workspaceRoots?:
+      | readonly { readonly id: string; readonly path: string }[]
+      | (() => readonly { readonly id: string; readonly path: string }[])
     ask?: PermissionAsk
     /** Teruskan flag --allow-local-config: allowlist lokal hanya dibaca bila
      * operator opt-in (default deny — repo tak bisa memberi dirinya always). */
@@ -926,6 +937,15 @@ export function createPermissionHandler(
   const restrictBash = opts.restrictBash === true
   const allowNonTtyAsk = opts.allowNonTtyAsk === true
   const root = resolve(opts.root ?? cwd())
+  const getWorkspaceRoots: () => readonly { readonly id: string; readonly path: string }[] =
+    typeof opts.workspaceRoots === "function"
+      ? opts.workspaceRoots
+      : () =>
+          (opts.workspaceRoots as
+            | readonly { readonly id: string; readonly path: string }[]
+            | undefined) ?? []
+  const workspaceRoots = () =>
+    getWorkspaceRoots().map((entry) => ({ id: entry.id, path: resolve(entry.path) }))
   const approvalBindings = opts.approvalBindings
   const askUser = opts.ask
   const allowLocal = opts.allowLocalConfig === true
@@ -1406,7 +1426,12 @@ export function createPermissionHandler(
       // sebelum mengizinkan operasi baca di dalam workspace (INV-WM1).
       const enforceJail =
         (_deps as { enforceJail?: boolean } | null | undefined)?.enforceJail === true
-      if (state.mode === "unrestricted" && !enforceJail) return "allow"
+      const unrestricted = state.mode === "unrestricted" && !enforceJail
+      const activeWorkspaceRoots = unrestricted ? workspaceRoots() : []
+      // Secondary file roots must never become process execution authority.
+      if (activeWorkspaceRoots.length > 0 && (call.name === "bash" || call.name === "code_run")) {
+        return deny(call, "workspace grant active: bash and code_run are disabled")
+      }
 
       // Jail groups dari TOOL_CONTRACTS (tool tulis baru otomatis masuk, tak fail-open).
       // Jail mendahului allow-all, realpath-based: symlink keluar tetap tertangkap.
@@ -1421,23 +1446,76 @@ export function createPermissionHandler(
               ]
             : [(earlyArgs?.path as string) ?? ""]
         if (call.name === "move_file" && (!targets[0] || !targets[1])) return "deny"
-        for (const p of targets) {
-          if (!p) return "deny"
-          if (isRealPathOutsideRoot(p, root)) return deny(call, "jail: outside workspace")
-          if (isSensitive(p) || isSensitiveReal(p, root)) return deny(call, "jail: sensitive file")
+        for (const rawPath of targets) {
+          if (!rawPath) return "deny"
+          const alias = /^@([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:[\\/](.*))?$/.exec(rawPath)
+          const extra =
+            unrestricted && alias && ADDITIONAL_ROOT_FILE_TOOLS.has(call.name)
+              ? activeWorkspaceRoots.find((candidate) => candidate.id === alias[1])
+              : undefined
+          if (alias && !extra) return deny(call, "jail: unknown or unsupported workspace alias")
+          const targetRoot = extra?.path ?? root
+          const targetPath = extra ? resolve(targetRoot, alias?.[2] ?? "") : rawPath
+          if (extra && (!alias?.[2] || alias[2].split(/[\\/]/).some((part) => part === ".."))) {
+            return deny(call, "jail: invalid additional workspace path")
+          }
+          if (!unrestricted && isRealPathOutsideRoot(targetPath, targetRoot)) {
+            return deny(call, "jail: outside workspace")
+          }
+          if (unrestricted && !extra && isRealPathOutsideRoot(targetPath, targetRoot)) {
+            return deny(call, "jail: outside workspace; select an additional workspace root")
+          }
+          if (isSensitive(targetPath) || isSensitiveReal(targetPath, targetRoot)) {
+            return deny(call, "jail: sensitive file")
+          }
         }
       }
-      if (LSP_FILE_JAIL_TOOL_NAMES.has(call.name) || call.name === "dep_graph") {
-        // Semua tool LSP (termasuk lsp_rename) + dep_graph menerima `path` opsional.
-        const f = (earlyArgs?.path as string) ?? (earlyArgs?.file as string) ?? ""
-        if (f && isRealPathOutsideRoot(f, root)) return deny(call, "jail: outside workspace")
-        if (f && (isSensitive(f) || isSensitiveReal(f, root)))
-          return deny(call, "jail: sensitive file")
-      }
       const cwdArg = (earlyArgs?.cwd as string) ?? ""
+      if (LSP_FILE_JAIL_TOOL_NAMES.has(call.name) || call.name === "dep_graph") {
+        // Tool LSP tetap primary-only. dep_graph dapat memakai search-root alias
+        // tambahan, tetapi hanya saat unrestricted.
+        const f = (earlyArgs?.path as string) ?? (earlyArgs?.file as string) ?? ""
+        const cwdAlias =
+          call.name === "dep_graph" && typeof cwdArg === "string"
+            ? /^@([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:[\\/](.*))?$/.exec(cwdArg)
+            : null
+        const graphExtra =
+          unrestricted && cwdAlias
+            ? activeWorkspaceRoots.find((candidate) => candidate.id === cwdAlias[1])
+            : undefined
+        if (cwdAlias && !graphExtra)
+          return deny(call, "jail: unknown or unavailable workspace alias")
+        const pathRoot = graphExtra ? resolve(graphExtra.path, cwdAlias?.[2] ?? ".") : root
+        const target = f && !isAbsolute(f) && graphExtra ? resolve(pathRoot, f) : f
+        if (f && isRealPathOutsideRoot(target, pathRoot))
+          return deny(call, "jail: outside workspace")
+        if (f && (isSensitive(target) || isSensitiveReal(target, pathRoot))) {
+          return deny(call, "jail: sensitive file")
+        }
+      }
       if (cwdArg && CWD_JAIL_TOOL_NAMES.has(call.name)) {
-        if (isCwdOutsideRoot(cwdArg, root) || isRealPathOutsideRoot(cwdArg, root))
+        const alias = /^@([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:[\\/](.*))?$/.exec(cwdArg)
+        const extra =
+          unrestricted &&
+          alias &&
+          (call.name === "glob" || call.name === "grep" || call.name === "dep_graph")
+            ? activeWorkspaceRoots.find((candidate) => candidate.id === alias[1])
+            : undefined
+        if (alias && !extra) return deny(call, "jail: unknown or unavailable workspace alias")
+        const directory = extra ? resolve(extra.path, alias?.[2] ?? ".") : resolve(root, cwdArg)
+        if (extra && alias?.[2]?.split(/[\\/]/).some((part) => part === "..")) {
+          return deny(call, "jail: invalid additional workspace path")
+        }
+        if (
+          (!unrestricted || !extra) &&
+          (isCwdOutsideRoot(cwdArg, root) || isRealPathOutsideRoot(directory, root))
+        ) {
           return deny(call, "jail: cwd outside workspace")
+        }
+        const directoryRoot = extra?.path ?? root
+        if (isSensitive(directory) || isSensitiveReal(directory, directoryRoot)) {
+          return deny(call, "jail: sensitive directory")
+        }
       }
       // git_commit: path yang di-stage juga dijail, bukan hanya cwd.
       if (call.name === "git_commit" && Array.isArray(earlyArgs?.paths)) {
@@ -1468,8 +1546,19 @@ export function createPermissionHandler(
                 (earlyArgs?.destination as string) ?? (earlyArgs?.to as string) ?? "",
               ] as const)
             : ([(earlyArgs?.path as string) ?? ""] as const)
-        if (rawTargets.some((p) => p !== "" && (isOwnedHook(p) || isOwnedHookReal(p, root)))) {
-          return deny(call, "jail: owned state")
+        for (const rawPath of rawTargets) {
+          if (!rawPath) continue
+          const alias = /^@([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:[\\/](.*))?$/.exec(rawPath)
+          const extra =
+            unrestricted && alias
+              ? activeWorkspaceRoots.find((candidate) => candidate.id === alias[1])
+              : undefined
+          if (alias && !extra) return deny(call, "jail: unknown or unavailable workspace alias")
+          const targetRoot = extra?.path ?? root
+          const targetPath = extra ? resolve(targetRoot, alias?.[2] ?? "") : rawPath
+          if (isOwnedHook(targetPath) || isOwnedHookReal(targetPath, targetRoot)) {
+            return deny(call, "jail: owned state")
+          }
         }
       }
 

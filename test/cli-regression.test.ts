@@ -7,10 +7,14 @@
 //   B3 driver REPL lama — session.config tidak ada di kernel, jadi
 //      Shift+Tab hanya mengubah label header sementara mode permission tetap.
 import { describe, expect, test } from "bun:test"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type { ModelProvider } from "#minicore/core/provider.ts"
 import { handleBuiltinCommand } from "../cli/commands.ts"
 import { createMinicodeSession, type PermissionControl } from "../src/app/session.ts"
 import { createPermissionHandler, type PermissionMode } from "../src/policy/permission.ts"
+import { writeFileTool } from "../src/tools/write_file.ts"
 import { captureOutput } from "./helpers/capture.ts"
 
 const fakeProvider: ModelProvider = {
@@ -110,6 +114,110 @@ describe("B3 — permission mode bisa diubah saat runtime", () => {
     expect(ctl!.getMode()).toBe("auto")
     ctl!.setMode("plan")
     expect(ctl!.getMode()).toBe("plan")
+  })
+
+  test("workspace roots runtime grant reaches live file permission checks and revoke clears it", async () => {
+    const primary = await mkdtemp(join(tmpdir(), "mc-root-live-primary-"))
+    const extra = await mkdtemp(join(tmpdir(), "mc-root-live-extra-"))
+    let ctl: PermissionControl | undefined
+    let setWorkMode: ((mode: "DISCUSS" | "EXECUTE") => void) | undefined
+    let session!: Awaited<ReturnType<typeof createMinicodeSession>>
+    const events: string[] = []
+    const executionResults: unknown[] = []
+    let userTurnToolStep = 0
+    const provider: ModelProvider = {
+      ...fakeProvider,
+      async *stream(request) {
+        const isUserTurn = JSON.stringify(request.messages).includes("write to approved extra root")
+        if (!isUserTurn) {
+          yield { type: "text", text: "title" }
+          yield { type: "finish", reason: "stop" }
+          return
+        }
+        userTurnToolStep++
+        if (userTurnToolStep === 1) {
+          yield {
+            type: "tool_call",
+            id: "write-extra",
+            name: "write_file",
+            args: { path: "@extra/ok.txt", content: "ok" },
+          }
+          yield { type: "finish", reason: "tool_calls" }
+          return
+        }
+        yield { type: "text", text: "done" }
+        yield { type: "finish", reason: "stop" }
+      },
+    }
+    try {
+      session = await createMinicodeSession({
+        provider,
+        tools: [writeFileTool],
+        cwd: primary,
+        permissionMode: "auto",
+        onPermissions: (control) => {
+          ctl = control
+        },
+        onWorkMode: (control) => {
+          setWorkMode = control.setWorkMode
+        },
+      })
+      session.events.on("*", (event) => events.push(event.type))
+      session.events.on("execution:completed", (event) =>
+        executionResults.push(event.execution.result),
+      )
+      ctl!.setMode("unrestricted")
+      setWorkMode!("EXECUTE")
+      await ctl!.setWorkspaceRoots!([{ id: "extra", path: extra }])
+      await session.run("write to approved extra root")
+      expect(userTurnToolStep).toBe(2)
+      expect(events).toContain("execution:started")
+      expect(executionResults).toHaveLength(1)
+      expect(executionResults[0]).toMatchObject({ content: expect.stringContaining("wrote") })
+      expect(await readFile(join(extra, "ok.txt"), "utf8")).toBe("ok")
+      expect(await ctl!.getMode()).toBe("unrestricted")
+      ctl!.setMode("auto")
+      expect(ctl!.getWorkspaceRoots!()).toHaveLength(0)
+    } finally {
+      await rm(primary, { recursive: true, force: true })
+      await rm(extra, { recursive: true, force: true })
+    }
+  })
+
+  test("workspace roots runtime grant requires unrestricted EXECUTE and revoke wins validation race", async () => {
+    const primary = await mkdtemp(join(tmpdir(), "mc-root-primary-"))
+    const extra = await mkdtemp(join(tmpdir(), "mc-root-extra-"))
+    let ctl: PermissionControl | undefined
+    let setWorkMode: ((mode: "DISCUSS" | "EXECUTE") => void) | undefined
+    try {
+      await createMinicodeSession({
+        provider: fakeProvider,
+        tools: [],
+        cwd: primary,
+        permissionMode: "auto",
+        onPermissions: (control) => {
+          ctl = control
+        },
+        onWorkMode: (control) => {
+          setWorkMode = control.setWorkMode
+        },
+      })
+      await expect(ctl!.setWorkspaceRoots!([{ id: "extra", path: extra }])).rejects.toThrow(
+        "require unrestricted",
+      )
+      ctl!.setMode("unrestricted")
+      setWorkMode!("EXECUTE")
+      await ctl!.setWorkspaceRoots!([{ id: "extra", path: extra }])
+      expect(ctl!.getWorkspaceRoots!()).toHaveLength(1)
+
+      const late = ctl!.setWorkspaceRoots!([{ id: "extra", path: extra }])
+      ctl!.setMode("auto")
+      await expect(late).rejects.toThrow("mode changed")
+      expect(ctl!.getWorkspaceRoots!()).toHaveLength(0)
+    } finally {
+      await rm(primary, { recursive: true, force: true })
+      await rm(extra, { recursive: true, force: true })
+    }
   })
 
   test("__setMode/__getMode punya implementasi nyata, bukan cast kosong", () => {

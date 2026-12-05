@@ -86,6 +86,7 @@ export interface DaemonClientOptions {
   target: ConnectTarget
   capability: string
   consumer: string
+  helloTimeoutMs?: number
 }
 
 export class DaemonClient {
@@ -155,8 +156,13 @@ export class DaemonClient {
       s.once("error", reject)
     })
     const client = new DaemonClient(sock)
-    await client.hello(opts.capability, opts.consumer)
-    return client
+    try {
+      await client.hello(opts.capability, opts.consumer, opts.helloTimeoutMs ?? 2_000)
+      return client
+    } catch (error) {
+      client.#abort("hello-failed")
+      throw error
+    }
   }
 
   on(fn: (e: ClientEvent) => void): () => void {
@@ -179,27 +185,45 @@ export class DaemonClient {
     this.#sock.write(encodeFrame(msg))
   }
 
+  #abort(reason: string): void {
+    const wasClosed = this.#closed
+    this.#closed = true
+    this.#phases.clear()
+    if (!this.#sock.destroyed) this.#sock.destroy()
+    if (!wasClosed) this.#emit({ kind: "closed", reason })
+  }
+
   async hello(
     capability: string,
     consumer: string,
     timeoutMs = 2_000,
   ): Promise<Extract<ServerMessage, { t: "welcome" }>> {
+    let off = (): void => {}
+    let timer: ReturnType<typeof setTimeout> | undefined
     const gotWelcome = new Promise<Extract<ServerMessage, { t: "welcome" }>>((resolve, reject) => {
-      const off = this.on((e) => {
-        if (e.kind === "message" && e.msg.t === "welcome") {
-          off()
-          resolve(e.msg)
-        } else if (e.kind === "message" && e.msg.t === "error") {
-          off()
-          reject(new Error(`${e.msg.code}: ${e.msg.message}`))
+      const finish = (fn: () => void): void => {
+        if (timer) clearTimeout(timer)
+        off()
+        fn()
+      }
+      off = this.on((e) => {
+        if (e.kind === "message") {
+          if (e.msg.t === "welcome") {
+            const welcome = e.msg as Extract<ServerMessage, { t: "welcome" }>
+            finish(() => resolve(welcome))
+          } else if (e.msg.t === "error") {
+            const err = e.msg as Extract<ServerMessage, { t: "error" }>
+            finish(() => reject(new Error(`${err.code}: ${err.message}`)))
+          }
         } else if (e.kind === "closed") {
-          off()
-          reject(new Error(`koneksi ditutup saat hello: ${e.reason}`))
+          finish(() => reject(new Error(`koneksi ditutup saat hello: ${e.reason}`)))
         }
       })
+      timer = setTimeout(() => finish(() => reject(new Error("hello timeout"))), timeoutMs)
+      timer.unref?.()
     })
     this.#send({ t: "hello", protocol: DAEMON_PROTOCOL, cap: capability, consumer })
-    this.welcome = await withTimeout(gotWelcome, timeoutMs, "hello timeout")
+    this.welcome = await gotWelcome
     return this.welcome
   }
 
@@ -289,6 +313,9 @@ export class DaemonClient {
     id = `int-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     timeoutMs = 15_000,
   ): Promise<Extract<ServerMessage, { t: "interactive_result" }>> {
+    if (this.#pendingInteractive.has(id)) {
+      return Promise.reject(new Error(`interactive ID sudah pending: ${id}`))
+    }
     let cleanup = (): void => {}
     const waiter = new Promise<Extract<ServerMessage, { t: "interactive_result" }>>(
       (resolve, reject) => {

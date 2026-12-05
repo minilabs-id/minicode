@@ -2291,6 +2291,8 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
             setToolPermissionMode?.(m)
           },
           getMode: () => ctl.getMode(),
+          setWorkspaceRoots: (roots) => ctl.setWorkspaceRoots?.(roots) ?? Promise.resolve(),
+          getWorkspaceRoots: () => ctl.getWorkspaceRoots?.() ?? [],
           getRestrictBash: () => ctl.getRestrictBash?.() ?? false,
         }
       },

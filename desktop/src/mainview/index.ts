@@ -16,6 +16,7 @@ import type {
   DesktopRecentWorkspaceDto,
   DesktopSessionListDto,
   DesktopSessionStateDto,
+  DesktopWorkMode,
   DesktopWorkspaceMetaDto,
   MinicodeDesktopRPC,
 } from "../shared/rpc.ts"
@@ -25,8 +26,10 @@ import {
   resolveDeviconForTool,
 } from "./devicons.ts"
 import {
+  buildTurnDisplayBlocks,
   clampSidebarWidth,
   computeDraggedSidebarWidth,
+  computeKeyboardSidebarWidth,
   countArchivedSessions,
   extractProviderSiteName,
   FOOTER_HIDE_ORDER,
@@ -35,7 +38,9 @@ import {
   groupSidebarSessions,
   resolveSidebarSessionTitle,
   SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MAX_WIDTH,
   type SidebarSessionInput,
+  type TurnActivityCluster,
 } from "./format.ts"
 import {
   escapeHtml,
@@ -62,7 +67,6 @@ import {
   summarizeToolGroup,
   type ActivityStatus,
   type DesktopActivityItem,
-  type DesktopTurnSegment,
   type DesktopTurnView,
 } from "./store.ts"
 
@@ -88,6 +92,8 @@ let activeModal:
   | null = null
 let cachedMeta: DesktopWorkspaceMetaDto | null = null
 let cachedSessions: DesktopSessionListDto | null = null
+let daemonActionPending = false
+let workModeBeforeUnrestricted: DesktopWorkMode | null = null
 let recentWorkspaces: DesktopRecentWorkspaceDto[] = []
 let repoMenuOpen = false
 let repoSwitching = false
@@ -109,8 +115,9 @@ let providerDraft = {
   models: "",
   auth: "apiKey" as "apiKey" | "oauth",
 }
+type ClusterPanelKind = "thinking" | "tools" | "subagent"
 const expandedActs = new Set<string>()
-const expandedToolGroups = new Set<string>()
+const expandedClusterPanels = new Map<string, ClusterPanelKind>()
 let liveRenderScheduled = false
 let pendingLiveScroll = false
 let footerReflowScheduled = false
@@ -125,6 +132,13 @@ const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) 
 const elLayout = $<HTMLElement>("layout")
 const elSidebar = $<HTMLElement>("sidebar")
 const elSidebarBackdrop = $<HTMLElement>("sidebar-backdrop")
+const elSidebarHistory = $<HTMLElement>("sb-history")
+const elSidebarHead = $<HTMLElement>("sb-head")
+const elSidebarHeadLabel = $<HTMLElement>("sb-head-label")
+const elSidebarHeadActions = $<HTMLElement>("sb-head-actions")
+const elSidebarSearchToggle = $<HTMLButtonElement>("sb-search-toggle")
+const elSidebarSearchWrap = $<HTMLElement>("sb-search-wrap")
+const elSidebarSearchClose = $<HTMLButtonElement>("sb-search-close")
 const elSidebarSessions = $<HTMLElement>("sb-sessions")
 const elSidebarMenu = $<HTMLElement>("sb-menu")
 const elRepoMenu = $<HTMLElement>("repo-menu")
@@ -136,8 +150,6 @@ const elSidebarToggle = $<HTMLButtonElement>("sb-toggle")
 const elSidebarResizer = $<HTMLElement>("sb-resizer")
 const elTbNewSession = $<HTMLButtonElement>("tb-new-session")
 const elTbDrag = $<HTMLElement>("tb-drag")
-const elTbRepo = $<HTMLButtonElement>("tb-repo")
-const elTbRepoLabel = $<HTMLElement>("tb-repo-label")
 const elWinMin = $<HTMLButtonElement>("win-min")
 const elWinMax = $<HTMLButtonElement>("win-max")
 const elWinClose = $<HTMLButtonElement>("win-close")
@@ -201,6 +213,7 @@ let sidebarDrawerOpen = false
 let sidebarResizeActive = false
 let wasNarrowMode = window.innerWidth < SIDEBAR_NARROW_BREAKPOINT
 let sidebarSearchQuery = ""
+let sidebarSearchOpen = false
 
 function msIcon(name: string, extraCls = ""): string {
   const cls = extraCls ? `ms-icon ${extraCls}` : "ms-icon"
@@ -221,11 +234,20 @@ function syncStaticLangUi(): void {
   if (sbSearch) {
     sbSearch.placeholder = isEn ? "Search sessions..." : "Cari riwayat sesi..."
   }
+  const sbSearchToggle = document.getElementById("sb-search-toggle") as HTMLButtonElement | null
+  if (sbSearchToggle) {
+    sbSearchToggle.title = isEn ? "Search session history" : "Cari riwayat sesi"
+    sbSearchToggle.setAttribute("aria-label", sbSearchToggle.title)
+  }
+  const sbSearchClose = document.getElementById("sb-search-close") as HTMLButtonElement | null
+  if (sbSearchClose) {
+    sbSearchClose.title = isEn ? "Close search (Esc)" : "Tutup pencarian (Esc)"
+    sbSearchClose.setAttribute("aria-label", isEn ? "Close search" : "Tutup pencarian")
+  }
   const newSessBtn = document.getElementById("sb-new-session") as HTMLButtonElement | null
   if (newSessBtn) {
     newSessBtn.title = isEn ? "Start new session (/new)" : "Mulai sesi baru (/new)"
-    const span = newSessBtn.querySelector("span:last-child")
-    if (span) span.textContent = isEn ? "New Session" : "Sesi Baru"
+    newSessBtn.setAttribute("aria-label", isEn ? "New session" : "Sesi baru")
   }
   const tbNewSess = document.getElementById("tb-new-session") as HTMLButtonElement | null
   if (tbNewSess) {
@@ -247,6 +269,7 @@ function syncStaticLangUi(): void {
     attachBtn.title = isEn
       ? "Attach image (or Ctrl+V screenshot)"
       : "Lampirkan gambar (atau Ctrl+V screenshot)"
+    attachBtn.setAttribute("aria-label", isEn ? "Attach image" : "Lampirkan gambar")
   }
   $("f-workmode").title = isEn ? "Switch WorkMode (Tab)" : "Ganti WorkMode (Tab)"
   $("f-model").title = isEn ? "Select Model" : "Pilih Model"
@@ -279,11 +302,6 @@ function getSlashCommands(): Array<{ cmd: string; desc: string; run: () => void 
       desc: isEn
         ? "Switch or open repository folder (Ctrl+Shift+O)"
         : "Pindah atau pilih folder repositori (Ctrl+Shift+O)",
-      run: () => openRepoSwitcherFromCommand(),
-    },
-    {
-      cmd: "/workspace",
-      desc: isEn ? "Switch or open repository folder" : "Pindah atau pilih folder repositori",
       run: () => openRepoSwitcherFromCommand(),
     },
     {
@@ -390,6 +408,9 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
       daemonStatus: (info) => {
         const wasRunning = state.live?.runState.status === "RUNNING"
         markDaemonDisconnectedInStore(state, info)
+        if (activeModal?.kind === "settings" && activeModal.tab === "workspace") {
+          renderSettingsPane("workspace", true)
+        }
         if (wasRunning && (!info.alive || !info.connected)) {
           renderTranscript(false)
           syncTurnTimer()
@@ -641,14 +662,17 @@ function renderSendStopBtn(): void {
   if (mode === "stop") {
     btn.innerHTML = msIcon("stop")
     btn.title = tr("Hentikan run (Esc)", "Stop run (Esc)")
+    btn.setAttribute("aria-label", tr("Hentikan run", "Stop run"))
     btn.classList.add("stop")
   } else if (mode === "steer") {
     btn.innerHTML = msIcon("subdirectory_arrow_right")
     btn.title = tr("Steer ke langkah berikutnya (Enter)", "Steer next step (Enter)")
+    btn.setAttribute("aria-label", tr("Arahkan langkah berikutnya", "Steer next step"))
     btn.classList.remove("stop")
   } else {
-    btn.innerHTML = msIcon("arrow_upward")
+    btn.innerHTML = msIcon("play_arrow")
     btn.title = tr("Kirim pesan (Enter)", "Send message (Enter)")
+    btn.setAttribute("aria-label", tr("Kirim pesan", "Send message"))
     btn.classList.remove("stop")
   }
 }
@@ -663,6 +687,8 @@ function permModeIcon(pm: string): string {
       return "visibility"
     case "plan":
       return "architecture"
+    case "unrestricted":
+      return "lock_open"
     default:
       return "shield"
   }
@@ -678,7 +704,7 @@ function setCachedInnerHtml(key: string, el: HTMLElement, html: string): boolean
 function renderFooter(): void {
   const fTimer = $("f-timer")
   const running = state.live?.runState.status === "RUNNING"
-  const timerHtml = `${msIcon(running ? "progress_activity" : "schedule", running ? "spin" : "")}<span>${formatTimerClock()}</span>`
+  const timerHtml = `${msIcon(running ? "auto_awesome" : "schedule", running ? "footer-sparkle" : "")}<span>${formatTimerClock()}</span>`
   setCachedInnerHtml("f-timer", fTimer, timerHtml)
   fTimer.classList.toggle("active", running)
 
@@ -773,6 +799,8 @@ function isNarrowSidebarMode(): boolean {
 function applySidebarWidth(width: number): void {
   const clamped = clampSidebarWidth(width, window.innerWidth)
   elSidebar.style.setProperty("--sidebar-width", `${clamped}px`)
+  elSidebarResizer.setAttribute("aria-valuenow", String(clamped))
+  elSidebarResizer.setAttribute("aria-valuemax", String(clampSidebarWidth(SIDEBAR_MAX_WIDTH, window.innerWidth)))
 }
 
 function syncSidebarLayout(): void {
@@ -810,8 +838,9 @@ function syncSidebarLayout(): void {
   )
   elSidebarToggle.setAttribute("aria-expanded", String(expanded))
   const toggleIcon = elSidebarToggle.querySelector(".ms-icon")
-  if (toggleIcon) toggleIcon.textContent = expanded ? "left_panel_close" : "left_panel_open"
+  if (toggleIcon) toggleIcon.textContent = expanded ? "chevron_left" : "chevron_right"
   elTbNewSession.classList.toggle("hidden", expanded)
+  if (!expanded) closeRepoMenu()
   if (typeof requestAnimationFrame !== "undefined") {
     requestAnimationFrame(() => layoutResponsiveFooter())
   }
@@ -835,27 +864,12 @@ function renderSidebarMeta(): void {
   elSidebarCwdPath.textContent = repoSwitching ? fullCwd : parentPath
   elSidebarWorkspace.title = fullCwd
     ? isEn
-      ? `Repository: ${fullCwd} (click to switch)`
-      : `Repositori: ${fullCwd} (klik untuk pindah)`
+      ? `Repository: ${fullCwd} (click or Ctrl+Shift+O to switch)`
+      : `Repositori: ${fullCwd} (klik atau Ctrl+Shift+O untuk pindah)`
     : isEn
       ? "Switch repository"
       : "Pindah repositori"
   elSidebarWorkspace.disabled = repoSwitching
-
-  if (name === "—" && !repoSwitching) {
-    elTbRepo.classList.add("hidden")
-  } else {
-    elTbRepo.classList.remove("hidden")
-    elTbRepoLabel.textContent = repoSwitching ? (isEn ? "Opening..." : "Membuka...") : name
-    elTbRepo.title = fullCwd
-      ? isEn
-        ? `Active repository: ${fullCwd} (Ctrl+Shift+O)`
-        : `Repositori aktif: ${fullCwd} (Ctrl+Shift+O)`
-      : isEn
-        ? "Switch repository"
-        : "Pindah repositori"
-    elTbRepo.disabled = repoSwitching
-  }
 }
 
 function closeRepoMenu(): void {
@@ -864,43 +878,34 @@ function closeRepoMenu(): void {
   elRepoMenu.classList.add("hidden")
   elRepoMenu.innerHTML = ""
   elSidebarWorkspace.setAttribute("aria-expanded", "false")
-  elTbRepo.setAttribute("aria-expanded", "false")
 }
 
-function renderRepoMenu(anchor: HTMLElement): void {
+function renderRepoMenu(): void {
   closeSessionMenu()
   const isEn = state.lang === "en"
   const activeCwd = state.live?.cwd ?? state.daemon?.cwd ?? ""
-  const list: DesktopRecentWorkspaceDto[] = [...recentWorkspaces]
-  if (activeCwd && !list.some((w) => sameWorkspaceCwd(w.cwd, activeCwd))) {
-    const split = splitWorkspacePath(activeCwd)
-    list.unshift({ cwd: activeCwd, name: split.name, parentPath: split.parentPath })
-  }
+  // Tampilkan hanya repositori lain agar tidak menduplikasi repo aktif yang sudah terlihat di tombol atas.
+  const others = recentWorkspaces.filter((w) => !sameWorkspaceCwd(w.cwd, activeCwd))
 
-  const rowsHtml = list
-    .map((w) => {
-      const isCur = sameWorkspaceCwd(w.cwd, activeCwd)
-      const removeBtn = isCur
-        ? ""
-        : `<button type="button" class="repo-menu-rm" data-repo-rm="${escapeHtml(w.cwd)}" title="${isEn ? "Remove from recent" : "Hapus dari daftar"}" aria-label="${isEn ? "Remove from recent" : "Hapus dari daftar"}">${msIcon("close")}</button>`
-      return (
+  const rowsHtml = others
+    .map(
+      (w) =>
         `<div class="repo-menu-row">` +
-        `<button type="button" class="repo-menu-item${isCur ? " active" : ""}" role="menuitem" data-repo-cwd="${escapeHtml(w.cwd)}" title="${escapeHtml(w.cwd)}">` +
-        `${msIcon(isCur ? "folder_open" : "folder")}` +
+        `<button type="button" class="repo-menu-item" role="menuitem" data-repo-cwd="${escapeHtml(w.cwd)}" title="${escapeHtml(w.cwd)}">` +
+        `${msIcon("folder")}` +
         `<span class="repo-menu-info">` +
         `<span class="repo-menu-name">${escapeHtml(w.name)}</span>` +
         `${w.parentPath ? `<span class="repo-menu-path">${escapeHtml(w.parentPath)}</span>` : ""}` +
         `</span>` +
-        `${isCur ? msIcon("check", "repo-menu-check") : ""}` +
-        `</button>${removeBtn}</div>`
-      )
-    })
+        `</button>` +
+        `<button type="button" class="repo-menu-rm" data-repo-rm="${escapeHtml(w.cwd)}" title="${isEn ? "Remove from recent" : "Hapus dari daftar"}" aria-label="${isEn ? "Remove from recent" : "Hapus dari daftar"}">${msIcon("close")}</button>` +
+        `</div>`,
+    )
     .join("")
 
   elRepoMenu.innerHTML =
-    `<div class="repo-menu-head">${isEn ? "Switch Repository" : "Pindah Repositori"}</div>` +
     rowsHtml +
-    `<div class="repo-menu-sep" aria-hidden="true"></div>` +
+    `${others.length > 0 ? `<div class="repo-menu-sep" aria-hidden="true"></div>` : ""}` +
     `<button type="button" class="repo-menu-item" role="menuitem" data-repo-browse="1">` +
     `${msIcon("create_new_folder")}` +
     `<span class="repo-menu-info"><span class="repo-menu-name">${isEn ? "Open Other Folder…" : "Buka Folder Lain…"}</span></span>` +
@@ -908,34 +913,22 @@ function renderRepoMenu(anchor: HTMLElement): void {
 
   repoMenuOpen = true
   elRepoMenu.classList.remove("hidden")
-  if (anchor === elSidebarWorkspace) {
-    elSidebarWorkspace.setAttribute("aria-expanded", "true")
-    elTbRepo.setAttribute("aria-expanded", "false")
-  } else {
-    elTbRepo.setAttribute("aria-expanded", "true")
-    elSidebarWorkspace.setAttribute("aria-expanded", "false")
-  }
-
-  const aRect = anchor.getBoundingClientRect()
-  const mRect = elRepoMenu.getBoundingClientRect()
-  const preferLeft = anchor === elTbRepo ? aRect.left + aRect.width / 2 - mRect.width / 2 : aRect.left
-  const left = Math.max(8, Math.min(window.innerWidth - mRect.width - 8, preferLeft))
-  const top = Math.max(8, Math.min(window.innerHeight - mRect.height - 8, aRect.bottom + 6))
-  elRepoMenu.style.left = `${Math.round(left)}px`
-  elRepoMenu.style.top = `${Math.round(top)}px`
+  elSidebarWorkspace.setAttribute("aria-expanded", "true")
 }
 
-function toggleRepoMenu(anchor: HTMLElement): void {
+function toggleRepoMenu(): void {
   if (repoMenuOpen) {
     closeRepoMenu()
     return
   }
-  renderRepoMenu(anchor)
+  openRepoSwitcherFromCommand()
 }
 
 function openRepoSwitcherFromCommand(): void {
-  const anchor = elTbRepo.classList.contains("hidden") ? elSidebarWorkspace : elTbRepo
-  renderRepoMenu(anchor)
+  if (elSidebar.classList.contains("collapsed")) {
+    toggleSidebar(true)
+  }
+  renderRepoMenu()
 }
 
 async function switchWorkspaceCwd(targetCwd: string): Promise<void> {
@@ -1192,7 +1185,8 @@ function renderSidebarSessionsList(): void {
           .join(",")}`,
     )
     .join(";")
-  const fullSig = `${state.lang}:${hasSearch ? "q" : showArchivedSessions ? "A" : "a"}:${archivedCount}:${nextSig}`
+  const fullSig = `${state.lang}:${hasSearch ? "q" : showArchivedSessions ? "A" : "a"}:${sidebarSearchOpen ? "s" : "h"}:${archivedCount}:${nextSig}`
+  elSidebarHeadLabel.textContent = groups[0]?.label ?? tr("Riwayat Sesi", "Session History")
   if (fullSig === lastSidebarSig) return
   lastSidebarSig = fullSig
 
@@ -1206,7 +1200,7 @@ function renderSidebarSessionsList(): void {
   }
 
   const groupsHtml = groups
-    .map((g) => {
+    .map((g, idx) => {
       const rows = g.items
         .map((s) => {
           const active = s.sid === curSid
@@ -1218,27 +1212,15 @@ function renderSidebarSessionsList(): void {
             fallbackPrompt: active ? liveFallback : undefined,
             lang: state.lang,
           })
-          const statusTag = s.running
-            ? `<span class="sb-sess-state run">${
-                active
-                  ? isEn
-                    ? "Running"
-                    : "Proses berjalan"
-                  : isEn
-                    ? "Running in background"
-                    : "Berjalan di latar"
-              }</span>`
-            : ""
           const metaParts: string[] = []
-          if (statusTag) metaParts.push(statusTag)
           if (s.turnCount) metaParts.push(escapeHtml(`${s.turnCount} turn`))
           const timeText = formatSidebarTime(s.updatedAt)
           if (timeText) metaParts.push(escapeHtml(timeText))
-          const iconHtml = s.running
-            ? msIcon("progress_activity", "sb-sess-spin spin")
-            : s.pinned
-              ? msIcon("keep", "sb-sess-pin")
-              : ""
+          const iconHtml = s.pinned ? msIcon("keep", "sb-sess-pin") : ""
+          const moreIconHtml = msIcon("more_vert", "sb-sess-more-icon")
+          const runningDotHtml = s.running
+            ? `<span class="sb-sess-running-dot" title="${isEn ? "Turn running" : "Turn sedang berjalan"}" aria-label="${isEn ? "Turn running" : "Turn sedang berjalan"}"></span>`
+            : ""
           const itemClasses = [
             "sb-sess-item",
             active ? "active" : "",
@@ -1248,24 +1230,24 @@ function renderSidebarSessionsList(): void {
           ]
             .filter(Boolean)
             .join(" ")
-          const tooltip = s.running
-            ? `${title} — ${active ? (isEn ? "Running" : "Proses berjalan") : isEn ? "Running in background" : "Berjalan di latar"}`
-            : title
           return (
             `<div class="${itemClasses}" role="listitem">` +
-            `<button type="button" class="sb-sess-open" data-sb-sid="${escapeHtml(s.sid)}" title="${escapeHtml(tooltip)}">` +
+            `<button type="button" class="sb-sess-open" data-sb-sid="${escapeHtml(s.sid)}" title="${escapeHtml(title)}">` +
             `<div class="sb-sess-row">` +
             iconHtml +
             `<span class="sb-sess-title">${escapeHtml(title)}</span>` +
+            runningDotHtml +
             `</div>` +
             `${metaParts.length ? `<div class="sb-sess-meta">${metaParts.join(' <span class="sb-sess-sep">·</span> ')}</div>` : ""}` +
             `</button>` +
-            `<button type="button" class="sb-sess-more" data-sb-menu="${escapeHtml(s.sid)}" aria-label="${isEn ? "Session options" : "Menu sesi"}" aria-haspopup="menu" aria-expanded="${menuOpen ? "true" : "false"}" title="${isEn ? "Pin, archive, or delete" : "Sematkan, arsip, atau hapus"}">${msIcon("more_vert")}</button>` +
+            `<button type="button" class="sb-sess-more" data-sb-menu="${escapeHtml(s.sid)}" aria-label="${isEn ? "Session options" : "Menu sesi"}" aria-haspopup="menu" aria-expanded="${menuOpen ? "true" : "false"}" title="${isEn ? "Pin, archive, or delete" : "Sematkan, arsip, atau hapus"}">${moreIconHtml}</button>` +
             `</div>`
           )
         })
         .join("")
-      return `<div class="sb-group"><div class="sb-group-title">${escapeHtml(g.label)}</div>${rows}</div>`
+      // Saat search tertutup, label grup teratas tampil sejajar tombol + dan search di #sb-head.
+      const omitTopTitle = !sidebarSearchOpen && idx === 0
+      return `<div class="sb-group">${omitTopTitle ? "" : `<div class="sb-group-title">${escapeHtml(g.label)}</div>`}${rows}</div>`
     })
     .join("")
 
@@ -1292,7 +1274,7 @@ function applySessionSnapshot(dto: DesktopSessionStateDto, mergePromptHistory = 
   const prevSid = state.live?.sid
   if (prevSid && prevSid !== dto.live.sid) {
     expandedActs.clear()
-    expandedToolGroups.clear()
+    expandedClusterPanels.clear()
   }
   lastBootHadNoProvider = Boolean(dto.noProvider)
   hydrateFromSessionState(state, dto)
@@ -1467,134 +1449,164 @@ function activityStatusSuffix(a: DesktopActivityItem): string {
   return ""
 }
 
-function toolGroupKey(
-  turnId: number,
-  seg: Extract<DesktopTurnSegment, { kind: "tools" }>,
-): string {
-  return `${turnId}:${seg.items[0]?.toolCallId ?? seg.id}`
-}
+function buildActivityClusterHtml(turn: DesktopTurnView, cluster: TurnActivityCluster): string {
+  const hasThinking = cluster.thinkingTexts.length > 0
+  const hasTools = cluster.rootTools.length > 0
+  const hasSubagent = cluster.subagents.length > 0 || cluster.childTools.length > 0
+  if (!hasThinking && !hasTools && !hasSubagent) return ""
 
-function renderActivityHtml(a: DesktopActivityItem): string {
-  const label = activityDisplayLabel(a)
-  const suffix = activityStatusSuffix(a)
-  const isOpen = expandedActs.has(a.toolCallId)
-  const detailText = activityDetailText(a)
-  const dur = a.durationMs !== undefined ? ` <span class="act-timer">${formatElapsed(a.durationMs)}</span>` : ""
-  const glyph = toolStatusGlyph(a.status)
-  const statusIcon = msIcon(glyph.icon, `act-chev ${glyph.cls}${glyph.spin ? " spin" : ""}`)
-  const dev = resolveDeviconForTool(a.name, a.target)
-  const devBadge = dev ? renderDeviconImgHtml(dev, 13, "act-dev") : ""
-  return (
-    `<div class="act-row" data-act-id="${escapeHtml(a.toolCallId)}" data-act-open="${isOpen ? "1" : "0"}">` +
-    `<div class="act-main" data-toggle-act="${escapeHtml(a.toolCallId)}">` +
-    statusIcon +
-    devBadge +
-    `<span>${escapeHtml(label)}${suffix}${dur}</span>` +
-    `</div>` +
-    `${isOpen && detailText ? `<div class="act-detail">${escapeHtml(detailText)}</div>` : ""}` +
-    `</div>`
-  )
-}
-
-function renderToolsSegmentHtml(
-  turn: DesktopTurnView,
-  seg: Extract<DesktopTurnSegment, { kind: "tools" }>,
-): string {
-  if (seg.items.length === 0) return ""
-
-  // Segmen 1 tool tunggal cukup 1 baris ringkas yang memuat kategori + target/label dan klik langsung ke detail.
-  if (seg.items.length === 1) {
-    const only = seg.items[0]!
-    const detailText = activityDetailText(only)
-    const isOpen = Boolean(detailText) && expandedActs.has(only.toolCallId)
-    const glyph = toolStatusGlyph(only.status)
-    const statusIcon = msIcon(glyph.icon, `tool-recap-status ${glyph.cls}${glyph.spin ? " spin" : ""}`)
-    const dev = resolveDeviconForTool(only.name, only.target)
-    const devBadge = dev ? renderDeviconImgHtml(dev, 13, "act-dev") : ""
-    const cat = compactDesktopCategory(only.name)
-    const label = activityDisplayLabel(only)
-    const suffix = activityStatusSuffix(only)
-    const durHtml =
-      only.status === "running" && only.tsStart > 0
-        ? `<span class="tool-recap-dur" data-running-timer="${only.tsStart}">${formatElapsed(Date.now() - only.tsStart)}</span>`
-        : only.durationMs !== undefined && only.durationMs > 0
-          ? `<span class="tool-recap-dur">${formatElapsed(only.durationMs)}</span>`
-          : ""
-    const chev = detailText
-      ? msIcon(isOpen ? "keyboard_arrow_down" : "chevron_right", "tool-recap-chev")
-      : `<span class="tool-recap-chev-gap" aria-hidden="true"></span>`
-    const toggleAttr = detailText ? ` data-toggle-act="${escapeHtml(only.toolCallId)}"` : ""
-    return (
-      `<div class="tool-recap single ${glyph.cls}" data-act-id="${escapeHtml(only.toolCallId)}">` +
-      `<button type="button" class="tool-recap-head"${toggleAttr}${detailText ? "" : " disabled"}>` +
-      chev +
-      statusIcon +
-      devBadge +
-      `<span class="tool-recap-main">` +
-      `<span class="tool-recap-part"><span class="tool-recap-num">1</span> <span class="tool-recap-cat">${cat}</span></span>` +
-      `<span class="tool-recap-sep"> · </span>` +
-      `<span class="tool-recap-single-label">${escapeHtml(label)}${only.status === "failed" || only.status === "denied" ? suffix : ""}</span>` +
-      `</span>` +
-      durHtml +
-      `</button>` +
-      `${isOpen && detailText ? `<div class="act-detail tool-recap-single-detail">${escapeHtml(detailText)}</div>` : ""}` +
-      `</div>`
-    )
-  }
-
-  const key = toolGroupKey(turn.turnId, seg)
-  const isExpanded = expandedToolGroups.has(key)
-  const summary = summarizeToolGroup(seg.items)
-  const glyph = toolStatusGlyph(summary.status)
-  const statusIcon = msIcon(glyph.icon, `tool-recap-status ${glyph.cls}${glyph.spin ? " spin" : ""}`)
-  const catHtml = summary.categoryParts
-    .map(
-      (p) =>
-        `<span class="tool-recap-part"><span class="tool-recap-num">${p.count}</span> <span class="tool-recap-cat">${p.category}</span></span>`,
-    )
-    .join('<span class="tool-recap-sep"> · </span>')
   const isEn = state.lang === "en"
-  const failTotal = summary.failedCount + summary.deniedCount
-  const failHtml =
-    failTotal > 0
-      ? `<span class="tool-recap-fail"> · ${failTotal} ${isEn ? "failed" : "gagal"}</span>`
-      : ""
-  const runHtml =
-    summary.runningCount > 0
-      ? `<span class="tool-recap-run"> · ${summary.runningCount} ${isEn ? "running" : "berjalan"}</span>`
-      : ""
-  const durHtml =
-    summary.runningCount > 0 && summary.earliestRunningStart
-      ? `<span class="tool-recap-dur" data-seg-timer="${summary.earliestRunningStart}">${formatElapsed(Date.now() - summary.earliestRunningStart)}</span>`
-      : summary.durationMs !== undefined && summary.durationMs > 0
-        ? `<span class="tool-recap-dur">${formatElapsed(summary.durationMs)}</span>`
-        : ""
+  const clusterKey = `${turn.turnId}:${cluster.index}`
+  let openTab = expandedClusterPanels.get(clusterKey) ?? null
+  if (openTab === "thinking" && !hasThinking) openTab = null
+  if (openTab === "tools" && !hasTools) openTab = null
+  if (openTab === "subagent" && !hasSubagent) openTab = null
 
-  let bodyHtml = ""
-  if (isExpanded) {
-    bodyHtml =
-      `<div class="tool-recap-body" data-recap-scroll="${escapeHtml(key)}">` +
-      seg.items.map(renderActivityHtml).join("") +
-      `</div>`
-  } else if (summary.pinnedItems.length > 0) {
-    const moreHtml =
-      summary.extraPinnedCount > 0
-        ? `<button type="button" class="tool-recap-more" data-toggle-toolseg="${escapeHtml(key)}">${isEn ? `+${summary.extraPinnedCount} more activities` : `+${summary.extraPinnedCount} aktivitas lainnya`}</button>`
+  const chips: string[] = []
+
+  if (hasThinking) {
+    const isOpen = openTab === "thinking"
+    chips.push(
+      `<button type="button" class="act-chip act-chip-think${isOpen ? " open" : ""}" data-toggle-cluster="${escapeHtml(clusterKey)}" data-cluster-tab="thinking" aria-expanded="${isOpen ? "true" : "false"}">` +
+        msIcon(isOpen ? "keyboard_arrow_down" : "chevron_right", "act-chip-chev") +
+        `<span class="act-chip-text">thinking</span>` +
+        `</button>`,
+    )
+  }
+
+  if (hasTools) {
+    if (cluster.rootTools.length === 1) {
+      const only = cluster.rootTools[0]!
+      const detailText = activityDetailText(only)
+      const clickable = Boolean(detailText)
+      const cat = compactDesktopCategory(only.name)
+      const label = activityDisplayLabel(only)
+      const suffix = only.status === "failed" || only.status === "denied" ? activityStatusSuffix(only) : ""
+      const isOpen = clickable && openTab === "tools"
+      const statusIcon = ""
+      chips.push(
+        `<button type="button" class="act-chip act-chip-tools${isOpen ? " open" : ""}"${clickable ? ` data-toggle-cluster="${escapeHtml(clusterKey)}" data-cluster-tab="tools" aria-expanded="${isOpen ? "true" : "false"}"` : " disabled"}>` +
+          (clickable ? msIcon(isOpen ? "keyboard_arrow_down" : "chevron_right", "act-chip-chev") : "") +
+          statusIcon +
+          `<span class="act-chip-text"><span class="tool-recap-part"><span class="tool-recap-num">1</span> <span class="tool-recap-cat">${cat}</span></span><span class="tool-recap-sep"> · </span><span class="tool-recap-single-label">${escapeHtml(label)}${suffix}</span></span>` +
+          `</button>`,
+      )
+    } else {
+      const summary = summarizeToolGroup(cluster.rootTools)
+      const glyph = toolStatusGlyph(summary.status)
+      const statusIcon = msIcon(glyph.icon, `act-chip-status ${glyph.cls}${glyph.spin ? " spin" : ""}`)
+      const catHtml = summary.categoryParts
+        .map(
+          (p) =>
+            `<span class="tool-recap-part"><span class="tool-recap-num">${p.count}</span> <span class="tool-recap-cat">${p.category}</span></span>`,
+        )
+        .join('<span class="tool-recap-sep"> · </span>')
+      const failTotal = summary.failedCount + summary.deniedCount
+      const failHtml =
+        failTotal > 0 ? `<span class="tool-recap-fail"> · ${failTotal} ${isEn ? "failed" : "gagal"}</span>` : ""
+      const runHtml =
+        summary.runningCount > 0
+          ? `<span class="tool-recap-run"> · ${summary.runningCount} ${isEn ? "running" : "berjalan"}</span>`
+          : ""
+      const isOpen = openTab === "tools"
+      chips.push(
+        `<button type="button" class="act-chip act-chip-tools${isOpen ? " open" : ""}" data-toggle-cluster="${escapeHtml(clusterKey)}" data-cluster-tab="tools" aria-expanded="${isOpen ? "true" : "false"}">` +
+          msIcon(isOpen ? "keyboard_arrow_down" : "chevron_right", "act-chip-chev") +
+          statusIcon +
+          `<span class="act-chip-text">${catHtml}${failHtml}${runHtml}</span>` +
+          `</button>`,
+      )
+    }
+  }
+
+  if (hasSubagent) {
+    const subCount = Math.max(cluster.subagents.length, cluster.childTools.length > 0 ? 1 : 0)
+    const childCount = cluster.childTools.length
+    const subRunning =
+      cluster.subagents.some((a) => a.status === "running") || cluster.childTools.some((a) => a.status === "running")
+    const subFailed =
+      cluster.subagents.some((a) => a.status === "failed" || a.status === "denied") ||
+      cluster.childTools.some((a) => a.status === "failed" || a.status === "denied")
+    const subStatus = subRunning ? toolStatusGlyph("running") : subFailed ? toolStatusGlyph("failed") : null
+    const subIconHtml = subRunning
+      ? msIcon("auto_awesome", "act-chip-status subagent-sparkle")
+      : subStatus
+        ? msIcon(subStatus.icon, `act-chip-status ${subStatus.cls}${subStatus.spin ? " spin" : ""}`)
         : ""
-    bodyHtml = `<div class="tool-recap-pinned">${summary.pinnedItems.map(renderActivityHtml).join("")}${moreHtml}</div>`
+    const subLabel =
+      childCount > 0 ? `${subCount} subagent · ${childCount} child tool` : `${subCount} subagent`
+    const isOpen = openTab === "subagent"
+    chips.push(
+      `<button type="button" class="act-chip act-chip-sub${isOpen ? " open" : ""}" data-toggle-cluster="${escapeHtml(clusterKey)}" data-cluster-tab="subagent" aria-expanded="${isOpen ? "true" : "false"}">` +
+        msIcon(isOpen ? "keyboard_arrow_down" : "chevron_right", "act-chip-chev") +
+        subIconHtml +
+        `<span class="act-chip-text">${escapeHtml(subLabel)}</span>` +
+        `</button>`,
+    )
+  }
+
+  let durHtml = ""
+  const timedItems = [...cluster.rootTools, ...cluster.subagents]
+  if (timedItems.length > 0) {
+    const clusterTiming = summarizeToolGroup(timedItems)
+    if (clusterTiming.runningCount > 0 && clusterTiming.earliestRunningStart) {
+      durHtml = `<span class="act-strip-dur" data-seg-timer="${clusterTiming.earliestRunningStart}">${formatElapsed(Date.now() - clusterTiming.earliestRunningStart)}</span>`
+    } else if (clusterTiming.durationMs !== undefined && clusterTiming.durationMs > 0) {
+      durHtml = `<span class="act-strip-dur">${formatElapsed(clusterTiming.durationMs)}</span>`
+    }
+  }
+
+  let panelHtml = ""
+  if (openTab) {
+    const expandKey = `${clusterKey}:${openTab}`
+    if (openTab === "thinking") {
+      panelHtml =
+        `<div class="turn-expand-panel" data-expand-scroll="${escapeHtml(expandKey)}">` +
+        `<div class="turn-expand-think">${escapeHtml(cluster.thinkingTexts.join("\n\n"))}</div>` +
+        `</div>`
+    } else if (openTab === "tools") {
+      panelHtml =
+        cluster.rootTools.length === 1
+          ? `<div class="turn-expand-panel" data-expand-scroll="${escapeHtml(expandKey)}">` +
+            `<div class="turn-expand-detail">${escapeHtml(activityDetailText(cluster.rootTools[0]!))}</div>` +
+            `</div>`
+          : `<div class="turn-expand-panel" data-expand-scroll="${escapeHtml(expandKey)}">` +
+            `<div class="turn-expand-list">${cluster.rootTools.map(renderActivityHtml).join("")}</div>` +
+            `</div>`
+    } else {
+      const subItems = cluster.childTools.length > 0 ? cluster.childTools : cluster.subagents
+      panelHtml =
+        `<div class="turn-expand-panel" data-expand-scroll="${escapeHtml(expandKey)}">` +
+        `<div class="turn-expand-list">${subItems.map(renderActivityHtml).join("")}</div>` +
+        `</div>`
+    }
   }
 
   return (
-    `<div class="tool-recap ${glyph.cls}${isExpanded ? " expanded" : ""}">` +
-    `<button type="button" class="tool-recap-head" data-toggle-toolseg="${escapeHtml(key)}" aria-expanded="${isExpanded ? "true" : "false"}">` +
-    msIcon(isExpanded ? "keyboard_arrow_down" : "chevron_right", "tool-recap-chev") +
-    statusIcon +
-    `<span class="tool-recap-main">${catHtml}${failHtml}${runHtml}</span>` +
-    durHtml +
-    `</button>` +
-    bodyHtml +
+    `<div class="turn-act-block">` +
+    `<div class="turn-act-strip">${chips.join("")}${durHtml}</div>` +
+    panelHtml +
     `</div>`
   )
+}
+
+function renderTextSegmentHtml(seg: { id: string; text: string }, isTailStreamingText = false): string {
+  let html: string
+  if (isTailStreamingText) {
+    const split = splitCompletedMarkdownPrefix(seg.text)
+    if (split) {
+      if (streamMdPrefixCacheKey !== split.prefix) {
+        streamMdPrefixCacheHtml = renderMarkdownHtml(split.prefix)
+        streamMdPrefixCacheKey = split.prefix
+      }
+      html = streamMdPrefixCacheHtml + renderMarkdownHtml(split.tail)
+    } else {
+      html = renderMarkdownHtml(seg.text)
+    }
+  } else {
+    html = renderMarkdownHtmlCached(seg.text)
+  }
+  return `<div class="assistant-md">${html}</div>`
 }
 
 let streamMdPrefixCacheKey = ""
@@ -1636,77 +1648,64 @@ function splitCompletedMarkdownPrefix(raw: string): { prefix: string; tail: stri
   return { prefix: raw.slice(0, bestSplit), tail: raw.slice(bestSplit) }
 }
 
-function renderSegmentHtml(
-  turn: DesktopTurnView,
-  seg: DesktopTurnSegment,
-  isTailStreamingText = false,
-): string {
-  if (seg.kind === "thinking") {
-    return (
-      `<div class="thinking-wrap">` +
-      `<button type="button" class="thinking-toggle" data-toggle-think="${turn.turnId}" data-seg-id="${seg.id}">${msIcon(seg.expanded ? "keyboard_arrow_down" : "chevron_right")}<span>thinking</span></button>` +
-      `${seg.expanded ? `<div class="thinking-body" data-think-scroll="${seg.id}">${escapeHtml(seg.text)}</div>` : ""}` +
-      `</div>`
-    )
-  }
-  if (seg.kind === "tools") {
-    return renderToolsSegmentHtml(turn, seg)
-  }
-  let html: string
-  if (isTailStreamingText) {
-    const split = splitCompletedMarkdownPrefix(seg.text)
-    if (split) {
-      if (streamMdPrefixCacheKey !== split.prefix) {
-        streamMdPrefixCacheHtml = renderMarkdownHtml(split.prefix)
-        streamMdPrefixCacheKey = split.prefix
-      }
-      html = streamMdPrefixCacheHtml + renderMarkdownHtml(split.tail)
-    } else {
-      html = renderMarkdownHtml(seg.text)
-    }
-  } else {
-    html = renderMarkdownHtmlCached(seg.text)
-  }
-  return `<div class="assistant-md">${html}</div>`
+function renderActivityHtml(a: DesktopActivityItem): string {
+  const label = activityDisplayLabel(a)
+  const suffix = activityStatusSuffix(a)
+  const isOpen = expandedActs.has(a.toolCallId)
+  const detailText = activityDetailText(a)
+  const dur = a.durationMs !== undefined ? ` <span class="act-timer">${formatElapsed(a.durationMs)}</span>` : ""
+  const glyph = toolStatusGlyph(a.status)
+  const statusIcon = msIcon(glyph.icon, `act-chev ${glyph.cls}${glyph.spin ? " spin" : ""}`)
+  const dev = resolveDeviconForTool(a.name, a.target)
+  const devBadge = dev ? renderDeviconImgHtml(dev, 13, "act-dev") : ""
+  return (
+    `<div class="act-row" data-act-id="${escapeHtml(a.toolCallId)}" data-act-open="${isOpen ? "1" : "0"}">` +
+    `<div class="act-main" data-toggle-act="${escapeHtml(a.toolCallId)}">` +
+    statusIcon +
+    devBadge +
+    `<span>${escapeHtml(label)}${suffix}${dur}</span>` +
+    `</div>` +
+    `${isOpen && detailText ? `<div class="act-detail">${escapeHtml(detailText)}</div>` : ""}` +
+    `</div>`
+  )
 }
 
 function buildTurnInnerHtml(turn: DesktopTurnView): string {
   const prov = turn.provenance ? `<span class="badge-prov">[${turn.provenance}]</span>` : ""
+  const isEn = state.lang === "en"
+  const turnOrdinal = state.durableTurns.find((record) => record.turnId === turn.turnId)?.ordinal
+  const isRewindable = Boolean(
+    state.live?.sid && turn.status !== "running" && !turn.optimistic && turnOrdinal !== undefined,
+  )
+  const undoKey = `undo:${turnOrdinal}`
+  const undoConfirm = confirmActionKey === undoKey
   const userHtml =
     `<div class="user-row">` +
-    `<div class="user-line">` +
-    `<span class="user-text">${escapeHtml(turn.userPrompt)}${prov}</span>` +
-    `</div>` +
-    `</div>`
+    `<div class="user-line"><span class="user-text">${escapeHtml(turn.userPrompt)}${prov}</span></div>` +
+    `<div class="user-prompt-actions">` +
+    `<button type="button" class="user-prompt-action" data-copy-prompt="${turn.turnId}" title="${isEn ? "Copy prompt" : "Salin prompt"}" aria-label="${isEn ? "Copy prompt" : "Salin prompt"}">${msIcon("content_copy")}</button>` +
+    `<button type="button" class="user-prompt-action" data-reuse-prompt="${turn.turnId}" title="${isEn ? "Put prompt back in composer" : "Masukkan lagi ke kolom chat"}" aria-label="${isEn ? "Put prompt back in composer" : "Masukkan lagi ke kolom chat"}">${msIcon("edit")}</button>` +
+    `${isRewindable ? `<button type="button" class="user-prompt-action ${undoConfirm ? "confirm" : ""}" data-undo-prompt="${turnOrdinal}" title="${undoConfirm ? (isEn ? "Confirm undo" : "Konfirmasi undo") : (isEn ? "Undo from this prompt" : "Undo mulai dari prompt ini")}" aria-label="${undoConfirm ? (isEn ? "Confirm undo" : "Konfirmasi undo") : (isEn ? "Undo from this prompt" : "Undo mulai dari prompt ini")}">${msIcon(undoConfirm ? "done" : "undo")}${undoConfirm ? `<span>${isEn ? "Confirm?" : "Yakin?"}</span>` : ""}</button>` : ""}` +
+    `</div></div>`
 
-  // Render segmen berurutan kronologis (thinking / narasi / tool / narasi ...).
-  const lastIdx = turn.segments.length - 1
-  const segmentsHtml = turn.segments
-    .map((seg, idx) =>
-      renderSegmentHtml(
-        turn,
-        seg,
-        turn.status === "running" && idx === lastIdx && seg.kind === "text",
-      ),
+  // Render blok tampilan kronologis: rangkaian non-narasi tanpa jeda teks dijadikan 1 baris sejajar.
+  const blocks = buildTurnDisplayBlocks(turn)
+  const lastIdx = blocks.length - 1
+  const segmentsHtml = blocks
+    .map((b, idx) =>
+      b.kind === "cluster"
+        ? buildActivityClusterHtml(turn, b.cluster)
+        : renderTextSegmentHtml(b.seg, turn.status === "running" && idx === lastIdx),
     )
     .join("")
-
-  const subagents = turn.activities.filter((a) => a.name === "delegate_task")
-  const subAggHtml =
-    subagents.length > 0 || turn.childActivities.length > 0
-      ? `<button type="button" class="subagent-agg" data-toggle-sub="${turn.turnId}">` +
-        `${msIcon(turn.subagentExpanded ? "keyboard_arrow_down" : "chevron_right")}${msIcon("account_tree")}<span>${subagents.length} sub agent · ${turn.childActivities.length} child tool</span></button>` +
-        `${turn.subagentExpanded && turn.childActivities.length > 0 ? `<div class="child-activities">${turn.childActivities.map(renderActivityHtml).join("")}</div>` : ""}`
-      : ""
 
   const errHtml = turn.errorText
     ? `<div class="turn-error">${msIcon("close")}<span>${escapeHtml(turn.errorText)}</span></div>`
     : ""
-  const hasCopyable = turn.assistantText.trim().length > 0
-  const toolSegCount = turn.segments.filter((s) => s.kind === "tools").length
-  const isEn = state.lang === "en"
+  const hasCopyable = turn.status !== "running" && turn.assistantText.trim().length > 0
+  const clusterCount = blocks.filter((b) => b.kind === "cluster").length
   let footerMetaText = ""
-  if (toolSegCount === 1 && turn.activities.length > 0 && turn.status !== "running") {
+  if (clusterCount === 1 && (turn.activities.length > 0 || turn.childActivities.length > 0) && turn.status !== "running") {
     const doneLabel =
       turn.status === "failed"
         ? isEn
@@ -1729,12 +1728,12 @@ function buildTurnInnerHtml(turn: DesktopTurnView): string {
   const footerHtml =
     footerMetaText || hasCopyable
       ? `<div class="turn-footer">` +
-        `<span class="turn-recap">${footerMetaText ? escapeHtml(footerMetaText) : ""}</span>` +
+        `${footerMetaText ? `<span class="turn-recap">${escapeHtml(footerMetaText)}</span>` : ""}` +
         `${hasCopyable ? `<button type="button" class="turn-copy-btn" data-copy-turn="${turn.turnId}" title="${isEn ? "Copy full response for this turn" : "Salin seluruh jawaban turn ini"}">${msIcon("content_copy")}<span>copy</span></button>` : ""}` +
         `</div>`
       : ""
 
-  return `${userHtml}${segmentsHtml}${subAggHtml}${errHtml}${footerHtml}`
+  return `${userHtml}${segmentsHtml}${errHtml}${footerHtml}`
 }
 
 let deferredSelectionRender = false
@@ -1820,18 +1819,22 @@ function renderTranscript(scrollToBottom: boolean): void {
       elTranscript.insertBefore(article, refNode)
     }
 
-    const sig = `${turn.revision}:${turn.subagentExpanded ? 1 : 0}`
+    const openPanelsSig = [...expandedClusterPanels.entries()]
+      .filter(([k]) => k.startsWith(`${tidKey}:`))
+      .map(([k, v]) => `${k}=${v}`)
+      .join(",")
+    const sig = `${turn.revision}:${openPanelsSig}`
     if (article.dataset.rev !== sig) {
       if (hasSel && sel && selectionIntersectsNode(sel, article)) {
         deferredSelectionRender = true
         continue
       }
-      // Pertahankan posisi scroll internal blok thinking & rekap tool yang sedang dibuka.
-      const thinkScrolls = new Map<string, { top: number; atBottom: boolean }>()
-      for (const box of article.querySelectorAll<HTMLElement>("[data-think-scroll], [data-recap-scroll]")) {
-        const sid = box.dataset.thinkScroll ?? box.dataset.recapScroll
+      // Pertahankan posisi scroll internal panel expand yang sedang dibuka agar tidak jitter saat update live.
+      const panelScrolls = new Map<string, { top: number; atBottom: boolean }>()
+      for (const box of article.querySelectorAll<HTMLElement>("[data-expand-scroll]")) {
+        const sid = box.dataset.expandScroll
         if (sid) {
-          thinkScrolls.set(sid, {
+          panelScrolls.set(sid, {
             top: box.scrollTop,
             atBottom: box.scrollHeight - box.scrollTop - box.clientHeight < 12,
           })
@@ -1841,9 +1844,9 @@ function renderTranscript(scrollToBottom: boolean): void {
       article.innerHTML = buildTurnInnerHtml(turn)
       article.dataset.rev = sig
 
-      for (const box of article.querySelectorAll<HTMLElement>("[data-think-scroll], [data-recap-scroll]")) {
-        const sid = box.dataset.thinkScroll ?? box.dataset.recapScroll
-        const prev = sid ? thinkScrolls.get(sid) : undefined
+      for (const box of article.querySelectorAll<HTMLElement>("[data-expand-scroll]")) {
+        const sid = box.dataset.expandScroll
+        const prev = sid ? panelScrolls.get(sid) : undefined
         if (prev) {
           box.scrollTop = prev.atBottom ? box.scrollHeight : prev.top
         }
@@ -1873,13 +1876,13 @@ function autoResizeComposer(): void {
   lastComposerVal = val
   lastComposerWidth = w
   if (!val) {
-    elComposer.style.height = "22px"
+    elComposer.style.height = "28px"
     renderSendStopBtn()
     return
   }
   elComposer.style.height = "auto"
   const maxH = Math.max(44, Math.min(140, Math.round(window.innerHeight * 0.28)))
-  elComposer.style.height = `${Math.min(maxH, Math.max(22, elComposer.scrollHeight))}px`
+  elComposer.style.height = `${Math.min(maxH, Math.max(28, elComposer.scrollHeight))}px`
   renderSendStopBtn()
 }
 
@@ -2495,27 +2498,18 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
     const cwd = state.live?.cwd ?? state.daemon?.cwd ?? "—"
     const wm = state.live?.workMode ?? "DISCUSS"
     const pm = (state.live?.permissionMode ?? "auto").toLowerCase()
-    const recentHtml = recentWorkspaces
-      .filter((w) => !sameWorkspaceCwd(w.cwd, cwd))
-      .slice(0, 6)
-      .map(
-        (w) =>
-          `<button type="button" class="btn" data-switch-cwd="${escapeHtml(w.cwd)}" title="${escapeHtml(w.cwd)}">${msIcon("folder")}<span>${escapeHtml(w.name)}</span></button>`,
-      )
-      .join("")
     pane.innerHTML =
-      `<div class="pane-section-title">${isEn ? "Repository & Execution Mode" : "Repositori & Mode Eksekusi"}</div>` +
-      `<div class="field-row"><div><strong>${isEn ? "Active Repository" : "Repositori Aktif"}</strong><div class="f-meta">${escapeHtml(cwd)}</div></div>` +
-      `<button type="button" class="btn primary" id="s-pick-cwd">${msIcon("create_new_folder")}<span>${isEn ? "Choose Folder" : "Pilih Folder"}</span></button></div>` +
-      `${recentHtml ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin:-2px 0 6px;">${recentHtml}</div>` : ""}` +
+       `<div class="pane-section-title">${isEn ? "Repository & Execution Mode" : "Repositori & Mode Eksekusi"}</div>` +
+       `<div class="field-row"><div><strong>${isEn ? "Active Repository" : "Repositori Aktif"}</strong><div class="f-meta">${escapeHtml(cwd)}</div>${(state.live?.workspaceRoots?.length ?? 0) > 0 ? `<div class="f-meta">${isEn ? `Additional roots: ${state.live!.workspaceRoots!.map((r) => escapeHtml(r.path)).join(", ")}` : `Root tambahan: ${state.live!.workspaceRoots!.map((r) => escapeHtml(r.path)).join(", ")}`}</div>` : ""}</div></div>` +
+       `<div class="field-row"><div><strong>${isEn ? "Background daemon" : "Daemon latar"}</strong><div class="f-meta" id="daemon-status-label">${daemonActionPending ? (isEn ? "Working…" : "Sedang diproses…") : state.daemon?.alive ? `${state.daemon.connected ? (isEn ? "Running · connected" : "Aktif · terhubung") : (isEn ? "Running · disconnected" : "Aktif · koneksi terputus")}${state.daemon.pid ? ` · PID ${state.daemon.pid}` : ""}` : (isEn ? "Stopped" : "Berhenti")}</div></div><button type="button" class="btn ${state.daemon?.alive ? "danger" : "primary"}" data-daemon-action="${state.daemon?.alive ? "stop" : "start"}" ${daemonActionPending ? "disabled" : ""}>${daemonActionPending ? (isEn ? "Please wait…" : "Tunggu…") : state.daemon?.alive ? (isEn ? "Stop daemon" : "Hentikan daemon") : (isEn ? "Start daemon" : "Mulai daemon")}</button></div>` +
       `<div class="field-row"><div><strong>WorkMode</strong><div class="f-meta">${isEn ? "DISCUSS = read-only · BUILD = edit & execute" : "DISCUSS = baca-saja · BUILD = edit & eksekusi"}</div></div>` +
       `<div class="seg-group">` +
       `<button type="button" class="seg-btn ${wm === "DISCUSS" ? "active" : ""}" data-set-wm="DISCUSS">Discuss</button>` +
       `<button type="button" class="seg-btn ${wm === "BUILD" ? "active" : ""}" data-set-wm="BUILD">Build</button>` +
       `</div></div>` +
-      `<div class="field-row"><div><strong>PermissionMode</strong><div class="f-meta">${isEn ? "Workspace tool approval policy (auto / ask)" : "Kebijakan persetujuan tool di workspace (auto / ask)"}</div></div>` +
+`<div class="field-row"><div><strong>PermissionMode</strong><div class="f-meta">${isEn ? "Workspace access (auto / ask / unrestricted)" : "Akses workspace (auto / ask / unrestricted)"}</div></div>` +
       `<div class="seg-group">` +
-      `${(["auto", "ask"] as const)
+      `${(["auto", "ask", "unrestricted"] as const)
         .map(
           (m) =>
             `<button type="button" class="seg-btn ${pm === m ? "active" : ""}" data-set-pm="${m}">${m}</button>`,
@@ -2528,41 +2522,163 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
       `<button type="button" class="seg-btn ${state.lang === "en" ? "active" : ""}" data-set-lang="en">en</button>` +
       `</div></div>`
 
-    $("s-pick-cwd").onclick = () => void pickAndOpenWorkspaceFolder()
-    for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-switch-cwd]")) {
-      btn.onclick = () => {
-        const nextCwd = btn.dataset.switchCwd
-        if (nextCwd) void switchWorkspaceCwd(nextCwd)
-      }
-    }
-    for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-set-wm]")) {
-      btn.onclick = async () => {
-        if (!state.live?.sid) return
-        const workMode = btn.dataset.setWm as "DISCUSS" | "BUILD"
-        try {
-          const res = await rpc.request.setMode({ sid: state.live.sid, workMode })
-          if (res.ok && res.live) {
-            state.live = res.live
-            renderFooter()
+      const daemonButton = pane.querySelector<HTMLButtonElement>("[data-daemon-action]")
+      if (daemonButton) {
+        daemonButton.onclick = async () => {
+          if (daemonActionPending) return
+          const action = daemonButton.dataset.daemonAction as "stop" | "start"
+          if (action === "stop") {
+            const confirmed = window.confirm(
+              isEn
+                ? "Stop the background daemon? The current Desktop connection will be interrupted."
+                : "Hentikan daemon latar? Koneksi Desktop saat ini akan terputus.",
+            )
+            if (!confirmed) return
+          }
+
+          daemonActionPending = true
+          renderSettingsPane("workspace", true)
+          try {
+            if (action === "start") {
+              const cwd = state.live?.cwd ?? state.daemon?.cwd
+              if (!cwd || cwd === "—") {
+                throw new Error(tr("Pilih workspace terlebih dahulu", "Select a workspace first"))
+              }
+              const current = await rpc.request.daemonAction({ action: "status" })
+              state.daemon = current.daemon
+              if (current.daemon.alive) {
+                showToast(tr("Daemon sudah aktif", "Daemon is already running"))
+              } else {
+                const result = await rpc.request.openWorkspace({ cwd })
+                state.live = result.live
+                state.daemon = result.daemon
+                showToast(tr("Daemon aktif", "Daemon started"))
+              }
+            } else {
+              const result = await rpc.request.daemonAction({ action: "stop" })
+              state.daemon = result.daemon
+              if (result.state) {
+                state.live = result.state.live
+                state.daemon = result.state.daemon
+              } else {
+                markDaemonDisconnectedInStore(state, result.daemon)
+              }
+              if (!result.ok) toastError(result.error ?? tr("Aksi daemon gagal", "Daemon action failed"))
+              else showToast(tr("Daemon berhenti", "Daemon stopped"))
+            }
+          } catch (error) {
+            toastError(error, tr("Aksi daemon gagal", "Daemon action failed"))
+          } finally {
+            daemonActionPending = false
             renderSettingsPane("workspace", true)
-          } else if (res.error) toastError(res.error)
-        } catch (e) {
-          toastError(e, tr("Gagal mengubah WorkMode", "Failed to switch WorkMode"))
+            renderFooter()
+          }
         }
       }
-    }
+      for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-set-wm]")) {
+        btn.onclick = async () => {
+          if (!state.live?.sid) return
+          const workMode = btn.dataset.setWm as "DISCUSS" | "BUILD"
+          try {
+            const res = await rpc.request.setMode({ sid: state.live.sid, workMode })
+            if (res.ok && res.live) {
+              state.live = res.live
+              renderFooter()
+              renderSettingsPane("workspace", true)
+            } else if (res.error) toastError(res.error)
+          } catch (e) {
+            toastError(e, tr("Gagal mengubah WorkMode", "Failed to switch WorkMode"))
+          }
+        }
+      }
     for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-set-pm]")) {
       btn.onclick = async () => {
         if (!state.live?.sid) return
-        const permissionMode = btn.dataset.setPm as "auto" | "ask"
+        const permissionMode = btn.dataset.setPm as "auto" | "ask" | "unrestricted"
+        const wasAlreadyUnrestricted = state.live.permissionMode === "unrestricted"
         try {
-          const res = await rpc.request.setMode({ sid: state.live.sid, permissionMode })
-          if (res.ok && res.live) {
-            state.live = res.live
-            renderFooter()
-            renderSettingsPane("workspace", true)
-          } else if (res.error) toastError(res.error)
+          if (permissionMode === "unrestricted") {
+            const confirmed = window.confirm(
+              tr(
+                "UNRESTRICTED tanpa root tambahan mengizinkan shell luas. Saat root tambahan diizinkan, bash dan code_run dinonaktifkan untuk sesi ini.",
+                "UNRESTRICTED without extra roots allows broad shell access. Granting an extra root disables bash and code_run for this session.",
+              ),
+            )
+            if (!confirmed) return
+            const selected = await rpc.request.pickAdditionalWorkspaceFolder({ sid: state.live.sid })
+            const confirmedRoot = !selected.cancelled && selected.path && selected.selectionId
+              ? window.confirm(
+                  tr(
+                    `Izinkan file/search tools mengakses ${selected.path}? Saat grant aktif, bash dan code_run dinonaktifkan.`,
+                    `Grant file/search tools access to ${selected.path}? Bash and code_run will be disabled while the grant is active.`,
+                  ),
+                )
+              : false
+            const previousWorkMode = state.live.workMode
+            if (workModeBeforeUnrestricted === null) workModeBeforeUnrestricted = previousWorkMode
+            const changed = await rpc.request.setMode({
+              sid: state.live.sid,
+              permissionMode,
+              workMode: "BUILD",
+            })
+            if (!changed.ok) throw new Error(changed.error || "Mode change failed")
+            if (changed.live) state.live = changed.live
+            if (confirmedRoot && selected.selectionId) {
+              const grant = await rpc.request.grantAdditionalWorkspaceFolder({
+                sid: state.live.sid,
+                selectionId: selected.selectionId,
+              })
+              if (!grant.ok) {
+                if (!wasAlreadyUnrestricted) {
+                  const rollback = await rpc.request.setMode({
+                    sid: state.live.sid,
+                    permissionMode: "auto",
+                    workMode: previousWorkMode,
+                  })
+                  if (rollback.live) state.live = rollback.live
+                  workModeBeforeUnrestricted = null
+                }
+                throw new Error(grant.error || "Workspace grant failed")
+              }
+              if (grant.roots && state.live) state.live.workspaceRoots = grant.roots
+              showToast(tr("Root tambahan diizinkan untuk sesi ini", "Additional root granted for this session"))
+            }
+            showToast(tr("UNRESTRICTED aktif untuk sesi ini", "UNRESTRICTED enabled for this session"))
+          } else {
+            const workMode =
+              state.live.permissionMode === "unrestricted" && workModeBeforeUnrestricted !== null
+                ? workModeBeforeUnrestricted
+                : undefined
+            const res = await rpc.request.setMode({
+              sid: state.live.sid,
+              permissionMode,
+              ...(workMode ? { workMode } : {}),
+            })
+            if (res.ok && res.live) state.live = res.live
+            else if (res.error) throw new Error(res.error)
+            if (state.live.permissionMode !== "unrestricted") workModeBeforeUnrestricted = null
+          }
+          renderFooter()
+          renderSettingsPane("workspace", true)
         } catch (e) {
+          if (
+            permissionMode === "unrestricted" &&
+            !wasAlreadyUnrestricted &&
+            state.live?.permissionMode === "unrestricted" &&
+            workModeBeforeUnrestricted !== null
+          ) {
+            try {
+              const rollback = await rpc.request.setMode({
+                sid: state.live.sid,
+                permissionMode: "auto",
+                workMode: workModeBeforeUnrestricted,
+              })
+              if (rollback.live) state.live = rollback.live
+              workModeBeforeUnrestricted = null
+            } catch {}
+          }
+          renderFooter()
+          renderSettingsPane("workspace", true)
           toastError(e, tr("Gagal mengubah PermissionMode", "Failed to switch PermissionMode"))
         }
       }
@@ -3310,41 +3426,17 @@ elTranscript.addEventListener("click", (e) => {
     }
     return
   }
-  const thinkBtn = target.closest<HTMLElement>("[data-toggle-think]")
-  if (thinkBtn) {
-    const tid = Number(thinkBtn.dataset.toggleThink)
-    const segId = thinkBtn.dataset.segId
-    const t = state.turns.find((x) => x.turnId === tid)
-    if (t) {
-      const seg = t.segments.find((s) => s.kind === "thinking" && s.id === segId)
-      if (seg && seg.kind === "thinking") {
-        seg.expanded = !seg.expanded
+  const clusterBtn = target.closest<HTMLElement>("[data-toggle-cluster]")
+  if (clusterBtn) {
+    const key = clusterBtn.dataset.toggleCluster
+    const tab = clusterBtn.dataset.clusterTab as ClusterPanelKind | undefined
+    const turnEl = clusterBtn.closest<HTMLElement>("[data-turn-id]")
+    if (key && tab) {
+      if (expandedClusterPanels.get(key) === tab) {
+        expandedClusterPanels.delete(key)
       } else {
-        t.thinkingExpanded = !t.thinkingExpanded
+        expandedClusterPanels.set(key, tab)
       }
-      t.revision++
-      renderTranscript(false)
-    }
-    return
-  }
-  const subBtn = target.closest<HTMLElement>("[data-toggle-sub]")
-  if (subBtn) {
-    const tid = Number(subBtn.dataset.toggleSub)
-    const t = state.turns.find((x) => x.turnId === tid)
-    if (t) {
-      t.subagentExpanded = !t.subagentExpanded
-      t.revision++
-      renderTranscript(false)
-    }
-    return
-  }
-  const toolSegBtn = target.closest<HTMLElement>("[data-toggle-toolseg]")
-  if (toolSegBtn) {
-    const key = toolSegBtn.dataset.toggleToolseg
-    const turnEl = toolSegBtn.closest<HTMLElement>("[data-turn-id]")
-    if (key) {
-      if (expandedToolGroups.has(key)) expandedToolGroups.delete(key)
-      else expandedToolGroups.add(key)
       const tid = turnEl ? Number(turnEl.dataset.turnId) : NaN
       const t = state.turns.find((x) => x.turnId === tid)
       if (t) t.revision++
@@ -3364,6 +3456,47 @@ elTranscript.addEventListener("click", (e) => {
       if (t) t.revision++
       renderTranscript(false)
     }
+    return
+  }
+  const copyPromptBtn = target.closest<HTMLElement>("[data-copy-prompt]")
+  if (copyPromptBtn) {
+    const tid = Number(copyPromptBtn.dataset.copyPrompt)
+    const turn = state.turns.find((x) => x.turnId === tid)
+    if (turn?.userPrompt) {
+      void navigator.clipboard
+        .writeText(turn.userPrompt)
+        .then(() => showToast(tr("Prompt disalin", "Prompt copied")))
+        .catch((err) => toastError(err, tr("Gagal menyalin prompt", "Failed to copy prompt")))
+    }
+    return
+  }
+  const reusePromptBtn = target.closest<HTMLElement>("[data-reuse-prompt]")
+  if (reusePromptBtn) {
+    const tid = Number(reusePromptBtn.dataset.reusePrompt)
+    const turn = state.turns.find((x) => x.turnId === tid)
+    if (turn?.userPrompt) {
+      elComposer.value = turn.userPrompt
+      autoResizeComposer()
+      elComposer.focus()
+      elComposer.setSelectionRange(elComposer.value.length, elComposer.value.length)
+    }
+    return
+  }
+  const undoPromptBtn = target.closest<HTMLElement>("[data-undo-prompt]")
+  if (undoPromptBtn) {
+    const ordinal = Number(undoPromptBtn.dataset.undoPrompt)
+    const turn = state.durableTurns.find((record) => record.ordinal === ordinal)
+    const view = turn && state.turns.find((item) => item.turnId === turn.turnId)
+    if (!turn || !view || view.status === "running" || !state.live?.sid || view.optimistic) return
+    const undoKey = `undo:${ordinal}`
+    if (confirmActionKey !== undoKey) {
+      confirmActionKey = undoKey
+      view.revision++
+      renderTranscript(false)
+      return
+    }
+    confirmActionKey = null
+    void doRewind("undo", ordinal)
     return
   }
   const copyTurnBtn = target.closest<HTMLElement>("[data-copy-turn]")
@@ -3457,8 +3590,7 @@ $("f-bg").onclick = () => {
 
 elSidebarToggle.onclick = () => toggleSidebar()
 elTbNewSession.onclick = () => void startNewSession()
-elTbDrag.ondblclick = (e) => {
-  if ((e.target as HTMLElement).closest("#tb-repo")) return
+elTbDrag.ondblclick = () => {
   void invokeWindowAction("toggleMaximize")
 }
 elWinMin.onclick = () => void invokeWindowAction("minimize")
@@ -3471,11 +3603,7 @@ elSidebarBackdrop.onclick = () => {
 $("sb-new-session").onclick = () => void startNewSession()
 elSidebarWorkspace.onclick = (e) => {
   e.stopPropagation()
-  toggleRepoMenu(elSidebarWorkspace)
-}
-elTbRepo.onclick = (e) => {
-  e.stopPropagation()
-  toggleRepoMenu(elTbRepo)
+  toggleRepoMenu()
 }
 elRepoMenu.addEventListener("click", (e) => {
   e.stopPropagation()
@@ -3485,11 +3613,7 @@ elRepoMenu.addEventListener("click", (e) => {
     const cwdToRm = rmBtn.dataset.repoRm
     void rpc.request.removeRecentWorkspace({ cwd: cwdToRm }).then((r) => {
       recentWorkspaces = r.recentWorkspaces
-      if (repoMenuOpen) {
-        const anchor =
-          elTbRepo.getAttribute("aria-expanded") === "true" ? elTbRepo : elSidebarWorkspace
-        renderRepoMenu(anchor)
-      }
+      if (repoMenuOpen) renderRepoMenu()
     })
     return
   }
@@ -3504,9 +3628,59 @@ elRepoMenu.addEventListener("click", (e) => {
   }
 })
 $("sb-settings").onclick = () => void openSettings("workspace")
+
+function syncSidebarSearchUi(): void {
+  elSidebarHistory.classList.toggle("search-open", sidebarSearchOpen)
+  elSidebarHead.classList.toggle("search-open", sidebarSearchOpen)
+  elSidebarHeadLabel.classList.toggle("hidden", sidebarSearchOpen)
+  elSidebarHeadActions.classList.toggle("hidden", sidebarSearchOpen)
+  elSidebarSearchWrap.classList.toggle("hidden", !sidebarSearchOpen)
+  elSidebarSearchToggle.setAttribute("aria-expanded", String(sidebarSearchOpen))
+}
+
+function openSidebarSearch(): void {
+  sidebarSearchOpen = true
+  syncSidebarSearchUi()
+  renderSidebarSessionsList()
+  elSidebarSearch.focus()
+  elSidebarSearch.select()
+}
+
+function closeSidebarSearch(clearQuery = true): void {
+  if (!sidebarSearchOpen && !sidebarSearchQuery) return
+  sidebarSearchOpen = false
+  if (clearQuery) {
+    sidebarSearchQuery = ""
+    elSidebarSearch.value = ""
+  }
+  syncSidebarSearchUi()
+  renderSidebarSessionsList()
+}
+
+elSidebarSearchToggle.onclick = (e) => {
+  e.stopPropagation()
+  openSidebarSearch()
+}
+elSidebarSearchClose.onclick = (e) => {
+  e.stopPropagation()
+  closeSidebarSearch(true)
+}
 elSidebarSearch.oninput = () => {
   sidebarSearchQuery = elSidebarSearch.value
   renderSidebarSessionsList()
+}
+elSidebarSearch.onkeydown = (e) => {
+  if (e.key === "Escape") {
+    e.preventDefault()
+    e.stopPropagation()
+    closeSidebarSearch(true)
+    elSidebarSearchToggle.focus()
+  }
+}
+elSidebarSearch.onblur = (e) => {
+  if (sidebarSearchOpen && !elSidebarSearch.value.trim() && e.relatedTarget !== elSidebarSearchClose) {
+    closeSidebarSearch(true)
+  }
 }
 elSidebarSessions.addEventListener("click", (e) => {
   const tgt = e.target as HTMLElement
@@ -3612,7 +3786,7 @@ function setupSidebarResizer(): void {
     } else {
       elSidebar.classList.remove("drag-snap-close")
       sidebarWidth = next.width
-      elSidebar.style.setProperty("--sidebar-width", `${next.width}px`)
+      applySidebarWidth(next.width)
     }
     scheduleFooterReflow()
   }
@@ -3639,6 +3813,17 @@ function setupSidebarResizer(): void {
     window.addEventListener("pointerup", handleWindowUp)
     window.addEventListener("pointercancel", handleWindowCancel)
     window.addEventListener("blur", handleWindowBlur)
+  })
+
+  elSidebarResizer.addEventListener("keydown", (e) => {
+    if (isNarrowSidebarMode()) return
+    const nextWidth = computeKeyboardSidebarWidth(e.key, sidebarWidth, window.innerWidth)
+    if (nextWidth === undefined) return
+    e.preventDefault()
+    sidebarWidth = nextWidth
+    saveSidebarWidth(nextWidth)
+    applySidebarWidth(nextWidth)
+    layoutResponsiveFooter()
   })
 
   elSidebarResizer.addEventListener("dblclick", () => {
@@ -3910,7 +4095,7 @@ window.addEventListener("keydown", (e) => {
   }
   if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "o") {
     e.preventDefault()
-    toggleRepoMenu(elTbRepo.classList.contains("hidden") ? elSidebarWorkspace : elTbRepo)
+    toggleRepoMenu()
     return
   }
   if (e.ctrlKey && e.key === ",") {
@@ -3971,6 +4156,12 @@ window.addEventListener("keydown", (e) => {
       confirmActionKey = null
       renderModal()
       elComposer.focus()
+      return
+    }
+    if (sidebarSearchOpen) {
+      e.preventDefault()
+      closeSidebarSearch(true)
+      elSidebarSearchToggle.focus()
       return
     }
     if (isNarrowSidebarMode() && sidebarDrawerOpen) {

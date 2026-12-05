@@ -12,6 +12,18 @@ import {
 import { isCwdOutsideRoot, isPathOutsideRoot, isSensitive } from "../policy/jail.ts"
 import { appendLspDiagnostics } from "../policy/verifier.ts"
 
+export interface ToolWorkspaceRoot {
+  readonly id: string
+  readonly path: string
+}
+
+export interface ResolvedToolPath {
+  readonly path: string
+  readonly root: string
+  readonly relaxed: boolean
+  readonly workspaceId: string
+}
+
 /** Workspace root wajib datang dari context eksekusi yang dirakit runtime. */
 export function requireToolCwd(context: unknown): string {
   const cwd = (context as { cwd?: unknown } | null)?.cwd
@@ -32,6 +44,49 @@ export function contextUnrestricted(context: unknown): boolean {
 }
 
 /**
+ * Resolusi path tool file. Root tambahan hanya dikenali dari context sesi yang
+ * dibentuk runtime, dan hanya saat PermissionMode UNRESTRICTED. Jalur lama tetap
+ * root-relative; `@id/path` bersifat eksplisit untuk mencegah salah memilih repo.
+ */
+export function resolveToolPath(rawPath: string, context: unknown): ResolvedToolPath {
+  const primaryRoot = requireToolCwd(context)
+  const unrestricted = contextUnrestricted(context)
+  const extraRoots = unrestricted
+    ? ((context as { workspaceRoots?: unknown } | null)?.workspaceRoots as
+        | readonly ToolWorkspaceRoot[]
+        | undefined)
+    : undefined
+  const alias = /^@([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:[\\/](.*))?$/.exec(rawPath)
+  if (alias) {
+    const id = alias[1]!
+    const root = extraRoots?.find((candidate) => candidate.id === id)
+    if (!root) throw new Error(`unknown or unavailable workspace alias: @${id}`)
+    const tail = alias[2] ?? ""
+    if (!tail || isAbsolute(tail) || tail.split(/[\\/]/).some((part) => part === "..")) {
+      throw new Error(`invalid path for workspace alias @${id}`)
+    }
+    return {
+      path: resolve(root.path, tail),
+      root: resolve(root.path),
+      relaxed: false,
+      workspaceId: id,
+    }
+  }
+
+  const absolute = isAbsolute(rawPath) ? resolve(rawPath) : null
+  if (absolute && isPathOutsideRoot(absolute, primaryRoot)) {
+    throw new Error(`path outside workspace: ${rawPath}`)
+  }
+  return {
+    path: absolute ?? resolve(primaryRoot, rawPath),
+    root: primaryRoot,
+    // Unrestricted affects which roots may be selected, not hard path/secret guards.
+    relaxed: false,
+    workspaceId: "primary",
+  }
+}
+
+/**
  * Potong string tanpa membelah pasangan surrogate UTF-16: `slice` mentah pada
  * batas tinggi menghasilkan kode pengganti `U+FFFD`. Dipakai bersama oleh tool
  * yang memotong baris/teks panjang (`read_file`, `ask_user`).
@@ -44,40 +99,53 @@ export function sliceSafeChars(s: string, max: number): string {
   return s.slice(0, Math.max(0, end))
 }
 
+function formatReadPathError(rawPath: string, error: unknown): Error {
+  const cause = error as NodeJS.ErrnoException
+  const code = typeof cause?.code === "string" ? cause.code : ""
+  if (code === "ENOENT" || code === "ENOTDIR") return new Error(`file not found: ${rawPath}`)
+  if (code === "EACCES" || code === "EPERM")
+    return new Error(`permission denied reading: ${rawPath} (${code})`)
+  if (code) return new Error(`failed to read ${rawPath} (${code}): ${cause.message ?? "I/O error"}`)
+  return error instanceof Error ? error : new Error(`failed to read ${rawPath}: ${String(error)}`)
+}
+
 export async function openSafeToolReadHandle(rawPath: string, ctx: unknown) {
-  const root = requireToolCwd(ctx)
-  const relaxed = contextUnrestricted(ctx)
-  const abs = isAbsolute(rawPath) ? resolve(rawPath) : resolve(root, rawPath)
+  const { path: abs, root, relaxed } = resolveToolPath(rawPath, ctx)
   let handle: Awaited<ReturnType<typeof safeOpenRead>>["handle"]
   try {
     ;({ handle } = await safeOpenRead(abs, root, relaxed))
   } catch (e) {
-    const msg = (e as Error).message ?? ""
-    if ((e as NodeJS.ErrnoException).code === "ENOENT" || msg.includes("ENOENT"))
-      throw new Error(`file not found: ${rawPath}`)
-    throw e
+    throw formatReadPathError(rawPath, e)
   }
-  const st = await handle.stat().catch(() => null)
-  if (!st) {
+  let st: Awaited<ReturnType<typeof handle.stat>>
+  try {
+    st = await handle.stat()
+  } catch (e) {
     await handle.close().catch(() => {})
-    throw new Error(`file not found: ${rawPath}`)
+    throw formatReadPathError(rawPath, e)
   }
   return { handle, st, root, relaxed, abs }
 }
 
 /** Baca teks siap-edit dengan cek jail, anti-symlink overwrite, cap ukuran, & O_NOFOLLOW. */
 export async function readSafeTextForEdit(rawPath: string, ctx: unknown) {
-  const root = requireToolCwd(ctx)
-  const relaxed = contextUnrestricted(ctx)
-  const { abs, real: realAbs } = await resolveSafePath(rawPath, root, relaxed)
+  const { path: abs, root, relaxed } = resolveToolPath(rawPath, ctx)
+  const { real: realAbs } = await resolveSafePath(abs, root, relaxed)
   await assertSafeWriteTarget(abs, root, relaxed)
-  const st = await stat(realAbs).catch(() => null)
-  if (!st) throw new Error(`file not found: ${rawPath}`)
+  let st: Awaited<ReturnType<typeof stat>>
+  try {
+    st = await stat(realAbs)
+  } catch (e) {
+    throw formatReadPathError(rawPath, e)
+  }
   if (st.size > LIMITS.READ_FILE_MAX_BYTES)
     throw new Error(`file too large: ${rawPath} (${st.size})`)
-  const content = await safeReadFile(abs, root, relaxed).catch(() => {
-    throw new Error(`file not found: ${rawPath}`)
-  })
+  let content: string
+  try {
+    content = await safeReadFile(abs, root, relaxed)
+  } catch (e) {
+    throw formatReadPathError(rawPath, e)
+  }
   return { root, realAbs, content }
 }
 
@@ -100,16 +168,31 @@ export function resolveSearchRoot(
   ctx: unknown,
 ): { root: string; rawRoot: string; relaxed: boolean } {
   const sessionRoot = requireToolCwd(ctx)
-  const relaxed = contextUnrestricted(ctx)
+  const unrestricted = contextUnrestricted(ctx)
   const rawRoot = (cwdArg as string) ?? "."
+  const alias = /^@([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:[\\/](.*))?$/.exec(rawRoot)
+  if (alias) {
+    const candidate = (
+      ctx as { workspaceRoots?: readonly ToolWorkspaceRoot[] } | null
+    )?.workspaceRoots?.find((entry) => unrestricted && entry.id === alias[1])
+    if (!candidate) throw new Error(`cwd outside workspace: ${rawRoot}`)
+    const tail = alias[2] ?? ""
+    if (tail.split(/[\\/]/).some((part) => part === "..")) {
+      throw new Error(`cwd outside workspace: ${rawRoot}`)
+    }
+    return { root: resolve(candidate.path, tail || "."), rawRoot, relaxed: false }
+  }
   const root = resolve(sessionRoot, rawRoot)
   if (
-    !relaxed &&
+    !unrestricted &&
     (isPathOutsideRoot(root, sessionRoot) || isCwdOutsideRoot(rawRoot, sessionRoot))
   ) {
     throw new Error(`cwd outside workspace: ${rawRoot}`)
   }
-  return { root, rawRoot, relaxed }
+  if (unrestricted && isPathOutsideRoot(root, sessionRoot)) {
+    throw new Error(`cwd outside workspace; use an explicit @workspace alias: ${rawRoot}`)
+  }
+  return { root, rawRoot, relaxed: false }
 }
 
 /** Walk workspace aman (hormat .gitignore, skip dotfile default & symlink escape/sensitif). */

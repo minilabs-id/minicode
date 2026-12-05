@@ -5,6 +5,7 @@
 // koneksi client agar proses daemon tetap jalan di latar belakang.
 
 import Electrobun, { BrowserView, BrowserWindow, Utils } from "electrobun/bun"
+import { basename } from "node:path"
 import type { MinicodeDesktopRPC } from "../shared/rpc.ts"
 import {
   DaemonManager,
@@ -18,8 +19,10 @@ import {
   saveWindowFrame,
   stageClipboardImage,
 } from "./daemon-manager.ts"
+import { WorkspaceGrantSelections } from "./workspace-grants.ts"
 
 const RPC_MAX_TIME_MS = 120_000
+const pendingWorkspaceSelections = new WorkspaceGrantSelections()
 
 let rpcRef: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> | null = null
 
@@ -49,6 +52,26 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
           mainWindow.setTitle(formatWindowTitle(state.live.cwd))
         } catch {}
         return state
+      },
+      pickAdditionalWorkspaceFolder: async (params) => {
+        const chosen = await Utils.openFileDialog({
+          startingFolder: daemon.cwd,
+          canChooseFiles: false,
+          canChooseDirectory: true,
+          allowsMultipleSelection: false,
+        })
+        const path = chosen[0]
+        if (!path) return { cancelled: true }
+        const selection = pendingWorkspaceSelections.issue(params.sid, path)
+        return { cancelled: false, path, selectionId: selection.selectionId }
+      },
+      grantAdditionalWorkspaceFolder: async (params) => {
+        const selection = pendingWorkspaceSelections.consume(params.sid, params.selectionId)
+        if (!selection) {
+          return { ok: false, error: "Pemilihan folder tidak berlaku atau sudah kedaluwarsa." }
+        }
+        const id = basename(selection.path).replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 64) || "workspace"
+        return daemon.setWorkspaceRoots({ sid: params.sid, roots: [{ id, path: selection.path }] })
       },
       pickWorkspaceFolder: async () => {
         const chosen = await Utils.openFileDialog({

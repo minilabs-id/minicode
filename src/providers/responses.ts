@@ -431,8 +431,8 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
                     ? "unknown"
                     : /rate|429/i.test(combined)
                       ? "rate_limit"
-                      : /context_length|maximum context|prompt is too long|context window/i.test(
-                            msg,
+                      : /context_length|context[ _-]?(length|window)|maximum context|too many tokens|prompt is too long|input is too long/i.test(
+                            combined,
                           )
                         ? "context_length_exceeded"
                         : "server"

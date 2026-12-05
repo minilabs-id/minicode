@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { spawn } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { createServer, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { startDaemonHostedRuntime } from "../cli/commands/daemon.ts"
@@ -81,6 +82,65 @@ afterEach(() => {
 })
 
 describe("Fase 0 — daemon interaktif untuk Desktop", () => {
+  test("connect menutup socket bila hello timeout", async () => {
+    const sockets = new Set<Socket>()
+    let connectionObserved!: () => void
+    const connected = new Promise<void>((resolve) => {
+      connectionObserved = resolve
+    })
+    let closeObserved!: () => void
+    let endObserved!: () => void
+    let dataObserved!: () => void
+    const dataReceived = new Promise<void>((resolve) => {
+      dataObserved = resolve
+    })
+    const closed = new Promise<void>((resolve) => {
+      closeObserved = resolve
+    })
+    const ended = new Promise<void>((resolve) => {
+      endObserved = resolve
+    })
+    const server = createServer((socket) => {
+      connectionObserved()
+      sockets.add(socket)
+      socket.once("end", endObserved)
+      socket.once("data", dataObserved)
+      socket.once("close", () => {
+        sockets.delete(socket)
+        closeObserved()
+      })
+    })
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject)
+      server.listen(0, "127.0.0.1", resolve)
+    })
+    const address = server.address()
+    if (!address || typeof address === "string") throw new Error("server tidak mendapat port TCP")
+    try {
+      await expect(
+        DaemonClient.connect({
+          target: { host: "127.0.0.1", port: address.port },
+          capability: "synthetic-test-capability",
+          consumer: "hello-timeout-test",
+          helloTimeoutMs: 100,
+        }),
+      ).rejects.toThrow("hello timeout")
+      await connected
+      await dataReceived
+      await Promise.race([
+        closed,
+        Bun.sleep(1_000).then(() => Promise.reject(new Error("socket tidak ditutup"))),
+      ])
+      await Promise.race([
+        ended,
+        Bun.sleep(1_000).then(() => Promise.reject(new Error("FIN tidak diterima"))),
+      ])
+    } finally {
+      for (const socket of sockets) socket.destroy()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
   test("start tanpa --prompt → openSession → turn.submit → live_delta → reconnect replay", async () => {
     const { dir, home } = workspace()
     isolateHome(home)
@@ -153,6 +213,45 @@ describe("Fase 0 — daemon interaktif untuk Desktop", () => {
         const modeSummary = modeRes.result as { workMode: string; permissionMode: string }
         expect(modeSummary.workMode).toBe("BUILD")
         expect(modeSummary.permissionMode).toBe("ask")
+
+        const extraRoot = mkdtempSync(join(tmpdir(), "mc-daemon-extra-root-"))
+        dirs.push(extraRoot)
+        const unrestricted = await client.interactive("mode.set", {
+          sid,
+          workMode: "BUILD",
+          permissionMode: "unrestricted",
+        })
+        expect(unrestricted.ok).toBe(true)
+        const secondRoot = mkdtempSync(join(tmpdir(), "mc-daemon-extra-root-"))
+        dirs.push(secondRoot)
+        const [rootsSet, rootsAdded] = await Promise.all([
+          client.interactive("workspace.roots.set", {
+            sid,
+            roots: [{ id: "extra", path: extraRoot }],
+          }),
+          client.interactive("workspace.roots.set", {
+            sid,
+            roots: [{ id: "second", path: secondRoot }],
+          }),
+        ])
+        expect(rootsSet.ok).toBe(true)
+        expect(rootsAdded.ok).toBe(true)
+        expect(
+          (rootsAdded.result as { workspaceRoots: Array<{ id: string; path: string }> })
+            .workspaceRoots,
+        ).toHaveLength(2)
+
+        const backToAuto = await client.interactive("mode.set", {
+          sid,
+          workMode: "BUILD",
+          permissionMode: "auto",
+        })
+        expect(backToAuto.ok).toBe(true)
+        const rootsReadOnly = await client.interactive("workspace.roots.set", {
+          sid,
+          roots: [{ id: "extra", path: extraRoot }],
+        })
+        expect(rootsReadOnly.ok).toBe(false)
 
         const modelRes = await client.interactive("model.set", { sid, model: "gpt-4o" })
         expect(modelRes.ok).toBe(true)
@@ -265,6 +364,80 @@ describe("Fase 0 — daemon interaktif untuk Desktop", () => {
       }
     } finally {
       provider.close()
+    }
+  })
+
+  test("DaemonClient menolak interactive ID duplikat tanpa menimpa waiter pertama", async () => {
+    const { dir } = workspace()
+    let releaseOpen!: () => void
+    const openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve
+    })
+    const actions = {
+      async openSession() {
+        await openGate
+        return { ok: true as const, result: { sid: "sid-duplicate-test" } }
+      },
+      async listAllSessions() {
+        return { ok: true as const, result: [] }
+      },
+      async sessionHistory() {
+        return { ok: true as const, result: [] }
+      },
+      async submitTurn() {
+        return { ok: true as const, result: {} }
+      },
+      async steerTurn() {
+        return { ok: true as const, result: {} }
+      },
+      async setMode() {
+        return { ok: true as const, result: {} }
+      },
+      async setModel() {
+        return { ok: true as const, result: {} }
+      },
+      async rewindSession() {
+        return { ok: true as const, result: {} }
+      },
+      async allowAlwaysApproval() {
+        return { ok: true as const, result: {} }
+      },
+      async workspaceMeta() {
+        return { ok: true as const, result: {} }
+      },
+      async saveConfig() {
+        return { ok: true as const, result: {} }
+      },
+    }
+    const host = await (await import("../src/daemon/host.ts")).DaemonHost.start({
+      cwd: dir,
+      port: 0,
+      feeds: { get: () => undefined, known: () => [] },
+      interactive: actions,
+    })
+    const capability = host.issueCapability({
+      scopes: ["subscribe", "read:session", "control:session"],
+      who: "test",
+    })
+    const client = await DaemonClient.connect({
+      target: { host: "127.0.0.1", port: host.port },
+      capability,
+      consumer: "duplicate-id-test",
+    })
+    try {
+      const first = client.interactive("session.open", {}, "same-id", 5_000)
+      await Bun.sleep(20)
+      await expect(client.interactive("session.open", {}, "same-id", 5_000)).rejects.toThrow(
+        "interactive ID sudah pending: same-id",
+      )
+      releaseOpen()
+      const result = await first
+      expect(result.ok).toBe(true)
+      expect((result.result as { sid: string }).sid).toBe("sid-duplicate-test")
+    } finally {
+      releaseOpen()
+      client.close()
+      await host.shutdown("test-cleanup")
     }
   })
 

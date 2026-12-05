@@ -3,7 +3,12 @@ import { spawnSync } from "node:child_process"
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { buildRepoMap, extractSymbols, loadRepoMap } from "../src/repo/repomap.ts"
+import {
+  buildRepoMap,
+  extractSymbols,
+  loadRepoMap,
+  pruneRepomapCache,
+} from "../src/repo/repomap.ts"
 
 test("extractSymbols: TypeScript function/class/interface/const", () => {
   const content = `export function foo(a: string) {}\nexport class Bar {}\nexport interface Baz {}\nexport const version = 1;\nfunction helper() {}\n`
@@ -94,4 +99,22 @@ test("loadRepoMap excludes tracked symlinks whose target is outside the workspac
 test("loadRepoMap memprioritaskan hub src/ di atas bench/scripts meskipun indeks awal > 60 berkas", async () => {
   const map = await loadRepoMap(process.cwd())
   expect(map).toContain("src/")
+})
+
+test("pruneRepomapCache memangkas cache repomap-*.json berlebih tanpa menyentuh berkas lain", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "minicode-repomap-prune-"))
+  try {
+    await writeFile(join(dir, "config.json"), "{}", "utf8")
+    for (let i = 0; i < 6; i++) {
+      await writeFile(join(dir, `repomap-${String(i).padStart(4, "0")}.json`), "{}", "utf8")
+    }
+    const removed = pruneRepomapCache(dir, 2)
+    expect(removed).toBe(4)
+    const { readdirSync } = await import("node:fs")
+    const remaining = readdirSync(dir)
+    expect(remaining).toContain("config.json")
+    expect(remaining.filter((n) => n.startsWith("repomap-"))).toHaveLength(2)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

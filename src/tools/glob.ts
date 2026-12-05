@@ -72,7 +72,9 @@ export const globTool: Tool = {
   async execute({ pattern, cwd, limit, includeDotfiles }, ctx) {
     const { root, rawRoot, relaxed } = resolveSearchRoot(cwd, ctx)
     const st = await stat(root).catch(() => null)
-    if (!st?.isDirectory()) return `cwd not found: ${rawRoot}`
+    if (!st?.isDirectory()) {
+      throw new Error(`cwd not found or not a directory: ${rawRoot} (resolved: ${root})`)
+    }
     const rawLim = limit as number | undefined
     const lim = Number.isFinite(rawLim)
       ? Math.min(Math.max(Math.floor(rawLim!), 1), LIMITS.SEARCH_MAX_LIMIT)

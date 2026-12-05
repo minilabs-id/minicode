@@ -23,9 +23,9 @@ test("bash small output unchanged (no false truncation)", async () => {
   expect(text).not.toContain("[output truncated]")
 })
 
-test("bash stderr merges and exit code prefix preserved", async () => {
+test("bash stderr merges and exit code prefix preserved for adapter classification", async () => {
   const res = await bashTool.execute({ cmd: "echo oops 1>&2 && exit 3" }, ctx)
   const text = String(res)
-  expect(text.startsWith("exit 3")).toBe(true)
+  expect(text).toMatch(/^exit 3\n/)
   expect(text).toContain("[stderr]")
 })

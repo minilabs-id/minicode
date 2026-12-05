@@ -24,12 +24,14 @@ import {
 import {
   clampSidebarWidth,
   computeDraggedSidebarWidth,
+  computeKeyboardSidebarWidth,
   countArchivedSessions,
   extractProviderSiteName,
   FOOTER_HIDE_ORDER,
   formatModelDisplay,
   formatProviderDisplayName,
   groupSidebarSessions,
+  buildTurnDisplayBlocks,
   resolveSidebarSessionTitle,
   selectHiddenFooterIds,
   SIDEBAR_DEFAULT_WIDTH,
@@ -455,7 +457,7 @@ describe("Webview store reducer", () => {
     expect(css).not.toMatch(/\bscrollbar-color\s*:/)
   })
 
-  test("UI desktop flat tanpa outline/border dan memakai Google Font Material Symbols", () => {
+  test("UI desktop tetap flat untuk pointer, tetapi fokus keyboard dan tombol ikon dapat diakses", () => {
     const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
     const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
     const ts = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
@@ -471,14 +473,28 @@ describe("Webview store reducer", () => {
     )
     expect(readFileSync(fontSrc).byteLength).toBeGreaterThan(100_000)
 
-    // Tidak ada border/outline aktif atau box-shadow pada UI datar (abaikan komentar CSS).
+    // Gaya pointer tetap flat, fokus keyboard memiliki indikator yang jelas.
     const cssClean = css.replace(/\/\*[\s\S]*?\*\//g, "")
-    const propVals = [...cssClean.matchAll(/\b(?:outline|border(?:-(?:top|right|bottom|left))?)\s*:\s*([^;\}]+)/g)]
-      .map((m) => m[1]!.trim())
-    expect(propVals.every((v) => v === "none")).toBe(true)
+    expect(cssClean).toMatch(/button,\s*input,\s*textarea,\s*select,\s*\[tabindex\]\s*\{\s*outline:\s*none;/s)
+    expect(cssClean).toMatch(/:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\);/s)
     expect(cssClean).not.toContain("box-shadow")
+    expect(cssClean).toMatch(/\.composer-input:focus-visible\s*\{[^}]*outline:\s*none;/s)
+    expect(cssClean).toMatch(/\.user-prompt-actions\s*\{[^}]*opacity:\s*0;/s)
+    expect(cssClean).toMatch(/\.user-row:hover \.user-prompt-actions/)
+    expect(cssClean).toMatch(/\.user-text\s*\{[^}]*color:\s*#f7f8fc;/s)
+    expect(cssClean).not.toMatch(/\.user-line\s*\{[^}]*background:/s)
+    expect(cssClean).toMatch(/\.user-row\s*\{[^}]*justify-content:\s*flex-start;/s)
+    expect(cssClean).toMatch(/\.composer-box:focus-within\s*\{[^}]*outline:\s*none;/s)
+    expect(ts).toContain('data-copy-prompt="${turn.turnId}"')
+    expect(ts).toContain('data-reuse-prompt="${turn.turnId}"')
+    expect(ts).toContain('data-undo-prompt="${turnOrdinal}"')
+    expect(ts).toContain('doRewind("undo", ordinal)')
     expect(ts).not.toMatch(/outline\s*:/)
     expect(ts).not.toMatch(/border-top\s*:/)
+    expect(ts).toContain('attachBtn.setAttribute("aria-label"')
+    expect(ts).toContain('btn.setAttribute("aria-label", tr("Hentikan run", "Stop run"))')
+    expect(ts).toContain('btn.setAttribute("aria-label", tr("Arahkan langkah berikutnya", "Steer next step"))')
+    expect(ts).toContain('btn.setAttribute("aria-label", tr("Kirim pesan", "Send message"))')
 
     // Seluruh slot ikon utama memakai .ms-icon, bukan simbol Unicode lama.
     expect(html).toContain('class="ms-icon"')
@@ -560,12 +576,15 @@ describe("Webview store reducer", () => {
     expect(css).toMatch(/\.footer\s*\{[^}]*flex-wrap:\s*nowrap;/s)
     expect(css).toContain(".f-hidden-item")
 
-    // Footer bebas folder & kontrol daemon; switcher repositori & indikator latar hadir.
+    // Footer & topbar bebas kontrol redundan; switcher repositori kanonik tunggal di sidebar.
     expect(html).toContain('id="sidebar"')
+    expect(html).toContain('id="sb-head"')
+    expect(html).toContain('id="sb-head-label"')
     expect(html).toContain('id="sb-new-session"')
+    expect(html).toContain('id="sb-search-toggle"')
     expect(html).toContain('id="sb-workspace"')
     expect(html).toContain('id="sb-cwd-path"')
-    expect(html).toContain('id="tb-repo"')
+    expect(html).not.toContain('id="tb-repo"')
     expect(html).toContain('id="repo-menu"')
     expect(html).toContain('id="f-bg"')
     expect(html).toContain('id="sb-sessions"')
@@ -613,6 +632,13 @@ describe("Webview store reducer", () => {
       collapsed: false,
       width: 320,
     })
+    expect(computeKeyboardSidebarWidth("ArrowLeft", 248, 1280)).toBe(232)
+    expect(computeKeyboardSidebarWidth("ArrowRight", 248, 1280)).toBe(264)
+    expect(computeKeyboardSidebarWidth("Home", 248, 1280)).toBe(SIDEBAR_MIN_WIDTH)
+    expect(computeKeyboardSidebarWidth("End", 248, 1280)).toBe(SIDEBAR_MAX_WIDTH)
+    expect(computeKeyboardSidebarWidth("ArrowLeft", SIDEBAR_MIN_WIDTH, 1280)).toBe(SIDEBAR_MIN_WIDTH)
+    expect(computeKeyboardSidebarWidth("ArrowRight", SIDEBAR_MAX_WIDTH, 1280)).toBe(SIDEBAR_MAX_WIDTH)
+    expect(computeKeyboardSidebarWidth("Escape", 248, 1280)).toBeUndefined()
 
     const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
     const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
@@ -621,6 +647,8 @@ describe("Webview store reducer", () => {
 
     expect(html).toContain('id="titlebar"')
     expect(html).toContain('id="sb-toggle"')
+    expect(html).not.toContain("left_panel_")
+    expect(mainTs).toContain('expanded ? "chevron_left" : "chevron_right"')
     expect(html).toContain('id="tb-new-session"')
     expect(html).toContain('id="tb-drag"')
     expect(html).toContain('id="win-min"')
@@ -628,6 +656,13 @@ describe("Webview store reducer", () => {
     expect(html).toContain('id="win-close"')
     expect(html).toContain('id="layout"')
     expect(html).toContain('id="sb-resizer"')
+    expect(html).toContain('role="separator"')
+    expect(html).toContain('aria-valuemin="180"')
+    expect(html).toContain('aria-valuemax="440"')
+    expect(html).toContain('aria-valuenow="248"')
+    expect(html).toContain('tabindex="0"')
+    expect(mainTs).toContain('addEventListener("keydown"')
+    expect(mainTs).toContain('setAttribute("aria-valuenow"')
     expect(html).not.toContain('id="sb-expand"')
     expect(html).not.toContain('id="sb-collapse"')
     expect(html).not.toContain('class="sidebar-head"')
@@ -635,6 +670,7 @@ describe("Webview store reducer", () => {
     expect(css).toContain(".app-titlebar")
     expect(css).toContain(".tb-win-btn")
     expect(css).toContain(".sidebar-resizer")
+    expect(css).toMatch(/\.sidebar-resizer::after\s*\{[^}]*width:\s*1px;[^}]*background:\s*var\(--text-strong\);/s)
     expect(css).toMatch(/\.modal-backdrop\s*\{[^}]*top:\s*36px;/s)
 
     expect(mainTs).toContain("STORAGE_SIDEBAR_WIDTH")
@@ -667,7 +703,7 @@ describe("Webview store reducer", () => {
     expect(css).toContain('"Inter Variable"')
     expect(css).toContain("font-optical-sizing: auto;")
     expect(css).toContain('"cv02" 1, "cv03" 1, "cv04" 1, "cv11" 1')
-    expect(css).toContain("max-width: 72ch;")
+    expect(css).toContain("text-wrap: pretty;")
     expect(css).toContain("--ease-out:")
     expect(css).toContain("@container (max-width: 560px)")
     expect(css).toContain("@media (prefers-reduced-motion: reduce)")
@@ -737,19 +773,63 @@ describe("Webview store reducer", () => {
     expect(mixedLive.pinnedItems.map((i) => i.toolCallId)).toEqual(["t3", "t4", "t5"])
     expect(mixedLive.extraPinnedCount).toBe(1)
 
+    const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
     const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
     const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
     expect(mainTs).toContain("function toolStatusGlyph")
     expect(mainTs).toContain('"check"')
     expect(mainTs).toContain('"close"')
     expect(mainTs).not.toContain("check_circle")
-    expect(mainTs).toContain("data-toggle-toolseg")
+    expect(mainTs).toContain("data-toggle-cluster")
+    expect(mainTs).toContain('msIcon("play_arrow")')
+    expect(html).not.toContain("attach_file")
+    expect(html).not.toContain("arrow_upward")
     expect(mainTs).toContain('class="user-row"')
     expect(mainTs).not.toContain('class="user-brand"')
     expect(mainTs).not.toContain('class="user-chev"')
-    expect(css).toContain(".tool-recap-head")
-    expect(css).toContain(".tool-recap-body")
-    expect(css).toMatch(/\.user-row\s*\{[^}]*justify-content:\s*flex-end;/s)
+    expect(css).toContain(".turn-act-strip")
+    expect(css).toContain(".turn-expand-panel")
+    expect(css).toMatch(/\.act-chip\s*\{[^}]*background:\s*transparent;[^}]*white-space:\s*nowrap;/s)
+    expect(css).toMatch(/\.turn-expand-panel\s*\{[^}]*scrollbar-gutter:\s*stable;[^}]*overflow-anchor:\s*none;/s)
+    expect(css).toMatch(/\.send-btn\s*\{[^}]*background:\s*transparent;/s)
+    expect(css).toMatch(/\.composer-input\s*\{[^}]*min-height:\s*28px;[^}]*line-height:\s*20px;/s)
+    expect(mainTs).not.toContain("tool-recap-pinned")
+    expect(css).toMatch(/\.user-row\s*\{[^}]*justify-content:\s*flex-start;/s)
+
+    const clustered = buildTurnDisplayBlocks({
+      segments: [
+        { kind: "thinking", id: "s1", text: "analisis awal", expanded: false },
+        { kind: "tools", id: "s2", items: [mk("t1", "read_file", "completed", 10, 20)] },
+        { kind: "thinking", id: "s3", text: "analisis lanjut", expanded: false },
+        {
+          kind: "tools",
+          id: "s4",
+          items: [
+            mk("t2", "read_file", "completed", 25, 35),
+            mk("sub1", "delegate_task", "completed", 40, 90),
+          ],
+        },
+        { kind: "text", id: "s5", text: "Narasi tengah" },
+        { kind: "tools", id: "s6", items: [mk("t3", "edit", "completed", 95, 110)] },
+      ],
+      childActivities: [
+        { ...mk("c1", "grep", "completed", 50, 60), parentToolCallId: "sub1" },
+        { ...mk("c2", "read_file", "completed", 65, 80), parentToolCallId: "sub1" },
+      ],
+    })
+    expect(clustered.map((b) => b.kind)).toEqual(["cluster", "text", "cluster"])
+    const c0 = clustered[0]!
+    if (c0.kind === "cluster") {
+      expect(c0.cluster.thinkingTexts).toEqual(["analisis awal", "analisis lanjut"])
+      expect(c0.cluster.rootTools.map((a) => a.toolCallId)).toEqual(["t1", "t2"])
+      expect(c0.cluster.subagents.map((a) => a.toolCallId)).toEqual(["sub1"])
+      expect(c0.cluster.childTools.map((a) => a.toolCallId)).toEqual(["c1", "c2"])
+    }
+    const c2 = clustered[2]!
+    if (c2.kind === "cluster") {
+      expect(c2.cluster.rootTools.map((a) => a.toolCallId)).toEqual(["t3"])
+      expect(c2.cluster.childTools).toHaveLength(0)
+    }
   })
 
   test("indeks WeakMap turn/activity konsisten saat promosi optimistik, anak subagent, dan reset replay", () => {
@@ -933,24 +1013,56 @@ describe("Webview store reducer", () => {
     const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
     expect(html).toContain('id="sb-menu"')
     expect(html).toContain('id="repo-menu"')
-    expect(html).toContain('id="tb-repo"')
+    expect(html).toContain("keyboard_arrow_down")
+    expect(html).not.toContain("unfold_more")
+    expect(html).not.toContain('class="sb-menu repo-menu')
+    expect(html).not.toContain('id="tb-repo"')
     expect(mainTs).toContain("data-sb-menu")
-    expect(mainTs).toContain("Proses berjalan")
-    expect(mainTs).toContain("Berjalan di latar")
-    expect(mainTs).toContain("Pindah Repositori")
+    expect(mainTs).not.toContain("Proses berjalan")
+    expect(mainTs).not.toContain("Berjalan di latar")
+    expect(mainTs).toContain("sb-sess-more-icon")
+    expect(css).toMatch(/\.sb-settings-btn\s*\{[^}]*background:\s*transparent;/s)
+    expect(css).toMatch(/\.sb-settings-btn:hover \.ms-icon\s*\{[^}]*color:\s*var\(--text-strong\);/s)
+    expect(css).toMatch(/\.sb-sess-item\.active\s*\{[^}]*background:\s*transparent;[^}]*color:\s*var\(--text-strong\);/s)
+    expect(mainTs).toContain("sb-sess-running-dot")
+    expect(mainTs).toContain('msIcon(running ? "auto_awesome" : "schedule"')
+    expect(mainTs).toContain('"act-chip-status subagent-sparkle"')
+    expect(css).toContain(".sb-sess-running-dot")
+    expect(css).toContain(".act-chip-status.subagent-sparkle")
+    expect(css).toContain("prefers-reduced-motion: reduce")
+    expect(mainTs).not.toContain("positionRepoMenu")
+    expect(mainTs).toContain("Buka Folder Lain")
+    expect(css).toContain(".sb-workspace-box")
+    expect(css).toMatch(/\.sb-workspace-box\s*\{[^}]*background:\s*transparent;/s)
+    expect(css).toMatch(/\.turn-copy-btn\s*\{[^}]*background:\s*transparent;/s)
+    expect(css).toMatch(/\.icon-btn:hover\s*\{[^}]*background:\s*transparent;/s)
+    expect(css).toMatch(/\.f-workmode\.build:hover[\s\S]*?color:\s*var\(--text-strong\);/)
+    expect(css).toMatch(/\.act-main:hover\s*\{[^}]*background:\s*transparent;/s)
+    expect(css).toMatch(/\.turn-footer\s*\{[^}]*justify-content:\s*flex-start;[^}]*flex-wrap:\s*nowrap;/s)
+    expect(css).toMatch(/\.turn-act-block\s*\+\s*\.assistant-md\s*\{[^}]*margin-top:\s*22px;/s)
+    expect(css).toMatch(/\.md-p,\s*\.md-list,\s*\.md-quote\s*\{[^}]*text-align:\s*justify;[^}]*text-align-last:\s*left;[^}]*text-wrap:\s*pretty;/s)
+    expect(css).toMatch(/\.send-btn\.stop\s+\.ms-icon\s*\{[^}]*"FILL"\s*1/s)
+    expect(mainTs).toContain('turn.status !== "running" && turn.assistantText.trim().length > 0')
+    expect(mainTs).not.toContain('"/workspace"')
+    expect(mainTs).not.toContain("s-pick-cwd")
     expect(mainTs).toContain("Sematkan")
     expect(mainTs).toContain("Arsipkan")
     expect(mainTs).toContain("Konfirmasi Hapus?")
-    // Pastikan semua UI status/kontrol daemon manual sudah dihapus.
-    expect(mainTs).not.toContain("Daemon aktif")
-    expect(mainTs).not.toContain("Daemon active")
-    expect(mainTs).not.toContain("s-d-stop")
-    expect(mainTs).not.toContain("s-d-restart")
+    // Status dan kontrol daemon tetap ringkas di baris Workspace yang sudah ada.
+    expect(mainTs).toContain("data-daemon-action")
+    expect(mainTs).toContain("Background daemon")
+    expect(mainTs).toContain("Daemon latar")
+    expect(mainTs).toContain("Hentikan daemon latar?")
+    expect(mainTs).toContain("Stop the background daemon?")
     expect(mainTs).not.toContain("side-daemon")
     expect(css).toContain(".sb-menu")
     expect(css).toContain(".sb-sess-more")
     expect(css).toContain(".repo-menu")
-    expect(css).toContain(".tb-repo-btn")
+    expect(css).toContain(".sb-workspace-btn")
+    expect(css).toContain(".sb-sessions-head")
+    expect(css).toContain(".sb-head-icon-btn")
+    expect(css).not.toContain(".sb-primary-btn")
+    expect(css).not.toContain(".tb-repo-btn")
     expect(css).toContain(".f-bg")
     expect(css).not.toContain(".sb-sess-dot")
     expect(css).not.toContain(".f-daemon")

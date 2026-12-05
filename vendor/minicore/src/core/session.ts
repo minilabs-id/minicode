@@ -47,6 +47,8 @@ export interface SessionConfig {
    * the legacy behavior (ctx.permissionMode undefined).
    */
   permissionMode?: string | (() => string);
+  /** Optional, per-turn filesystem roots explicitly granted by the host. */
+  workspaceRoots?: readonly { readonly id: string; readonly path: string }[] | (() => readonly { readonly id: string; readonly path: string }[]);
   /**
    * Seed history untuk sesi baru (mis. resume dari storage). Messages akan
    * di-append ke ContextStore saat createSession, jadi `session.state.history`
@@ -184,6 +186,7 @@ export interface SessionInternal {
   readonly cwd?: string;
   readonly sessionId?: string;
   readonly permissionMode?: string | (() => string);
+  readonly workspaceRoots?: readonly { readonly id: string; readonly path: string }[] | (() => readonly { readonly id: string; readonly path: string }[]);
   readonly budget: BudgetPolicy;
   readonly estimator: TokenEstimator;
   readonly wireTools?: () => readonly import("./tool.ts").ToolSchema[];
@@ -238,6 +241,7 @@ export function createSession(config: SessionConfig): Session {
     cwd: config.cwd,
     sessionId: config.sessionId,
     permissionMode: config.permissionMode,
+    workspaceRoots: config.workspaceRoots,
     budget: config.budget ?? defaultBudgetPolicy,
     estimator: config.estimator ?? defaultTokenEstimator,
     wireTools: config.wireTools,

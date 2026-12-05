@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { delimiter, dirname, join, resolve } from "node:path"
 import { probeDaemon } from "../../src/daemon/client.ts"
+import { DaemonHost } from "../../src/daemon/host.ts"
 import { readConsumerOffset } from "../../src/daemon/store.ts"
 import { startFakeProvider } from "../../test/helpers/fake-provider.ts"
 import {
@@ -174,6 +175,8 @@ describe("DaemonManager — background daemon lifecycle", () => {
   })
 
   test("resolveDefaultDesktopCwd tidak pernah terjebak di folder build/.../bin", () => {
+    // Gunakan env home terisolasi agar tidak terbaca `lastCwd` dari penggunaan desktop asli di host.
+    makeEnv()
     const repoRoot = resolve(import.meta.dir, "..", "..")
     const fakeBin = join(repoRoot, "desktop", "build", "dev-win-x64", "MiniCode-dev", "bin")
     expect(resolveDefaultDesktopCwd(fakeBin, undefined, undefined)).toBe(repoRoot)
@@ -260,11 +263,23 @@ describe("DaemonManager — background daemon lifecycle", () => {
     writeFileSync(wsInner, Buffer.from(onePxPngBase64, "base64"))
 
     const moved = stagePromptImageAttachments(dir, "s-img", [staged.path!, wsInner])
-    expect(moved).toHaveLength(2)
-    expect(resolve(moved[0]!).startsWith(resolve(join(dir, ".minicode", "attachments", "s-img")))).toBe(true)
-    expect(existsSync(moved[0]!)).toBe(true)
+    expect(moved.error).toBeUndefined()
+    expect(moved.paths).toHaveLength(2)
+    expect(resolve(moved.paths[0]!).startsWith(resolve(join(dir, ".minicode", "attachments", "s-img")))).toBe(true)
+    expect(existsSync(moved.paths[0]!)).toBe(true)
     expect(existsSync(staged.path!)).toBe(false)
-    expect(resolve(moved[1]!)).toBe(resolve(wsInner))
+    expect(resolve(moved.paths[1]!)).toBe(resolve(wsInner))
+
+    const missing = stagePromptImageAttachments(dir, "s-img", [join(dir, "not-found.png")])
+    expect(missing.paths).toEqual([])
+    expect(missing.error).toContain("Gagal menyiapkan lampiran gambar")
+
+    const blockedRoot = join(dir, "blocked")
+    writeFileSync(blockedRoot, "not-a-directory", "utf8")
+    const blocked = stagePromptImageAttachments(blockedRoot, "s-img", [wsInner])
+    expect(blocked.paths).toEqual([])
+    expect(blocked.error).toContain("Gagal menyiapkan lampiran gambar")
+    expect(blocked.error).not.toContain(wsInner)
 
     // discardStagedClipboardImage hanya boleh menghapus berkas di folder temp desktop.
     expect(discardStagedClipboardImage(wsInner).ok).toBe(false)
@@ -314,5 +329,114 @@ describe("DaemonManager — background daemon lifecycle", () => {
     const appDir = join(dir, "MiniCode", "Resources", "app", "bun")
     mkdirSync(appDir, { recursive: true })
     expect(resolveDefaultDesktopCwd(appDir, undefined, "")).not.toBe(resolve(appDir))
+
+    // Pada dev build (`desktop/build/dev-*`), resolveDaemonCommand wajib menghindari `build/dev-*/bin/bun.exe`
+    // agar proses daemon latar tidak mengunci executable Windows (`error: AccessDenied` saat `electrobun dev`).
+    const repoRoot = resolve(import.meta.dir, "..", "..")
+    const fakeDevBin = join(
+      repoRoot,
+      "desktop",
+      "build",
+      "dev-win-x64",
+      "MiniCode-dev",
+      "bin",
+      process.platform === "win32" ? "bun.exe" : "bun",
+    )
+    const fakeDevModDir = join(
+      repoRoot,
+      "desktop",
+      "build",
+      "dev-win-x64",
+      "MiniCode-dev",
+      "Resources",
+      "app",
+      "bun",
+    )
+    const prevPath = process.env.PATH
+    process.env.PATH = `${dirname(fakeDevBin)}${delimiter}${prevPath ?? ""}`
+    try {
+      const devResolved = resolveDaemonCommand(repoRoot, {
+        execPath: fakeDevBin,
+        moduleDir: fakeDevModDir,
+      })
+      expect(devResolved.cmd).not.toContain("dev-win-x64")
+      expect(devResolved.argsPrefix[0]).toBe(join(repoRoot, "cli", "index.ts"))
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH
+      else process.env.PATH = prevPath
+    }
+  })
+
+  test("post-turn.completed immediate session switch tidak gagal race & daemon warisan tanpa interactive otomatis di-upgrade", async () => {
+    const { dir, home } = makeEnv()
+    const provider = startFakeProvider([{ kind: "text", text: "Selesai instan!" }])
+    writeFileSync(
+      join(home, ".minicode", "config.json"),
+      JSON.stringify({
+        providers: [{ id: "fake", baseUrl: provider.baseUrl, apiKey: "sk-test", models: ["m1"] }],
+      }),
+      "utf8",
+    )
+
+    // 1. Jalankan daemon warisan tanpa handler `interactive` (simulasi v0.53.4) pada `dir`.
+    let legacyShutdownRequested = false
+    let legacyHost: DaemonHost | null = null
+    legacyHost = await DaemonHost.start({
+      cwd: dir,
+      port: 0,
+      feeds: { get: () => undefined, known: () => [] },
+      actions: {
+        listSessions: () => [],
+        sessionStatus: () => null,
+        interrupt: () => ({ ok: false, code: "RUN_TERMINAL", message: "none" }),
+        cancel: () => ({ ok: false, code: "RUN_TERMINAL", message: "none" }),
+        shutdown: (reason) => {
+          legacyShutdownRequested = true
+          setTimeout(() => void legacyHost?.shutdown(reason), 10)
+        },
+      },
+      // Tanpa `interactive` => `welcome.interactive` tidak diset.
+    })
+
+    let turnDone = false
+    const mgr = new DaemonManager(
+      {
+        daemonStatus: () => {},
+        streamReset: () => {},
+        domainEvent: (p) => {
+          if ((p.event as { type?: string })?.type === "turn.completed") turnDone = true
+        },
+        streamPhase: () => {},
+        liveDelta: () => {},
+        approvalRequested: () => {},
+        askRequested: () => {},
+      },
+      dir,
+    )
+
+    try {
+      // Desktop harus mendeteksi daemon warisan tanpa interactive, mematikannya bersih, lalu spawn daemon kompatibel.
+      const boot = await mgr.openWorkspaceAndSession({ cwd: dir })
+      expect(legacyShutdownRequested).toBe(true)
+      expect(boot.daemon.alive).toBe(true)
+      expect(boot.daemon.connected).toBe(true)
+      expect(boot.live.sid).toBeTruthy()
+
+      // 2. Uji bebas race pasca `turn.completed`: langsung panggil `createNew` tanpa jeda sleep!
+      const sub = await mgr.submitPrompt({ sid: boot.live.sid, prompt: "uji race" })
+      expect(sub.ok).toBe(true)
+      await waitUntil(() => turnDone)
+      const created = await mgr.openWorkspaceAndSession({ cwd: dir, createNew: true })
+      expect(created.live.sid).toBeTruthy()
+      expect(created.live.sid).not.toBe(boot.live.sid)
+    } finally {
+      try {
+        await mgr.stopBackgroundDaemon()
+      } catch {}
+      try {
+        await legacyHost?.shutdown("cleanup")
+      } catch {}
+      provider.close()
+    }
   })
 })

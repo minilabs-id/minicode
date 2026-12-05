@@ -5,7 +5,7 @@
 import type { RPCSchema } from "electrobun/bun"
 
 export type DesktopWorkMode = "DISCUSS" | "BUILD"
-export type DesktopPermissionMode = "auto" | "ask" | "readonly" | "plan"
+export type DesktopPermissionMode = "auto" | "ask" | "readonly" | "plan" | "unrestricted"
 export type DesktopLang = "id" | "en"
 
 export interface DesktopApprovalDto {
@@ -35,6 +35,7 @@ export interface DesktopLiveSummary {
   cwd: string
   workMode: DesktopWorkMode
   permissionMode: string
+  workspaceRoots?: Array<{ id: string; path: string }>
   model: string
   contextTokens: number
   contextWindow: number
@@ -162,6 +163,10 @@ export type MinicodeDesktopRPC = {
         params: undefined
         response: { cancelled: boolean; state?: DesktopSessionStateDto }
       }
+      pickAdditionalWorkspaceFolder: {
+        params: { sid: string }
+        response: { cancelled: boolean; path?: string; selectionId?: string }
+      }
       pickImages: {
         params: undefined
         response: { paths: string[] }
@@ -218,6 +223,10 @@ export type MinicodeDesktopRPC = {
           permissionMode?: DesktopPermissionMode
         }
         response: { ok: boolean; live?: DesktopLiveSummary; error?: string }
+      }
+      grantAdditionalWorkspaceFolder: {
+        params: { sid: string; selectionId: string }
+        response: { ok: boolean; roots?: Array<{ id: string; path: string }>; error?: string }
       }
       setModel: {
         params: { sid: string; model: string }

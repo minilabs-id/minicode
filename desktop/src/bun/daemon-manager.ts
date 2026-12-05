@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path"
+import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from "node:path"
 import { issueCapabilityFromEndpoint } from "../../../src/daemon/capability.ts"
 import { DaemonClient, probeDaemon } from "../../../src/daemon/client.ts"
 import {
@@ -318,27 +318,63 @@ export function saveLastDesktopCwd(cwd: string): void {
 }
 
 /** Temukan root repo lokal (`cli/index.ts`), bundle `minicode-core/cli/index.ts`, atau executable `minicode`. */
-export function resolveDaemonCommand(cwd: string): { cmd: string; argsPrefix: string[] } {
+export function resolveDaemonCommand(
+  cwd: string,
+  opts?: { execPath?: string; moduleDir?: string },
+): { cmd: string; argsPrefix: string[] } {
   const envEntry = process.env.MINICODE_CLI_ENTRY?.trim()
-  const execDir = dirname(process.execPath)
+  const execPath = opts?.execPath ?? process.execPath
+  const modDir = opts?.moduleDir ?? import.meta.dir
+  const execDir = dirname(execPath)
   const bunName = process.platform === "win32" ? "bun.exe" : "bun"
   const siblingBunCandidates = [
     join(execDir, bunName),
     join(execDir, "..", "bin", bunName),
-    join(import.meta.dir, "..", "..", "..", "bin", bunName),
+    join(modDir, "..", "..", "..", "bin", bunName),
   ]
   const siblingBun = siblingBunCandidates.find((p) => existsSync(p)) ?? null
-  const bunBin =
-    siblingBun ??
-    Bun.which("bun") ??
-    (basename(process.execPath).toLowerCase().includes("bun") ? process.execPath : null)
+  const isDevBuildPath = (p: string): boolean => /[\\/]build[\\/]dev-[^\\/]+(?:[\\/]|$)/i.test(p)
+  const safePath = (process.env.PATH ?? "")
+    .split(delimiter)
+    .filter((entry) => entry.trim() && !isDevBuildPath(entry))
+    .join(delimiter)
+  const rawSystemBun = Bun.which("bun", { PATH: safePath, cwd: homedir() }) ?? Bun.which("bun")
+  const homeBun = join(homedir(), ".bun", "bin", bunName)
+  const systemBun =
+    rawSystemBun && !isDevBuildPath(rawSystemBun)
+      ? rawSystemBun
+      : existsSync(homeBun)
+        ? homeBun
+        : null
+  // Pada dev build (`desktop/build/dev-*`), hindari menjalankan daemon latar memakai
+  // `build/dev-*/MiniCode-dev/bin/bun.exe` yang akan mengunci berkas di Windows (`AccessDenied` saat `electrobun dev`).
+  const isDevBuildExec = isDevBuildPath(execDir) || isDevBuildPath(modDir)
+  const fallbackSelfBun = basename(execPath).toLowerCase().includes("bun") ? execPath : null
+  const bunBin = isDevBuildExec
+    ? (systemBun ?? siblingBun ?? fallbackSelfBun)
+    : (siblingBun ?? systemBun ?? fallbackSelfBun)
 
   if (envEntry && existsSync(envEntry) && bunBin) {
     return { cmd: bunBin, argsPrefix: [envEntry] }
   }
 
   // Cari ke atas dari direktori modul, binary app, & cwd saat ini (termasuk app/Resources/app/minicode-core).
-  const starts = [import.meta.dir, execDir, process.cwd(), cwd]
+  const starts = [modDir, execDir, process.cwd(), cwd]
+  if (isDevBuildExec && bunBin) {
+    // Pada mode dev, utamakan sumber `cli/index.ts` repo (di luar folder `build/dev-*`) agar build bisa ditimpa ulang tanpa lock.
+    for (const start of starts) {
+      let dir = resolve(start)
+      for (let i = 0; i < 12; i++) {
+        const candidate = join(dir, "cli", "index.ts")
+        if (existsSync(candidate) && !isDevBuildPath(candidate)) {
+          return { cmd: bunBin, argsPrefix: [candidate] }
+        }
+        const parent = dirname(dir)
+        if (parent === dir) break
+        dir = parent
+      }
+    }
+  }
   for (const start of starts) {
     let dir = resolve(start)
     for (let i = 0; i < 12; i++) {
@@ -430,12 +466,22 @@ export function discardStagedClipboardImage(rawPath: string): { ok: boolean } {
  * Pastikan gambar lampiran berada di dalam workspace aktif (`<cwd>/.minicode/attachments/<sid>/`)
  * agar tool `read_image` lolos jail `safeOpenRead` pada permission mode normal.
  */
-export function stagePromptImageAttachments(cwd: string, sid: string, imagePaths: string[]): string[] {
+export interface StagedPromptImageAttachments {
+  paths: string[]
+  error?: string
+}
+
+export function stagePromptImageAttachments(
+  cwd: string,
+  sid: string,
+  imagePaths: string[],
+): StagedPromptImageAttachments {
   const wsRoot = resolve(cwd)
   const tempRoot = resolve(CLIPBOARD_TEMP_DIR)
   const safeSid = sid.replace(/[^A-Za-z0-9_-]/g, "_") || "session"
   const destDir = join(wsRoot, ".minicode", "attachments", safeSid)
   const out: string[] = []
+  const failed: string[] = []
 
   for (const raw of imagePaths) {
     let src: string
@@ -444,13 +490,13 @@ export function stagePromptImageAttachments(cwd: string, sid: string, imagePaths
     } catch {
       continue
     }
+    if (!existsSync(src)) {
+      failed.push(basename(src) || "gambar")
+      continue
+    }
     const relWs = relative(wsRoot, src)
     const insideWs = relWs !== "" && !relWs.startsWith("..") && !isAbsolute(relWs)
     if (insideWs) {
-      out.push(src)
-      continue
-    }
-    if (!existsSync(src)) {
       out.push(src)
       continue
     }
@@ -470,10 +516,16 @@ export function stagePromptImageAttachments(cwd: string, sid: string, imagePaths
         } catch {}
       }
     } catch {
-      out.push(src)
+      failed.push(basename(src) || "gambar")
     }
   }
-  return out
+  if (failed.length > 0) {
+    return {
+      paths: [],
+      error: `Gagal menyiapkan lampiran gambar: ${failed.join(", ")}. Periksa izin folder workspace dan coba lagi.`,
+    }
+  }
+  return { paths: out }
 }
 
 /** Simpan gambar hasil Ctrl+V ke direktori temporer terisolasi untuk preview sebelum kirim. */
@@ -760,23 +812,59 @@ export class DaemonManager {
       }
 
       const probe = await probeDaemon(this.#cwd, 350)
-      const ep = probe.alive
+      let ep = probe.alive
         ? (probe.discovery.endpoint ?? readEndpoint(this.#cwd))
         : await this.#spawnDetachedDaemon(this.#cwd)
       if (!ep) {
         throw new Error(`Gagal terhubung ke minicode daemon di ${this.#cwd}`)
       }
 
-      const cap = issueCapabilityFromEndpoint(ep, {
-        scopes: DESKTOP_SCOPES,
-        who: "desktop",
-        ttlMs: CAPABILITY_TTL_MS,
-      })
-      const client = await DaemonClient.connect({
-        target: { host: ep.host, port: ep.port },
-        capability: cap,
-        consumer: "desktop",
-      })
+      const connectEndpoint = async (endpoint: DaemonEndpoint): Promise<DaemonClient> => {
+        const cap = issueCapabilityFromEndpoint(endpoint, {
+          scopes: DESKTOP_SCOPES,
+          who: "desktop",
+          ttlMs: CAPABILITY_TTL_MS,
+        })
+        return DaemonClient.connect({
+          target: { host: endpoint.host, port: endpoint.port },
+          capability: cap,
+          consumer: "desktop",
+        })
+      }
+
+      let client = await connectEndpoint(ep)
+      if (client.welcome?.interactive !== true) {
+        // Daemon warisan (mis. CLI global v0.53.4) belum mendukung RPC interaktif Desktop:
+        // hentikan bersih lalu spawn daemon baru yang kompatibel agar Desktop tidak crash `socket tertutup`.
+        if (probe.alive) {
+          try {
+            await client.control(
+              "daemon.shutdown",
+              { reason: "desktop-upgrade-legacy-daemon" },
+              `upg-${Date.now()}`,
+              1_500,
+            )
+          } catch {}
+          try {
+            client.close()
+          } catch {}
+          const deadDeadline = Date.now() + 2_500
+          while (Date.now() < deadDeadline) {
+            if (!(await probeDaemon(this.#cwd, 200)).alive) break
+            await sleep(60)
+          }
+          ep = await this.#spawnDetachedDaemon(this.#cwd)
+          client = await connectEndpoint(ep)
+        }
+        if (client.welcome?.interactive !== true) {
+          try {
+            client.close()
+          } catch {}
+          throw new Error(
+            "Daemon minicode tidak mendukung RPC interaktif Desktop (versi terlalu lama). Perbarui minicode ke v0.54+.",
+          )
+        }
+      }
 
       const myEpoch = ++this.#connectSeq
       this.#client = client
@@ -1124,8 +1212,9 @@ export class DaemonManager {
     const client = await this.#ensureClient(this.#cwd)
     let fullPrompt = params.prompt.trim()
     if (params.imagePaths && params.imagePaths.length > 0) {
-      const stagedPaths = stagePromptImageAttachments(this.#cwd, params.sid, params.imagePaths)
-      const refs = stagedPaths
+      const staged = stagePromptImageAttachments(this.#cwd, params.sid, params.imagePaths)
+      if (staged.error) return { ok: false, error: staged.error }
+      const refs = staged.paths
         .map((p) => `[Attached image: ${p} — inspect via read_image if needed]`)
         .join("\n")
       fullPrompt = fullPrompt ? `${fullPrompt}\n\n${refs}` : refs
@@ -1161,6 +1250,17 @@ export class DaemonManager {
       return { ok: false, message: formatFriendlyError(res.refusal?.message, { fallback: "Gagal menghentikan sesi" }).summary }
     }
     return { ok: true }
+  }
+
+  async setWorkspaceRoots(params: {
+    sid: string
+    roots: Array<{ id: string; path: string }>
+  }): Promise<{ ok: boolean; roots?: Array<{ id: string; path: string }>; error?: string }> {
+    const client = await this.#ensureClient(this.#cwd)
+    const res = await client.interactive("workspace.roots.set", params)
+    if (!res.ok) return this.#failResult(res.refusal, "Gagal mengatur workspace roots")
+    const result = res.result as { workspaceRoots?: Array<{ id: string; path: string }> }
+    return { ok: true, roots: result.workspaceRoots ?? [] }
   }
 
   async setMode(params: {
@@ -1327,11 +1427,27 @@ export class DaemonManager {
         incarnation: targetInc ?? null,
         cwd,
       })
-      if (forced.terminated) await sleep(80)
+      if (forced.terminated) {
+        const forcedDeadline = Date.now() + 1_000
+        while (Date.now() < forcedDeadline) {
+          const probe = await probeDaemon(cwd, 150)
+          const pidAlive = typeof targetPid === "number" && isPidAlive(targetPid)
+          if (!probe.alive && !pidAlive) {
+            exited = true
+            break
+          }
+          await sleep(50)
+        }
+      }
     }
 
     const info = await this.daemonInfo()
     this.#sink.daemonStatus(info)
+    if (!exited || info.alive) {
+      throw new Error(
+        `daemon masih berjalan setelah permintaan stop${typeof targetPid === "number" ? ` (PID ${targetPid})` : ""}; coba lagi atau periksa proses workspace`,
+      )
+    }
     return info
   }
 
@@ -1347,7 +1463,7 @@ export class DaemonManager {
       }
       if (action === "stop") {
         const daemon = await this.stopBackgroundDaemon()
-        return { ok: true, daemon }
+        return { ok: !daemon.alive, daemon, ...(!daemon.alive ? {} : { error: "Daemon masih berjalan setelah stop." }) }
       }
       return this.#withOpLock(async () => {
         await this.#stopBackgroundDaemonImpl()

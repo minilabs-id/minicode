@@ -32,6 +32,7 @@ export interface InteractiveActions {
   submitTurn(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   steerTurn(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   setMode(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
+  setWorkspaceRoots?(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   setModel(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   rewindSession(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   allowAlwaysApproval(
@@ -78,6 +79,7 @@ const MUTATING_OPS = new Set<InteractiveOp>([
   "turn.submit",
   "turn.steer",
   "mode.set",
+  "workspace.roots.set",
   "model.set",
   "session.rewind",
   "approval.allowAlways",
@@ -156,6 +158,11 @@ export async function dispatchInteractive(
       break
     case "mode.set":
       outcome = toOutcome(await deps.actions.setMode(args))
+      break
+    case "workspace.roots.set":
+      outcome = deps.actions.setWorkspaceRoots
+        ? toOutcome(await deps.actions.setWorkspaceRoots(args))
+        : refuse("PROTOCOL_ERROR", "host belum mendukung workspace.roots.set")
       break
     case "model.set":
       outcome = toOutcome(await deps.actions.setModel(args))

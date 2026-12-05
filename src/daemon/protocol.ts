@@ -77,6 +77,8 @@ export type ServerMessage =
       incarnation: string
       scopes: DaemonScope[]
       consumer: string
+      /** Aditif (v0.54+): true bila daemon memuat handler RPC interaktif Desktop. */
+      interactive?: boolean
     }
   | {
       t: "subscribed"
@@ -281,6 +283,7 @@ export const INTERACTIVE_OPS = [
   "turn.submit",
   "turn.steer",
   "mode.set",
+  "workspace.roots.set",
   "model.set",
   "session.rewind",
   "ask.list",
@@ -307,6 +310,7 @@ export function requiredInteractiveScope(op: InteractiveOp): DaemonScope {
     case "turn.submit":
     case "turn.steer":
     case "mode.set":
+    case "workspace.roots.set":
     case "model.set":
     case "session.rewind":
     case "config.save":

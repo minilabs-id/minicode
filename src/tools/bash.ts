@@ -626,8 +626,9 @@ function makeBashTool(ownerSid: string | null): Tool {
             )
             return
           }
-          if (code !== 0) resolveOut(`exit ${code}\n${text}`)
-          else resolveOut(text)
+          // Pertahankan teks hasil agar job controller menyelesaikan lifecycle
+          // proses; presentation adapter mengklasifikasikan `exit N` sebagai gagal.
+          resolveOut(code !== 0 ? `exit ${code}\n${text}` : text)
         }
         const triggerKill = () => {
           if (cleanedUp || settled) return

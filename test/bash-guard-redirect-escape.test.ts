@@ -132,6 +132,20 @@ describe("bash-guard: target redirect berkutip tak boleh melewati jail", () => {
     expect(inspectBashCommand('echo x >out"".txt', ws).denied).toBe(false)
   })
 
+  test("fragmen quoted yang disambung harus diperiksa sebagai satu kata shell efektif", () => {
+    const ws = makeWorkspace()
+    for (const cmd of [
+      'echo x >"../"evil.txt',
+      'echo x >"../../"evil.txt',
+      'echo x >".env".backup',
+      'echo x >"."env',
+    ]) {
+      const verdict = inspectBashCommand(cmd, ws)
+      expect(verdict.denied, `${cmd} → ${verdict.reason ?? "ALLOW"}`).toBe(true)
+    }
+    expect(inspectBashCommand('echo x >safe"".txt', ws).denied).toBe(false)
+  })
+
   test("path UNC ditolak (tanpa menguji timeout jaringan)", () => {
     // CATATAN: kasus UNC TIDAK diuji di sini dengan cwd. `isRealPathOutsideRoot`
     // memanggil `realpathSync` atas path jaringan (\\server\share\...), yang

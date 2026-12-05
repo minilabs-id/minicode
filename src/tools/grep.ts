@@ -14,7 +14,7 @@ import {
   isSensitiveReal,
 } from "../policy/jail.ts"
 import { sanitizeSpawnEnv, scrubSecrets } from "../policy/scrub.ts"
-import { requireToolCwd, resolveSearchRoot } from "./context.ts"
+import { resolveSearchRoot } from "./context.ts"
 import { globToRegExp } from "./glob.ts"
 
 // v7.32 (L6): prefix marker timeout ripgrep. Dipakai dua arah — runRipgrep
@@ -1082,7 +1082,7 @@ export const grepTool: Tool = {
     ctx,
   ) {
     const baseRoot = resolveSearchRoot(cwd, ctx)
-    const sessionRoot = requireToolCwd(ctx)
+    const sessionRoot = baseRoot.root
     const relaxed = baseRoot.relaxed
     const rawLim = limit as number | undefined
     const lim = Number.isFinite(rawLim)

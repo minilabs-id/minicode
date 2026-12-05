@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.60.0] - 2026-12-06
+
+### Added — Session-scoped workspace grants and daemon hardening
+- CLI/TUI and Desktop can grant up to four additional repository roots for one live session. Paths are canonicalized, must be existing directories, reject secrets and overlapping roots, and are revoked when leaving UNRESTRICTED.
+- File and search tools accept explicit `@id/path` aliases for granted roots. `delete_file`, `move_file`, Git, and LSP remain primary-workspace-only; unsupported operations fail closed.
+- Desktop grants use a native folder picker plus a short-lived, session-bound, one-use selection ticket. While an additional root is active, `bash` and `code_run` are denied; without additional roots, legacy UNRESTRICTED retains its broad-shell behavior.
+- Daemon grants are control-scoped, session-bound, serialized, capped, and validated again after asynchronous filesystem checks. The core forwards live roots per turn and refuses late grants after mode revocation.
+
+### Fixed — Daemon lifecycle and tool-result visibility
+- Wait for terminal turns to finish checkpoint/persist settling before session switch, archive/delete, or rewind operations.
+- Preserve actionable failed-exit results for shell/Git tools instead of reporting them as successful completion.
+
+### Verification
+- Core full test suite: 7,341 tests passed, with skips reported by the suite.
+- Coverage gate: functions 91.09%, lines 91.19%; all 19 critical-module floors passed.
+- Desktop typecheck, unit tests, and Windows development build pass. Multi-OS stable artifacts are built by release CI.
+
 ## [0.54.0] - 2026-12-04
 
 ### Added — MiniCode Desktop, Sync Models, i18n `en`/`id`, & Rilis Mandiri

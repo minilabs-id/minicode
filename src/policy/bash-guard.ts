@@ -563,30 +563,29 @@ export function findRedirectTargets(
       i = k
       continue
     }
-    // Target bisa berupa KATA BERKUTIP: `> "my file.txt"` — spasi di dalam
-    // kutip adalah bagian dari path, bukan pemisah kata. Kalau kata dipotong
-    // di spasi, yang diperiksa bukan path yang dipakai shell: `> "a b/../../x"`
-    // akan diperiksa sebagai `a` (masih di dalam workspace) padahal shell
-    // menulis ke luar. Kutip shell dilepas sebelum path dipakai, jadi kata
-    // efektifnya harus dibaca utuh.
+    // Target adalah satu KATA shell: fragmen quoted dan unquoted yang bersebelahan
+    // tetap satu operand (`>"safe".env`, `>"../"evil`). Scan hingga whitespace/
+    // operator di luar quote, bukan berhenti di kutip penutup pertama.
     let e = k
-    const q = rawCmd[k]
-    if (q === '"' || (!win && q === "'")) {
-      let c = k + 1
-      while (c < n) {
-        if (!win && rawCmd[c] === "\\" && c + 1 < n) {
-          c += 2
+    let quote: '"' | "'" | null = null
+    while (e < n) {
+      const ch = rawCmd[e]!
+      if (quote) {
+        if (!win && ch === "\\" && e + 1 < n) {
+          e += 2
           continue
         }
-        if (rawCmd[c] === q) break
-        c++
+        if (ch === quote) quote = null
+        e++
+        continue
       }
-      // Kutip penutup tak ketemu → kata tak tertutup; ambil sisanya apa adanya
-      // (shell akan gagal parse, jadi tak ada tulisan yang terjadi).
-      e = c < n ? c + 1 : n
-      while (e < n && !isTerm(rawCmd[e]!)) e++
-    } else {
-      while (e < n && !isTerm(rawCmd[e]!)) e++
+      if (ch === '"' || (!win && ch === "'")) {
+        quote = ch
+        e++
+        continue
+      }
+      if (isTerm(ch)) break
+      e++
     }
     if (e > k) out.push(rawCmd.slice(k, e))
     i = e

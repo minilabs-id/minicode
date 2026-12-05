@@ -233,6 +233,46 @@ test("F-01: function_call setelah finish gagal keras (anti eksekusi ganda)", asy
   }
 })
 
+test("F-13: response.failed code context_length_exceeded memicu compact path", async () => {
+  const srv = Bun.serve({
+    port: 0,
+    fetch: () =>
+      new Response(
+        sseBody([
+          JSON.stringify({
+            type: "response.failed",
+            response: {
+              error: { message: "Request rejected by model", code: "context_length_exceeded" },
+            },
+          }),
+        ]),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+  })
+  try {
+    const events = await collectError(`http://127.0.0.1:${srv.port}/v1`)
+    expect(events.category).toBe("context_length_exceeded")
+  } finally {
+    srv.stop(true)
+  }
+})
+
+async function collectError(baseUrl: string): Promise<{ category: string }> {
+  clearResponsesChain()
+  const p = createResponsesProvider({ baseUrl, models: ["m"] })
+  const ac = new AbortController()
+  try {
+    for await (const _ of p.stream(
+      { messages: [{ role: "user", content: "hi" }], model: "m" },
+      ac.signal,
+    )) {
+    }
+  } catch (error) {
+    return { category: String((error as ProviderError).category ?? "") }
+  }
+  throw new Error("expected provider error")
+}
+
 test("F-13: 400 maximum context tetap context_length_exceeded", async () => {
   const srv = Bun.serve({
     port: 0,

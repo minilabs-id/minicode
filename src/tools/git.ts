@@ -121,12 +121,9 @@ export function runGit(
       }
       const text = scrubSecrets((out + (err ? `\n${err}` : "")).trim())
       const marked = truncated ? `${text}\n… [git output truncated]` : text
-      // Audit: dulu `code !== 0 && !marked` — bila git gagal TAPI sempat
-      // menulis stdout/stderr, hasilnya di-resolve sebagai SUKSES. Sekarang
-      // mirror bash tool: exit code bukan nol selalu ditandai `exit N\n` di
-      // awal hasil (sinyal isError/kegagalan untuk model + jurnal), dengan
-      // output tetap dibawa. Teks "nothing to commit" di gitCommitTool tetap
-      // terdeteksi karena pencocokannya substring, bukan prefix.
+      // Adapter presentasi mengklasifikasikan `exit N` sebagai kegagalan tool.
+      // Resolve agar pemanggil domain (mis. git_commit) tetap dapat menafsirkan
+      // output parsial dan kode keluar secara eksplisit.
       if (code !== 0) resolve(`exit ${code}\n${marked}`)
       else resolve(marked || "(exit 0)")
     })
@@ -204,7 +201,18 @@ export const gitStatusTool: Tool = {
       // depan; neutral di sini tepat setelahnya). Tanpa ini driver konten
       // repo ikut jalan saat diff membandingkan worktree.
       runGit([...neutral, "diff", ...GIT_NO_DIFF_DRIVERS, "--stat"], resolvedCwd, ctx.signal),
-      runGit(["log", "--oneline", "-10"], resolvedCwd, ctx.signal),
+      runGit(["log", "--oneline", "-10"], resolvedCwd, ctx.signal).then((out) => {
+        // Repo baru mengembalikan nonzero dengan fatal no-commit. Status/diff
+        // tetap berguna, jadi hanya respons spesifik ini yang jadi placeholder.
+        if (
+          /^exit \d+\n[\s\S]*(?:does not have any commits yet|current branch .* has no commits yet)/i.test(
+            out,
+          )
+        ) {
+          return "(no commits yet)"
+        }
+        return out
+      }),
     ])
     return `status:\n${a || "(clean)"}\n\ndiff --stat:\n${b || "(no diff)"}\n\nlog -10:\n${d || "(no log)"}`
   },
@@ -422,9 +430,20 @@ export const gitCommitTool: Tool = {
         // `-a` hanya berlaku pada index privat.
         const args = ["commit", "--no-verify", "--no-gpg-sign", "-m", msg]
         if (files.length === 0 && all === true) args.push("-a")
-        const out = await runGit(args, resolvedCwd, ctx.signal, indexEnv)
+        let out: string
+        try {
+          out = await runGit(args, resolvedCwd, ctx.signal, indexEnv)
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          // Git memakai exit 1 untuk commit kosong. Pertahankan jalur domain
+          // "nothing to commit", tetapi semua kegagalan lain tetap terstruktur.
+          if (/^exit 1\n[\s\S]*(?:nothing to commit|no changes added)/i.test(detail)) {
+            out = detail.replace(/^exit 1\n/, "")
+          } else {
+            throw error
+          }
+        }
         const firstLine = msg.split("\n")[0]?.trim()
-        // runGit mengembalikan "(exit 0)" saat stdout+stderr kosong (lihat baris 82).
         const isCleanGitOut = (s: string): boolean => !s || /^\(exit \d+\)$/.test(s)
         if (/nothing to commit|no changes added/i.test(out)) {
           // Jalur retry "already committed" menjalankan beberapa git berurutan.

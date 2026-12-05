@@ -7,7 +7,7 @@ import { trashFile } from "../lib/trash.ts"
 import { closeLspDocument, getConfiguredExts } from "../lsp/client.ts"
 import { appendLspDiagnostics } from "../policy/verifier.ts"
 import { invalidateRepoGraphCache, lookupDependentImporters } from "../repo/repomap.ts"
-import { contextUnrestricted, requireToolCwd } from "./context.ts"
+import { resolveToolPath } from "./context.ts"
 
 export const moveFileTool: Tool = {
   name: "move_file",
@@ -30,18 +30,26 @@ export const moveFileTool: Tool = {
   },
   async execute({ path, destination }, ctx) {
     ctx.signal.throwIfAborted()
-    const root = requireToolCwd(ctx)
-    const relaxed = contextUnrestricted(ctx)
+    const source = resolveToolPath(path as string, ctx)
+    const target = resolveToolPath(destination as string, ctx)
+    if (source.root !== target.root || source.workspaceId !== target.workspaceId) {
+      throw new Error("move_file source and destination must belong to the same granted workspace")
+    }
+    const { root, relaxed } = source
+    if (source.workspaceId !== "primary") {
+      throw new Error(
+        "move_file in additional workspaces is disabled until per-workspace trash and indexing are supported",
+      )
+    }
     const f = path as string
     const t = destination as string
-    // Verifikasi kedua ujung via pemilik tunggal (logis + target nyata) —
-    // detail di safe-open.ts. Beda dengan tool satu-berkas hanya karena
-    // move punya dua ujung; substring pesan ("outside workspace",
-    // "blocked sensitive file") dipertahankan agar test regex tetap hijau.
-    const { abs: absFrom, real: realFrom } = await resolveSafePath(f, root, relaxed)
+    const absFrom = source.path
+    const absTo = target.path
+    // Verifikasi kedua ujung via pemilik tunggal (logis + target nyata).
+    const { real: realFrom } = await resolveSafePath(absFrom, root, relaxed)
     const st = await stat(realFrom).catch(() => null)
     if (!st) throw new Error(`source not found: ${f}`)
-    const { abs: absTo, real: realTo } = await resolveSafePath(t, root, relaxed)
+    const { real: realTo } = await resolveSafePath(absTo, root, relaxed)
     await assertSafeWriteTarget(absTo, root, relaxed)
     await mkdir(dirname(absTo), { recursive: true, mode: 0o700 }).catch(() => {})
 

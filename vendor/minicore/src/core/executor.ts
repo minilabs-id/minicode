@@ -24,6 +24,7 @@ export interface ExecutorDeps {
   readonly cwd?: string;
   readonly sessionId?: string;
   readonly permissionMode?: string;
+  readonly workspaceRoots?: readonly { readonly id: string; readonly path: string }[];
   /**
    * Host seam (additive, optional): jelaskan tool built-in yang sengaja
    * TIDAK terdaftar di registry karena disembunyikan mode runtime (mis.
@@ -96,6 +97,7 @@ export async function runCall(call: ToolCall, deps: ExecutorDeps): Promise<ToolR
     cwd: deps.cwd,
     sessionId: deps.sessionId,
     permissionMode: deps.permissionMode,
+    workspaceRoots: deps.workspaceRoots,
   };
   // Started and completed events carry separate result objects so listeners
   // that retain the execution reference never observe later mutation.

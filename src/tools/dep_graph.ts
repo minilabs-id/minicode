@@ -11,7 +11,7 @@ import {
 import { scrubSecrets } from "../policy/scrub.ts"
 import { normalizeRepoPath, queryReverseImpact } from "../repo/dep-graph.ts"
 import { loadDependencyGraph } from "../repo/repomap.ts"
-import { requireToolCwd, resolveSearchRoot } from "./context.ts"
+import { resolveSearchRoot } from "./context.ts"
 
 type DepGraphAction = "summary" | "file" | "impact" | "cycles"
 
@@ -96,8 +96,8 @@ export const depGraphTool: Tool = {
       rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
         ? (rawArgs as Record<string, unknown>)
         : {}
-    const sessionRoot = requireToolCwd(ctx)
     const baseRoot = resolveSearchRoot(args.cwd, ctx)
+    const sessionRoot = baseRoot.root
     const target = await resolveOptionalGraphPath(
       args.path,
       baseRoot.root,

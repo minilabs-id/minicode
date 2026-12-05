@@ -1,8 +1,17 @@
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import {
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { readdir } from "node:fs/promises"
-import { join, relative, resolve } from "node:path"
+import { tmpdir } from "node:os"
+import { join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { LIMITS, LSP_SYMBOL_KINDS } from "../constants.ts"
 import { homeDir } from "../lib/db-path.ts"
@@ -443,6 +452,62 @@ async function gitListFiles(cwd: string, limit: number): Promise<string[] | null
   }
 }
 
+const MAX_REPOMAP_CACHE_FILES = 64
+const REPOMAP_PRUNE_INTERVAL_MS = 60_000
+let lastRepomapPruneAt = 0
+
+function isPathInsideDir(targetPath: string, parentDir: string): boolean {
+  const normTarget = resolve(targetPath)
+  const normParent = resolve(parentDir)
+  const a = process.platform === "win32" ? normTarget.toLowerCase() : normTarget
+  const b = process.platform === "win32" ? normParent.toLowerCase() : normParent
+  const prefix = b.endsWith(sep) ? b : `${b}${sep}`
+  return a === b || a.startsWith(prefix)
+}
+
+function shouldPersistDiskCache(cwd: string): boolean {
+  try {
+    const osTmp = tmpdir()
+    // Hindari menulis cache `repomap-*.json` dari folder temporer (tes/sandbox) ke `~/.minicode` asli host.
+    if (isPathInsideDir(cwd, osTmp) && !isPathInsideDir(homeDir(), osTmp)) {
+      return false
+    }
+  } catch {}
+  return true
+}
+
+/** Pangkas berkas cache `repomap-*.json` berlebih agar `~/.minicode` tetap ramping (simpan N terbaru). */
+export function pruneRepomapCache(
+  cacheDir: string = join(homeDir(), ".minicode"),
+  maxFiles: number = MAX_REPOMAP_CACHE_FILES,
+): number {
+  try {
+    const entries = readdirSync(cacheDir).filter(
+      (name) => name.startsWith("repomap-") && name.endsWith(".json"),
+    )
+    if (entries.length <= maxFiles) return 0
+    const withMtime = entries.map((name) => {
+      const full = join(cacheDir, name)
+      let mtimeMs = 0
+      try {
+        mtimeMs = statSync(full).mtimeMs
+      } catch {}
+      return { full, mtimeMs }
+    })
+    withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    let removed = 0
+    for (let i = maxFiles; i < withMtime.length; i++) {
+      try {
+        unlinkSync(withMtime[i]!.full)
+        removed++
+      } catch {}
+    }
+    return removed
+  } catch {
+    return 0
+  }
+}
+
 function cachePath(cwd: string): string {
   // Audit #10 P1: cache di repo (.minicode/repomap.json) dapat ditulis
   // penyerang — validasi apa pun yang bisa dihitung pembaca (mtime, hash)
@@ -667,23 +732,26 @@ export async function loadRepoMap(cwd: string = process.cwd()): Promise<string> 
     const freshStamp = quickStamp(cwd, files)
     const contents = await readSourceContents(files, cwd)
     const sig = signatureFromContents(contents)
-    const cp = cachePath(cwd)
-    try {
-      const cached = JSON.parse(readFileSync(cp, "utf8")) as {
-        sig?: string
-        map?: string
-        lsp?: boolean
-      }
-      if (cached.sig === sig && typeof cached.map === "string") {
-        repomapMemo.set(memoKey, {
-          map: cached.map,
-          at: Date.now(),
-          stamp: freshStamp || stamp,
-          files,
-        })
-        return cached.map
-      }
-    } catch {}
+    const persistDisk = shouldPersistDiskCache(cwd)
+    const cp = persistDisk ? cachePath(cwd) : ""
+    if (persistDisk) {
+      try {
+        const cached = JSON.parse(readFileSync(cp, "utf8")) as {
+          sig?: string
+          map?: string
+          lsp?: boolean
+        }
+        if (cached.sig === sig && typeof cached.map === "string") {
+          repomapMemo.set(memoKey, {
+            map: cached.map,
+            at: Date.now(),
+            stamp: freshStamp || stamp,
+            files,
+          })
+          return cached.map
+        }
+      } catch {}
+    }
     const graph = buildDependencyGraphFromContents(cwd, contents)
     depGraphMemo.set(memoKey, {
       graph,
@@ -693,10 +761,18 @@ export async function loadRepoMap(cwd: string = process.cwd()): Promise<string> 
     })
     const lspExtras = !forceRegex ? await fetchLspSymbolExtras(cwd) : undefined
     const map = buildRepoMapFromGraph(graph, contents, MAX_FILES, lspExtras)
-    try {
-      mkdirSync(join(homeDir(), ".minicode"), { recursive: true })
-      writeFileSync(cp, JSON.stringify({ sig, map, lsp: Boolean(lspExtras) }))
-    } catch {}
+    if (persistDisk) {
+      try {
+        const cacheDir = join(homeDir(), ".minicode")
+        mkdirSync(cacheDir, { recursive: true })
+        writeFileSync(cp, JSON.stringify({ sig, map, lsp: Boolean(lspExtras) }))
+        const now = Date.now()
+        if (now - lastRepomapPruneAt >= REPOMAP_PRUNE_INTERVAL_MS) {
+          lastRepomapPruneAt = now
+          pruneRepomapCache(cacheDir)
+        }
+      } catch {}
+    }
     repomapMemo.set(memoKey, { map, at: Date.now(), stamp: freshStamp || stamp, files })
     return map
   } finally {

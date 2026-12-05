@@ -387,6 +387,7 @@ export class DaemonServer {
       incarnation: this.#deps.incarnation,
       scopes: payload.scopes,
       consumer: conn.consumerId,
+      ...(this.#deps.interactive ? { interactive: true } : {}),
     })
     this.#deps.onConnection?.({
       remote: conn.socket.remoteAddress ?? "?",

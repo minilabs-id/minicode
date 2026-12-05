@@ -1,11 +1,10 @@
 import { stat } from "node:fs/promises"
-import { resolve } from "node:path"
 import type { Tool } from "#minicore"
 import { LIMITS } from "../constants.ts"
 import { atomicWriteText } from "../lib/atomic-write.ts"
 import { assertSafeWriteTarget, resolveSafePath } from "../lib/safe-open.ts"
 import { appendLspDiagnostics } from "../policy/verifier.ts"
-import { contextUnrestricted, requireToolCwd } from "./context.ts"
+import { resolveToolPath } from "./context.ts"
 
 export const writeFileTool: Tool = {
   name: "write_file",
@@ -26,12 +25,11 @@ export const writeFileTool: Tool = {
   async execute({ path, content }, ctx) {
     ctx.signal.throwIfAborted()
     const p = path as string
-    const root = requireToolCwd(ctx)
-    const relaxed = contextUnrestricted(ctx)
+    const { path: abs, root, relaxed } = resolveToolPath(p, ctx)
     // Verifikasi path terpusat (logis + target nyata) — detail di safe-open.ts.
-    await resolveSafePath(p, root, relaxed)
+    await resolveSafePath(abs, root, relaxed)
     // Tolak menimpa symlink/sensitif/hook final dan tulis ke path terverifikasi itu.
-    const realAbs = await assertSafeWriteTarget(resolve(root, p), root, relaxed)
+    const realAbs = await assertSafeWriteTarget(abs, root, relaxed)
     // guard large write — chars vs bytes (emoji/CJK 4x)
     const c = content as string
     if (c.length > LIMITS.WRITE_FILE_MAX_CHARS)

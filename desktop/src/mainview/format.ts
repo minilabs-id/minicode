@@ -4,6 +4,7 @@
 // - Perhitungan prioritas elemen footer satu baris saat jendela menyempit.
 import { deriveFallbackSessionTitle, normalizeSessionTitle } from "../../../src/session/title.ts"
 import type { DesktopLang } from "../shared/rpc.ts"
+import type { DesktopActivityItem, DesktopTurnView } from "./store.ts"
 
 const MULTI_PART_TLDS = new Set([
   "co.id",
@@ -336,4 +337,119 @@ export function computeDraggedSidebarWidth(
     return { collapsed: true, width: clampSidebarWidth(previousWidth, viewportWidth) }
   }
   return { collapsed: false, width: clampSidebarWidth(pointerX, viewportWidth) }
+}
+
+export function computeKeyboardSidebarWidth(
+  key: string,
+  currentWidth: number,
+  viewportWidth: number,
+  step = 16,
+): number | undefined {
+  const width = clampSidebarWidth(currentWidth, viewportWidth)
+  if (key === "ArrowLeft") return clampSidebarWidth(width - step, viewportWidth)
+  if (key === "ArrowRight") return clampSidebarWidth(width + step, viewportWidth)
+  if (key === "Home") return SIDEBAR_MIN_WIDTH
+  if (key === "End") return clampSidebarWidth(SIDEBAR_MAX_WIDTH, viewportWidth)
+  return undefined
+}
+
+export interface TurnActivityCluster {
+  index: number
+  thinkingTexts: string[]
+  rootTools: DesktopActivityItem[]
+  subagents: DesktopActivityItem[]
+  childTools: DesktopActivityItem[]
+}
+
+export type TurnDisplayBlock =
+  | { kind: "cluster"; cluster: TurnActivityCluster }
+  | { kind: "text"; seg: { id: string; text: string } }
+
+/**
+ * Mengelompokkan segmen non-narasi yang berurutan (`thinking` / `tools` / `subagent` / `child tool`)
+ * tanpa jeda narasi menjadi 1 cluster ringkas agar tampil sebaris tanpa bertumpuk ke bawah.
+ */
+export function buildTurnDisplayBlocks(
+  turn: Pick<DesktopTurnView, "segments" | "childActivities">,
+): TurnDisplayBlock[] {
+  const blocks: TurnDisplayBlock[] = []
+  let clusterIndex = 0
+  let pending: TurnActivityCluster | null = null
+
+  const ensurePending = (): TurnActivityCluster => {
+    if (!pending) {
+      pending = {
+        index: clusterIndex++,
+        thinkingTexts: [],
+        rootTools: [],
+        subagents: [],
+        childTools: [],
+      }
+    }
+    return pending
+  }
+
+  const flushPending = (): void => {
+    if (!pending) return
+    blocks.push({ kind: "cluster", cluster: pending })
+    pending = null
+  }
+
+  for (const seg of turn.segments) {
+    if (seg.kind === "thinking") {
+      if (seg.text.trim().length > 0) {
+        ensurePending().thinkingTexts.push(seg.text)
+      }
+      continue
+    }
+    if (seg.kind === "tools") {
+      if (seg.items.length === 0) continue
+      const c = ensurePending()
+      for (const item of seg.items) {
+        if (item.name === "delegate_task") c.subagents.push(item)
+        else c.rootTools.push(item)
+      }
+      continue
+    }
+    if (seg.text.trim().length > 0) {
+      flushPending()
+      blocks.push({ kind: "text", seg: { id: seg.id, text: seg.text } })
+    }
+  }
+  flushPending()
+
+  if (turn.childActivities.length === 0) return blocks
+
+  const ownerById = new Map<string, TurnActivityCluster>()
+  let lastSubCluster: TurnActivityCluster | null = null
+  let lastAnyCluster: TurnActivityCluster | null = null
+  for (const b of blocks) {
+    if (b.kind !== "cluster") continue
+    lastAnyCluster = b.cluster
+    if (b.cluster.subagents.length > 0) {
+      lastSubCluster = b.cluster
+      for (const s of b.cluster.subagents) {
+        ownerById.set(s.toolCallId, b.cluster)
+      }
+    }
+  }
+
+  let fallback = lastSubCluster ?? lastAnyCluster
+  if (!fallback) {
+    fallback = {
+      index: clusterIndex++,
+      thinkingTexts: [],
+      rootTools: [],
+      subagents: [],
+      childTools: [],
+    }
+    blocks.push({ kind: "cluster", cluster: fallback })
+  }
+
+  for (const child of turn.childActivities) {
+    const owner = (child.parentToolCallId && ownerById.get(child.parentToolCallId)) || fallback
+    owner.childTools.push(child)
+  }
+
+  return blocks
 }

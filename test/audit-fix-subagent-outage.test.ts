@@ -73,6 +73,7 @@ test("isProviderOutage: hanya gangguan provider yang dikenali", () => {
 })
 
 test("anak gagal karena provider → partial ditandai belum terverifikasi & cooldown aktif", async () => {
+  __resetProviderCooldownForTest()
   const dir = mkdtempSync(join(tmpdir(), "mc-outage-"))
   let spawns = 0
   try {
