@@ -162,31 +162,15 @@ describe("sanitizeAnsiLine", () => {
 
 describe("cleanUntrusted", () => {
   test("TTY mempertahankan SGR, non-TTY membuang", () => {
-    expect(cleanUntrusted("\x1b[31mhi", true)).toBe("\x1b[31mhi")
-    expect(cleanUntrusted("\x1b[31mhi", false)).toBe("hi")
+    expect(cleanUntrusted("\x1b[31mhi", true, "0")).toBe("\x1b[31mhi")
+    expect(cleanUntrusted("\x1b[31mhi", false, "0")).toBe("hi")
   })
 
   test("NO_COLOR menang walau TTY (F-05)", () => {
-    // Bug-hunter TUI: NO_COLOR=1 diabaikan saat TTY.
-    const prev = process.env.NO_COLOR
-    process.env.NO_COLOR = "1"
-    try {
-      expect(cleanUntrusted("\x1b[31mhi", true)).toBe("hi")
-    } finally {
-      if (prev === undefined) delete process.env.NO_COLOR
-      else process.env.NO_COLOR = prev
-    }
+    expect(cleanUntrusted("\x1b[31mhi", true, "1")).toBe("hi")
   })
 
   test("NO_COLOR=0 sengaja tidak mematikan warna saat TTY (K.5, terdokumentasi)", () => {
-    // Kill-switch terbalik: "0" = jangan matikan (lihat theme.ts noColorEnv).
-    const prev = process.env.NO_COLOR
-    process.env.NO_COLOR = "0"
-    try {
-      expect(cleanUntrusted("\x1b[31mhi", true)).toBe("\x1b[31mhi")
-    } finally {
-      if (prev === undefined) delete process.env.NO_COLOR
-      else process.env.NO_COLOR = prev
-    }
+    expect(cleanUntrusted("\x1b[31mhi", true, "0")).toBe("\x1b[31mhi")
   })
 })

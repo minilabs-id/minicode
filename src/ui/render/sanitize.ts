@@ -231,9 +231,13 @@ export function stripSgr(s: string): string {
  * stdout.isTTY — satu aturan untuk semua stream. NO_COLOR menang di kedua
  * jalur (aturan aksesibilitas yang sama dengan theme.noColorEnv).
  */
-export function cleanUntrusted(s: string, stdoutTty: boolean): string {
+export function cleanUntrusted(
+  s: string,
+  stdoutTty: boolean,
+  noColorEnv: string | undefined = process.env.NO_COLOR,
+): string {
   const clean = sanitizeAnsi(s)
   if (!stdoutTty) return stripSgr(clean)
-  if (process.env.NO_COLOR != null && process.env.NO_COLOR !== "0") return stripSgr(clean)
+  if (noColorEnv != null && noColorEnv !== "0") return stripSgr(clean)
   return clean
 }

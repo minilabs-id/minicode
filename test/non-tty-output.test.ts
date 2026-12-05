@@ -45,14 +45,7 @@ function resetSharedUiState(): void {
 
 describe("F2: kebijakan ANSI per stream", () => {
   test("TTY: SGR utuh dipertahankan", () => {
-    const noColor = process.env.NO_COLOR
-    delete process.env.NO_COLOR
-    try {
-      expect(cleanUntrusted(`${ESC}[31mRed${ESC}[0m`, true)).toBe(`${ESC}[31mRed${ESC}[0m`)
-    } finally {
-      if (noColor === undefined) delete process.env.NO_COLOR
-      else process.env.NO_COLOR = noColor
-    }
+    expect(cleanUntrusted(`${ESC}[31mRed${ESC}[0m`, true, "0")).toBe(`${ESC}[31mRed${ESC}[0m`)
   })
 
   test("non-TTY: SGR model menjadi teks polos", () => {
