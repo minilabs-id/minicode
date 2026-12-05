@@ -16,14 +16,16 @@ describe("tool workspace context", () => {
   })
 
   test("additional root aliases resolve only in unrestricted mode", () => {
+    const primary = join(tmpdir(), "mc-primary-fixture")
+    const labs = join(tmpdir(), "mc-labs-fixture")
     const context = {
-      cwd: "C:\\work\\primary",
+      cwd: primary,
       permissionMode: "unrestricted",
-      workspaceRoots: [{ id: "labs", path: "D:\\work\\minilabs" }],
+      workspaceRoots: [{ id: "labs", path: labs }],
     }
     expect(resolveToolPath("@labs/docs/README.md", context)).toMatchObject({
-      path: "D:\\work\\minilabs\\docs\\README.md",
-      root: "D:\\work\\minilabs",
+      path: join(labs, "docs", "README.md"),
+      root: labs,
       workspaceId: "labs",
       relaxed: false,
     })
@@ -34,15 +36,18 @@ describe("tool workspace context", () => {
   })
 
   test("extra workspace roots require explicit aliases, not absolute paths", () => {
+    const primary = join(tmpdir(), "mc-primary-fixture")
+    const labs = join(tmpdir(), "mc-labs-fixture")
+    const privateRoot = join(tmpdir(), "mc-private-fixture")
     const context = {
-      cwd: "C:\\work\\primary",
+      cwd: primary,
       permissionMode: "unrestricted",
-      workspaceRoots: [{ id: "labs", path: "D:\\work\\minilabs" }],
+      workspaceRoots: [{ id: "labs", path: labs }],
     }
-    expect(() => resolveToolPath("D:\\work\\minilabs\\README.md", context)).toThrow(
+    expect(() => resolveToolPath(join(labs, "README.md"), context)).toThrow("outside workspace")
+    expect(() => resolveToolPath(join(privateRoot, "secret.txt"), context)).toThrow(
       "outside workspace",
     )
-    expect(() => resolveToolPath("E:\\private\\secret.txt", context)).toThrow("outside workspace")
     expect(resolveToolPath("@labs/README.md", context).workspaceId).toBe("labs")
   })
 
