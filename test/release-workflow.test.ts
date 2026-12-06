@@ -7,10 +7,16 @@ test("publish workflow requires matching semver tag and runs release gates on ch
     join(import.meta.dir, "..", ".github", "workflows", "publish.yml"),
     "utf8",
   )
+  expect(workflow).toContain("workflow_dispatch:")
+  expect(workflow).toContain("REQUESTED_TAG")
+  expect(workflow).toMatch(/ref:\s*\$\{\{[^\n]*refs\/tags\/\{0\}/)
+  expect(workflow).toMatch(/git rev-parse.*TAG.*commit/)
+  expect(workflow).toMatch(/HEAD_COMMIT/)
+  expect(workflow).toContain("bun install --cwd desktop --frozen-lockfile")
   expect(workflow).toContain("GITHUB_REF_TYPE")
-  expect(workflow).toMatch(/GITHUB_REF_TYPE.*!=.*tag/)
-  expect(workflow).toMatch(/refs\/tags\/v\[0-9\]/)
-  expect(workflow).toMatch(/refs\/tags\/v\$\{PKG_VERSION\}/)
+  expect(workflow).toContain("GITHUB_EVENT_NAME")
+  expect(workflow).toMatch(/!.*TAG.*=~.*\^v\[0-9\]/)
+  expect(workflow).toMatch(/TAG.*PKG_VERSION/)
   expect(workflow).toContain("bun x tsc --noEmit")
   expect(workflow).toContain("bun run lint")
   // `bun test` hanya muncul di komentar publish.yml; gate:coverage-lah yang

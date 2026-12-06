@@ -4,6 +4,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing semver tag to publish (for recovering a failed publish gate)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,16 +19,35 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Require version tag ref
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+      - name: Require matching semver release tag
         shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${GITHUB_REF_TYPE}" != "tag" || ! "${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Publish requires a semantic-version v* tag; refusing ${GITHUB_REF}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${REQUESTED_TAG}"
+          else
+            if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+              echo "Publish requires a semantic-version v* tag; refusing ${GITHUB_REF}"
+              exit 1
+            fi
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Refusing non-semver release tag ${TAG}"
+            exit 1
+          fi
+          TAG_COMMIT=$(git rev-parse "${TAG}^{commit}")
+          HEAD_COMMIT=$(git rev-parse HEAD)
+          if [[ "${TAG_COMMIT}" != "${HEAD_COMMIT}" ]]; then
+            echo "Checked out ${HEAD_COMMIT}, but ${TAG} resolves to ${TAG_COMMIT}"
             exit 1
           fi
           PKG_VERSION=$(node -p "require('./package.json').version")
-          if [[ "${GITHUB_REF}" != "refs/tags/v${PKG_VERSION}" ]]; then
-            echo "Tag ${GITHUB_REF#refs/tags/v} != package.json ${PKG_VERSION} — abort"
+          if [[ "${TAG}" != "v${PKG_VERSION}" ]]; then
+            echo "Tag ${TAG#v} != package.json ${PKG_VERSION} — abort"
             exit 1
           fi
       - uses: oven-sh/setup-bun@v2
@@ -34,7 +58,9 @@ jobs:
           node-version: 20
           registry-url: https://registry.npmjs.org
       - name: Install
-        run: bun install --frozen-lockfile
+        run: |
+          bun install --frozen-lockfile
+          bun install --cwd desktop --frozen-lockfile
       # `vendor:check` bukan gate sejak vendor di-unfreeze di v0.16.0
       # (vendor/minicore/VENDOR.md); jangan blokir rilis karenanya.
       - name: Typecheck
