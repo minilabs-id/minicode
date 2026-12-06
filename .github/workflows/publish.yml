@@ -1,14 +1,7 @@
-name: Publish
+name: Publish CLI after Desktop builds
 
 on:
-  push:
-    tags: ["v*"]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing semver tag to publish (for recovering a failed publish gate)
-        required: true
-        type: string
+  workflow_call:
 
 permissions:
   contents: read
@@ -20,25 +13,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: ${{ github.ref }}
       - name: Require matching semver release tag
         shell: bash
-        env:
-          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="${REQUESTED_TAG}"
-          else
-            if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
-              echo "Publish requires a semantic-version v* tag; refusing ${GITHUB_REF}"
-              exit 1
-            fi
-            TAG="${GITHUB_REF#refs/tags/}"
-          fi
-          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Refusing non-semver release tag ${TAG}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" || ! "${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Publish requires a semantic-version v* tag; refusing ${GITHUB_REF}"
             exit 1
           fi
+          TAG="${GITHUB_REF#refs/tags/}"
           TAG_COMMIT=$(git rev-parse "${TAG}^{commit}")
           HEAD_COMMIT=$(git rev-parse HEAD)
           if [[ "${TAG_COMMIT}" != "${HEAD_COMMIT}" ]]; then
@@ -61,13 +44,10 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun install --cwd desktop --frozen-lockfile
-      # `vendor:check` bukan gate sejak vendor di-unfreeze di v0.16.0
-      # (vendor/minicore/VENDOR.md); jangan blokir rilis karenanya.
       - name: Typecheck
         run: bun x tsc --noEmit
       - name: Lint
         run: bun run lint
-      # `gate:coverage` sudah menjalankan `bun test --coverage` penuh; jangan duplikasi step `bun test`.
       - name: Coverage gate
         run: bun run gate:coverage
       - name: Pack check

@@ -15,6 +15,15 @@ minicode
 
 Update manually with `bun update -g minicode-ai --latest` (or run `/update` inside the TUI).
 
+### Desktop installers (Windows and Linux)
+
+Download the Desktop build from the [latest GitHub release](https://github.com/minilabs-id/minicode/releases/latest).
+
+- **Windows x64:** download `win-x64-MiniCode-Setup.zip`, extract the whole ZIP, then run `MiniCode-Setup.exe` from the extracted folder. The executable needs the adjacent payload files; do not run a standalone copy of the EXE.
+- **Linux x64:** download `linux-x64-MiniCode-Setup.tar.gz`, extract it, then run `./installer` from the extracted folder.
+
+Desktop installers are published for Windows and Linux. The CLI remains installable through Bun.
+
 To run from a clone:
 
 ```bash

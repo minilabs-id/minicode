@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.60.2] - 2026-12-06
+
+### Fixed — Windows and Linux Desktop release packages
+- Publish the Windows installer ZIP as the supported download. The setup executable needs its adjacent payload, so the incomplete standalone executable is no longer attached as a separate release asset.
+- Validate the Windows ZIP by extracting it on a Windows runner and checking that the setup executable and both payload files are present.
+- Validate the Linux installer archive by extracting it on an Ubuntu runner and checking that its installer is executable.
+- Build Desktop release assets for Windows x64 and Linux x64 only. Keep the CLI package available through npm.
+- Run the npm publish workflow only after the CLI pack and both Desktop platform builds pass; create one GitHub Release from those validated artifacts.
+
 ## [0.60.1] - 2026-12-06
 
 ### Fixed — Windows Desktop setup asset & repo hygiene
