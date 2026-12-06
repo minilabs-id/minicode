@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.60.1] - 2026-12-06
+
+### Fixed — Windows Desktop setup asset & repo hygiene
+- Publish `win-x64-MiniCode-Setup.exe` as a direct release asset alongside the existing installer ZIP. The standalone wrapper requires its payload sibling (`MiniCode-Setup.tar.zst` + `MiniCode-Setup.metadata.json`), which the full `win-x64-MiniCode-Setup.zip` carries.
+- Remove stray empty files accidentally left at the repository root.
+- Keep `package.json` version in sync with the top changelog entry so the release audit gate passes.
+
+### Verification
+- Desktop typecheck, unit tests, and a Windows stable build pass locally.
+
 ## [0.60.0] - 2026-12-06
 
 ### Added — Session-scoped workspace grants and daemon hardening
