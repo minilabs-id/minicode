@@ -89,9 +89,6 @@ jobs:
         run: |
           bun run build:stable
           mkdir -p ../release-desktop
-          if [ "${{ matrix.platform }}" = "win-x64" ]; then
-            cp build/stable-win-x64/MiniCode-Setup.exe ../release-desktop/win-x64-MiniCode-Setup.exe
-          fi
           shopt -s nullglob
           for f in artifacts/*; do
             base="$(basename "$f")"
