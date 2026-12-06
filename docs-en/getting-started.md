@@ -32,6 +32,15 @@ minicode --version  # confirm the latest version is installed
 
 MiniCode is installed and updated exclusively via Bun (`bun add -g minicode-ai`), with no Node/npm intermediary. Without Bun on PATH, `minicode` fails with `'bun' is not recognized`.
 
+## Desktop installation (Windows & Linux)
+
+x64 Desktop packages are available from the [latest GitHub release](https://github.com/minilabs-id/minicode/releases/latest).
+
+- **Windows x64:** download `win-x64-MiniCode-Setup.zip`, extract the entire ZIP, then run `MiniCode-Setup.exe` from the extracted folder. The EXE needs the payload files beside it; do not run a standalone copy of the EXE.
+- **Linux x64:** download `linux-x64-MiniCode-Setup.tar.gz`, extract it, then run `./installer` from the extracted folder.
+
+Desktop packages are published only for Windows and Linux. The Bun CLI remains available on macOS.
+
 For contributors (working from source):
 
 ```bash

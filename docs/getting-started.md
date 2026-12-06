@@ -32,6 +32,15 @@ minicode --version  # pastikan versi terbaru terpasang
 
 Minicode dipasang dan dijalankan eksklusif lewat Bun (`bun add -g minicode-ai`), tanpa perantara Node/npm. Tanpa Bun di PATH, `minicode` gagal dengan `'bun' is not recognized`.
 
+## Instalasi Desktop (Windows & Linux)
+
+Paket Desktop x64 tersedia di [rilis GitHub terbaru](https://github.com/minilabs-id/minicode/releases/latest).
+
+- **Windows x64:** unduh `win-x64-MiniCode-Setup.zip`, ekstrak seluruh ZIP, lalu jalankan `MiniCode-Setup.exe` dari folder hasil ekstrak. EXE membutuhkan file payload di sampingnya; jangan jalankan salinan EXE yang terpisah.
+- **Linux x64:** unduh `linux-x64-MiniCode-Setup.tar.gz`, ekstrak, lalu jalankan `./installer` dari folder hasil ekstrak.
+
+Paket Desktop hanya diterbitkan untuk Windows dan Linux. CLI Bun tetap dapat dipakai di macOS.
+
 Untuk kontributor (kerja dari source):
 
 ```bash
