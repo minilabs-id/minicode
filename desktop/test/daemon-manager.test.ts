@@ -139,8 +139,7 @@ describe("DaemonManager — background daemon lifecycle", () => {
 
       // Tutup jendela desktop (disconnect client) — daemon WAJIB tetap hidup di background & offset ack tersimpan!
       mgr1.disconnect()
-      await Bun.sleep(60)
-      expect(readConsumerOffset("desktop", state.live.sid, dir)).toBeGreaterThanOrEqual(0)
+      await waitUntil(() => readConsumerOffset("desktop", state.live.sid, dir) >= 0)
       const stillAlive = await probeDaemon(dir)
       expect(stillAlive.alive).toBe(true)
 
