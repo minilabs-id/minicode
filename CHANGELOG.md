@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.70.1] - 2026-12-07
+
+### Improved — Windows Desktop installer
+- Add Electrobun's single-file native Windows installer for per-user online installation; keep the interactive ZIP installer as an offline fallback.
+- Verify the published installer on a Windows runner before publishing the matching npm release, and attach SHA-256 checksums for release assets.
+
 ## [0.70.0] - 2026-12-07
 
 ### Added & aligned — runtime context, tool outcomes, and Desktop attachments

@@ -26,10 +26,13 @@ test("npm publish is reusable, tag-bound, and gated behind platform builds", asy
   )
   expect(desktopRelease).toContain("needs: [release-cli-tarball, build-desktop]")
   expect(desktopRelease).toContain("uses: ./.github/workflows/publish.yml")
-  expect(desktopRelease).toContain("needs: [release-cli-tarball, build-desktop, publish-npm]")
+  expect(desktopRelease).toContain("needs: publish-github-release")
+  expect(desktopRelease).toContain(
+    "needs: [release-cli-tarball, build-desktop, verify-windows-headless]",
+  )
 })
 
-test("release workflow validates Windows and Linux packages before publishing", async () => {
+test("release workflow validates packages and smoke-tests Windows before npm publish", async () => {
   const rootDir = join(import.meta.dir, "..")
   const proc = Bun.spawnSync(["bun", "scripts/release-sync.ts", "--check"], {
     cwd: rootDir,
@@ -49,8 +52,14 @@ test("release workflow validates Windows and Linux packages before publishing", 
   expect(desktopRelease).toContain("windows-latest")
   expect(desktopRelease).toContain("ubuntu-latest")
   expect(desktopRelease).not.toContain("macos-latest")
-  expect(desktopRelease).toContain("Verify Windows installer ZIP")
+  expect(desktopRelease).toContain("Verify Windows installers")
+  expect(desktopRelease).toContain("win-x64-MiniCode-Headless-Setup.exe")
+  expect(desktopRelease).toContain("$headless --help")
   expect(desktopRelease).toContain("MiniCode-Setup.tar.zst")
   expect(desktopRelease).toContain("Verify Linux installer archive")
   expect(desktopRelease).toContain("linux-x64-MiniCode-Setup.tar.gz")
+  expect(desktopRelease).toContain("$installer --json")
+  expect(desktopRelease).toContain("$uninstaller --quiet")
+  expect(desktopRelease).toContain("Quiet uninstall left the application launcher behind")
+  expect(desktopRelease).toContain("SHA256SUMS-release.txt")
 })

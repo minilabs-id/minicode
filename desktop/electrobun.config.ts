@@ -2,6 +2,13 @@ import { existsSync, readdirSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
 import type { ElectrobunConfig } from "electrobun"
 
+// URL bisa diarahkan ke staging; installer dan updater merujuk file di host ini.
+const releaseBaseUrl =
+  process.env.MINICODE_RELEASE_BASE_URL?.trim() ||
+  "https://github.com/minilabs-id/minicode/releases/latest/download/"
+const patchSetting = process.env.MINICODE_RELEASE_GENERATE_PATCH
+const generatePatch = patchSetting === undefined ? true : patchSetting === "true"
+
 /** Kumpulkan sumber runtime `cli/`, `src/`, dan `#minicore` ke `minicode-core/` agar aplikasi Desktop mandiri tanpa `minicode` di PATH. */
 function collectMinicodeCoreCopy(): Record<string, string> {
   const desktopDir = import.meta.dir
@@ -40,7 +47,7 @@ export default {
   app: {
     name: "MiniCode",
     identifier: "id.minilabs.minicode",
-    version: "0.70.0",
+    version: "0.70.1",
     description: "Minimalist terminal-grade desktop coding agent powered by MiniCode daemon",
   },
   build: {
@@ -79,6 +86,11 @@ export default {
       defaultRenderer: "native",
       icon: "assets/icon.png",
     },
+  },
+  release: {
+    baseUrl: releaseBaseUrl,
+    generatePatch,
+    headlessInstaller: { enabled: true },
   },
   runtime: {
     exitOnLastWindowClosed: true,
