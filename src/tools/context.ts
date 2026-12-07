@@ -44,9 +44,9 @@ export function contextUnrestricted(context: unknown): boolean {
 }
 
 /**
- * Resolusi path tool file. Root tambahan hanya dikenali dari context sesi yang
- * dibentuk runtime, dan hanya saat PermissionMode UNRESTRICTED. Jalur lama tetap
- * root-relative; `@id/path` bersifat eksplisit untuk mencegah salah memilih repo.
+ * Resolusi path tool file. Dalam UNRESTRICTED, absolute path dan traversal
+ * relatif boleh menunjuk repo/folder mana pun; alias root tambahan tetap
+ * tersedia untuk path yang memang ingin dipanggil lewat `@id/path`.
  */
 export function resolveToolPath(rawPath: string, context: unknown): ResolvedToolPath {
   const primaryRoot = requireToolCwd(context)
@@ -74,14 +74,15 @@ export function resolveToolPath(rawPath: string, context: unknown): ResolvedTool
   }
 
   const absolute = isAbsolute(rawPath) ? resolve(rawPath) : null
-  if (absolute && isPathOutsideRoot(absolute, primaryRoot)) {
+  const path = absolute ?? resolve(primaryRoot, rawPath)
+  if (!unrestricted && isPathOutsideRoot(path, primaryRoot)) {
     throw new Error(`path outside workspace: ${rawPath}`)
   }
   return {
-    path: absolute ?? resolve(primaryRoot, rawPath),
+    path,
     root: primaryRoot,
-    // Unrestricted affects which roots may be selected, not hard path/secret guards.
-    relaxed: false,
+    // relaxed hanya membuka batas workspace; safe-open tetap menolak rahasia.
+    relaxed: unrestricted,
     workspaceId: "primary",
   }
 }
@@ -162,7 +163,7 @@ export async function commitSafeTextEdit(
   return await appendLspDiagnostics(realAbs, content, message, undefined, root)
 }
 
-/** Validasi dan resolve `cwd` tool terhadap batas workspace. */
+/** Resolve `cwd`; unrestricted dapat memakai root pencarian di luar workspace utama. */
 export function resolveSearchRoot(
   cwdArg: unknown,
   ctx: unknown,
@@ -182,20 +183,17 @@ export function resolveSearchRoot(
     }
     return { root: resolve(candidate.path, tail || "."), rawRoot, relaxed: false }
   }
-  const root = resolve(sessionRoot, rawRoot)
+  const root = isAbsolute(rawRoot) ? resolve(rawRoot) : resolve(sessionRoot, rawRoot)
   if (
     !unrestricted &&
     (isPathOutsideRoot(root, sessionRoot) || isCwdOutsideRoot(rawRoot, sessionRoot))
   ) {
     throw new Error(`cwd outside workspace: ${rawRoot}`)
   }
-  if (unrestricted && isPathOutsideRoot(root, sessionRoot)) {
-    throw new Error(`cwd outside workspace; use an explicit @workspace alias: ${rawRoot}`)
-  }
-  return { root, rawRoot, relaxed: false }
+  return { root, rawRoot, relaxed: unrestricted }
 }
 
-/** Walk workspace aman (hormat .gitignore, skip dotfile default & symlink escape/sensitif). */
+/** Walk root pencarian aman (hormat .gitignore, skip dotfile default & file sensitif). */
 export async function walkWorkspaceFiles(
   opts: {
     dir: string

@@ -38,7 +38,7 @@ Ambang **saat ini** — **87 funcs / 86 lines** + 19 lantai per-berkas modul kri
 ## Gate cepat vs lambat (F4.2)
 
 ```bash
-bun run gate:fast   # tsc + lint + test + coverage + pack + bash + bench:smoke + audit:harness + gate:telemetry (per-commit/CI)
+bun run gate:fast   # tsc + lint + test + coverage + pack + bash + bench:smoke + audit:harness + gate:telemetry (canonical CI gate; jalankan lokal atas aba-aba pemilik)
 ```
 
 `gate:telemetry` **fail-closed**: `.minicode/traces.jsonl` wajib ada dan berisi **minimal 3 run** dengan resolve-rate `resolved/total ≥ 0,3`. CI tidak pernah menulis traces (ia menjalankan test/gate, bukan sesi interaktif), sehingga `ci.yml` memakai flag `--allow-missing` sebagai carve-out eksplisit dan menguji jalur strict terpisah memakai artifact sintetis — flag itu tidak menyembunyikan gate yang rusak (bukti: artifact 1 baris ditolak).

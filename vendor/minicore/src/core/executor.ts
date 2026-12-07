@@ -9,7 +9,7 @@ import type { PermissionHandler } from "./permission.ts";
 import type { EventBus } from "./events.ts";
 import type { SessionState } from "./session.ts";
 import type { Execution } from "./session.ts";
-import type { ToolCall, ToolResult } from "./types.ts";
+import type { ToolCall, ToolOutcome, ToolResult } from "./types.ts";
 import { DEFAULT_CHARS_PER_TOKEN } from "./tokens.ts";
 import { abortError } from "./errors.ts";
 import { lazySnapshotState, snapshotExecution, snapshotToolCall } from "./snapshot.ts";
@@ -34,19 +34,60 @@ export interface ExecutorDeps {
    * lama, sehingga perilaku existing caller tak berubah.
    */
   readonly hiddenToolMessage?: (name: string) => string | undefined;
+  /** Host-owned classification seam. Kernel keeps the returned category next to
+   * `isError` without importing tool or UI policy. */
+  readonly classifyToolOutcome?: (
+    name: string,
+    content: unknown,
+    isError: boolean,
+  ) => ToolOutcome | undefined;
 }
 
 export interface ToolExecutor {
   execute(calls: readonly ToolCall[], deps: ExecutorDeps): Promise<readonly ToolResult[]>;
 }
 
-const errorResult = (call: ToolCall, message: string): ToolResult => ({
-  role: "tool",
-  toolCallId: call.id,
-  name: call.name,
-  content: message,
-  isError: true,
-});
+function withOutcome(
+  result: ToolResult,
+  classify: ExecutorDeps["classifyToolOutcome"],
+): ToolResult {
+  let outcome: ToolOutcome | undefined;
+  try {
+    outcome = classify?.(result.name, result.content, result.isError === true);
+  } catch {
+    // Classification is diagnostic metadata; it must never change execution.
+  }
+  outcome ??= result.isError === true ? { status: "failure" } : { status: "success" };
+  if (
+    result.isError === true &&
+    (outcome.status === "success" || outcome.status === "empty")
+  ) {
+    outcome = { status: "failure" };
+  }
+  const failed =
+    outcome.status === "failure" ||
+    outcome.status === "cancelled" ||
+    outcome.status === "timeout_unknown";
+  return { ...result, isError: failed, outcome };
+}
+
+function errorResult(
+  call: ToolCall,
+  message: string,
+  classify: ExecutorDeps["classifyToolOutcome"],
+): ToolResult {
+  return withOutcome(
+    {
+      role: "tool",
+      toolCallId: call.id,
+      name: call.name,
+      content: message,
+      isError: true,
+      outcome: { status: "failure" },
+    },
+    classify,
+  );
+}
 
 export async function runCall(call: ToolCall, deps: ExecutorDeps): Promise<ToolResult> {
   throwIfAborted(deps.signal);
@@ -57,7 +98,7 @@ export async function runCall(call: ToolCall, deps: ExecutorDeps): Promise<ToolR
     // mode": host memberi penjelasan lewat seam opsional. Cek ini SENGAJA
     // sebelum permission check (urutan kernel lama tak diubah).
     const hint = deps.hiddenToolMessage?.(safeCall.name);
-    return errorResult(safeCall, hint?.trim() ? hint : `unknown tool: ${safeCall.name}`);
+    return errorResult(safeCall, hint?.trim() ? hint : `unknown tool: ${safeCall.name}`, deps.classifyToolOutcome);
   }
 
   // The permission handler is user/policy code and may throw. Treat a crash
@@ -69,7 +110,11 @@ export async function runCall(call: ToolCall, deps: ExecutorDeps): Promise<ToolR
     decision = await deps.permissions.check(snapshotToolCall(safeCall), permissionDeps);
   } catch (error) {
     throwIfAborted(deps.signal);
-    return errorResult(safeCall, `permission error: ${error instanceof Error ? error.message : String(error)}`);
+    return errorResult(
+      safeCall,
+      `permission error: ${error instanceof Error ? error.message : String(error)}`,
+      deps.classifyToolOutcome,
+    );
   }
   throwIfAborted(deps.signal);
   if (decision === "deny") {
@@ -83,11 +128,13 @@ export async function runCall(call: ToolCall, deps: ExecutorDeps): Promise<ToolR
     } catch {
       /* reason is diagnostic-only; the denial stands */
     }
-    return errorResult(safeCall, `permission denied${suffix}`);
+    return errorResult(safeCall, `permission denied${suffix}`, deps.classifyToolOutcome);
   }
 
   const parsed = validateArgs(tool.parameters, safeCall.args);
-  if (!parsed.ok) return errorResult(safeCall, `invalid arguments: ${parsed.message}`);
+  if (!parsed.ok) {
+    return errorResult(safeCall, `invalid arguments: ${parsed.message}`, deps.classifyToolOutcome);
+  }
   throwIfAborted(deps.signal);
 
   const ctx = {
@@ -107,16 +154,28 @@ export async function runCall(call: ToolCall, deps: ExecutorDeps): Promise<ToolR
   try {
     const content = await tool.execute(parsed.value, ctx);
     throwIfAborted(deps.signal);
-    result = { role: "tool", toolCallId: safeCall.id, name: safeCall.name, content: serializeContent(content, deps.maxResultTokens) };
+    result = withOutcome(
+      {
+        role: "tool",
+        toolCallId: safeCall.id,
+        name: safeCall.name,
+        content: serializeContent(content, deps.maxResultTokens),
+      },
+      deps.classifyToolOutcome,
+    );
   } catch (error) {
     throwIfAborted(deps.signal);
-    result = {
-      role: "tool",
-      toolCallId: safeCall.id,
-      name: safeCall.name,
-      content: error instanceof Error ? error.message : String(error),
-      isError: true,
-    };
+    result = withOutcome(
+      {
+        role: "tool",
+        toolCallId: safeCall.id,
+        name: safeCall.name,
+        content: error instanceof Error ? error.message : String(error),
+        isError: true,
+        outcome: { status: "failure" },
+      },
+      deps.classifyToolOutcome,
+    );
   }
   deps.events.emit({ type: "execution:completed", execution: snapshotExecution({ call: safeCall, result }) });
   return result;

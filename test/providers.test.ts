@@ -503,6 +503,44 @@ test("anthropic effort: legacy (4.5) = budget + beta; adaptive (opus-5) = adapti
   expect(adaptive.beta).toContain("prompt-caching")
 })
 
+test("anthropic reasoning per-model override mengalahkan nilai provider", async () => {
+  const r = await anthropicBody(
+    { reasoningEffort: "high", reasoningEfforts: { "claude-sonnet-4-5": "low" } },
+    "claude-sonnet-4-5",
+  )
+  expect(r.body.thinking).toMatchObject({ type: "enabled", budget_tokens: 1024 })
+})
+
+test("openai-compat reasoning per-model override mengalahkan nilai provider", async () => {
+  let body: Record<string, unknown> | null = null
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    body = JSON.parse(String(init?.body)) as Record<string, unknown>
+    return new Response("data: [DONE]\n\n", {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    })
+  }) as typeof fetch
+  try {
+    const p = createOpenAICompatProvider({
+      id: "cap",
+      apiKey: "k",
+      baseUrl: "https://x/v1",
+      models: ["o3-mini"],
+      reasoningEffort: "high",
+      reasoningEfforts: { "o3-mini": "low" },
+    })
+    for await (const _ of p.stream(
+      { messages: [{ role: "user", content: "hi" }], model: "o3-mini" },
+      new AbortController().signal,
+    )) {
+    }
+    expect(body as Record<string, unknown> | null).toMatchObject({ reasoning_effort: "low" })
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
 test("anthropic effort: model non-claude = omit total (tanpa thinking, tanpa beta)", async () => {
   const r = await anthropicBody({ reasoningEffort: "medium" }, "deepseek-chat")
   expect("thinking" in r.body).toBe(false)

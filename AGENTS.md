@@ -20,8 +20,8 @@ baca sebelum menyentuh output/rendering apa pun; perubahan perilaku wajib
 update dokumen + test peta proteksinya. "FROZEN" bukan berarti tak pernah
 berubah: kontrak diperbarui di v0.33, lalu v0.34/v0.35/v0.36/v0.43. **ARSIP v0.33:**
 sidebar kanan sudah dihapus di v0.34; I36/I37 = jendela output command &
-recovery/approval, bukan invariant sidebar. Baca versi terbaru di dokumen
-(entri v0.36 paling atas), jangan mengandalkan ingatan.
+recovery/approval, bukan invariant sidebar. Ikuti bagian status/presedensi dan
+pointer terbaru di dokumen; nomor versi yang disebut di sini hanya sejarah.
 
 ## Otoritas roadmap
 
@@ -29,23 +29,23 @@ Roadmap arsitektur adalah milik pemilik repo. `ROADMAP.md` (dan `PLAN.md` legacy
 
 ## Status checkout
 
-HEAD checkout ini adalah kandidat rilis **v0.53.4** (`package.json` mencatat `0.53.4`). Kontrak terminal aktif: [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md) (entri terbaru 2026-12-04; arsip lama dipindah ke `.audit/TERMINAL_CONTRACT_ARCHIVE.md`). `ROADMAP.md`, `PLAN.md`, `docs/ARCHITECTURE.html`, dan `docs/audit/` tidak ada; status roadmap belum tersedia. Gate repository dapat dijalankan, tetapi checkout tidak boleh disebut hijau atau release-ready sebelum seluruh gate lulus pada kandidat yang sama.
+Manifest kandidat pada checkout ini mencatat versi **0.70.0** di `package.json`, `desktop/package.json`, dan `desktop/electrobun.config.ts`. Ini metadata versi, bukan klaim gate hijau atau release-ready. Periksa `git status` dan hasil gate pada kandidat yang sama sebelum menyatakan keadaan efektif. Kontrak terminal aktif: [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md); working tree memuat catatan outcome `minicode stats` bertanggal 2026-12-07. Arsip lama dipindah ke `.audit/TERMINAL_CONTRACT_ARCHIVE.md`. `ROADMAP.md`, `PLAN.md`, `docs/ARCHITECTURE.html`, dan `docs/audit/` tidak ada; status roadmap belum tersedia. Catatan bertanggal di `.audit/` adalah bukti/snapshot, bukan status rilis atau roadmap saat ini.
 
 Peta dokumentasi aktif: [docs/README.md](docs/README.md), navigasi:
 [`docs/SUMMARY.md`](docs/SUMMARY.md), arsitektur: [docs/architecture.md](docs/architecture.md),
 kontrak terminal: [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md).
 
-## Gate (urutan ini, semua hijau sebelum selesai)
+## Gate (hanya atas aba-aba pemilik)
 
 ```bash
 bun x tsc --noEmit && bun run lint && bun test && bun run gate:coverage && bun run gate:pack
 ```
 
-Lima perintah di atas adalah **minimum lokal**. Set canonical untuk seluruh gate adalah `bun run gate:fast` (`tsc`, `lint`, `test`, `coverage`, `pack`, `bash`, `bench:smoke`, `audit:harness`, dan `gate:telemetry`).
+Lima perintah di atas adalah **minimum lokal** bila verifikasi diminta. Set canonical untuk seluruh gate adalah `bun run gate:fast` (`tsc`, `lint`, `test`, `coverage`, `pack`, `bash`, `bench:smoke`, `audit:harness`, dan `gate:telemetry`). Jangan jalankan set penuh tanpa aba-aba pemilik; semua gate akhir pada kandidat yang sama hanya menjadi syarat penutupan track/rilis ketika pemilik meminta gate/rilis.
 
 Catatan hasil historis: `.audit/FINAL-STATE.md` menyimpan catatan gate historis beberapa kandidat lama (`v0.34`/`v0.36`/`v0.40.0`, 2026-11) dan **bukan** status checkout saat ini. Jalankan ulang gate jika ada perubahan setelah kandidat tersebut.
 
-Gejala flake Windows di bawah beban suite penuh (lulus saat dijalankan terpisah):
+Gejala flake Windows yang tercatat pada suite penuh lama (lulus saat dijalankan terpisah; verifikasi ulang sebelum menganggapnya masih berlaku):
 - timeout batas 5–7,5 dtk pada `test/supply-chain.test.ts`, `test/work-mode-cli.test.ts`, `test/writer-inventory.test.ts`, `test/exit-codes.test.ts`, `test/extreme.test.ts`, `test/phase1-tools.test.ts`
 - `test/concurrency-cross-process.test.ts` (§32 dua proses tulis sesi)
 
@@ -81,6 +81,15 @@ Gejala flake Windows di bawah beban suite penuh (lulus saat dijalankan terpisah)
   entri v0.34–v0.37; peta proteksi `test/chat-column.test.ts`, `test/tui-app.test.ts`.
   **ARSIP v0.33 (dicabut v0.34):** sidebar kanan, Live|Log split, `test/sidebar-*.test.ts`.
 - Ubah struktur/dependensi antarlapisan → wajib update `docs/architecture.md`.
+
+## Kontrak fitur lintas permukaan
+
+- Runtime prompt dirakit di `src/policy/context.ts` lalu dilengkapi hint live di `src/app/session.ts`. CLI/one-shot, TUI, daemon/Desktop, sub-agent, dan sesi autonomous memakai composition root sesi yang sama; schema tool membawa kontrak tindakan, sedangkan reasoning effort tetap parameter provider. Jangan biarkan instruksi mode atau grant lama tertinggal di cache prompt.
+- Hasil tool membawa `ToolOutcome` (`success`, `empty`, `failure`, `cancelled`, `timeout_unknown`); `timeout_unknown` berarti efek samping belum dapat dipastikan. Jangan menyimpulkan kategori dari teks baru bila field tersedia. Ikuti [arsitektur](docs/architecture.md), [event model](docs/OUTPUT_EVENT_MODEL.md), dan [protocol](docs/OUTPUT_PROTOCOL_SPEC.md).
+- Provider dapat memakai `reasoningEfforts[model]`; nilai lama `reasoningEffort` adalah fallback. Default mewarisi fallback provider bila ada; jika tidak, parameter thinking dihilangkan. Ikuti [config/provider](docs/config.md).
+- `todo_write` menerima daftar penuh untuk inisialisasi/penataan ulang atau delta `updates` + `add`; `TaskStore` kanonik, JSON todo hanya proyeksi. Ikuti [tools](docs/tools.md) dan [arsitektur task](docs/architecture.md).
+- Workspace tambahan bersifat alias opsional per sesi. Dalam `UNRESTRICTED + EXECUTE`, tool file/search/LSP/Git dapat menjangkau repo/folder mana pun melalui path absolut atau relatif `..`; root tambahan tidak diperlukan dan tidak menonaktifkan `bash`. LSP tetap memakai root server workspace utama, jadi konfigurasi proyek luar mungkin tak terbaca. File sensitif/hook tetap diblokir oleh tool file dan `code_run` tetap membutuhkan sandbox. Ikuti [policy-sandbox](docs/policy-sandbox.md).
+- Desktop adalah klien Electrobun tersendiri: `desktop/src/bun` memiliki otoritas native/daemon; `desktop/src/shared/rpc.ts` adalah batas typed RPC; `desktop/src/mainview` adalah renderer WebView. Aksi file/grant harus berawal dari native picker dan validasi host, bukan otoritas path dari renderer. Detail dan peta test ada di [arsitektur Desktop](docs/architecture.md#desktop-client).
 
 ## Jebakan (semua pernah jadi bug nyata)
 

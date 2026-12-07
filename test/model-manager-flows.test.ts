@@ -212,14 +212,17 @@ describe("model-manager: alur interactive", () => {
     // Tanpa allowLocalConfig: true, hanya config global yang berubah; lokal tetap aman.
     const cfg = await readConfig(globalPath)
     expect(cfg.providers[1]?.models).toContain("o3-mini")
-    const cap = (cfg.providers as { id: string; reasoningEffort?: string }[]).find(
+    const cap = (cfg.providers as { id: string; reasoningEfforts?: Record<string, string> }[]).find(
       (x) => x.id === "cap",
     )
-    expect(cap?.reasoningEffort).toBe("high")
+    expect(cap?.reasoningEfforts).toEqual({ "o3-mini": "high" })
     const localCap = (
-      (await readConfig(localConfigPath())).providers as { id: string; reasoningEffort?: string }[]
+      (await readConfig(localConfigPath())).providers as {
+        id: string
+        reasoningEfforts?: Record<string, string>
+      }[]
     ).find((x) => x.id === "cap")
-    expect(localCap?.reasoningEffort).toBeUndefined()
+    expect(localCap?.reasoningEfforts).toBeUndefined()
     // v7.44: alur fake-TTY Tab→effort→Enter cuma ~4,5s terisolasi (juga
     // dengan --coverage), tapi drift timer di bawah beban 6568 test
     // ter-instrumentasi bisa menembus timeout global 30s gate:coverage.
@@ -299,9 +302,11 @@ describe("model-manager: alur interactive", () => {
     await p
     expect(overrideLog).toEqual(["prov::o3-mini"])
     const g = JSON.parse(await readFile(globalPath, "utf8")) as {
-      providers: { id: string; reasoningEffort?: string }[]
+      providers: { id: string; reasoningEfforts?: Record<string, string> }[]
     }
-    expect(g.providers.find((x) => x.id === "prov")?.reasoningEffort).toBe("medium")
+    expect(g.providers.find((x) => x.id === "prov")?.reasoningEfforts).toEqual({
+      "o3-mini": "medium",
+    })
     const l = await readConfig(localConfigPath())
     expect(l.providers.some((x) => x.id === "prov")).toBe(false)
   })

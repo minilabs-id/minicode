@@ -436,15 +436,21 @@ const PLAN_PM_HINT =
 export function permissionModeHint(
   permissionMode: PermissionMode | undefined,
   workMode: WorkMode,
+  workspaceRoots: readonly { readonly id: string; readonly path: string }[] = [],
 ): string {
   if (!permissionMode) return ""
   switch (permissionMode) {
     case "plan":
       return PLAN_PM_HINT
     case "unrestricted":
-      return workMode === "EXECUTE"
-        ? "\n\nPERMISSION MODE: UNRESTRICTED (active this session). Interactive approval prompts, workspace path jail, bash-guard, and allowlist restrictions are lifted; execute tools directly without asking confirmation."
-        : "\n\nPERMISSION MODE: UNRESTRICTED (suspended in DISCUSS mode — read-only ceiling and workspace path jail stay enforced until switching to BUILD)."
+      if (workMode !== "EXECUTE") {
+        return "\n\nPERMISSION MODE: UNRESTRICTED is suspended in DISCUSS mode; read-only ceiling and workspace path jail stay enforced until switching to BUILD."
+      }
+      if (workspaceRoots.length > 0) {
+        const aliases = workspaceRoots.map((entry) => `@${entry.id}`).join(", ")
+        return `\n\nPERMISSION MODE: UNRESTRICTED + EXECUTE. Approval prompts are lifted. Additional workspace roots are available as optional aliases: ${aliases}. Use @id/relative/path with read_file, read_image, write_file, edit, and apply_patch; use cwd: @id/relative/path with grep, glob, and dep_graph. Absolute paths and ../ can also target other folders. Root grants do not restrict the host-trusted shell; code_run still requires a sandbox. File tools keep sensitive-path and hook protections. Repo map stays on the primary workspace; LSP servers also stay rooted there, so external project configuration may not load.`
+      }
+      return "\n\nPERMISSION MODE: UNRESTRICTED + EXECUTE (no additional roots). Approval prompts, bash-guard, and allowlist restrictions are lifted for shell; the shell is full-trust on the host. File/search tools can also target other folders through absolute paths or ../ and still enforce sensitive-path and hook protections. Git tools can select another repository with cwd. LSP servers stay rooted in the primary workspace, so external project configuration may not load; repo map stays primary. code_run still requires a sandbox."
     case "ask":
       return "\n\nPERMISSION MODE: ASK (supervised). Non-read-only mutating/execution tools require interactive approval in the UI; invoke tools directly when ready — do NOT ask the user for written confirmation in chat before calling them."
     case "auto":
@@ -468,7 +474,11 @@ const workModeLabel = (wm: WorkMode): "BUILD" | "DISCUSS" =>
 
 /** Catatan transisi mode antar-turn, disisipkan hanya di wire request turn itu
  * agar model tak terkecoh histori saat bolak-balik mode. */
-export function buildModeTransitionNote(prev: ModeSnapshot, curr: ModeSnapshot): string {
+export function buildModeTransitionNote(
+  prev: ModeSnapshot,
+  curr: ModeSnapshot,
+  workspaceRoots: readonly { readonly id: string; readonly path: string }[] = [],
+): string {
   const parts: string[] = []
   if (prev.workMode !== curr.workMode) {
     parts.push(
@@ -483,7 +493,9 @@ export function buildModeTransitionNote(prev: ModeSnapshot, curr: ModeSnapshot):
     if (curr.permissionMode === "unrestricted") {
       parts.push(
         curr.workMode === "EXECUTE"
-          ? `PermissionMode ${fromLabel} -> UNRESTRICTED (full access active; approval prompts, jail, and bash-guard bypassed)`
+          ? workspaceRoots.length > 0
+            ? `PermissionMode ${fromLabel} -> UNRESTRICTED (extra roots available as aliases: ${workspaceRoots.map((entry) => `@${entry.id}`).join(", ")}; absolute and ../ paths remain available, the host shell stays full-trust, and file-tool sensitive-path protections remain)`
+            : `PermissionMode ${fromLabel} -> UNRESTRICTED (approval prompts lifted; host shell full-trust; file-tool path protections remain)`
           : `PermissionMode ${fromLabel} -> UNRESTRICTED (read-only DISCUSS ceiling stays active until switching to BUILD)`,
       )
     } else if (curr.permissionMode === "ask") {
@@ -770,7 +782,7 @@ export async function createMinicodeSession(
     extra: opts.systemExtra ?? "",
     signal: (opts as unknown as { signal?: AbortSignal }).signal,
     // Cadangkan ruang hint live agar total system ≤ cap.
-    reserveForLiveHints: 1200,
+    reserveForLiveHints: 1600,
     allowLocalConfig: opts.allowLocalConfig,
   })
   const {
@@ -1090,12 +1102,19 @@ export async function createMinicodeSession(
       const pm = livePermissionModeForSystem()
       const wm = liveWorkModeForSystem()
       const contextWindow = contextWindowForModel(currentContextModel())
-      const key = `${wm ?? ""}|${pm ?? ""}|${contextWindow}`
+      const activeWorkspaceRoots =
+        pm === "unrestricted" && wm === "EXECUTE" ? currentWorkspaceRoots() : []
+      const rootsKey = activeWorkspaceRoots.map((entry) => `${entry.id}:${entry.path}`).join("|")
+      const key = `${wm ?? ""}|${pm ?? ""}|${contextWindow}|${rootsKey}`
       if (cachedLiveSystem && cachedLiveSystem.key === key) {
         return cachedLiveSystem.value
       }
       const capacityHint = `\n\n# Harness context capacity\nThe harness currently budgets ${contextWindow} tokens for the selected model. This is the configured/resolved session limit, not a guarantee from the provider. It is independent of the Windows operating system and shell. System instructions, tool schemas, history, and output share this budget; compaction starts before the full window is exhausted. Preserve durable task progress before compaction.`
-      const value = baseSystem + workModeHint(wm) + permissionModeHint(pm, wm) + capacityHint
+      const value =
+        baseSystem +
+        workModeHint(wm) +
+        permissionModeHint(pm, wm, activeWorkspaceRoots) +
+        capacityHint
       cachedLiveSystem = { key, value }
       return value
     } finally {
@@ -1858,7 +1877,7 @@ export async function createMinicodeSession(
           permissionMode: livePermissionModeForSystem(),
         }
         activeTurnTransitionNote = lastTurnMode
-          ? buildModeTransitionNote(lastTurnMode, startMode)
+          ? buildModeTransitionNote(lastTurnMode, startMode, currentWorkspaceRoots())
           : ""
         turnSentStream = false
       }

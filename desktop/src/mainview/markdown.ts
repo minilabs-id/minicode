@@ -320,9 +320,29 @@ function parseListBlock(lines: string[], start: number): { html: string; nextInd
       i++
       continue
     }
-    // Baris lanjutan menjorok milik item terakhir jika bukan awal blok baru.
     const trimmed = line.trim()
     const prev = items[items.length - 1]
+    if (!trimmed && prev) {
+      // Baris kosong di antara item sejenis tetap bagian dari daftar yang sama.
+      // Pemisah kosong yang diikuti blok lain dibiarkan untuk parser luar.
+      let nextIndex = i
+      while (nextIndex < lines.length && !lines[nextIndex]!.trim()) nextIndex++
+      const nextMatch = LIST_ITEM_RE.exec(lines[nextIndex] ?? "")
+      const first = items[0]
+      const nextIndent = nextMatch?.[1]?.length
+      const continuesList =
+        first &&
+        nextMatch &&
+        nextIndent !== undefined &&
+        (nextIndent > first.indent ||
+          (nextIndent === first.indent && Boolean(nextMatch[3]) === first.ordered))
+      if (continuesList) {
+        i = nextIndex
+        continue
+      }
+      break
+    }
+    // Baris lanjutan menjorok milik item terakhir jika bukan awal blok baru.
     if (
       prev &&
       trimmed &&
@@ -437,11 +457,11 @@ export function renderMarkdownHtml(source: string): string {
       const dev = resolveDeviconForLang(lang)
       const langIcon = dev
         ? renderDeviconImgHtml(dev, 14)
-        : `<span class="ms-icon" aria-hidden="true">code</span>`
+        : `<i class="bi bi-code bi-icon" aria-hidden="true"></i>`
       out.push(
         `<div class="md-code-block">` +
           `<div class="md-code-head"><span class="md-code-title">${langIcon}<span class="md-code-lang">${escapeHtml(lang)}</span></span>` +
-          `<button type="button" class="md-copy-btn" data-copy-text="${encodedCopy}" title="Copy code"><span class="ms-icon" aria-hidden="true">content_copy</span><span>copy</span></button></div>` +
+          `<button type="button" class="md-copy-btn" data-copy-text="${encodedCopy}" title="Copy code"><i class="bi bi-copy bi-icon" aria-hidden="true"></i><span>copy</span></button></div>` +
           `<pre><code>${bodyHtml}</code></pre></div>`,
       )
       continue

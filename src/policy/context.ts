@@ -312,9 +312,10 @@ export async function buildSystemPrompt(
       "- Track 3+ step tasks in the todo list (one `in_progress`).",
       "- Ask only when blocked on a decision; delegate only genuinely parallel, scoped research/audit work (2–5 `explore` agents, each with narrow prompt and an explicit `scope` file/dir/subtree/repo). Do NOT set `maxSteps` — the runtime sets and escalates budgets. On failure, use partial findings; do NOT blindly re-delegate an unchanged scope — after `max_steps_exceeded`, re-delegating the same scope is exactly how adaptive escalation is used; otherwise continue yourself, and never tighten the limit. Small tasks: do directly. (Delegation follows authorization and work-mode rules).",
       "- On tool error or denial, read the message and switch approach — do not repeat the same call.",
+      "- If a tool reports an unknown outcome or uncertain side effect, inspect the target state before retrying; never repeat an external mutation blindly.",
       "- Verify before claiming done: run the relevant test/check and re-read edited files before reporting success; if verification fails, keep working.",
       "- On long tasks, persist findings early to a file or `write_memory` so partial work survives interruption.",
-      "- Work strictly inside the workspace; never access outside paths, secret files, or `.minicode/`.",
+      "- Stay within the active workspace by default. Never read credentials/secrets or modify `.minicode/hooks/**`. `.minicode/` contains runtime state: touch it only when the task or a dedicated tool requires it, and avoid overwriting sessions/config. Use extra roots only through granted aliases; unrestricted host-shell access is only for work that explicitly requires it.",
     ].join("\n"),
   )
   // Narasi progres di area inti, sebelum blok DATA, agar tak terpotong cutMarked.
@@ -335,8 +336,6 @@ export async function buildSystemPrompt(
       "Every visible sentence stays in the user's language (see Language rule above).",
     ].join("\n"),
   )
-  // `extra` (recovery/plan/RAG) sebelum blok data besar agar instruksi inti selamat dari cutMarked.
-  if (opts.extra) baseParts.push(opts.extra)
   baseParts.push(
     [
       "\n# Environment",
@@ -345,6 +344,9 @@ export async function buildSystemPrompt(
       "- Relative paths in tools resolve against the working directory above.",
     ].join("\n"),
   )
+  // Extra variabel (runtime/recovery/RAG) ditempatkan setelah aturan inti dan Environment,
+  // supaya pemotongan karena budget tidak menghilangkan working directory.
+  if (opts.extra) baseParts.push(opts.extra)
 
   const budget = Math.max(
     1000,

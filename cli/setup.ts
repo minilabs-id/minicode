@@ -2263,7 +2263,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       // [Fase 4 / LOOP-13, LOOP-INV-16] Header operasional deterministik di
       // system prompt = buffer kedua yang selalu dikirim dan tak pernah
       // dikompaksi; tidak pernah masuk histori kanonik. Absen = perilaku lama.
-      systemExtra: `${runtimeStateHeader ? `${runtimeStateHeader}\n\n` : ""}${systemExtra ?? ""}${recoveryAppendix}`,
+      systemExtra: `${runtimeStateHeader ? `${runtimeStateHeader}\n\n` : ""}${recoveryAppendix}${systemExtra ?? ""}`,
       model: modelRef.current,
       getContextModel: () => contextModelId(modelRef.current),
       contextWindowTokens: getContextWindowTokens(),
@@ -2739,6 +2739,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // menulis barisnya; set ini mencegah baris ganda bila executor kustom
   // mem-forward hasil deny lewat execution event.
   const tracedToolIds = new Set<string>()
+  const toolNames = new Map<string, string>()
   const rememberTracedTool = (id: string): boolean => {
     if (!id || tracedToolIds.has(id)) return false
     if (tracedToolIds.size >= 2048) {
@@ -2762,12 +2763,14 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   session.events.on("execution:started", (e) => {
     try {
       toolStarts.set(e.execution.call.id, Date.now())
+      toolNames.set(e.execution.call.id, e.execution.call.name)
     } catch {}
   })
   session.events.on("execution:completed", (e) => {
     try {
       const { call, result } = e.execution
-      rememberTracedTool(call.id)
+      if (!rememberTracedTool(call.id)) return
+      toolNames.delete(call.id)
       const t0 = toolStarts.get(call.id)
       if (t0 !== undefined) toolStarts.delete(call.id)
       const requestInputTokens = usage.lastProviderTokens()?.inputTokens
@@ -2784,6 +2787,8 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         tool: call.name,
         toolCallId: call.id,
         ok: kind === "ok",
+        ...(result.outcome ? { outcome: result.outcome.status } : {}),
+        ...(result.outcome?.code ? { outcomeCode: result.outcome.code } : {}),
         ...(kind === "denied" ? { denied: true } : {}),
         ...(reason ? { denyReason: reason } : {}),
         ...(t0 !== undefined ? { durationMs: Date.now() - t0 } : {}),
@@ -2793,6 +2798,30 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         ...(requestInputTokens !== undefined ? { requestInputTokens } : {}),
       })
     } catch {}
+  })
+  presentation?.onEvent((event) => {
+    if (event.type !== "tool.cancelled" || event.sessionId !== sessionId) return
+    const id = event.toolCallId
+    const name = toolNames.get(id)
+    if (!name || !rememberTracedTool(id)) return
+    toolNames.delete(id)
+    const t0 = toolStarts.get(id)
+    if (t0 !== undefined) toolStarts.delete(id)
+    void writeStepTrace(cwd, {
+      sessionId,
+      ...(currentRunId ? { runId: currentRunId } : {}),
+      timestamp: new Date().toISOString(),
+      kind: "tool",
+      step: session.state.stepCount,
+      tool: name,
+      toolCallId: id,
+      ok: false,
+      outcome: "cancelled",
+      outcomeCode: "cancelled",
+      ...(t0 !== undefined ? { durationMs: Math.max(0, Date.now() - t0) } : {}),
+      sandbox: process.env.MINICODE_SANDBOX ?? "none",
+      totalTokens: usage.getSession().totalTokens,
+    })
   })
   session.events.on("step:completed", (e) => {
     try {

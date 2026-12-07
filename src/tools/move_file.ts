@@ -15,14 +15,19 @@ export const moveFileTool: Tool = {
   // satu konvensi path dengan seluruh tool lain. Perilaku persis identik —
   // hanya nama field wire yang berubah; pembaca argumen ikut diselaraskan.
   description:
-    "FILE EDIT: Move/rename a file within the workspace (atomic rename; auto-creates parent dirs).",
+    "FILE EDIT: Move/rename a file (atomic rename; auto-creates parent dirs). Normally workspace-only; unrestricted accepts absolute or ../ paths to any repo/folder.",
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "source path relative to the workspace root" },
+      path: {
+        type: "string",
+        description:
+          "source file path in the workspace; unrestricted also accepts absolute paths and ../",
+      },
       destination: {
         type: "string",
-        description: "destination path relative to the workspace root",
+        description:
+          "destination file path in the workspace; unrestricted also accepts absolute paths and ../",
       },
     },
     required: ["path", "destination"],
@@ -36,11 +41,6 @@ export const moveFileTool: Tool = {
       throw new Error("move_file source and destination must belong to the same granted workspace")
     }
     const { root, relaxed } = source
-    if (source.workspaceId !== "primary") {
-      throw new Error(
-        "move_file in additional workspaces is disabled until per-workspace trash and indexing are supported",
-      )
-    }
     const f = path as string
     const t = destination as string
     const absFrom = source.path

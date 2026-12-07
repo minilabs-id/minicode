@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type { ExecutorDeps, Tool, ToolContext } from "#minicore"
+import type { ToolOutcome } from "#minicore/core/types.ts"
 import { scrubSecrets } from "../policy/scrub.ts"
 import { finalizeJournal, hashArgs, isMutationTool } from "../session/journal.ts"
 import {
@@ -9,6 +10,7 @@ import {
 } from "../session/verification.ts"
 import { createBashJobTools } from "../tools/bash.ts"
 import { allTools } from "../tools/index.ts"
+import { classifyToolOutcome, outcomeIsError } from "../tools/outcome.ts"
 import { todoSession } from "../tools/todo.ts"
 import { capMcpText } from "./client.ts"
 
@@ -33,6 +35,12 @@ const INTERNAL_TOOLS = new Set([
 const SERVER_INFO = { name: "minicode", version: "0.1.0" }
 const PROTOCOL_VERSION = "2026-07-28"
 
+type McpToolReply = {
+  content: { type: string; text: string }[]
+  isError: boolean
+  _meta: { minicode: { outcome: ToolOutcome } }
+}
+
 interface JsonRpcMsg {
   jsonrpc?: string
   id?: string | number | null
@@ -56,6 +64,16 @@ function reply(id: string | number, result: unknown) {
 function replyError(id: string | number | null | undefined, code: number, message: string) {
   if (id === undefined) return // notification → no response
   send({ jsonrpc: "2.0", id, error: { code, message } }) // null id valid utk parse error
+}
+
+function toolErrorReply(error: unknown): McpToolReply {
+  const message = scrubSecrets(error instanceof Error ? error.message : String(error))
+  const outcome = classifyToolOutcome("mcp_server", message, true)
+  return {
+    content: [{ type: "text", text: `[error] ${message}` }],
+    isError: outcomeIsError(outcome),
+    _meta: { minicode: { outcome } },
+  }
 }
 
 const CODE_METHOD_NOT_FOUND = -32601
@@ -86,7 +104,7 @@ async function invokeTool(
   /** Kunci bukti dedup `req:<id>:<argsHash>` (dibuat pemanggil dari argumen
    * mentah) — ditulis apa adanya ke outcome.note + flag dedup. */
   noteKey?: string,
-): Promise<{ content: { type: string; text: string }[]; isError: boolean }> {
+): Promise<McpToolReply> {
   const root = journal.root
   // validateArgs KERNEL (bukan validasi ad-hoc): argumen invalid ditolak
   // SEBELUM permission/execute — kontrak C3: KEDUA gerbang (otorisasi +
@@ -102,6 +120,7 @@ async function invokeTool(
     return {
       content: [{ type: "text", text: `[invalid arguments] ${tool.name}: ${parsed.message}` }],
       isError: true,
+      _meta: { minicode: { outcome: { status: "failure", code: "invalid_arguments" } } },
     }
   }
   const validArgs = parsed.value as Record<string, unknown>
@@ -133,6 +152,7 @@ async function invokeTool(
           { type: "text", text: `[denied] ${tool.name} blocked by minicode permission policy` },
         ],
         isError: true,
+        _meta: { minicode: { outcome: { status: "failure", code: "permission_denied" } } },
       }
     }
   }
@@ -165,6 +185,7 @@ async function invokeTool(
           },
         ],
         isError: true,
+        _meta: { minicode: { outcome: { status: "failure", code: "evidence_incomplete" } } },
       }
     }
   }
@@ -186,6 +207,7 @@ async function invokeTool(
     const out = await tool.execute(validArgs, ctx)
     const text =
       typeof out === "string" ? out : out instanceof Uint8Array ? "(binary)" : JSON.stringify(out)
+    const toolOutcome = classifyToolOutcome(tool.name, out, false)
     if (intent) {
       await persistEffectReceipt({
         sessionId: journal.session,
@@ -211,7 +233,8 @@ async function invokeTool(
     // capMcpText scrub + cap + tandai dalam satu langkah (tanpa double-scrub).
     return {
       content: [{ type: "text", text: capMcpText(text) }],
-      isError: false,
+      isError: outcomeIsError(toolOutcome),
+      _meta: { minicode: { outcome: toolOutcome } },
     }
   } catch (e) {
     if (intent) {
@@ -358,19 +381,10 @@ export async function serveMcp(opts: McpServeOptions = {}): Promise<void> {
   //   sweep finalize (tanpa ini buktinya rutin terhapus dan retry
   //   pasca-restart dieksekusi ulang buta — reproducer: note hilang
   //   setelah finalize+sweep).
-  const inflight = new Map<
-    string,
-    Promise<{ content: { type: string; text: string }[]; isError: boolean }>
-  >()
-  const completedCache = new Map<
-    string,
-    { content: { type: string; text: string }[]; isError: boolean }
-  >()
+  const inflight = new Map<string, Promise<McpToolReply>>()
+  const completedCache = new Map<string, McpToolReply>()
   const COMPLETED_CACHE_MAX = 100
-  const rememberCompleted = (
-    key: string,
-    result: { content: { type: string; text: string }[]; isError: boolean },
-  ): void => {
+  const rememberCompleted = (key: string, result: McpToolReply): void => {
     completedCache.set(key, result)
     if (completedCache.size > COMPLETED_CACHE_MAX) {
       const oldest = completedCache.keys().next()
@@ -571,7 +585,7 @@ export async function serveMcp(opts: McpServeOptions = {}): Promise<void> {
         const raceCheck = async (): Promise<
           | {
               kind: "reply"
-              result: { content: { type: string; text: string }[]; isError: boolean }
+              result: McpToolReply
             }
           | { kind: "replyError"; code: number; message: string }
           | { kind: "proceed" }
@@ -581,15 +595,7 @@ export async function serveMcp(opts: McpServeOptions = {}): Promise<void> {
             try {
               return { kind: "reply", result: await ongoing }
             } catch (e) {
-              return {
-                kind: "reply",
-                result: {
-                  content: [
-                    { type: "text", text: `[error] ${scrubSecrets((e as Error).message ?? e)}` },
-                  ],
-                  isError: true,
-                },
-              }
+              return { kind: "reply", result: toolErrorReply(e) }
             }
           }
           // 2. Hasil selesai (proses ini): replay persis berdasarkan idKey per kontrak JSON-RPC in-process.
@@ -627,15 +633,7 @@ export async function serveMcp(opts: McpServeOptions = {}): Promise<void> {
             try {
               return { kind: "reply", result: await ongoing2 }
             } catch (e) {
-              return {
-                kind: "reply",
-                result: {
-                  content: [
-                    { type: "text", text: `[error] ${scrubSecrets((e as Error).message ?? e)}` },
-                  ],
-                  isError: true,
-                },
-              }
+              return { kind: "reply", result: toolErrorReply(e) }
             }
           }
           return { kind: "proceed" }
@@ -679,10 +677,7 @@ export async function serveMcp(opts: McpServeOptions = {}): Promise<void> {
           rememberCompleted(idKey, result)
           reply(msg.id!, result)
         } catch (e) {
-          reply(msg.id!, {
-            content: [{ type: "text", text: `[error] ${scrubSecrets((e as Error).message ?? e)}` }],
-            isError: true,
-          })
+          reply(msg.id!, toolErrorReply(e))
         } finally {
           inflight.delete(idKey)
           // Finalize jurnal per panggilan (tak ada turn/persist di mode ini):

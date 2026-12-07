@@ -161,11 +161,14 @@ export const readFileTool: Tool = {
   // v7.33 (wire contract): tag FILE SEARCH supaya model mengelompokkannya
   // dengan glob/grep tanpa membaca seluruh teks deskripsi.
   description:
-    "FILE SEARCH: Read a text file with line numbers (N: <line>) and a next-offset footer. Large files MUST be paged via offset/limit (max 2MB per file, 5000 lines/call, 2000 chars/line). Prefer this (with offset/limit) over bash cat/sed/awk/head/tail. Cannot read outside the workspace, secrets, or node_modules.",
+    "FILE SEARCH: Read a text file with line numbers (N: <line>) and a next-offset footer. Large files MUST be paged via offset/limit (max 2MB per file, 5000 lines/call, 2000 chars/line). Prefer this (with offset/limit) over bash cat/sed/awk/head/tail. Normally workspace-only; unrestricted accepts absolute or ../ paths. Secrets and node_modules stay blocked.",
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "path relative to the workspace (e.g. src/a.ts)" },
+      path: {
+        type: "string",
+        description: "file path in the workspace; unrestricted also accepts absolute paths and ../",
+      },
       offset: { type: "number", description: "starting line (1-indexed, default 1)" },
       limit: { type: "number", description: "number of lines (default 2000, max 5000)" },
     },

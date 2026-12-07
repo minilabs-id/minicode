@@ -11,16 +11,25 @@ import { resolve as resolvePath } from "node:path"
 import { promisify } from "node:util"
 import { expandMentions } from "../../src/app/mentions.ts"
 import { reloadProviders } from "../../src/app/provider-layer.ts"
-import { loadConfig, loadLang, type ProviderEntry, saveLang } from "../../src/config.ts"
+import {
+  isLocalConfigProvider,
+  loadConfig,
+  loadLang,
+  type ProviderEntry,
+  saveLang,
+  updateConfigAtomic,
+} from "../../src/config.ts"
 import type { HostedSessionInfo } from "../../src/daemon/control.ts"
 import type { SessionFeed } from "../../src/daemon/feed.ts"
 import { createStoreFeed } from "../../src/daemon/feed.ts"
 import type { DaemonHost } from "../../src/daemon/host.ts"
 import type { InteractiveActions, InteractiveHandlerResult } from "../../src/daemon/interactive.ts"
 import type { LiveDeltaKind } from "../../src/daemon/protocol.ts"
+import { resolveContextWindow } from "../../src/policy/context-window.ts"
 import { canAlwaysForCall } from "../../src/policy/permission.ts"
 import { DURABILITY } from "../../src/presentation/events.ts"
 import { detectModels } from "../../src/providers/detect.ts"
+import { effortOptionsForModel } from "../../src/providers/effort.ts"
 import {
   mergeDiscoveredCapacity,
   refreshProviderModels,
@@ -508,9 +517,11 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       }
       const rootCwd = dctx.cwd ?? current?.cwd ?? process.cwd()
       if (action === "pin" || action === "unpin") {
-        setSessionFlags(sid, { pinned: action === "pin" }, rootCwd)
+        const changed = setSessionFlags(sid, { pinned: action === "pin" }, rootCwd)
+        if (!changed) return err("SESSION_MISMATCH", "sesi tidak ditemukan untuk diperbarui")
       } else if (action === "archive" || action === "unarchive") {
-        setSessionFlags(sid, { archived: action === "archive" }, rootCwd)
+        const changed = setSessionFlags(sid, { archived: action === "archive" }, rootCwd)
+        if (!changed) return err("SESSION_MISMATCH", "sesi tidak ditemukan untuk diperbarui")
       } else {
         if (isCur) {
           await dctx.closeSession()
@@ -770,7 +781,7 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
           beforeSeq,
           allowFiles,
         })
-        return ok({ action: "undo", ...result })
+        return ok({ action: "undo", ...result, prompt: target.prompt })
       } catch (e) {
         return err("PROTOCOL_ERROR", (e as Error).message)
       }
@@ -831,6 +842,29 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
           id: p.id,
           baseUrl: p.baseUrl,
           models: p.models ?? [],
+          modelDetails: Object.fromEntries(
+            (p.models ?? []).map((model) => {
+              const context = resolveContextWindow(cfg, `${p.id}::${model}`)
+              const options = effortOptionsForModel(model)
+              const selectedEffort = p.reasoningEfforts?.[model] ?? "default"
+              return [
+                model,
+                {
+                  contextWindowTokens: context.tokens,
+                  contextWindowSource: context.origin
+                    ? `${context.source} · ${context.origin}`
+                    : context.source,
+                  reasoningOptions: options,
+                  reasoningEffort: options.includes(
+                    selectedEffort as "default" | "low" | "medium" | "high",
+                  )
+                    ? selectedEffort
+                    : "default",
+                  ...(p.reasoningEffort ? { providerReasoningEffort: p.reasoningEffort } : {}),
+                },
+              ]
+            }),
+          ),
           auth: p.auth ?? "apikey",
           hasApiKey: Boolean(p.apiKey && p.apiKey.trim().length > 0),
         })),
@@ -860,6 +894,38 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         await saveLang(lang)
         setConfigLocale(lang)
         return ok({ lang })
+      }
+      if (action === "model.reasoning") {
+        const providerId = typeof args.providerId === "string" ? args.providerId.trim() : ""
+        const modelId = typeof args.model === "string" ? args.model.trim() : ""
+        const effort = args.effort === "default" ? "default" : args.effort
+        if (!providerId || !modelId) {
+          return err("PROTOCOL_ERROR", "providerId dan model wajib diisi")
+        }
+        if (
+          effort !== "default" &&
+          !effortOptionsForModel(modelId).includes(effort as "default" | "low" | "medium" | "high")
+        ) {
+          return err("PROTOCOL_ERROR", "mode reasoning tidak didukung model ini")
+        }
+        const cfg = await loadConfig(dctx.cwd, { allowLocal: dctx.allowLocalConfig })
+        const provider = cfg.providers.find((entry) => entry.id === providerId)
+        if (!provider?.models.includes(modelId)) {
+          return err("NOT_FOUND", "provider atau model tidak ditemukan")
+        }
+        const global = !isLocalConfigProvider(provider)
+        await updateConfigAtomic({ global, cwd: dctx.cwd }, (target) => {
+          const entry = target.providers.find((item) => item.id === providerId)
+          if (!entry?.models.includes(modelId)) return
+          const efforts = { ...(entry.reasoningEfforts ?? {}) }
+          if (effort === "default") delete efforts[modelId]
+          else efforts[modelId] = effort as "low" | "medium" | "high"
+          entry.reasoningEfforts = Object.keys(efforts).length > 0 ? efforts : undefined
+        })
+        if (dctx.getSession()) {
+          await reloadProviders(dctx.cwd, { allowLocal: dctx.allowLocalConfig }).catch(() => {})
+        }
+        return ok({ providerId, model: modelId, effort })
       }
       if (action === "provider.save") {
         const entry = args.provider as Partial<ProviderEntry> | undefined

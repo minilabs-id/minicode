@@ -7,7 +7,7 @@
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { spawn } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -708,6 +708,14 @@ describe("Fase 0 — daemon interaktif untuk Desktop", () => {
 
     const provider = startFakeProvider([{ kind: "text", text: "Metrik terukur!" }])
     writeProvider(home, provider.baseUrl)
+    const providerConfigPath = join(home, ".minicode", "config.json")
+    const providerConfig = JSON.parse(readFileSync(providerConfigPath, "utf8")) as {
+      providers: Array<Record<string, unknown>>
+    }
+    providerConfig.providers[0]!.models = ["gpt-4o-mini", "gpt-4o", "gpt-5.4", "unknown-custom"]
+    providerConfig.providers[0]!.contextWindows = { "gpt-4o": 128_000 }
+    providerConfig.providers[0]!.reasoningEfforts = { "gpt-5.4": "high" }
+    writeFileSync(providerConfigPath, JSON.stringify(providerConfig), "utf8")
 
     const started = await startDaemonHostedRuntime({ sub: [], getArg: noArg, cwd: dir })
     const cap = started.host.issueCapability({
@@ -732,10 +740,45 @@ describe("Fase 0 — daemon interaktif untuk Desktop", () => {
       expect(metaRes.ok).toBe(true)
       const meta = metaRes.result as {
         files: string[]
-        providers: Array<{ id: string; auth: string }>
+        providers: Array<{
+          id: string
+          auth: string
+          modelDetails?: Record<
+            string,
+            {
+              contextWindowTokens?: number
+              reasoningOptions: string[]
+              reasoningEffort: string
+            }
+          >
+        }>
       }
       expect(meta.files).toContain("untracked-new.ts")
       expect(meta.providers[0]?.auth).toBe("apikey")
+      expect(meta.providers[0]?.modelDetails?.["gpt-4o"]?.contextWindowTokens).toBe(128_000)
+      expect(meta.providers[0]?.modelDetails?.["gpt-5.4"]?.reasoningEffort).toBe("high")
+      expect(meta.providers[0]?.modelDetails?.["gpt-5.4"]?.reasoningOptions).toEqual([
+        "default",
+        "low",
+        "medium",
+        "high",
+      ])
+      expect(
+        meta.providers[0]?.modelDetails?.["unknown-custom"]?.contextWindowTokens,
+      ).toBeUndefined()
+
+      const effortSave = await client.interactive("config.save", {
+        action: "model.reasoning",
+        providerId: "fake",
+        model: "gpt-5.4",
+        effort: "low",
+      })
+      expect(effortSave.ok).toBe(true)
+      const changedMeta = await client.interactive("workspace.meta", { refresh: true })
+      expect(
+        (changedMeta.result as typeof meta).providers[0]?.modelDetails?.["gpt-5.4"]
+          ?.reasoningEffort,
+      ).toBe("low")
 
       const deltas: ServerMessage[] = []
       client.on((e) => {

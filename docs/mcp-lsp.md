@@ -30,7 +30,7 @@ Keamanan HTTP: host privat ditolak kecuali `--allow-private` (penjaga sama denga
 
 Izin: semua MCP bertitik selalu di-gate. Di `ASK`, pemanggilan minta konfirmasi sekali per pasangan server+tool+args (`[a] Always` persist ke allowlist); di `AUTO`, tool yang terdaftar/diotorisasi jalan tanpa prompt sedangkan yang tak dikenal di-*deny* (bukan di-prompt). `readonly`/`plan`/`allowlist` menolak. Tanpa wildcard auto-allow (proteksi supply-chain).
 
-Model kepercayaan: permission hanya kontrol *pemanggilan*. Capability di balik server (filesystem, network, proses, API) tak bisa diketahui statis — anggap setiap `mcp_call` external capability arbitrer. Pembatalan menghentikan penungguan lokal, tetapi tidak membuktikan bahwa server berhenti atau membatalkan efek yang sudah diterima. Jika koneksi terputus setelah request dikirim, tool mengembalikan error `outcome unknown`; periksa state remote sebelum mencoba lagi.
+Model kepercayaan: permission hanya kontrol *pemanggilan*. Capability di balik server (filesystem, network, proses, API) tak bisa diketahui statis — anggap setiap `mcp_call` external capability arbitrer. Respons JSON-RPC error yang diterima adalah kegagalan yang diketahui; putus koneksi, timeout, atau abort setelah request dikirim dapat berarti hasil dan efek remote tidak diketahui. Hasil yang diketahui membawa `outcome` opsional di `_meta.minicode`; transport yang tak pasti menjadi `timeout_unknown`. Periksa state remote sebelum mencoba ulang dan jangan ulangi operasi mutasi secara buta.
 
 Ekspos balik (stdio saja — tanpa mode HTTP, jadi tak ada permukaan jaringan):
 
@@ -50,6 +50,8 @@ minicode config lsp add .ts --command typescript-language-server --args --stdio
 ```
 
 Setelah terdaftar: `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols` (mendukung outline hierarkis `DocumentSymbol` maupun `SymbolInformation`), `lsp_workspace_symbols`, `lsp_rename` (tujuh tool). Diagnostics otomatis di `edit`/`write_file` bila server terkonfigurasi. Semua tool LSP memakai argumen `path` (v7.38 — dulu `file`).
+
+Dalam `UNRESTRICTED + EXECUTE`, tool LSP menerima path absolut atau relatif `..` ke luar workspace. Saat path berada di luar root utama, resolver tetap memakai root utama untuk membuka server LSP; konfigurasi proyek luar mungkin tidak diterapkan.
 
 - **Isolasi monorepo & akurasi cache:** instance LSP dipisahkan per `(ext, projectRoot)` dengan deteksi root terdekat (`package.json`, `tsconfig.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, dll.); `childId` memakai `"lsp:" + ext` di root utama dan `"lsp:" + ext + ":" + hash` pada sub-root. Pengiriman `didChange` menghapus diagnostik basi pada isi baru, query baca memakai `waitDiagsMs = 0`, dan bila server untuk ekstensi target tak tersedia seluruh tool posisi/file gagal fail-closed secara simetris.
 - **Lifecycle & wire hiding:** `move_file` dan `delete_file` memicu `didClose` cleanup otomatis (serta mencatat peringatan `[dep-graph] warning:` bila masih diimpor modul lain). Saat tidak ada server LSP terkonfigurasi, ketujuh tool LSP disembunyikan otomatis dari schema wire model (`hiddenWireTools`) pada sesi utama, sub-agent `delegate_task`, scheduler otonom, dan `minicode mcp serve` (kecuali `--all-tools`).

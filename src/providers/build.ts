@@ -3,7 +3,12 @@ import type { ModelProvider } from "#minicore/core/provider.ts"
 import { createOpenAICompatProvider } from "#minicore/providers/openai-compat.ts"
 import { isLocalConfigProvider, type MinicodeConfig } from "../config.ts"
 import { createAnthropicProvider } from "./anthropic.ts"
-import { allowedEfforts, thinkingFamily, withEffortFallback } from "./effort.ts"
+import {
+  allowedEfforts,
+  reasoningEffortForModel,
+  thinkingFamily,
+  withEffortFallback,
+} from "./effort.ts"
 import { withStreamGuards } from "./guards.ts"
 import { forceRefreshAccessToken, getValidAccessToken } from "./oauth.ts"
 import { createResponsesProvider } from "./responses.ts"
@@ -47,6 +52,7 @@ export function buildProviderList(
             models: p.models,
             defaultModel: p.models[0],
             ...(p.reasoningEffort ? { reasoningEffort: p.reasoningEffort } : {}),
+            ...(p.reasoningEfforts ? { reasoningEfforts: p.reasoningEfforts } : {}),
           }),
         ),
       )
@@ -63,6 +69,7 @@ export function buildProviderList(
             models: p.models,
             defaultModel: p.models[0],
             ...(p.reasoningEffort ? { reasoningEffort: p.reasoningEffort } : {}),
+            ...(p.reasoningEfforts ? { reasoningEfforts: p.reasoningEfforts } : {}),
           }) as unknown as ModelProvider,
         ),
       )
@@ -82,22 +89,33 @@ export function buildProviderList(
       // Jalur openai-compat melayani semua keluarga (DeepSeek, free-tier,
       // custom gateway) — effort hanya untuk model reasoning yang levelnya
       // didukung; sisanya langsung tanpa effort + fail-soft bila ditolak.
-      if (!p.reasoningEffort) {
+      if (!p.reasoningEffort && !p.reasoningEfforts) {
         out.push(withStreamGuards(createOpenAICompatProvider(base)))
         continue
       }
-      const effort = p.reasoningEffort
+      const effort = p.reasoningEffort ?? "per-model"
       out.push(
         withStreamGuards(
           withEffortFallback(
-            createOpenAICompatProvider({ ...base, reasoningEffort: effort }),
+            createOpenAICompatProvider({
+              ...base,
+              ...(p.reasoningEffort ? { reasoningEffort: p.reasoningEffort } : {}),
+              ...(p.reasoningEfforts ? { reasoningEfforts: p.reasoningEfforts } : {}),
+            }),
             createOpenAICompatProvider(base),
             {
               providerId: p.id,
               effort,
+              modelForRequest: (request) => request.model ?? p.models[0] ?? "",
               shouldSend: (model: string): boolean => {
                 if (thinkingFamily(model) !== "openai-reasoning") return false
-                return allowedEfforts(model).includes(effort as "low" | "medium" | "high")
+                const selected = reasoningEffortForModel(
+                  p.id,
+                  model,
+                  p.reasoningEfforts,
+                  p.reasoningEffort,
+                )
+                return selected !== undefined && allowedEfforts(model).includes(selected)
               },
             },
           ),

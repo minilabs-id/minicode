@@ -4,7 +4,7 @@
 // - Perhitungan prioritas elemen footer satu baris saat jendela menyempit.
 import { deriveFallbackSessionTitle, normalizeSessionTitle } from "../../../src/session/title.ts"
 import type { DesktopLang } from "../shared/rpc.ts"
-import type { DesktopActivityItem, DesktopTurnView } from "./store.ts"
+import type { DesktopActivityItem, DesktopTurnSegment, DesktopTurnView } from "./store.ts"
 
 const MULTI_PART_TLDS = new Set([
   "co.id",
@@ -136,6 +136,23 @@ export interface FormattedModelLabel {
   displayText: string
 }
 
+/** Status akhir turn singkat untuk live region, tanpa membaca ulang isi transkrip. */
+export function formatTranscriptTurnAnnouncement(
+  status: "running" | "completed" | "failed" | "cancelled" | "interrupted",
+  lang: DesktopLang,
+): string | null {
+  if (lang === "en") {
+    if (status === "running") return "Response started. Waiting for the answer."
+    if (status === "completed") return "Response complete. Read the latest answer in the transcript."
+    if (status === "failed") return "Response failed. Details are available in the transcript."
+    return "Response stopped. Check the transcript for the latest state."
+  }
+  if (status === "running") return "Jawaban sedang dibuat."
+  if (status === "completed") return "Jawaban selesai. Baca jawaban terbaru di transkrip."
+  if (status === "failed") return "Jawaban gagal. Detail tersedia di transkrip."
+  return "Jawaban dihentikan. Periksa transkrip untuk melihat keadaan terakhir."
+}
+
 /** Format string `provider::model` menjadi label ringkas berdasar nama situs provider. */
 export function formatModelDisplay(
   rawModel: string,
@@ -166,10 +183,10 @@ export interface FooterMeasureItem {
 export const FOOTER_HIDE_ORDER = [
   "f-bg",
   "f-context",
-  "f-timer",
   "f-permmode",
   "f-model",
   "f-workmode",
+  "f-timer",
 ] as const
 
 /**
@@ -201,6 +218,7 @@ export function selectHiddenFooterIds(
 export interface SidebarSessionInput {
   sid: string
   updatedAt: number
+  cwd?: string
   title?: string
   preview?: string
   pinned?: boolean
@@ -210,7 +228,10 @@ export interface SidebarSessionInput {
 }
 
 export interface SidebarSessionGroup {
+  key: string
   label: string
+  path: string
+  current: boolean
   items: SidebarSessionInput[]
 }
 
@@ -244,14 +265,12 @@ export function countArchivedSessions(sessions: ReadonlyArray<SidebarSessionInpu
   return count
 }
 
-/**
- * Filter dan kelompokkan riwayat sesi ke kategori Disematkan, kategori waktu relatif, dan opsional Diarsipkan.
- */
+/** Filter sesi lalu kelompokkan berdasarkan workspace/proyek. */
 export function groupSidebarSessions(
   sessions: ReadonlyArray<SidebarSessionInput>,
   query = "",
-  nowMs = Date.now(),
-  opts?: { includeArchived?: boolean; lang?: DesktopLang },
+  _nowMs = Date.now(),
+  opts?: { includeArchived?: boolean; lang?: DesktopLang; currentCwd?: string },
 ): SidebarSessionGroup[] {
   const q = query.trim().toLowerCase()
   const showArchived = Boolean(q) || opts?.includeArchived === true
@@ -262,60 +281,65 @@ export function groupSidebarSessions(
       return (
         s.sid.toLowerCase().includes(q) ||
         (s.title ?? "").toLowerCase().includes(q) ||
-        (s.preview ?? "").toLowerCase().includes(q)
+        (s.preview ?? "").toLowerCase().includes(q) ||
+        (s.cwd ?? "").toLowerCase().includes(q)
       )
     })
-    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
 
-  const now = new Date(nowMs)
-  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
-  const startYesterday = startToday - 86_400_000
-  const startWeek = startToday - 7 * 86_400_000
-
-  const labels = isEn
-    ? {
-        pinned: "Pinned",
-        today: "Today",
-        yesterday: "Yesterday",
-        week: "Last 7 Days",
-        older: "Older",
-        archived: "Archived",
-      }
-    : {
-        pinned: "Disematkan",
-        today: "Hari Ini",
-        yesterday: "Kemarin",
-        week: "7 Hari Terakhir",
-        older: "Lebih Lama",
-        archived: "Diarsipkan",
-      }
-
-  const buckets: Record<string, SidebarSessionInput[]> = {
-    [labels.pinned]: [],
-    [labels.today]: [],
-    [labels.yesterday]: [],
-    [labels.week]: [],
-    [labels.older]: [],
-    [labels.archived]: [],
-  }
+  const currentPath = normalizeSidebarWorkspacePath(opts?.currentCwd ?? "")
+  const groups = new Map<string, SidebarSessionGroup>()
   for (const item of sorted) {
-    if (item.archived) buckets[labels.archived]!.push(item)
-    else if (item.pinned) buckets[labels.pinned]!.push(item)
-    else if (item.updatedAt >= startToday) buckets[labels.today]!.push(item)
-    else if (item.updatedAt >= startYesterday) buckets[labels.yesterday]!.push(item)
-    else if (item.updatedAt >= startWeek) buckets[labels.week]!.push(item)
-    else buckets[labels.older]!.push(item)
+    if (item.archived && !showArchived) continue
+    const path = (item.cwd ?? "").trim() || opts?.currentCwd?.trim() || ""
+    const normalized = normalizeSidebarWorkspacePath(path)
+    const key = normalized.toLowerCase() || "__unknown_workspace__"
+    let group = groups.get(key)
+    if (!group) {
+      const parts = normalized.split("/").filter(Boolean)
+      group = {
+        key,
+        label: parts[parts.length - 1] || (isEn ? "Other workspace" : "Workspace lain"),
+        path: normalized,
+        current: Boolean(currentPath && normalized.toLowerCase() === currentPath.toLowerCase()),
+        items: [],
+      }
+      groups.set(key, group)
+    }
+    group.items.push(item)
   }
 
-  return Object.entries(buckets)
-    .filter(([, items]) => items.length > 0)
-    .map(([label, items]) => ({ label, items }))
+  const result = [...groups.values()]
+  const labelCounts = new Map<string, number>()
+  for (const group of result) {
+    const labelKey = group.label.toLowerCase()
+    labelCounts.set(labelKey, (labelCounts.get(labelKey) ?? 0) + 1)
+  }
+  for (const group of result) {
+    if ((labelCounts.get(group.label.toLowerCase()) ?? 0) < 2 || !group.path) continue
+    const parts = group.path.split("/").filter(Boolean)
+    if (parts.length > 1) group.label = group.label + " · " + parts[parts.length - 2]
+  }
+
+  return result.sort((a, b) => {
+    if (a.current !== b.current) return a.current ? -1 : 1
+    return (b.items[0]?.updatedAt ?? 0) - (a.items[0]?.updatedAt ?? 0)
+  })
 }
 
-export const SIDEBAR_DEFAULT_WIDTH = 248
+function normalizeSidebarWorkspacePath(path: string): string {
+  return path.trim().replace(/\\/g, "/").replace(/\/+$/, "")
+}
+
+export const SIDEBAR_DEFAULT_WIDTH = 280
 export const SIDEBAR_MIN_WIDTH = 180
 export const SIDEBAR_MAX_WIDTH = 440
 export const SIDEBAR_SNAP_CLOSE_PX = 125
+export const SIDEBAR_NARROW_BREAKPOINT = 780
+
+export function isSidebarNarrowViewport(viewportWidth: number): boolean {
+  return viewportWidth < SIDEBAR_NARROW_BREAKPOINT
+}
 
 /** Batasi lebar sidebar terhadap batas minimum/maksimum dan lebar viewport agar konten chat tetap leluasa. */
 export function clampSidebarWidth(rawWidth: number, viewportWidth = 1280): number {
@@ -363,7 +387,7 @@ export interface TurnActivityCluster {
 
 export type TurnDisplayBlock =
   | { kind: "cluster"; cluster: TurnActivityCluster }
-  | { kind: "text"; seg: { id: string; text: string } }
+  | { kind: "text"; seg: Extract<DesktopTurnSegment, { kind: "text" }> }
 
 /**
  * Mengelompokkan segmen non-narasi yang berurutan (`thinking` / `tools` / `subagent` / `child tool`)
@@ -413,7 +437,7 @@ export function buildTurnDisplayBlocks(
     }
     if (seg.text.trim().length > 0) {
       flushPending()
-      blocks.push({ kind: "text", seg: { id: seg.id, text: seg.text } })
+      blocks.push({ kind: "text", seg })
     }
   }
   flushPending()

@@ -6,6 +6,7 @@ import {
   allowedEfforts,
   type EffortLevel,
   effortOptionsForModel,
+  reasoningEffortForModel,
   thinkingFamily,
 } from "../src/providers/effort.ts"
 
@@ -64,4 +65,12 @@ describe("allowedEfforts", () => {
     expect(effortOptionsForModel("gpt-5.4")[0]).toBe("default")
     expect(effortOptionsForModel("deepseek-chat")).toEqual(["default"])
   })
+})
+
+test("reasoning per model mengalahkan fallback provider dan default tetap mewarisi", () => {
+  const perModel = { "o3-mini": "medium" as const }
+  expect(reasoningEffortForModel("cap", "o3-mini", perModel, "high")).toBe("medium")
+  expect(reasoningEffortForModel("cap", "cap::o3-mini", perModel, "high")).toBe("medium")
+  expect(reasoningEffortForModel("cap", "gpt-4o", perModel, "high")).toBe("high")
+  expect(reasoningEffortForModel("cap", "gpt-4o", perModel)).toBeUndefined()
 })

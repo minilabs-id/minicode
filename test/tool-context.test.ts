@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import { validateWorkspaceRoots } from "../src/app/session.ts"
 import { requireToolCwd, resolveToolPath } from "../src/tools/context.ts"
 
@@ -35,20 +35,27 @@ describe("tool workspace context", () => {
     ).toThrow("unknown or unavailable workspace alias")
   })
 
-  test("extra workspace roots require explicit aliases, not absolute paths", () => {
+  test("unrestricted accepts absolute and relative paths outside the primary root", () => {
     const primary = join(tmpdir(), "mc-primary-fixture")
     const labs = join(tmpdir(), "mc-labs-fixture")
-    const privateRoot = join(tmpdir(), "mc-private-fixture")
     const context = {
       cwd: primary,
       permissionMode: "unrestricted",
       workspaceRoots: [{ id: "labs", path: labs }],
     }
-    expect(() => resolveToolPath(join(labs, "README.md"), context)).toThrow("outside workspace")
-    expect(() => resolveToolPath(join(privateRoot, "secret.txt"), context)).toThrow(
-      "outside workspace",
+    expect(resolveToolPath(join(labs, "README.md"), context)).toMatchObject({
+      path: join(labs, "README.md"),
+      root: primary,
+      workspaceId: "primary",
+      relaxed: true,
+    })
+    expect(resolveToolPath(relative(primary, join(labs, "README.md")), context).path).toBe(
+      join(labs, "README.md"),
     )
     expect(resolveToolPath("@labs/README.md", context).workspaceId).toBe("labs")
+    expect(() =>
+      resolveToolPath(join(labs, "README.md"), { ...context, permissionMode: "auto" }),
+    ).toThrow("outside workspace")
   })
 
   test("session rejects roots outside unrestricted EXECUTE and duplicate grants", async () => {

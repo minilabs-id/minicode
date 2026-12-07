@@ -32,6 +32,8 @@ export interface AnthropicConfig {
    * lainnya → diabaikan (default vendor). Menang atas `thinking` numerik.
    */
   reasoningEffort?: string
+  /** Per-model reasoning overrides; provider-wide effort remains the fallback. */
+  reasoningEfforts?: Readonly<Record<string, string>>
 }
 
 /** low/medium/high → budget token thinking legacy. Diekspor untuk test. */
@@ -110,13 +112,21 @@ export function createAnthropicProvider(config: AnthropicConfig): ModelProvider 
       const model = request.model ?? config.defaultModel ?? config.models[0]
       const family = thinkingFamily(model ?? "")
       const suppressThinking = request.disableThinking === true
+      const qualifiedPrefix = `${config.id ?? "anthropic"}::`
+      const modelKey = model?.startsWith(qualifiedPrefix)
+        ? model.slice(qualifiedPrefix.length)
+        : model
+      const reasoningEffort =
+        config.reasoningEfforts?.[modelKey ?? ""] ??
+        config.reasoningEfforts?.[model ?? ""] ??
+        config.reasoningEffort
       const effortBudget =
-        !suppressThinking && config.reasoningEffort && family === "claude-legacy"
-          ? mapReasoningToThinking(config.reasoningEffort)
+        !suppressThinking && reasoningEffort && family === "claude-legacy"
+          ? mapReasoningToThinking(reasoningEffort)
           : undefined
       const adaptiveEffort =
-        !suppressThinking && config.reasoningEffort && family === "claude-adaptive"
-          ? config.reasoningEffort
+        !suppressThinking && reasoningEffort && family === "claude-adaptive"
+          ? reasoningEffort
           : undefined
       const legacyBudget = suppressThinking ? undefined : (effortBudget ?? config.thinking)
       // `request.maxTokens` (seam aditif) menang atas budget global: panggilan

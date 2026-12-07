@@ -147,10 +147,16 @@ Semua event machine SHOULD menggunakan bentuk:
     "name": "write_file",
     "qualified": "write_file",
     "target": "src/example.ts",
-    "durationMs": 42
+    "durationMs": 42,
+    "outcome": "success"
   }
 }
 ```
+
+Tool terminal payloads may also include `outcome` and `outcomeCode`. These are
+machine categories, not copies of tool output; `timeout_unknown` always means
+the execution and side-effect state could not be confirmed. Both fields are optional for compatibility
+with older event rows and third-party tool executors.
 
 `eventId` contoh hanya format contract; implementasi harus memakai generator yang
 deterministik untuk test dan stabil untuk consumer. `target` contoh bukan data nyata.

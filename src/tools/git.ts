@@ -150,7 +150,7 @@ async function withGitCommitLock<T>(cwd: string, operation: () => Promise<T>): P
   }
 }
 
-/** cwd tool harus di dalam workspace — sama seperti bash/glob/grep. */
+/** cwd default-nya workspace; mode unrestricted menerima repo lain. */
 function assertCwd(cwd: string | undefined, sessionRoot: string, relaxed = false): void {
   if (!cwd || relaxed) return
   const abs = resolve(sessionRoot, cwd)
@@ -176,7 +176,13 @@ export const gitStatusTool: Tool = {
     "GIT READ: git status --porcelain + diff --stat + log --oneline -10 (hardened: ignores repository hooks, filters and diff drivers — prefer over raw `git` in bash)",
   parameters: {
     type: "object",
-    properties: { cwd: { type: "string" } },
+    properties: {
+      cwd: {
+        type: "string",
+        description:
+          "repository directory (default: workspace root); unrestricted accepts an absolute path or ../",
+      },
+    },
     required: [],
     additionalProperties: false,
   },
@@ -226,7 +232,11 @@ export const gitDiffTool: Tool = {
   parameters: {
     type: "object",
     properties: {
-      cwd: { type: "string" },
+      cwd: {
+        type: "string",
+        description:
+          "repository directory (default: workspace root); unrestricted accepts an absolute path or ../",
+      },
       staged: { type: "boolean", description: "true = --staged" },
     },
     required: [],
@@ -256,7 +266,11 @@ export const gitLogTool: Tool = {
   parameters: {
     type: "object",
     properties: {
-      cwd: { type: "string" },
+      cwd: {
+        type: "string",
+        description:
+          "repository directory (default: workspace root); unrestricted accepts an absolute path or ../",
+      },
       limit: { type: "number", description: "number of commits, default 20" },
     },
     required: [],
@@ -294,7 +308,7 @@ export const gitLogTool: Tool = {
 // menyelesaikan task, dan menyediakannya memindahkan risiko besar ke tangan
 // yang tidak bisa menilai konteksnya.
 
-/** Nama file di argumen `paths` harus di dalam workspace. */
+/** Nama file di `paths` dijail pada mode biasa, tetapi harus selalu non-sensitif. */
 function assertPaths(
   paths: unknown,
   cwd: string | undefined,
@@ -348,13 +362,17 @@ export const gitCommitTool: Tool = {
       paths: {
         type: "array",
         items: { type: "string" },
-        description: "files to stage; leave empty when using all",
+        description: "files in the selected repository to stage; leave empty when using all",
       },
       all: {
         type: "boolean",
         description: "stage all files ALREADY tracked by git (equivalent to git commit -a)",
       },
-      cwd: { type: "string" },
+      cwd: {
+        type: "string",
+        description:
+          "repository directory (default: workspace root); unrestricted accepts an absolute path or ../",
+      },
     },
     required: ["message"],
     additionalProperties: false,
@@ -606,7 +624,11 @@ export const gitPushTool: Tool = {
         type: "boolean",
         description: "set the pushed branch as the upstream tracking branch (-u)",
       },
-      cwd: { type: "string" },
+      cwd: {
+        type: "string",
+        description:
+          "repository directory (default: workspace root); unrestricted accepts an absolute path or ../",
+      },
     },
     required: [],
     additionalProperties: false,
@@ -684,13 +706,20 @@ export const gitRestoreTool: Tool = {
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "single file path relative to the workspace root" },
+      path: {
+        type: "string",
+        description: "single file path relative to the selected workspace repository",
+      },
       ref: { type: "string", description: "restore source ref (e.g. HEAD~1); default = index" },
       staged: {
         type: "boolean",
         description: "true = restore the index entry from HEAD (unstage)",
       },
-      cwd: { type: "string" },
+      cwd: {
+        type: "string",
+        description:
+          "repository directory (default: workspace root); unrestricted accepts an absolute path or ../",
+      },
     },
     required: ["path"],
     additionalProperties: false,
@@ -702,7 +731,8 @@ export const gitRestoreTool: Tool = {
     const relaxed = contextUnrestricted(ctx)
     assertCwd(c, sessionRoot, relaxed)
     const resolvedCwd = c ? resolve(sessionRoot, c) : sessionRoot
-    // Fail-closed: path luar root / sensitif / owned-state / direktori ditolak sebelum git jalan.
+    // Batas root berlaku pada mode biasa; semua mode tetap menolak rahasia,
+    // owned-state, dan direktori sebelum git jalan.
     const [target] = assertPaths([path], c, sessionRoot, relaxed, true)
     if (!target) throw new Error("path is required")
 
@@ -734,8 +764,15 @@ export const gitCheckoutTool: Tool = {
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "single file path relative to the workspace root" },
-      cwd: { type: "string" },
+      path: {
+        type: "string",
+        description: "single file path relative to the selected workspace repository",
+      },
+      cwd: {
+        type: "string",
+        description:
+          "repository directory (default: workspace root); unrestricted accepts an absolute path or ../",
+      },
     },
     required: ["path"],
     additionalProperties: false,

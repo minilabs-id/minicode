@@ -232,10 +232,10 @@ export function hashArgs(args: unknown): string {
 }
 
 // ── Tag hasil tool ambigu ──
-// `ToolResult` kernel FROZEN hanya `{content, isError}`, jadi UNKNOWN memakai
-// prefix deterministik di `content` (bukan field baru). Parser return `null`
-// untuk hasil normal, menjaga perilaku pemanggil lama.
-// Format: [TOOL_OUTCOME state=UNKNOWN reason=… side_effect_tier=… …]
+// ToolOutcome bertipe adalah jalur kanonik di event kernel. Parser ini tetap
+// membaca marker lama dan pesan exception MCP karena wrapper verifikasi
+// melihat exception sebelum kernel membentuk ToolResult.
+// Marker lama: [TOOL_OUTCOME state=UNKNOWN reason=… side_effect_tier=… …]
 export interface ToolOutcomeTag {
   readonly state: "UNKNOWN"
   readonly reason: string
@@ -246,14 +246,36 @@ export interface ToolOutcomeTag {
 
 const TOOL_OUTCOME_RE =
   /^\[TOOL_OUTCOME state=UNKNOWN reason=([A-Z_]+) side_effect_tier=([A-Z_]+)([^\]]*)\]/
+const DECLARED_TOOL_OUTCOME_RE =
+  /\[TOOL_OUTCOME status=(success|empty|failure|cancelled|timeout_unknown)(?: code=[a-z0-9_-]{1,64})?\]/i
+const TYPED_UNKNOWN_OUTCOME_RE =
+  /\[TOOL_OUTCOME status=timeout_unknown(?: code=([a-z0-9_-]{1,64}))?\]/i
+const MCP_UNKNOWN_OUTCOME_RE = /MCP tool .+ outcome is unknown:/i
 
 export function parseToolOutcomeTag(content: string): ToolOutcomeTag | null {
   if (typeof content !== "string") return null
   const m = TOOL_OUTCOME_RE.exec(content)
-  if (!m) return null
+  // Marker bertipe menjadi otoritas bila ada; teks server di dalam pesan
+  // failure tidak boleh mengubah penolakan yang diketahui menjadi UNKNOWN.
+  const declared = DECLARED_TOOL_OUTCOME_RE.exec(content)
+  if (declared && declared[1]!.toLowerCase() !== "timeout_unknown") return null
   const numeric = (key: string): number | null => {
-    const mm = new RegExp(`(?:^|\\s)${key}=(\\d+)(?:\\s|$)`).exec(m[3] ?? "")
+    const mm = new RegExp(`(?:^|\\s)${key}=(\\d+)(?:\\s|$)`).exec(m?.[3] ?? "")
     return mm ? Number(mm[1]) : null
+  }
+  if (!m) {
+    const typed = TYPED_UNKNOWN_OUTCOME_RE.exec(content)
+    const mcpUnknown = MCP_UNKNOWN_OUTCOME_RE.test(content)
+    if (!typed && !mcpUnknown) return null
+    const code = typed?.[1]?.toLowerCase()
+    const remote = mcpUnknown || code?.startsWith("mcp_") === true
+    return {
+      state: "UNKNOWN",
+      reason: code === "timeout" ? "TIMEOUT" : remote ? "MCP_TRANSPORT" : "OUTCOME_UNKNOWN",
+      sideEffectTier: remote ? "REMOTE_MUTATION" : "LOCAL_ENV_MUTATION",
+      durationMs: null,
+      timeoutMs: null,
+    }
   }
   return {
     state: "UNKNOWN",
@@ -1754,7 +1776,11 @@ interface SessionLike {
 interface ExecutionEvent {
   execution?: {
     call?: { name?: unknown; args?: unknown; id?: unknown }
-    result?: { isError?: unknown; content?: unknown }
+    result?: {
+      isError?: unknown
+      content?: unknown
+      outcome?: { status?: unknown; code?: unknown }
+    }
   }
   /** Event child yang di-forward ke bus parent: catat hanya di jurnal anak
    * (bus asal), bukan ganda di parent. */
@@ -1898,10 +1924,16 @@ export function attachMutationJournal(
         if (!found) return
         const result = ev.execution?.result
         const failed = result?.isError === true
-        // Tag UNKNOWN ≠ failed biasa (efek mungkin terjadi) → terminal `unknown`
-        // agar recovery tak menganggapnya aman-diulang.
-        const outcomeTag = failed ? parseToolOutcomeTag(String(result?.content ?? "")) : null
-        const state = outcomeTag ? "unknown" : failed ? "failed" : "committed"
+        // Outcome bertipe menang; parser teks menjaga kompatibilitas marker lama
+        // dan pesan exception yang terlihat sebelum ToolResult dibentuk.
+        const typedStatus = result?.outcome?.status
+        const typedUnknown = typedStatus === "timeout_unknown"
+        const outcomeTag =
+          failed && typeof typedStatus !== "string"
+            ? parseToolOutcomeTag(String(result?.content ?? ""))
+            : null
+        const unknown = typedUnknown || outcomeTag !== null
+        const state = unknown ? "unknown" : failed ? "failed" : "committed"
         let note: string | undefined
         if (base_of(name) === "mcp_call") {
           const a = (ev.execution?.call?.args ?? {}) as Record<string, unknown>
@@ -1914,11 +1946,17 @@ export function attachMutationJournal(
                 : ""
           if (srv || t) note = `${srv ? `${srv}.` : ""}${t}`
         }
-        const outcome: JournalOutcome | undefined = outcomeTag
+        const outcome: JournalOutcome | undefined = unknown
           ? {
               ...(note ? { note } : {}),
               uncertainty: "ambiguous-effect",
-              ...(outcomeTag.reason === "TIMEOUT" ? { timeout: true as const } : {}),
+              ...(typedUnknown
+                ? result?.outcome?.code === "timeout"
+                  ? { timeout: true as const }
+                  : {}
+                : outcomeTag?.reason === "TIMEOUT"
+                  ? { timeout: true as const }
+                  : {}),
             }
           : note
             ? { note }

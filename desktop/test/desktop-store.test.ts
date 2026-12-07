@@ -28,14 +28,17 @@ import {
   countArchivedSessions,
   extractProviderSiteName,
   FOOTER_HIDE_ORDER,
+  formatTranscriptTurnAnnouncement,
   formatModelDisplay,
   formatProviderDisplayName,
   groupSidebarSessions,
+  isSidebarNarrowViewport,
   buildTurnDisplayBlocks,
   resolveSidebarSessionTitle,
   selectHiddenFooterIds,
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MAX_WIDTH,
+  SIDEBAR_NARROW_BREAKPOINT,
   SIDEBAR_MIN_WIDTH,
 } from "../src/mainview/format.ts"
 import {
@@ -119,6 +122,23 @@ describe("Webview markdown renderer (XSS-safe)", () => {
     expect(html).toContain("snake_case_var")
     expect(html).toContain('data-external-url="https://en.wikipedia.org/wiki/Foo_(bar)"')
     expect(html).toContain('data-external-url="https://example.com/a_(b)"')
+  })
+
+  test("menjaga daftar bernomor yang dipisah baris kosong tetap satu urutan", () => {
+    const html = renderMarkdownHtml(["1. Langkah satu", "", "1. Langkah dua", "", "1. Langkah tiga"].join("\n"))
+    expect(html.match(/<ol class="md-list">/g)).toHaveLength(1)
+    expect(html).toContain(
+      '<ol class="md-list"><li>Langkah satu</li><li>Langkah dua</li><li>Langkah tiga</li></ol>',
+    )
+  })
+})
+
+describe("Pengumuman aksesibel transkrip Desktop", () => {
+  test("memetakan status awal dan akhir turn sesuai bahasa UI", () => {
+    expect(formatTranscriptTurnAnnouncement("running", "id")).toContain("sedang dibuat")
+    expect(formatTranscriptTurnAnnouncement("completed", "id")).toContain("Jawaban selesai")
+    expect(formatTranscriptTurnAnnouncement("failed", "en")).toContain("Response failed")
+    expect(formatTranscriptTurnAnnouncement("cancelled", "id")).toContain("dihentikan")
   })
 })
 
@@ -463,30 +483,32 @@ describe("Webview store reducer", () => {
     const ts = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
     const cfg = readFileSync(resolve(import.meta.dir, "..", "electrobun.config.ts"), "utf8")
 
-    expect(css).toContain('"Material Symbols Rounded"')
-    expect(css).toContain("./fonts/material-symbols-rounded.woff2")
-    expect(cfg).toContain("material-symbols-rounded.woff2")
+    expect(html).toContain("./bootstrap-icons.min.css")
+    expect(cfg).toContain("bootstrap-icons.min.css")
+    expect(cfg).toContain("bootstrap-icons.woff2")
     const fontSrc = resolve(
       import.meta.dir,
       "..",
-      "node_modules/@material-symbols/font-400/material-symbols-rounded.woff2",
+      "node_modules/bootstrap-icons/font/fonts/bootstrap-icons.woff2",
     )
     expect(readFileSync(fontSrc).byteLength).toBeGreaterThan(100_000)
 
-    // Gaya pointer tetap flat, fokus keyboard memiliki indikator yang jelas.
+    // Fokus keyboard tetap terlihat lewat warna, tanpa ring/frame yang bertentangan dengan gaya flat.
     const cssClean = css.replace(/\/\*[\s\S]*?\*\//g, "")
     expect(cssClean).toMatch(/button,\s*input,\s*textarea,\s*select,\s*\[tabindex\]\s*\{\s*outline:\s*none;/s)
-    expect(cssClean).toMatch(/:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\);/s)
+    expect(cssClean).toMatch(/:focus-visible\s*\{[^}]*outline:\s*none;/s)
+    expect(cssClean).toMatch(/button:focus-visible,[\s\S]*?\{[^}]*color:\s*var\(--text-strong\);/)
     expect(cssClean).not.toContain("box-shadow")
     expect(cssClean).toMatch(/\.composer-input:focus-visible\s*\{[^}]*outline:\s*none;/s)
-    expect(cssClean).toMatch(/\.user-prompt-actions\s*\{[^}]*opacity:\s*0;/s)
-    expect(cssClean).toMatch(/\.user-row:hover \.user-prompt-actions/)
-    expect(cssClean).toMatch(/\.user-text\s*\{[^}]*color:\s*#f7f8fc;/s)
+    expect(cssClean).toMatch(/\.user-prompt-actions\s*\{[^}]*display:\s*flex;/s)
+    expect(cssClean).not.toMatch(/\.user-row:hover \.user-prompt-actions/)
+    expect(cssClean).toMatch(/\.user-prompt-action:focus-visible\s*\{[^}]*color:\s*var\(--text-strong\);/s)
+    expect(cssClean).toMatch(/\.user-text\s*\{[^}]*color:\s*var\(--text-strong\);/s)
     expect(cssClean).not.toMatch(/\.user-line\s*\{[^}]*background:/s)
     expect(cssClean).toMatch(/\.user-row\s*\{[^}]*justify-content:\s*flex-start;/s)
     expect(cssClean).toMatch(/\.composer-box:focus-within\s*\{[^}]*outline:\s*none;/s)
     expect(ts).toContain('data-copy-prompt="${turn.turnId}"')
-    expect(ts).toContain('data-reuse-prompt="${turn.turnId}"')
+    expect(ts).not.toContain("data-reuse-prompt")
     expect(ts).toContain('data-undo-prompt="${turnOrdinal}"')
     expect(ts).toContain('doRewind("undo", ordinal)')
     expect(ts).not.toMatch(/outline\s*:/)
@@ -496,13 +518,67 @@ describe("Webview store reducer", () => {
     expect(ts).toContain('btn.setAttribute("aria-label", tr("Arahkan langkah berikutnya", "Steer next step"))')
     expect(ts).toContain('btn.setAttribute("aria-label", tr("Kirim pesan", "Send message"))')
 
-    // Seluruh slot ikon utama memakai .ms-icon, bukan simbol Unicode lama.
-    expect(html).toContain('class="ms-icon"')
-    expect(ts).toContain("function msIcon(")
+    // Ikon dibundel dari Bootstrap Icons; nama aksesibel tetap di kontrolnya.
+    expect(html).toContain('class="bi bi-chevron-left bi-icon"')
+    expect(ts).toContain("function biIcon(")
     for (const oldSym of ["⚙", "✦", "●", "○", "■", "↳"]) {
       expect(html).not.toContain(oldSym)
       expect(ts).not.toContain(oldSym)
     }
+  })
+
+  test("kontrak Settings: empat tab, pencarian model, konteks/reasoning, dan provider", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+
+    const tabBuilder = mainTs.slice(mainTs.indexOf("function getSettingsTabs"), mainTs.indexOf("function restoreFocusAfterModal"))
+    const tabs = tabBuilder.match(/id: "(workspace|models|providers|help)"/g) ?? []
+    expect(tabs).toHaveLength(4)
+    expect(mainTs).toContain('role="tablist" aria-orientation="${settingsNavOrientation}"')
+    expect(mainTs).toContain('role="tabpanel" aria-labelledby="settings-tab-${tab}"')
+    expect(mainTs).toContain('window.matchMedia("(max-width: 680px)").matches ? "horizontal" : "vertical"')
+
+    expect(mainTs).toContain("data-toggle-model-search")
+    expect(mainTs).toContain("modelSearchOpen = !modelSearchOpen")
+    expect(mainTs).toContain("modelFilterQuery = \"\"")
+    expect(mainTs).toContain('renderSettingsPane("models", true)')
+    expect(mainTs).toContain("Number(b.active) - Number(a.active)")
+    expect(mainTs).toContain("contextWindowTokens")
+    expect(mainTs).toContain("reasoningOptions")
+    expect(mainTs).toContain('action: "model.reasoning"')
+    expect(mainTs).toContain('id="model-panel-providers"')
+    expect(mainTs).toContain('id="p-add"')
+    expect(mainTs).toContain('id="p-cancel-edit"')
+    expect(mainTs).toContain('id="p-save"')
+    expect(mainTs).toContain('data-rm-prov=')
+    expect(css).toContain(".model-search-control")
+    expect(css).toContain(".model-search-toggle")
+  })
+
+  test("kontrak composer: semua berkas, copy/undo prompt, dan pemulihan saat turn gagal", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+    const recovery = mainTs.slice(
+      mainTs.indexOf("function recoverPromptAfterTerminalTurn"),
+      mainTs.indexOf("async function submitComposer"),
+    )
+
+    expect(mainTs).toContain("rpc.request.pickFiles({ sid })")
+    expect(mainTs).toContain("rpc.request.discardAttachment({ sid: file.sid, selectionId: file.selectionId })")
+    expect(mainTs).toContain("attachmentSelectionIds: files.map((file) => file.selectionId)")
+    expect(mainTs).toContain("rpc.request.stageDroppedFiles({ sid, files: payload })")
+    expect(mainTs).not.toContain("filePaths: files")
+    expect(mainTs).toContain('data-copy-prompt="${turn.turnId}"')
+    expect(mainTs).toContain('data-undo-prompt="${turnOrdinal}"')
+    expect(mainTs).not.toContain("data-reuse-prompt")
+    expect(mainTs).toContain('restorePromptToComposer(res.prompt, [], true)')
+    expect(mainTs).toContain("recovery.restored = true")
+    expect(mainTs).toContain("turn.promptRestored = true")
+    expect(recovery).toContain('type === "turn.completed" || recovery.restored')
+    expect(recovery).toContain("turn.assistantText.trim().length > 0 || turn.activities.length > 0")
+    expect(recovery).toContain("restorePromptToComposer(prompt, recovery.attachments)")
+    expect(css).toMatch(/\.user-prompt-actions\s*\{[^}]*display:\s*flex;/s)
+    expect(css).toMatch(/\.user-prompt-action\s*\{[^}]*background:\s*transparent;/s)
   })
 
   test("Devicon resolver, aset SVG lokal, dan ikon aplikasi terpasang lengkap", () => {
@@ -518,7 +594,7 @@ describe("Webview store reducer", () => {
 
     const mdHtml = renderMarkdownHtml("```py\nprint(1)\n```\n\n```text\nplain\n```")
     expect(mdHtml).toContain('./icons/devicon/python.svg')
-    expect(mdHtml).toContain('<span class="ms-icon" aria-hidden="true">code</span>')
+    expect(mdHtml).toContain('<i class="bi bi-code bi-icon" aria-hidden="true"></i>')
     expect(renderDeviconImgHtml({ key: "rust", monoLight: true }, 14)).toContain("mono-light")
 
     // Pastikan setiap key ikon di devicons.ts memiliki berkas SVG fisik & ikon app tersedia.
@@ -567,7 +643,7 @@ describe("Webview store reducer", () => {
     const h1 = selectHiddenFooterIds(520, footerItems, 6)
     expect(h1).toEqual(new Set(["f-bg"]))
     const h2 = selectHiddenFooterIds(370, footerItems, 6)
-    expect(h2).toEqual(new Set(["f-bg", "f-context", "f-timer"]))
+    expect(h2).toEqual(new Set(["f-bg", "f-context", "f-permmode"]))
     const hMin = selectHiddenFooterIds(50, footerItems, 6)
     expect([...hMin]).toEqual([...FOOTER_HIDE_ORDER])
 
@@ -576,16 +652,16 @@ describe("Webview store reducer", () => {
     expect(css).toMatch(/\.footer\s*\{[^}]*flex-wrap:\s*nowrap;/s)
     expect(css).toContain(".f-hidden-item")
 
-    // Footer & topbar bebas kontrol redundan; switcher repositori kanonik tunggal di sidebar.
+    // Top bar berisi kontrol jendela; daftar proyek/sesi dan pencarian berada di sidebar.
     expect(html).toContain('id="sidebar"')
     expect(html).toContain('id="sb-head"')
     expect(html).toContain('id="sb-head-label"')
-    expect(html).toContain('id="sb-new-session"')
+    expect(html).toContain('id="sb-add-project"')
     expect(html).toContain('id="sb-search-toggle"')
-    expect(html).toContain('id="sb-workspace"')
-    expect(html).toContain('id="sb-cwd-path"')
+    expect(html).toContain('id="sb-search"')
+    expect(html).toContain('aria-label="Proyek"')
+    expect(html).toContain('id="tb-new-session"')
     expect(html).not.toContain('id="tb-repo"')
-    expect(html).toContain('id="repo-menu"')
     expect(html).toContain('id="f-bg"')
     expect(html).toContain('id="sb-sessions"')
     expect(html).not.toContain('id="sb-daemon"')
@@ -597,28 +673,33 @@ describe("Webview store reducer", () => {
     const now = new Date(2026, 11, 4, 14, 0, 0).getTime()
     const grouped = groupSidebarSessions(
       [
-        { sid: "s1", updatedAt: now - 60_000, preview: "audit sidebar baru" },
-        { sid: "s2", updatedAt: now - 30 * 3_600_000, preview: "kemarin kerja" },
-        { sid: "s3", updatedAt: now - 10 * 86_400_000, preview: "minggu lalu" },
+        { sid: "s1", updatedAt: now - 60_000, cwd: "C:/work/project-a", preview: "audit sidebar baru" },
+        { sid: "s2", updatedAt: now - 30 * 3_600_000, cwd: "C:/work/project-a", preview: "kemarin kerja" },
+        { sid: "s3", updatedAt: now - 10 * 86_400_000, cwd: "C:/work/project-b", preview: "minggu lalu" },
       ],
       "",
       now,
     )
-    expect(grouped.map((g) => g.label)).toEqual(["Hari Ini", "Kemarin", "Lebih Lama"])
+    expect(grouped.map((g) => g.label)).toEqual(["project-a", "project-b"])
+    expect(grouped.map((g) => g.items.map((item) => item.sid))).toEqual([["s1", "s2"], ["s3"]])
     const filtered = groupSidebarSessions(
       [
-        { sid: "s1", updatedAt: now, preview: "audit sidebar" },
-        { sid: "s2", updatedAt: now, preview: "bug provider" },
+        { sid: "s1", updatedAt: now, cwd: "C:/work/project-a", preview: "audit sidebar" },
+        { sid: "s2", updatedAt: now, cwd: "C:/work/project-b", preview: "bug provider" },
       ],
       "sidebar",
       now,
     )
     expect(filtered).toHaveLength(1)
+    expect(filtered[0]!.label).toBe("project-a")
     expect(filtered[0]!.items.map((i) => i.sid)).toEqual(["s1"])
   })
 
   test("custom top bar, window controls, dan sidebar resizable mematuhi batas ukuran serta flat style", () => {
-    expect(SIDEBAR_DEFAULT_WIDTH).toBe(248)
+    expect(SIDEBAR_DEFAULT_WIDTH).toBe(280)
+    expect(SIDEBAR_NARROW_BREAKPOINT).toBe(780)
+    for (const width of [960, 781, 780]) expect(isSidebarNarrowViewport(width)).toBe(false)
+    for (const width of [779, 680, 560, 420, 360]) expect(isSidebarNarrowViewport(width)).toBe(true)
     expect(clampSidebarWidth(100, 1280)).toBe(SIDEBAR_MIN_WIDTH)
     expect(clampSidebarWidth(600, 1280)).toBe(SIDEBAR_MAX_WIDTH)
     expect(clampSidebarWidth(420, 800)).toBe(384)
@@ -648,7 +729,7 @@ describe("Webview store reducer", () => {
     expect(html).toContain('id="titlebar"')
     expect(html).toContain('id="sb-toggle"')
     expect(html).not.toContain("left_panel_")
-    expect(mainTs).toContain('expanded ? "chevron_left" : "chevron_right"')
+    expect(mainTs).toContain('expanded ? "bi-chevron-left" : "bi-chevron-right"')
     expect(html).toContain('id="tb-new-session"')
     expect(html).toContain('id="tb-drag"')
     expect(html).toContain('id="win-min"')
@@ -659,7 +740,7 @@ describe("Webview store reducer", () => {
     expect(html).toContain('role="separator"')
     expect(html).toContain('aria-valuemin="180"')
     expect(html).toContain('aria-valuemax="440"')
-    expect(html).toContain('aria-valuenow="248"')
+    expect(html).toContain('aria-valuenow="280"')
     expect(html).toContain('tabindex="0"')
     expect(mainTs).toContain('addEventListener("keydown"')
     expect(mainTs).toContain('setAttribute("aria-valuenow"')
@@ -670,6 +751,10 @@ describe("Webview store reducer", () => {
     expect(css).toContain(".app-titlebar")
     expect(css).toContain(".tb-win-btn")
     expect(css).toContain(".sidebar-resizer")
+    expect(css).toContain(".app-layout.sidebar-narrow")
+    expect(css).toContain("@media (max-width: 680px)")
+    expect(css).toContain("@container (max-width: 560px)")
+    expect(css).toContain("@container (max-width: 420px)")
     expect(css).toMatch(/\.sidebar-resizer::after\s*\{[^}]*width:\s*1px;[^}]*background:\s*var\(--text-strong\);/s)
     expect(css).toMatch(/\.modal-backdrop\s*\{[^}]*top:\s*36px;/s)
 
@@ -707,7 +792,10 @@ describe("Webview store reducer", () => {
     expect(css).toContain("--ease-out:")
     expect(css).toContain("@container (max-width: 560px)")
     expect(css).toContain("@media (prefers-reduced-motion: reduce)")
-    expect(css).not.toMatch(/#(?:fff|ffffff)\b/i)
+    // Putih murni hanya dipakai sebagai highlight shimmer, bukan warna permukaan.
+    expect(css).toMatch(/--bg:\s*#171613;/)
+    expect(css).toMatch(/--surface:\s*#25231f;/)
+    expect(css).toMatch(/background-image:\s*linear-gradient\([^;]*#fff 48%/)
 
     expect(html).toContain('id="btn-scroll-bottom"')
     expect(mainTs).toContain("updateScrollBottomBtn")
@@ -776,12 +864,24 @@ describe("Webview store reducer", () => {
     const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
     const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
     const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
-    expect(mainTs).toContain("function toolStatusGlyph")
-    expect(mainTs).toContain('"check"')
-    expect(mainTs).toContain('"close"')
+    const transcriptMain = html.match(/<main id="transcript"[^>]*>/)?.[0] ?? ""
+    expect(transcriptMain).not.toContain("aria-live")
+    expect(html).toContain('id="transcript-live-status"')
+    expect(html).toContain('role="status"')
+    expect(html).toContain('aria-live="polite"')
+    expect(html).toContain('aria-atomic="true"')
+    expect(css).toContain(".sr-only")
+    expect(mainTs).toContain("updateTranscriptLiveAnnouncement")
+    const liveDeltaHandler = mainTs.slice(
+      mainTs.indexOf("liveDelta: (d) =>"),
+      mainTs.indexOf("approvalRequested: (a) =>"),
+    )
+    expect(liveDeltaHandler).not.toContain("updateTranscriptLiveAnnouncement")
+    expect(mainTs).not.toContain("function toolStatusGlyph")
     expect(mainTs).not.toContain("check_circle")
     expect(mainTs).toContain("data-toggle-cluster")
-    expect(mainTs).toContain('msIcon("play_arrow")')
+    expect(mainTs).toContain('biIcon("play-fill")')
+    expect(mainTs).toContain('biIcon("stop-fill")')
     expect(html).not.toContain("attach_file")
     expect(html).not.toContain("arrow_upward")
     expect(mainTs).toContain('class="user-row"')
@@ -789,9 +889,10 @@ describe("Webview store reducer", () => {
     expect(mainTs).not.toContain('class="user-chev"')
     expect(css).toContain(".turn-act-strip")
     expect(css).toContain(".turn-expand-panel")
-    expect(css).toMatch(/\.act-chip\s*\{[^}]*background:\s*transparent;[^}]*white-space:\s*nowrap;/s)
+    expect(css).toMatch(/\.act-chip\s*\{[^}]*background:\s*transparent;[^}]*border:\s*none;[^}]*white-space:\s*normal;/s)
+    expect(css).toContain(".act-chip:not(:disabled):hover")
     expect(css).toMatch(/\.turn-expand-panel\s*\{[^}]*scrollbar-gutter:\s*stable;[^}]*overflow-anchor:\s*none;/s)
-    expect(css).toMatch(/\.send-btn\s*\{[^}]*background:\s*transparent;/s)
+    expect(css).toMatch(/\.send-btn\s*\{[^}]*background:\s*transparent;[^}]*border:\s*none;[^}]*color:\s*var\(--text-strong\);/s)
     expect(css).toMatch(/\.composer-input\s*\{[^}]*min-height:\s*28px;[^}]*line-height:\s*20px;/s)
     expect(mainTs).not.toContain("tool-recap-pinned")
     expect(css).toMatch(/\.user-row\s*\{[^}]*justify-content:\s*flex-start;/s)
@@ -954,7 +1055,7 @@ describe("Webview store reducer", () => {
     expect(formatDiagnosticLogLine("context.compacted", "auto")).toContain("Riwayat diringkas")
   })
 
-  test("penamaan sesi ideal (model + fallback bersih), grup pin/arsip, menu titik tiga, switcher repo & indikator proses latar", () => {
+  test("judul sesi, grup per proyek, aksi pin/arsip/hapus, hover dan status layanan latar", () => {
     // Fallback judul membersihkan basa-basi, path attachment, dan mention panjang.
     expect(deriveFallbackSessionTitle("bro tolong audit performa desktop dong")).toBe(
       "Audit performa desktop",
@@ -991,74 +1092,86 @@ describe("Webview store reducer", () => {
 
     const now = new Date(2026, 11, 4, 16, 0, 0).getTime()
     const list = [
-      { sid: "a", updatedAt: now - 10_000, preview: "lama", archived: true },
-      { sid: "p", updatedAt: now - 5 * 86_400_000, title: "Tugas Utama", pinned: true },
-      { sid: "n", updatedAt: now - 1_000, preview: "chat baru", running: true },
+      { sid: "a", updatedAt: now - 10_000, cwd: "C:/work/project", preview: "lama", archived: true },
+      { sid: "p", updatedAt: now - 5 * 86_400_000, cwd: "C:/work/project", title: "Tugas Utama", pinned: true },
+      { sid: "n", updatedAt: now - 1_000, cwd: "C:/work/project", preview: "chat baru", running: true },
     ]
     expect(countArchivedSessions(list)).toBe(1)
 
-    // Default menyembunyikan arsip & mengangkat Disematkan ke paling atas.
+    // Default menyembunyikan arsip; pin hanya mengubah urutan dalam proyek.
     const defaultGroups = groupSidebarSessions(list, "", now)
-    expect(defaultGroups.map((g) => g.label)).toEqual(["Disematkan", "Hari Ini"])
-    expect(defaultGroups[0]!.items[0]!.sid).toBe("p")
+    expect(defaultGroups.map((g) => g.label)).toEqual(["project"])
+    expect(defaultGroups[0]!.items.map((item) => item.sid)).toEqual(["p", "n"])
 
     // Dengan includeArchived atau pencarian query, arsip muncul bersih di bawah.
     const withArchived = groupSidebarSessions(list, "", now, { includeArchived: true })
-    expect(withArchived.map((g) => g.label)).toEqual(["Disematkan", "Hari Ini", "Diarsipkan"])
+    expect(withArchived.map((g) => g.label)).toEqual(["project"])
+    expect(withArchived[0]!.items.map((item) => item.sid)).toEqual(["p", "n", "a"])
     const searched = groupSidebarSessions(list, "lama", now)
-    expect(searched.map((g) => g.label)).toEqual(["Diarsipkan"])
+    expect(searched.map((g) => g.label)).toEqual(["project"])
+    expect(searched[0]!.items.map((item) => item.sid)).toEqual(["a"])
+    const englishGroup = groupSidebarSessions(
+      [{ sid: "en-1", updatedAt: now, cwd: "C:/work/english", title: "Today" }],
+      "",
+      now,
+      { lang: "en" },
+    )
+    expect(englishGroup.map((g) => g.label)).toEqual(["english"])
 
     const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
     const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
     const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
-    expect(html).toContain('id="sb-menu"')
-    expect(html).toContain('id="repo-menu"')
-    expect(html).toContain("keyboard_arrow_down")
-    expect(html).not.toContain("unfold_more")
+    expect(html).toContain('id="sb-add-project"')
+    expect(html).toContain('id="sb-search-toggle"')
+    expect(mainTs).toContain('"chevron-down"')
     expect(html).not.toContain('class="sb-menu repo-menu')
     expect(html).not.toContain('id="tb-repo"')
-    expect(mainTs).toContain("data-sb-menu")
+    expect(mainTs).toContain('data-sb-act="${pinAction}"')
+    expect(mainTs).toContain('data-sb-act="${archiveAction}"')
+    expect(mainTs).toContain('data-sb-act="delete"')
+    expect(mainTs).toContain('data-project-toggle="${escapeHtml(g.key)}"')
+    expect(mainTs).toContain('data-project-add="${escapeHtml(g.path)}"')
+    expect(mainTs).toContain("if (sessions) sessions.hidden = collapsed")
+    expect(mainTs).toContain('projectBtn.setAttribute("aria-expanded", String(!collapsed))')
+    expect(mainTs).toContain("const currentHasPrompt =")
+    expect(mainTs).toContain("if (!hasPrompt && !(s.sid === curSid && currentHasPrompt)) continue")
     expect(mainTs).not.toContain("Proses berjalan")
     expect(mainTs).not.toContain("Berjalan di latar")
-    expect(mainTs).toContain("sb-sess-more-icon")
+    expect(mainTs).toContain("sb-sess-action")
     expect(css).toMatch(/\.sb-settings-btn\s*\{[^}]*background:\s*transparent;/s)
-    expect(css).toMatch(/\.sb-settings-btn:hover \.ms-icon\s*\{[^}]*color:\s*var\(--text-strong\);/s)
+    expect(css).toMatch(/\.sb-settings-btn:hover \.bi-icon\s*\{[^}]*color:\s*var\(--text-strong\);/s)
     expect(css).toMatch(/\.sb-sess-item\.active\s*\{[^}]*background:\s*transparent;[^}]*color:\s*var\(--text-strong\);/s)
-    expect(mainTs).toContain("sb-sess-running-dot")
-    expect(mainTs).toContain('msIcon(running ? "auto_awesome" : "schedule"')
+    expect(mainTs).toContain('s.running ? "running" : ""')
+    expect(mainTs).toContain('biIcon("stars", "act-chip-status subagent-sparkle"')
     expect(mainTs).toContain('"act-chip-status subagent-sparkle"')
-    expect(css).toContain(".sb-sess-running-dot")
     expect(css).toContain(".act-chip-status.subagent-sparkle")
     expect(css).toContain("prefers-reduced-motion: reduce")
     expect(mainTs).not.toContain("positionRepoMenu")
-    expect(mainTs).toContain("Buka Folder Lain")
-    expect(css).toContain(".sb-workspace-box")
-    expect(css).toMatch(/\.sb-workspace-box\s*\{[^}]*background:\s*transparent;/s)
+    expect(mainTs).toContain('elSidebarAddProject.onclick = () => void pickAndOpenWorkspaceFolder()')
     expect(css).toMatch(/\.turn-copy-btn\s*\{[^}]*background:\s*transparent;/s)
-    expect(css).toMatch(/\.icon-btn:hover\s*\{[^}]*background:\s*transparent;/s)
+    expect(css).toMatch(/\.icon-btn:hover\s*\{[^}]*color:\s*var\(--text-strong\);/s)
     expect(css).toMatch(/\.f-workmode\.build:hover[\s\S]*?color:\s*var\(--text-strong\);/)
-    expect(css).toMatch(/\.act-main:hover\s*\{[^}]*background:\s*transparent;/s)
+    expect(css).toMatch(/\.act-chip:not\(:disabled\):hover,[\s\S]*?\{[^}]*color:\s*var\(--text-strong\);/s)
     expect(css).toMatch(/\.turn-footer\s*\{[^}]*justify-content:\s*flex-start;[^}]*flex-wrap:\s*nowrap;/s)
-    expect(css).toMatch(/\.turn-act-block\s*\+\s*\.assistant-md\s*\{[^}]*margin-top:\s*22px;/s)
-    expect(css).toMatch(/\.md-p,\s*\.md-list,\s*\.md-quote\s*\{[^}]*text-align:\s*justify;[^}]*text-align-last:\s*left;[^}]*text-wrap:\s*pretty;/s)
-    expect(css).toMatch(/\.send-btn\.stop\s+\.ms-icon\s*\{[^}]*"FILL"\s*1/s)
+    expect(css).toMatch(/\.turn-act-block\s*\+\s*\.assistant-md\s*,\s*\.narrative-footer\s*\+\s*\.assistant-md\s*\{[^}]*margin-top:\s*calc\(var\(--space-6\)\s*\+\s*var\(--space-2\)\);/s)
+    expect(css).toMatch(/\.md-p,\s*\.md-list,\s*\.md-quote\s*\{[^}]*text-align:\s*left;[^}]*text-wrap:\s*pretty;/s)
+    expect(html).toContain('class="bi bi-play-fill bi-icon"')
     expect(mainTs).toContain('turn.status !== "running" && turn.assistantText.trim().length > 0')
     expect(mainTs).not.toContain('"/workspace"')
     expect(mainTs).not.toContain("s-pick-cwd")
-    expect(mainTs).toContain("Sematkan")
-    expect(mainTs).toContain("Arsipkan")
-    expect(mainTs).toContain("Konfirmasi Hapus?")
-    // Status dan kontrol daemon tetap ringkas di baris Workspace yang sudah ada.
+    expect(mainTs).toContain("Sematkan sesi")
+    expect(mainTs).toContain("Arsipkan sesi")
+    expect(mainTs).toContain("Konfirmasi hapus")
+    // Status dan kontrol layanan latar tetap mudah dikenali.
     expect(mainTs).toContain("data-daemon-action")
-    expect(mainTs).toContain("Background daemon")
-    expect(mainTs).toContain("Daemon latar")
+    expect(mainTs).toContain("Background service")
+    expect(mainTs).toContain("Layanan latar")
     expect(mainTs).toContain("Hentikan daemon latar?")
     expect(mainTs).toContain("Stop the background daemon?")
     expect(mainTs).not.toContain("side-daemon")
-    expect(css).toContain(".sb-menu")
-    expect(css).toContain(".sb-sess-more")
-    expect(css).toContain(".repo-menu")
-    expect(css).toContain(".sb-workspace-btn")
+    expect(css).toContain(".sb-sess-actions")
+    expect(css).toMatch(/\.sb-sess-item:hover \.sb-sess-actions,[\s\S]*?\.sb-sess-item:focus-within \.sb-sess-actions/)
+    expect(css).toMatch(/\.sb-project-head:hover \.sb-project-add,[\s\S]*?\.sb-project-head:focus-within \.sb-project-add/)
     expect(css).toContain(".sb-sessions-head")
     expect(css).toContain(".sb-head-icon-btn")
     expect(css).not.toContain(".sb-primary-btn")
@@ -1067,14 +1180,20 @@ describe("Webview store reducer", () => {
     expect(css).not.toContain(".sb-sess-dot")
     expect(css).not.toContain(".f-daemon")
     const cleanCss = css.replace(/\/\*[\s\S]*?\*\//g, "")
-    const borderVals = [...cleanCss.matchAll(/\bborder(?:-(?:top|right|bottom|left|width|style|color))?\s*:\s*([^;\}]+)/gi)].map((m) =>
-      m[1]!.trim(),
-    )
-    expect(borderVals.every((v) => v === "none" || v === "0")).toBe(true)
+    const borderDecls = [...cleanCss.matchAll(/\b(border(?:-(?:top|right|bottom|left|width|style|color))?)\s*:\s*([^;\}]+)/gi)]
+    expect(
+      borderDecls.every((m) => {
+        const property = m[1]!
+        const value = m[2]!.trim()
+        return value === "none" || value === "0" ||
+          ((property === "border-top" || property === "border-bottom") && value === "1px solid var(--surface-2)")
+      }),
+    ).toBe(true)
+    expect(cleanCss).not.toMatch(/\bborder-(?:left|right)\s*:\s*1px solid/)
     expect(cleanCss).not.toMatch(/\bbox-shadow\s*:\s*(?!none\b)/i)
   })
 
-  test("markdown autolink & list campuran + store race switch/settled + format bahasa Inggris", () => {
+  test("markdown autolink dan daftar campuran", () => {
     const md = [
       'Cek "https://example.com/a_(b)" dan <https://minilabs.id>.',
       "",
@@ -1088,7 +1207,9 @@ describe("Webview store reducer", () => {
     expect(html).toContain("<ul class=\"md-list\">")
     expect(html).toContain("<ol class=\"md-list\">")
     expect(html).toContain("urutan dua")
+  })
 
+  test("store race saat ganti sesi, settled dialog, dan pemulihan koneksi", () => {
     // Store switch race: streamReset + replay sid B datang sebelum DTO openSession resolves.
     const st = createInitialDesktopStore()
     const baseLive = {
@@ -1190,20 +1311,6 @@ describe("Webview store reducer", () => {
     })
     expect(st.live?.runState.status).toBe("INTERRUPTED")
     expect(st.turns.find((t) => t.turnId === 2)?.status).toBe("cancelled")
-
-    // Language English labels on format.ts
-    expect(resolveSidebarSessionTitle({ sid: "x99", lang: "en" })).toBe("Session x99")
-    const enGroups = groupSidebarSessions(
-      [
-        { sid: "p1", updatedAt: 1000, title: "Pin", pinned: true },
-        { sid: "t1", updatedAt: new Date(2026, 11, 4, 15, 0, 0).getTime(), title: "Today" },
-        { sid: "a1", updatedAt: 500, title: "Old", archived: true },
-      ],
-      "",
-      new Date(2026, 11, 4, 16, 0, 0).getTime(),
-      { includeArchived: true, lang: "en" },
-    )
-    expect(enGroups.map((g) => g.label)).toEqual(["Pinned", "Today", "Archived"])
 
     // Array AssistantMessage.content, finding.detected.summary, context.cutoff, dan fallback usageSummary.
     const stPhase1 = createInitialDesktopStore()

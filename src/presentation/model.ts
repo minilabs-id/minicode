@@ -9,6 +9,7 @@ import type {
   SemanticSeverity,
   SideEffectTierDisplay,
   ToolIdentity,
+  ToolOutcomeStatus,
   TurnSummary,
   VerificationDisplay,
 } from "./events.ts"
@@ -59,6 +60,8 @@ export interface ActivityEntry {
   tsStart: number
   tsEnd?: number
   durationMs?: number
+  outcome?: ToolOutcomeStatus
+  outcomeCode?: string
   endSeq?: number
   progress?: string
   summary?: string

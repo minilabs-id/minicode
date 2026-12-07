@@ -45,24 +45,50 @@ export async function probeDaemon(cwd?: string, timeoutMs = 800): Promise<ProbeR
   }
   const target: ConnectTarget = { host: discovery.endpoint.host, port: discovery.endpoint.port }
   try {
-    await withTimeout(openAndClose(target), timeoutMs, "probe timeout")
+    await openAndClose(target, timeoutMs)
     return { alive: true, reason: "probe koneksi berhasil", target, discovery }
   } catch (e) {
     return { alive: false, reason: String((e as Error).message ?? e), target, discovery }
   }
 }
 
-function openAndClose(target: ConnectTarget): Promise<void> {
+function connectTcp(target: ConnectTarget, timeoutMs: number): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const sock = connect({ host: target.host, port: target.port })
-    const done = (fn: () => void) => {
-      sock.removeAllListeners()
-      sock.destroy()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let settled = false
+    const cleanup = () => {
+      if (timer) clearTimeout(timer)
+      sock.removeListener("connect", onConnect)
+      sock.removeListener("error", onError)
+    }
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      cleanup()
       fn()
     }
-    sock.once("connect", () => done(resolve))
-    sock.once("error", (e) => done(() => reject(e)))
+    const onConnect = () => finish(() => resolve(sock))
+    const onError = (error: Error) =>
+      finish(() => {
+        sock.destroy()
+        reject(error)
+      })
+    sock.once("connect", onConnect)
+    sock.once("error", onError)
+    timer = setTimeout(() => {
+      finish(() => {
+        sock.destroy()
+        reject(new Error(`daemon TCP connect timeout after ${timeoutMs} ms`))
+      })
+    }, timeoutMs)
+    timer.unref?.()
   })
+}
+
+async function openAndClose(target: ConnectTarget, timeoutMs: number): Promise<void> {
+  const sock = await connectTcp(target, timeoutMs)
+  sock.destroy()
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, msg: string): Promise<T> {
@@ -86,6 +112,8 @@ export interface DaemonClientOptions {
   target: ConnectTarget
   capability: string
   consumer: string
+  /** Batas waktu TCP sebelum handshake; gagal dan menutup socket bila tercapai. */
+  connectTimeoutMs?: number
   helloTimeoutMs?: number
 }
 
@@ -147,14 +175,7 @@ export class DaemonClient {
   }
 
   static async connect(opts: DaemonClientOptions): Promise<DaemonClient> {
-    const sock = await new Promise<Socket>((resolve, reject) => {
-      const s = connect({ host: opts.target.host, port: opts.target.port })
-      s.once("connect", () => {
-        s.removeAllListeners("error")
-        resolve(s)
-      })
-      s.once("error", reject)
-    })
+    const sock = await connectTcp(opts.target, opts.connectTimeoutMs ?? 2_000)
     const client = new DaemonClient(sock)
     try {
       await client.hello(opts.capability, opts.consumer, opts.helloTimeoutMs ?? 2_000)

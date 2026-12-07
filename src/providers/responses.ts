@@ -20,6 +20,8 @@ export interface ResponsesConfig {
   models: readonly string[]
   defaultModel?: string
   reasoningEffort?: string
+  /** Per-model reasoning overrides; provider-wide effort remains the fallback. */
+  reasoningEfforts?: Readonly<Record<string, string>>
 }
 
 // Minimal Responses API adapter — /v1/responses, delta chaining via previous_response_id.
@@ -222,8 +224,17 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
       // OpenAI reasoning agar token reasoning tidak menghabiskan max_output_tokens.
       const supportedEfforts =
         thinkingFamily(modelKey) === "openai-reasoning" ? allowedEfforts(modelKey) : []
+      const qualifiedPrefix = `${config.id ?? "responses"}::`
+      const effortModelKey = modelKey.startsWith(qualifiedPrefix)
+        ? modelKey.slice(qualifiedPrefix.length)
+        : modelKey
       const wantEffort =
-        request.disableThinking === true ? supportedEfforts[0] : config.reasoningEffort
+        request.disableThinking === true
+          ? supportedEfforts[0]
+          : (config.reasoningEfforts?.[effortModelKey] ??
+            config.reasoningEfforts?.[modelKey] ??
+            config.reasoningEfforts?.[request.model ?? ""] ??
+            config.reasoningEffort)
       const sendEffort =
         wantEffort && supportedEfforts.includes(wantEffort as "low" | "medium" | "high")
           ? wantEffort

@@ -252,6 +252,8 @@ export interface ToolProgressEvent extends Base {
   message: string
 }
 
+export type ToolOutcomeStatus = "success" | "empty" | "failure" | "cancelled" | "timeout_unknown"
+
 /**
  * Langkah agen baru saja dimulai (dari `step:started` kernel).
  *
@@ -275,6 +277,8 @@ export interface ToolCompletedEvent extends Base {
   durationMs: number
   summary: string
   expandRef: ContentRef
+  outcome?: ToolOutcomeStatus
+  outcomeCode?: string
   receipt?: Receipt
   parentLink?: ChildSessionLink
 }
@@ -286,6 +290,8 @@ export interface ToolFailedEvent extends Base {
   message: string
   hint?: string
   expandRef: ContentRef
+  outcome?: ToolOutcomeStatus
+  outcomeCode?: string
   parentLink?: ChildSessionLink
   /**
    * F-TOOL-1: drift skema MCP terstruktur (bukan `message` yang mengandung
@@ -305,6 +311,7 @@ export interface ToolCancelledEvent extends Base {
   type: "tool.cancelled"
   toolCallId: string
   reason: CancelReason
+  outcome?: "cancelled"
   parentLink?: ChildSessionLink
 }
 export interface ApprovalRequestedEvent extends Base {

@@ -26,6 +26,13 @@ export type ActivityStatus =
   | "cancelled"
   | "interrupted"
 
+export type DesktopToolOutcome =
+  | "success"
+  | "empty"
+  | "failure"
+  | "cancelled"
+  | "timeout_unknown"
+
 export interface DesktopActivityItem {
   toolCallId: string
   name: string
@@ -36,6 +43,8 @@ export interface DesktopActivityItem {
   tsStart: number
   tsEnd?: number
   durationMs?: number
+  outcome?: DesktopToolOutcome
+  outcomeCode?: string
   summary?: string
   errorMessage?: string
   denyReason?: string
@@ -47,9 +56,23 @@ export interface DesktopActivityItem {
   childCount: number
 }
 
+const TOOL_OUTCOME_STATUSES = new Set<DesktopToolOutcome>([
+  "success",
+  "empty",
+  "failure",
+  "cancelled",
+  "timeout_unknown",
+])
+
+function readDesktopToolOutcome(value: unknown): DesktopToolOutcome | undefined {
+  return typeof value === "string" && TOOL_OUTCOME_STATUSES.has(value as DesktopToolOutcome)
+    ? (value as DesktopToolOutcome)
+    : undefined
+}
+
 export type DesktopTurnSegment =
   | { kind: "thinking"; id: string; text: string; expanded: boolean }
-  | { kind: "text"; id: string; text: string }
+  | { kind: "text"; id: string; text: string; endedAt?: number; completedAt?: number }
   | { kind: "tools"; id: string; items: DesktopActivityItem[] }
 
 export interface DesktopTurnView {
@@ -74,6 +97,8 @@ export interface DesktopTurnView {
   revision: number
   recapText?: string
   errorText?: string
+  /** Pemulihan lokal Desktop setelah turn gagal/batal tanpa keluaran yang bisa dipertahankan. */
+  promptRestored?: boolean
 }
 
 export interface RetryToastState {
@@ -459,19 +484,31 @@ function appendThinkingSegment(turn: DesktopTurnView, delta: string): void {
   syncTurnDerived(turn)
 }
 
-function appendTextSegment(turn: DesktopTurnView, delta: string): void {
+function appendTextSegment(turn: DesktopTurnView, delta: string, ts?: number): void {
   if (!delta) return
   const boundary = lastToolsIndex(turn)
   for (let i = boundary + 1; i < turn.segments.length; i++) {
     const seg = turn.segments[i]!
     if (seg.kind === "text") {
       seg.text += delta
+      if (ts !== undefined) {
+        seg.endedAt = ts
+        delete seg.completedAt
+      }
       syncTurnDerived(turn)
       return
     }
   }
-  turn.segments.push({ kind: "text", id: nextSegId(), text: delta })
+  turn.segments.push({ kind: "text", id: nextSegId(), text: delta, ...(ts !== undefined ? { endedAt: ts } : {}) })
   syncTurnDerived(turn)
+}
+
+function finalizeLastNarrative(turn: DesktopTurnView, ts: number): boolean {
+  const last = turn.segments[turn.segments.length - 1]
+  if (last?.kind !== "text" || last.completedAt !== undefined) return false
+  last.endedAt = ts
+  last.completedAt = ts
+  return true
 }
 
 function appendToolToTurn(turn: DesktopTurnView, item: DesktopActivityItem): void {
@@ -915,11 +952,19 @@ export function applyDomainEventToStore(
         const last = turn.segments[turn.segments.length - 1]
         if (last?.kind === "text") {
           last.text = txt
+          last.endedAt = ts
+          last.completedAt = ts
         } else {
           // Jangan menimpa narasi langkah sebelumnya bila di tengah ada `tools`!
-          turn.segments.push({ kind: "text", id: nextSegId(), text: txt })
+          turn.segments.push({ kind: "text", id: nextSegId(), text: txt, endedAt: ts, completedAt: ts })
         }
         syncTurnDerived(turn)
+      } else {
+        const last = turn.segments[turn.segments.length - 1]
+        if (last?.kind === "text") {
+          // Finalisasi timer saat event completion tidak mengulang teks delta.
+          if (finalizeLastNarrative(turn, ts)) turn.revision++
+        }
       }
       break
     }
@@ -979,6 +1024,11 @@ export function applyDomainEventToStore(
         item.status = "completed"
         item.tsEnd = ts
         if (typeof ev.durationMs === "number") item.durationMs = ev.durationMs
+        const outcome = readDesktopToolOutcome(ev.outcome)
+        if (outcome) item.outcome = outcome
+        if (typeof ev.outcomeCode === "string" && /^[a-z0-9_-]{1,64}$/i.test(ev.outcomeCode)) {
+          item.outcomeCode = ev.outcomeCode
+        }
         if (typeof ev.summary === "string") item.summary = ev.summary
         const receipt = ev.receipt as { paths?: string[] } | undefined
         if (Array.isArray(receipt?.paths)) item.receiptPaths = receipt.paths
@@ -993,6 +1043,10 @@ export function applyDomainEventToStore(
         item.status = "failed"
         item.tsEnd = ts
         if (typeof ev.durationMs === "number") item.durationMs = ev.durationMs
+        item.outcome = readDesktopToolOutcome(ev.outcome) ?? "failure"
+        if (typeof ev.outcomeCode === "string" && /^[a-z0-9_-]{1,64}$/i.test(ev.outcomeCode)) {
+          item.outcomeCode = ev.outcomeCode
+        }
         if (typeof ev.message === "string") {
           item.errorMessage = formatCompactErrorDetail(ev.message, state.lang)
         }
@@ -1020,12 +1074,14 @@ export function applyDomainEventToStore(
       if (item) {
         item.status = "cancelled"
         item.tsEnd = ts
+        item.outcome = "cancelled"
         turn.revision++
       }
       break
     }
     case "turn.completed": {
       const turn = ensureTurn(state, turnId, ts)
+      finalizeLastNarrative(turn, ts)
       turn.status = "completed"
       turn.endedAt = ts
       const summary = ev.summary as { durationMs?: number } | undefined
@@ -1047,6 +1103,7 @@ export function applyDomainEventToStore(
     }
     case "turn.failed": {
       const turn = ensureTurn(state, turnId, ts)
+      finalizeLastNarrative(turn, ts)
       turn.status = "failed"
       turn.endedAt = ts
       turn.durationMs = Math.max(0, ts - turn.startedAt)
@@ -1072,6 +1129,7 @@ export function applyDomainEventToStore(
     }
     case "turn.cancelled": {
       const turn = ensureTurn(state, turnId, ts)
+      finalizeLastNarrative(turn, ts)
       turn.status = "cancelled"
       turn.endedAt = ts
       turn.durationMs = Math.max(0, ts - turn.startedAt)
@@ -1138,6 +1196,7 @@ export function applyLiveDeltaToStore(
     textDelta?: string
     thinkingDelta?: string
     turnId?: number
+    ts?: number
     progress?: { toolCallId: string; message: string }
     retry?: unknown
     metrics?: unknown
@@ -1152,7 +1211,7 @@ export function applyLiveDeltaToStore(
   if (delta.textDelta) {
     state.retryToast = null
     const turn = lastActiveTurn(state, delta.turnId)
-    if (turn) appendTextSegment(turn, delta.textDelta)
+    if (turn) appendTextSegment(turn, delta.textDelta, delta.ts ?? Date.now())
   }
   if (delta.thinkingDelta) {
     const turn = lastActiveTurn(state, delta.turnId)

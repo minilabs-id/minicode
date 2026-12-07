@@ -12,11 +12,14 @@ export const writeFileTool: Tool = {
   // contract). Catatan jail/cap dipertahankan — hanya aturan pilih-tool yang
   // disatukan supaya model tak melihat tiga nasihat yang saling bertentangan.
   description:
-    "FILE EDIT: Create or overwrite a file (atomic, max 5M chars). 1 change → edit; ≥2 changes in one file → apply_patch; full rewrite/new file → write_file. Every search block must match exactly once — add surrounding lines if ambiguous. Workspace-only; secrets (.env, .ssh, node_modules, .minicode/hooks/) blocked (.minicode/ state allowed except sessions.db/config).",
+    "FILE EDIT: Create or overwrite a file (atomic, max 5M chars). 1 change → edit; ≥2 changes in one file → apply_patch; full rewrite/new file → write_file. Every search block must match exactly once — add surrounding lines if ambiguous. Normally workspace-only; unrestricted accepts absolute or ../ paths to any repo/folder. Secrets (.env, .ssh, node_modules, .minicode/hooks/) stay blocked.",
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "path relative to the workspace (e.g. src/a.ts)" },
+      path: {
+        type: "string",
+        description: "file path in the workspace; unrestricted also accepts absolute paths and ../",
+      },
       content: { type: "string", description: "full file content to write" },
     },
     required: ["path", "content"],

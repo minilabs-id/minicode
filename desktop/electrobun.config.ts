@@ -40,7 +40,7 @@ export default {
   app: {
     name: "MiniCode",
     identifier: "id.minilabs.minicode",
-    version: "0.60.2",
+    version: "0.70.0",
     description: "Minimalist terminal-grade desktop coding agent powered by MiniCode daemon",
   },
   build: {
@@ -58,8 +58,12 @@ export default {
       "src/mainview/styles.css": "views/mainview/styles.css",
       "src/mainview/icons/*.svg": "views/mainview/icons",
       "src/mainview/icons/devicon/*.svg": "views/mainview/icons/devicon",
-      "node_modules/@material-symbols/font-400/material-symbols-rounded.woff2":
-        "views/mainview/fonts/material-symbols-rounded.woff2",
+      "node_modules/bootstrap-icons/font/bootstrap-icons.min.css":
+        "views/mainview/bootstrap-icons.min.css",
+      "node_modules/bootstrap-icons/font/fonts/bootstrap-icons.woff2":
+        "views/mainview/fonts/bootstrap-icons.woff2",
+      "src/mainview/licenses/bootstrap-icons.LICENSE":
+        "views/mainview/licenses/bootstrap-icons.LICENSE",
       "node_modules/@fontsource-variable/inter/files/inter-latin-standard-normal.woff2":
         "views/mainview/fonts/inter-latin-standard-normal.woff2",
       "node_modules/@fontsource-variable/inter/files/inter-latin-ext-standard-normal.woff2":

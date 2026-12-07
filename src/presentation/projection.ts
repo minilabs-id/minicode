@@ -9,7 +9,7 @@
 // (sanitizeAnsi) dan tidak pernah di sini.
 
 import { LIMITS } from "../constants.ts"
-import type { ContentRef, TurnSummary } from "./events.ts"
+import type { ContentRef, ToolOutcomeStatus, TurnSummary } from "./events.ts"
 import type {
   ActivityEntry,
   DiagnosticEntry,
@@ -74,6 +74,8 @@ export interface ActivityDescription {
   summary?: string
   message?: string
   durationMs?: number
+  outcome?: ToolOutcomeStatus
+  outcomeCode?: string
   denyReason?: string
   receiptPaths: string[]
   testSummary?: { passed: number; failed: number; summary: string }
@@ -107,6 +109,8 @@ export interface ActivityLike {
   status: ToolStatus
   summary?: string
   durationMs?: number
+  outcome?: ToolOutcomeStatus
+  outcomeCode?: string
   denyReason?: string
   receipt?: { paths?: string[]; test?: { passed: number; failed: number; summary: string } }
   supersedes?: string
@@ -134,6 +138,8 @@ export function describeActivity(
     ...(activity.summary ? { summary: activity.summary } : {}),
     ...(activity.error ? { message: activity.error.message } : {}),
     ...(activity.durationMs !== undefined ? { durationMs: activity.durationMs } : {}),
+    ...(activity.outcome ? { outcome: activity.outcome } : {}),
+    ...(activity.outcomeCode ? { outcomeCode: activity.outcomeCode } : {}),
     ...(activity.denyReason ? { denyReason: activity.denyReason } : {}),
     receiptPaths: [...(activity.receipt?.paths ?? [])],
     ...(activity.receipt?.test ? { testSummary: { ...activity.receipt.test } } : {}),
@@ -519,13 +525,14 @@ export interface MachineEventInput {
   qualified?: string
   target?: string
   status?: string
+  outcome?: unknown
+  outcomeCode?: unknown
   tsStart?: number
   durationMs?: number
   message?: unknown
   cause?: unknown
   reason?: unknown
   error?: unknown
-  outcome?: unknown
   via?: string
   summary?: unknown
   promptRef?: string
@@ -756,6 +763,8 @@ export function machinePayload(event: MachineEventInput): Record<string, unknown
   put("qualified", asString(event.qualified))
   put("target", asString(event.target))
   put("status", asString(event.status))
+  put("outcome", asString(event.outcome))
+  put("outcomeCode", asString(event.outcomeCode))
   put("cause", asString(event.cause))
   put("reason", asString(event.reason))
   put("hint", asString(event.hint))

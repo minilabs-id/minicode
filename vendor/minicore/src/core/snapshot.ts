@@ -37,7 +37,11 @@ export function snapshotToolResult(result: ToolResult): ToolResult {
     name: result.name,
     content: snapshotValue(result.content),
   };
-  return result.isError === undefined ? out : { ...out, isError: result.isError };
+  return {
+    ...out,
+    ...(result.isError !== undefined ? { isError: result.isError } : {}),
+    ...(result.outcome ? { outcome: snapshotValue(result.outcome) } : {}),
+  };
 }
 
 export function snapshotToolSchemas(tools: readonly ToolSchema[]): ToolSchema[] {

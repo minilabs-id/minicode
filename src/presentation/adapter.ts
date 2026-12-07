@@ -36,6 +36,7 @@ import type {
   SemanticSeverity,
   TaskStatusDisplay,
   ToolIdentity,
+  ToolOutcomeStatus,
   TurnSummary,
   VerificationDisplayVerdict,
 } from "./events.ts"
@@ -334,14 +335,7 @@ function isPermissionDenied(content: unknown): boolean {
   return classifyToolResult({ isError: true, content }) === "denied"
 }
 
-/**
- * Tool shell/git (`bash`, `git_*`, `code_run`) melaporkan kegagalan sebagai teks
- * biasa `exit N\n…` dengan `isError` TIDAK diset — kernel mengira itu sukses.
- * Deteksi awal barisnya di sini (pola yang sama dengan isPermissionDenied)
- * supaya presentasi memancarkan `tool.failed`, bukan `tool.completed`: kalau
- * dibiarkan, bridge menerjemahkannya jadi status "completed" tanpa pesan dan
- * ledger transkrip menyembunyikan kegagalan perintah.
- */
+/** Compatibility fallback for persisted/extension results predating outcome typing. */
 function isExitCodeFailure(content: unknown): boolean {
   const text = typeof content === "string" ? content : contentText(content)
   const t = text.trimStart()
@@ -405,7 +399,11 @@ function detectSchemaDrift(content: unknown): McpSchemaDrift | undefined {
 export function assertExecutionShape(e: unknown): e is {
   execution: {
     call: { id: string; name: string; args?: unknown }
-    result?: { isError?: boolean; content?: unknown }
+    result?: {
+      isError?: boolean
+      content?: unknown
+      outcome?: { status?: string; code?: string }
+    }
   }
   forwardedChild?: string
 } {
@@ -908,9 +906,16 @@ export function createPresentationAdapter(
           type: "tool.cancelled",
           toolCallId: id,
           reason,
+          outcome: "cancelled",
         })
       } else {
-        publish({ ...base(currentTurn), type: "tool.cancelled", toolCallId: id, reason })
+        publish({
+          ...base(currentTurn),
+          type: "tool.cancelled",
+          toolCallId: id,
+          reason,
+          outcome: "cancelled",
+        })
       }
     }
   }
@@ -1160,7 +1165,11 @@ export function createPresentationAdapter(
     (e: {
       execution?: {
         call?: { id?: unknown; name?: unknown; args?: unknown }
-        result?: { isError?: unknown; content?: unknown }
+        result?: {
+          isError?: unknown
+          content?: unknown
+          outcome?: { status?: unknown }
+        }
       }
       forwardedChild?: unknown
       childLabel?: unknown
@@ -1207,12 +1216,16 @@ export function createPresentationAdapter(
           diag.errors++
         }
       }
-      // Kegagalan `exit N` datang sebagai string sukses dari tool shell/git —
-      // jangan biarkan cabang sukses mempublikasikan tool.completed untuknya.
-      const exitFailure = isExitCodeFailure(result.content)
+      const typedFailure =
+        result.outcome?.status === "failure" ||
+        result.outcome?.status === "cancelled" ||
+        result.outcome?.status === "timeout_unknown"
+      // Marker hanya dibaca untuk data lama atau extension yang belum mengirim
+      // outcome bertipe; hasil runtime baru tidak bergantung pada teksnya.
+      const exitFailure = !result.outcome && isExitCodeFailure(result.content)
       const delegateFailure =
         call.name === "delegate_task" && !childId && isSubAgentFailureSummary(result.content)
-      if (!result.isError && !exitFailure && !delegateFailure) {
+      if (!result.isError && !typedFailure && !exitFailure && !delegateFailure) {
         if (count) counts.ok++
         if (call.name === "todo_write") {
           // Plan event terbit DI SINI — setelah tool sukses — bukan di
@@ -1280,6 +1293,8 @@ export function createPresentationAdapter(
             durationMs,
             summary: firstLine(result.content, 200),
             expandRef: { toolCallId: call.id, idx: 0 },
+            ...(result.outcome ? { outcome: result.outcome.status as ToolOutcomeStatus } : {}),
+            ...(result.outcome?.code ? { outcomeCode: result.outcome.code } : {}),
           }),
         )
         return
@@ -1312,6 +1327,8 @@ export function createPresentationAdapter(
           type: "tool.failed" as const,
           toolCallId: call.id,
           durationMs,
+          ...(result.outcome ? { outcome: result.outcome.status as ToolOutcomeStatus } : {}),
+          ...(result.outcome?.code ? { outcomeCode: result.outcome.code } : {}),
           // Kegagalan anak adalah kegagalan agen, bukan eksekusi shell.
           cause: delegateFailure ? "agent" : mapToolFailCause(result.content),
           message: firstLine(result.content, 200),

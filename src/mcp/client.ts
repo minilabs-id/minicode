@@ -5,12 +5,15 @@ import type { ContentPart, Tool, ToolContext } from "#minicore"
 import { LIMITS } from "../constants.ts"
 import { sanitizeIncoming } from "../daemon/sanitize.ts"
 import { fenceUntrustedToolOutput, isAlreadyFenced, scrubSecrets } from "../policy/scrub.ts"
+import { readToolOutcome } from "../tools/outcome.ts"
+import { McpRemoteRpcError } from "./errors.ts"
 import { McpHttpTransport, type McpTransportLike } from "./http-transport.ts"
 import { McpTransport } from "./transport.ts"
 
 /**
  * Transport interruption after a tools/call request can race with remote
- * execution. Callers must not report this as a clean failure or retry blindly.
+ * execution. A received JSON-RPC rejection is handled separately as a known
+ * failure; only uncertain transport outcomes receive this type.
  */
 export class McpCallOutcomeUnknownError extends Error {
   readonly code = "MCP_CALL_OUTCOME_UNKNOWN"
@@ -682,6 +685,15 @@ class McpConnection {
         signal,
       )) as Record<string, unknown>
     } catch (error) {
+      if (error instanceof McpRemoteRpcError) {
+        const rpcCode =
+          typeof error.rpcCode === "number"
+            ? `mcp_rpc_${Math.abs(error.rpcCode)}`
+            : "mcp_remote_error"
+        throw new Error(
+          `[TOOL_OUTCOME status=failure code=${rpcCode}] MCP tool ${sanitizeIncoming(name)} was rejected: ${scrubSecrets(sanitizeIncoming(error.message))}`,
+        )
+      }
       // Once the transport call begins, timeout/abort/connection failure does
       // not prove the remote server stopped or rolled back the operation.
       throw new McpCallOutcomeUnknownError(name, error)
@@ -690,8 +702,12 @@ class McpConnection {
       const content = Array.isArray(result.content)
         ? result.content.map((c: any) => c.text ?? JSON.stringify(c)).join("\n")
         : String(result.content)
+      const outcome = readToolOutcome(result)
+      const outcomeMarker = outcome
+        ? `[TOOL_OUTCOME status=${outcome.status}${outcome.code ? ` code=${outcome.code}` : ""}] `
+        : ""
       throw new Error(
-        `MCP tool ${sanitizeIncoming(name)}: ${scrubSecrets(sanitizeIncoming(content))}`,
+        `MCP tool ${sanitizeIncoming(name)}: ${outcomeMarker}${scrubSecrets(sanitizeIncoming(content))}`,
       )
     }
     return result

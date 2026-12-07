@@ -12,6 +12,28 @@ L2 src/ non-ui      → agen: tools, agents, hooks, policy, providers, mcp, lsp,
 L3 vendor/minicore  → kernel STATE/MODEL/ACTION/LOOP (vendored, host-editable, zero-dep, via #minicore)
 ```
 
+## Runtime model context
+
+Semua harness yang menghasilkan turn model bertemu di `createMinicodeSession` → `buildSystemPrompt`. `src/policy/context.ts` menyusun aturan dasar, working directory, memory, `AGENTS.md`/steering, repo map, dan extra; `src/app/session.ts` menambahkan WorkMode, PermissionMode, batas konteks model, serta grant workspace yang aktif. `cli/index.ts` one-shot, `cli/setup.ts` TUI/daemon, Desktop melalui daemon, sub-agent, dan factory autonomous memakai jalur sesi yang sama. `minicode mcp serve` adalah server tool dan tidak membangun prompt model.
+
+Instruksi spesifik tindakan juga datang dari schema tool (misalnya delta `todo_write`) dan pesan user/lampiran. Reasoning effort dipilih di lapisan provider, bukan ditulis ulang ke system prompt. Hasil `ToolOutcome` terutama metadata execution/presentation; pesan MCP transport unknown juga menyertakan teks yang meminta verifikasi state sebelum retry.
+
+Prompt dasar dibatasi 8.000 karakter; sesi mencadangkan 1.600 karakter untuk hint live. Kompaksi percakapan tidak dapat mengurangi instruksi tetap atau schema tool. Memory, AGENTS, steering, repo map, dan skills diberi label UNTRUSTED DATA serta tidak berwenang menimpa policy sistem; karena itu konteks ini tidak otomatis menjadi policy repo yang wajib diikuti.
+
+Panggilan auxiliary untuk compaction, judul sesi, dan judul sub-agent memakai prompt khusus yang sempit; panggilan itu tidak mewarisi system prompt proyek penuh. Ini sengaja menjaga token dan membatasi tugas model kecil. Saat menambah panggilan LLM baru, audit instruksi serta fence data pada prompt khususnya.
+
+## Desktop client
+
+Desktop Electrobun adalah klien terpisah di `desktop/`, di luar batas lapisan CLI/TUI di atas.
+
+- `desktop/src/bun/` memiliki jendela/native picker, daemon process dan koneksi, serta staging lampiran. `desktop/src/shared/rpc.ts` adalah kontrak typed RPC antara host dan WebView. `desktop/src/mainview/` hanya merender dan mengelola state UI melalui `store.ts`, `format.ts`, dan `markdown.ts`; jangan memberi renderer otoritas filesystem atau daemon.
+- Folder proyek dipilih lewat native picker dan sesi dikelompokkan berdasarkan workspace. Model/settings dimuat dari daemon, termasuk context window dan reasoning per model. Undo mengembalikan prompt target ke composer; turn gagal/batal tanpa keluaran memulihkan prompt dan lampiran.
+- Lampiran berkas dapat dipilih lewat native picker, ditempel sebagai gambar, atau dijatuhkan ke area composer. Ketiganya memakai tiket acak host-owned yang terikat `sid`; WebView hanya menerima ID/nama/ukuran dan tidak mengirim path lokal sebagai bukti grant. Host menerapkan batas 10 berkas, 15 MiB per berkas, 30 MiB total, lalu menyiapkan berkas di `.minicode/attachments/<sid>/` sebelum path internalnya ditambahkan ke prompt. Gambar ditandai untuk `read_image`; pembacaan PDF, arsip, dan format biner lain belum dijamin oleh tool saat ini.
+- Transkrip tetap statis untuk pembaca layar; region aksesibel terpisah mengumumkan awal dan hasil terminal turn, bukan setiap delta live. Responsif sidebar dan Settings mengikuti batas viewport yang dijaga di `desktop/src/mainview/styles.css`.
+- CSS/font/icon yang dipakai build harus ikut dipetakan di `desktop/electrobun.config.ts`; Bootstrap Icons menyertakan file lisensi di paket.
+
+Peta source dan test: `desktop/src/bun/daemon-manager.ts`, `desktop/src/bun/attachment-selections.ts`, `desktop/src/shared/{rpc,attachments}.ts`, `desktop/src/mainview/{index,store,format,markdown}.ts`, `desktop/test/attachment-selections.test.ts`, `desktop/test/daemon-manager.test.ts`, dan `desktop/test/desktop-store.test.ts`. Test store juga memuat assertion source/CSS; itu tidak membuktikan interaksi WebView atau visual QA.
+
 Kernel di-vendor dan **dapat diedit di host** sejak v0.16.0 (lihat
 [catatan vendor MiniCore](https://github.com/minilabs-id/minicode/blob/main/vendor/minicore/VENDOR.md));
 commit sumber `0d33571` hanya referensi historis provenance, bukan invarian
@@ -108,16 +130,22 @@ prefix-compare 10 ms.
 
 ## Task system (state kerja durable)
 
+Bentuk delta `updates` + `add` diterapkan di atas state TaskStore kanonik bila tersedia; `todo_read` membaca sumber yang sama. Jika TaskStore sudah commit tetapi penulisan JSON proyeksi gagal, baca ulang `todo_read` sebelum mengulang `add` agar tidak membuat duplikat.
+
 Task state **bukan** chat history dan **bukan** tool trace. Sumber kebenaran durable adalah `TaskStore` di SQLite lokal workspace (`.minicode/tasks.db`, `src/task/store.ts` + `src/task/db/{types,schema}.ts`), sedangkan `src/tools/todo.ts` menjadi adapter model/tool (memperbarui `.minicode/todos/<id>.json` + menyinkronkan ke `TaskStore` via `synchronizeCanonicalTasks` di `src/task/sync.ts`), dan `plan.updated` (event durable untuk ACP/`exec --json`) adalah proyeksi downstream (`syncTodoViewsFromTaskStore`).
 
 ```text
-todo_write (model) ─► normalizeTodos ─► .minicode/todos/<id>.json (snapshot proyeksi)
-                            │                    │
-                            │                    ▼
-                            │         synchronizeCanonicalTasks ─► .minicode/tasks.db (TaskStore: authority)
-                            │                                            ▲
-                            ▼                                            │ setCompletionEvidence
-                     plan.updated (proyeksi downstream SETELAH sukses) ─┘
+todo_write (todos penuh ATAU updates/add delta)
+        │ preflight terhadap TaskStore bila ada
+        ▼
+normalized list ─► .minicode/todos/<id>.json (view kompatibilitas)
+        │
+        ▼
+synchronizeCanonicalTasks ─► .minicode/tasks.db (TaskStore: authority)
+        │                              │
+        │                              └─► id/status kanonik ─► refresh JSON view
+        ▼
+plan.updated (proyeksi downstream setelah sync sukses; completion memakai bukti)
 ```
 
 Tiga aturan yang menjaga domain ini:
@@ -176,6 +204,9 @@ double-wrap).
 
 ## Modul kunci
 
+- `ToolOutcome` membedakan `success`, `empty`, `failure`, `cancelled`, dan `timeout_unknown`; kategori terakhir menyatakan penyelesaian serta efek samping tidak dapat dipastikan. Nilainya bergerak dari MiniCore/executor melalui adapter presentasi ke machine event, trace lokal, Desktop, dan MCP `_meta`. Penolakan JSON-RPC yang sudah diterima adalah failure; gangguan transport MCP setelah request dikirim tetap unknown. Field outcome opsional agar event lama dan executor pihak ketiga tetap kompatibel. Detail wire ada di [event model](OUTPUT_EVENT_MODEL.md) dan [protocol](OUTPUT_PROTOCOL_SPEC.md).
+- Override reasoning disimpan di `reasoningEfforts[modelId]` dan mengalahkan fallback provider-wide `reasoningEffort`. Memilih `default` menghapus override agar mewarisi fallback provider bila ada; tanpa fallback, parameter dihilangkan. Hanya keluarga model yang mendukung menerima knob. CLI dan Desktop memakai provider config yang sama.
+
 - `src/session/verification.ts` + `src/tools/evidence.ts`: identitas invokasi milik aplikasi, intent/receipt yang di-await, observasi eksplisit, idempotency, dan korelasi efek anak — semuanya di jurnal mutasi yang sama.
 
 - `src/ui/render/`: `theme.ts` (getter `c`/`glyphs`, palet level-aware 16/256/truecolor), `width.ts` (kolom), `sanitize.ts` (hanya SGR lewat), `ledger.ts` (status word/glyph/paint + run-marker bersama untuk TUI & linear), `hint.ts` (grammar hint `kunci label` spasi-only), `list.ts` (`listRow` marker `›` + kolom tetap), `notice.ts` (notice sukses/error/info), `markdown.ts`, `markdown-layout.ts` (layout markdown untuk kolom chat terpusat), `markdown-table.ts` (parser pipe-table streaming), `table-grid.ts` (grid budget terminal), `cells.ts` (framebuffer sel grapheme+SGR + diff "tulis-ulang ekor" untuk penulisan inkremental), `composer-wrap.ts` (wrap composer inkremental), `chat-column.ts` (geometri kolom tengah v0.34: `chatCols = floor(cols/2)` bila `cols ≥ 120 && rows ≥ 20`, padding kiri/kanan, di bawah ambang chat penuh; footer/composer mengikuti; sejak v0.36 satu-satunya sumber `composerWidth()`/`chatWidth()` untuk lebar prompt, kursor, dan prefix adaptif — cap v0.37 = `min(chatCols, 100 + floor(max(0, chatCols-100)/4))`, prefix `minicode › ` bila `w−14 ≥ 24`), `agent-progress.ts` (format agregat `✦` progres sub-agent di chat), `tool-label.ts` (resolusi locale OS via `Intl` + `formatActivityLabel` / `cleanAutoTarget` yang memprioritaskan `intent` dari `args.label` tool terbuka / `delegate_task.name` serta menyediakan auto-label manusiawi 0-token untuk tool sederhana → label aktivitas tool `› …`, sumber tunggal untuk TUI dan `src/ui/assistant/simple.ts`; narasi/model tetap memakai `/lang`), `highlight.ts diff.ts table.ts wrap.ts money.ts errors.ts` (`errors.ts` menyertakan `formatLabeledToolFailure` & `friendlyToolFailureTag` agar seluruh kegagalan tool ringkas seragam tanpa duplikasi command mentah). Modul sidebar lama (`sidebar-layout.ts`, `sidebar.ts`, `sidebar-model.ts`, `activity-format.ts`) dan view `window.ts` tidak lagi dipakai untuk panel samping sejak v0.34; parsing reasoning inkremental tetap dijaga `test/perf-no-quadratic.test.ts`.
@@ -183,6 +214,7 @@ double-wrap).
 - `src/policy/`: `context.ts` (estimator sadar-densitas kode/JSON + kalibrasi usage), `context-window.ts` + `context-window-catalog.ts` (resolve window: config → katalog → models.dev → default 128K alias → 32K), `bpe.ts` + `tokenizer-registry.ts` (tokenizer BPE presisi on-demand dari HuggingFace, cache lokal, fallback densitas), `compaction.ts` (kompaksi LLM + mekanikal, anti-drift/anti-thrash cooldown re-arm, prefer provider sesi), `autonomous-loop.ts` (orkestrator multi-epoch otonom, rolling hourly spend cap, stagnation circuit breaker), `recovery-budget.ts` (pemulihan transient + outage cooldown otonom Tier-2), `usage.ts`/`pricing.ts` (estimas biaya + models.dev).
 - `src/lib/`: utilitas inti bebas-lapisan UI termasuk `liveness-clock.ts` (timer >24,85 hari aman via `setSafeTimeout`, `createActivityDeadline` monotonik & deteksi lompatan jam sleep/wake OS) dan `safe-open.ts` (`createSafeScanReader` dengan cache `realpath` parent + verifikasi `lstat`/`O_NOFOLLOW`/`fstat` untuk scan paralel berkapasitas aman).
 - `src/repo/`: `repomap.ts` (penemuan berkas terpagari `git ls-files`, quick-stamp cache terstratifikasi, rank repo-map `< 20 ms` + enrichment simbol LSP aditif) dan `dep-graph.ts` (engine graf dependensi statis hibrid: `Bun.Transpiler.scan` `"ts"`/`"tsx"` + pass bertopeng untuk `import type`/`export ... from` + parser polyglot, resolver alias `tsconfig`/`package.json#imports`, Tarjan SCC untuk siklus runtime, sentralitas non-test, dan query `impact` BFS — bebas lapisan UI tanpa `spawn` tambahan).
+- `vendor/minicore/src/core/types.ts` menetapkan `ToolOutcome`; setiap hasil yang dipasangkan kernel membawa outcome dan `isError` yang konsisten, termasuk executor custom. `src/tools/outcome.ts` menormalkan exit code, timeout/unknown, permission, dan hasil kosong di execution boundary. Runner masih mempertahankan teks `exit N` untuk kompatibilitas model, tetapi adapter presentasi memakai outcome bertipe; pembacaan marker hanya fallback untuk extension/riwayat lama. Desktop menyimpan kategori itu dan MCP meneruskannya lewat `_meta`. `todo_write` menerima patch `updates` + `add` atomik, mem-preflight task canonical, dan `todo_read` membaca TaskStore sebagai sumber utama agar retry tidak memakai proyeksi JSON usang.
 - `src/tools/`: selain tool file/shell/memory/task, mencakup `dep_graph.ts` (tool read-only #42 `summary`/`file`/`impact`/`cycles` berjail `cwd`), `lsp.ts` (7 tool LSP dengan error fail-closed simetris lewat `src/lsp/client.ts` berisolasi monorepo `(ext, projectRoot)`), `move_file.ts`/`delete_file.ts` (peringatan importer graf + `didClose` + invalidasi cache), dan `grep.ts` (fallback JS paralel `createSafeScanReader` berprioritas source non-test).
 - `src/task/`: selain `store.ts`/`scheduler.ts`/`trigger.ts`, mencakup `autonomous-policy.ts` (default read-only 6S untuk `DISCUSS`), `autonomous-build-policy.ts` (eksekusi otonom terjail di workspace saat `WorkMode = EXECUTE`/`BUILD`), `autonomous-context.ts`, `autonomous-adapter.ts`, dan `production-scheduler.ts` (termasuk hook `verifier` pasca-attempt).
 - `src/ui/input/`: `askLine`, `prompt-engine` (grapheme `Intl.Segmenter`, streaming decoder, bracket-paste, mouse X10/SGR press/drag/release + wheel dinormalisasi; selection app-level di TUI). Sejak v0.37 bracketed paste aktif (`?2004h`/`?2004l`, di luar frame I1) di TUI, `askLine`/`askSecret`, dan output-window; `Ctrl+A` = `selectAll` bila composer kosong & dropdown tertutup (else Home); `Ctrl+C` menyalin juga saat drag aktif. Sejak v0.34 tidak ada pane: wheel selalu meng-scroll chat; `PgUp/PgDn` scroll chat, `Shift+PgUp/PgDn` setengah halaman, `Home/End` (prompt kosong) ke top/ekor chat. Shortcut pane lama (`Alt+PgUp/PgDn`, `Ctrl+PgUp/PgDn`, `Ctrl+O` detail Live, wheel per-pane) dihapus bersama sidebar — alasannya: tidak ada lagi target visual untuk di-scroll atau dibuka.

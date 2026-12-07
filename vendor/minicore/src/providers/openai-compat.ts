@@ -60,6 +60,8 @@ export interface OpenAICompatConfig {
   includeUsage?: boolean;
   /** Generic reasoning effort knob — mapped per-wire (openai reasoning_effort, anthropic thinking). */
   reasoningEffort?: string;
+  /** Per-model reasoning overrides; provider-wide effort remains the fallback. */
+  reasoningEfforts?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -117,8 +119,17 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
           request.system?.trim() && !hasLeadingSystem
             ? [{ role: "system", content: request.system }, ...wireMessages]
             : wireMessages;
+        const requestedModel = request.model ?? config.defaultModel ?? config.models[0] ?? "";
+        const qualifiedPrefix = `${config.id ?? "openai-compat"}::`;
+        const modelKey = requestedModel.startsWith(qualifiedPrefix)
+          ? requestedModel.slice(qualifiedPrefix.length)
+          : requestedModel;
+        const reasoningEffort =
+          config.reasoningEfforts?.[modelKey] ??
+          config.reasoningEfforts?.[requestedModel] ??
+          config.reasoningEffort;
         return JSON.stringify({
-          model: request.model ?? config.defaultModel,
+          model: request.model ?? config.defaultModel ?? config.models[0],
           // Pagu output opsional (seam aditif `StreamRequest.maxTokens`).
           // Tanpa ini panggilan sampingan seperti summarizer kompaksi boleh
           // mengalir tanpa batas dan menabrak setiap watchdog waktu.
@@ -135,7 +146,7 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
           // MINICORE_THINKING adalah nama resmi; MINICODE_THINKING (brand lama)
           // dipertahankan sebagai fallback kompatibilitas.
           ...((process.env.MINICORE_THINKING ?? process.env.MINICODE_THINKING) === "off" ? { enable_thinking: false } : {}),
-          ...(config.reasoningEffort && !request.disableThinking ? { reasoning_effort: config.reasoningEffort } : {}),
+          ...(reasoningEffort && !request.disableThinking ? { reasoning_effort: reasoningEffort } : {}),
         });
       };
       const resolveHeaders = async (forceRefresh = false): Promise<Record<string, string>> => {

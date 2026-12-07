@@ -21,7 +21,7 @@
 //   antrean command terpisah dan dijalankan setelah turn (mode/UI mutasi butuh
 //   idle supaya aturan main turn berjalan tak berubah di tengah); hanya command
 //   berdampak destruktif yang tetap ditolak.
-import { type Dirent, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { type Dirent, readdirSync, readFileSync } from "node:fs"
 import { join as joinPath, relative as relativePath, resolve as resolvePath } from "node:path"
 import { expandMentions } from "../src/app/mentions.ts"
 import { writeNativeClipboard } from "../src/lib/clipboard.ts"
@@ -2087,7 +2087,6 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       }
       const next = parsed === undefined ? mode !== "unrestricted" : parsed
       if (next) {
-        const wasAlreadyUnrestricted = mode === "unrestricted"
         if (mode !== "unrestricted") {
           modeBeforeUnrestricted = mode
           workModeBeforeUnrestricted = workModeControl?.getWorkMode() ?? "DISCUSS"
@@ -2095,75 +2094,6 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
         permissions?.setMode("unrestricted")
         workModeControl?.setWorkMode("EXECUTE")
         mode = "unrestricted"
-        let extraRoots = permissions?.getWorkspaceRoots?.() ?? []
-        if (permissions?.setWorkspaceRoots && process.stdin.isTTY) {
-          const { openAltScreen } = await import("../src/ui/runtime/screen.ts")
-          const { runForm } = await import("../src/ui/screens/form.ts")
-          app.suspend()
-          const screen = openAltScreen()
-          try {
-            if (screen.ok) {
-              const result = await runForm(
-                {
-                  title: "UNRESTRICTED: additional roots disable bash/code_run",
-                  fields: [
-                    {
-                      id: "root",
-                      label:
-                        "Optional extra root for file/search tools. Grant disables bash/code_run; blank keeps legacy unrestricted shell access.",
-                      kind: "text",
-                      initial: "",
-                    },
-                  ],
-                },
-                screen,
-              )
-              if (result.cancelled) {
-                if (!wasAlreadyUnrestricted) {
-                  permissions.setMode((modeBeforeUnrestricted ?? "auto") as never)
-                  workModeControl?.setWorkMode(workModeBeforeUnrestricted ?? "DISCUSS")
-                  mode = modeBeforeUnrestricted ?? "auto"
-                  modeBeforeUnrestricted = null
-                  workModeBeforeUnrestricted = null
-                }
-                return
-              }
-              const rawRoot = result.values?.root?.trim() ?? ""
-              if (rawRoot) {
-                const canonical = realpathSync(resolvePath(rawRoot))
-                if (!statSync(canonical).isDirectory())
-                  throw new Error("selected path is not a directory")
-                const baseId =
-                  canonical
-                    .split(/[\\\\/]/)
-                    .filter(Boolean)
-                    .at(-1)
-                    ?.replace(/[^A-Za-z0-9_-]/g, "-") || "workspace"
-                let id = baseId
-                for (let suffix = 2; extraRoots.some((entry) => entry.id === id); suffix++) {
-                  id = `${baseId.slice(0, 60)}-${suffix}`
-                }
-                extraRoots = [...extraRoots, { id, path: canonical }]
-                await permissions.setWorkspaceRoots(extraRoots)
-              }
-            }
-          } catch (error) {
-            if (!wasAlreadyUnrestricted) {
-              permissions?.setMode((modeBeforeUnrestricted ?? "auto") as never)
-              workModeControl?.setWorkMode(workModeBeforeUnrestricted ?? "DISCUSS")
-              mode = modeBeforeUnrestricted ?? "auto"
-              modeBeforeUnrestricted = null
-              workModeBeforeUnrestricted = null
-            }
-            app.showToast(
-              `Could not add workspace root: ${String((error as Error).message ?? error)}`,
-            )
-            return
-          } finally {
-            screen.close()
-            app.resume()
-          }
-        }
         // WorkMode EXECUTE (BUILD) agar ceiling DISCUSS tak menahan tulis.
         app.repaint()
         app.showToast(`${glyphs.unlock} ${t("tui.unrestrictedOn")}`)

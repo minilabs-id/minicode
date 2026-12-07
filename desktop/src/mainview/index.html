@@ -8,7 +8,8 @@
       content="default-src 'self' data: blob:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self';"
     />
     <title>Minicode</title>
-    <link rel="icon" type="image/svg+xml" href="./icons/app-icon.svg" />
+    <link rel="icon" type="image/svg+xml" href="./icons/minilabs.svg" />
+    <link rel="stylesheet" href="./bootstrap-icons.min.css" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -21,18 +22,14 @@
             class="icon-btn tb-btn"
             title="Sembunyikan sidebar (Ctrl+B)"
             aria-label="Sembunyikan sidebar"
-          ><span class="ms-icon" aria-hidden="true">chevron_left</span></button>
-          <span class="tb-brand">
-            <img class="brand-icon" src="./icons/app-icon.svg" width="15" height="15" alt="" />
-            <span>Minicode</span>
-          </span>
+          ><i class="bi bi-chevron-left bi-icon" aria-hidden="true"></i></button>
           <button
             id="tb-new-session"
             type="button"
             class="icon-btn tb-btn hidden"
             title="Mulai sesi baru (/new)"
             aria-label="Sesi baru"
-          ><span class="ms-icon" aria-hidden="true">add</span></button>
+          ><i class="bi bi-plus-lg bi-icon" aria-hidden="true"></i></button>
         </div>
         <div id="tb-drag" class="tb-drag electrobun-webkit-app-region-drag"></div>
         <div class="tb-right electrobun-webkit-app-region-no-drag">
@@ -42,21 +39,21 @@
             class="tb-win-btn"
             title="Perkecil"
             aria-label="Perkecil jendela"
-          ><span class="ms-icon" aria-hidden="true">remove</span></button>
+          ><i class="bi bi-dash-lg bi-icon" aria-hidden="true"></i></button>
           <button
             id="win-max"
             type="button"
             class="tb-win-btn"
             title="Perbesar"
             aria-label="Perbesar jendela"
-          ><span class="ms-icon" aria-hidden="true">crop_square</span></button>
+          ><i class="bi bi-square bi-icon" aria-hidden="true"></i></button>
           <button
             id="win-close"
             type="button"
             class="tb-win-btn close"
             title="Tutup"
             aria-label="Tutup jendela"
-          ><span class="ms-icon" aria-hidden="true">close</span></button>
+          ><i class="bi bi-x-lg bi-icon" aria-hidden="true"></i></button>
         </div>
       </header>
 
@@ -65,67 +62,44 @@
 
         <aside id="sidebar" class="app-sidebar" aria-label="Sidebar Minicode">
 
-        <div class="sidebar-controls">
-          <div class="sb-workspace-box">
-            <button
-              id="sb-workspace"
-              type="button"
-              class="sb-workspace-btn"
-              title="Pindah repositori (Ctrl+Shift+O)"
-              aria-haspopup="menu"
-              aria-expanded="false"
-            >
-              <span class="ms-icon sb-ws-icon" aria-hidden="true">folder</span>
-              <span class="sb-ws-info">
-                <span id="sb-cwd-label" class="sb-ws-name">—</span>
-                <span id="sb-cwd-path" class="sb-ws-path"></span>
-              </span>
-              <span class="ms-icon sb-ws-caret" aria-hidden="true">keyboard_arrow_down</span>
-            </button>
-            <div id="repo-menu" class="repo-menu hidden" role="menu" aria-label="Pilih repositori"></div>
-          </div>
+        <div class="sidebar-brand" aria-label="MiniLabs">
+          <img class="sidebar-brand-logo" src="./icons/minilabs.svg" width="28" height="28" alt="MiniLabs" />
         </div>
 
         <div id="sb-history" class="sb-history">
           <div id="sb-head" class="sb-sessions-head">
-            <span id="sb-head-label" class="sb-group-title sb-head-label">Riwayat Sesi</span>
-            <div id="sb-head-actions" class="sb-head-actions">
-              <button
-                id="sb-new-session"
-                type="button"
-                class="sb-head-icon-btn"
-                title="Mulai sesi baru (/new)"
-                aria-label="Sesi baru"
-              ><span class="ms-icon" aria-hidden="true">add</span></button>
-              <button
-                id="sb-search-toggle"
-                type="button"
-                class="sb-head-icon-btn"
-                title="Cari riwayat sesi"
-                aria-label="Cari riwayat sesi"
-                aria-expanded="false"
-              ><span class="ms-icon" aria-hidden="true">search</span></button>
-            </div>
+            <span id="sb-head-label" class="sb-group-title sb-head-label">Proyek</span>
             <div id="sb-search-wrap" class="sb-search-wrap hidden">
-              <span class="ms-icon" aria-hidden="true">search</span>
+              <i class="bi bi-search bi-icon" aria-hidden="true"></i>
               <input
                 id="sb-search"
                 type="search"
                 class="sb-search-input"
-                placeholder="Cari riwayat sesi..."
+                placeholder="Cari sesi..."
+                aria-label="Cari sesi"
                 spellcheck="false"
               />
+            </div>
+            <div id="sb-head-actions" class="sb-head-actions">
               <button
-                id="sb-search-close"
+                id="sb-add-project"
                 type="button"
-                class="sb-search-close"
-                title="Tutup pencarian (Esc)"
-                aria-label="Tutup pencarian"
-              ><span class="ms-icon" aria-hidden="true">close</span></button>
+                class="sb-head-icon-btn"
+                title="Tambah proyek (Ctrl+Shift+O)"
+                aria-label="Tambah proyek"
+              ><i class="bi bi-plus-lg bi-icon" aria-hidden="true"></i></button>
+              <button
+                id="sb-search-toggle"
+                type="button"
+                class="sb-head-icon-btn"
+                title="Cari sesi"
+                aria-label="Cari sesi"
+                aria-expanded="false"
+              ><i class="bi bi-search bi-icon" aria-hidden="true"></i></button>
             </div>
           </div>
 
-          <div id="sb-sessions" class="sidebar-sessions" role="list" aria-label="Riwayat Sesi"></div>
+          <div id="sb-sessions" class="sidebar-sessions" role="list" aria-label="Proyek"></div>
         </div>
 
         <div class="sidebar-footer">
@@ -135,7 +109,7 @@
             class="sb-settings-btn"
             title="Settings (Ctrl+,)"
             aria-label="Settings"
-          ><span class="ms-icon" aria-hidden="true">settings</span><span>Settings</span></button>
+          ><i class="bi bi-gear bi-icon" aria-hidden="true"></i><span>Settings</span></button>
         </div>
         <div
           id="sb-resizer"
@@ -145,7 +119,7 @@
           aria-label="Ubah lebar sidebar"
           aria-valuemin="180"
           aria-valuemax="440"
-          aria-valuenow="248"
+          aria-valuenow="280"
           tabindex="0"
           title="Seret untuk ubah lebar sidebar (klik ganda untuk reset)"
         ></div>
@@ -153,7 +127,14 @@
 
       <div class="app-main shell">
 
-        <main id="transcript" class="transcript" aria-live="polite"></main>
+        <main id="transcript" class="transcript"></main>
+        <div
+          id="transcript-live-status"
+          class="sr-only"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        ></div>
 
         <section class="dock">
           <button
@@ -162,7 +143,7 @@
             class="scroll-bottom-btn hidden"
             title="Gulir ke pesan terbaru"
             aria-label="Gulir ke pesan terbaru"
-          ><span class="ms-icon" aria-hidden="true">arrow_downward</span></button>
+          ><i class="bi bi-arrow-down bi-icon" aria-hidden="true"></i></button>
           <div id="dropdown" class="dropdown hidden" role="listbox"></div>
           <div id="outage-banner" class="outage-banner hidden" aria-live="polite"></div>
           <div id="toast" class="toast hidden"></div>
@@ -175,35 +156,36 @@
                 class="composer-input"
                 rows="1"
                 spellcheck="false"
-                placeholder="Ketik pesan, /command, atau @file..."
+                placeholder="Ketik pesan atau @file..."
               ></textarea>
               <div class="composer-actions">
                 <button
                   id="btn-attach"
                   type="button"
                   class="icon-btn"
-                  title="Lampirkan gambar (atau Ctrl+V screenshot)"
-                ><span class="ms-icon" aria-hidden="true">add</span></button>
+                  title="Lampirkan file (atau Ctrl+V screenshot)"
+                ><i class="bi bi-plus-lg bi-icon" aria-hidden="true"></i></button>
                 <button
                   id="btn-send-stop"
                   type="button"
                   class="send-btn"
                   title="Kirim pesan (Enter)"
-                ><span class="ms-icon" aria-hidden="true">play_arrow</span></button>
+              ><i class="bi bi-play-fill bi-icon" aria-hidden="true"></i></button>
               </div>
             </div>
+            <div id="composer-drop-overlay" class="composer-drop-overlay" aria-hidden="true"></div>
           </div>
 
           <footer id="footer" class="footer">
             <div class="footer-left">
-              <span id="f-timer" class="f-timer"><span class="ms-icon" aria-hidden="true">schedule</span><span>00:00:00</span></span>
-              <button id="f-workmode" type="button" class="f-btn f-workmode" title="Ganti WorkMode (Tab)"><span class="ms-icon" aria-hidden="true">chat_bubble</span><span>Discuss</span></button>
-              <button id="f-model" type="button" class="f-btn f-model" title="Pilih Model"><span class="ms-icon" aria-hidden="true">smart_toy</span><span class="f-btn-label">—</span></button>
+              <span id="f-timer" class="f-timer hidden"><span class="timer-value">00:00:00</span></span>
+              <button id="f-workmode" type="button" class="f-btn f-workmode" title="Ganti mode kerja (Tab)"><i class="bi bi-chat-dots bi-icon" aria-hidden="true"></i><span>Diskusi</span></button>
+              <button id="f-model" type="button" class="f-btn f-model" title="Pilih Model"><i class="bi bi-robot bi-icon" aria-hidden="true"></i><span class="f-btn-label">—</span></button>
             </div>
             <div class="footer-right">
-              <button id="f-bg" type="button" class="f-btn f-bg hidden" title="Buka sesi yang sedang berjalan di latar belakang"><span class="ms-icon spin" aria-hidden="true">progress_activity</span><span id="f-bg-label">Proses berjalan</span></button>
-              <span id="f-context" class="f-meta f-ctx"><span class="ms-icon" aria-hidden="true">donut_large</span><span>0%</span></span>
-              <button id="f-permmode" type="button" class="f-btn f-permmode" title="Ganti PermissionMode (Shift+Tab)"><span class="ms-icon" aria-hidden="true">verified_user</span><span>Auto</span></button>
+              <button id="f-bg" type="button" class="f-btn f-bg hidden" title="Buka sesi yang sedang berjalan di latar belakang"><i class="bi bi-arrow-repeat bi-icon spin" aria-hidden="true"></i><span id="f-bg-label">Proses berjalan</span></button>
+              <span id="f-context" class="f-meta f-ctx">0</span>
+              <button id="f-permmode" type="button" class="f-btn f-permmode" title="Ganti mode akses alat (Shift+Tab)">Otomatis</button>
             </div>
           </footer>
         </section>
@@ -211,7 +193,6 @@
       </div>
     </div>
 
-    <div id="sb-menu" class="sb-menu hidden" role="menu" aria-label="Menu sesi"></div>
     <div id="modal-backdrop" class="modal-backdrop hidden"></div>
     <div id="runtime-backdrop" class="modal-backdrop runtime hidden"></div>
     <script type="module" src="./index.js"></script>

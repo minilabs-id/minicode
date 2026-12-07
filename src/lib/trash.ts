@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { lstat, mkdir, readdir, realpath, rename, rm, stat } from "node:fs/promises"
-import { basename, join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { isPathOutsideRoot } from "../policy/jail.ts"
 
 // Soft-delete bersama untuk delete_file & move_file (backup overwrite).
@@ -42,11 +42,27 @@ async function ensureSafeTrashDir(root: string): Promise<string> {
 }
 
 export async function trashFile(root: string, abs: string): Promise<string> {
-  const dir = await ensureSafeTrashDir(root)
+  // Path di luar workspace utama disimpan di trash repo terdekat supaya tetap
+  // satu volume dan tidak mencampur file dari beberapa proyek ke trash utama.
+  const trashRoot = isPathOutsideRoot(abs, root) ? await nearestRepositoryRoot(abs) : root
+  const dir = await ensureSafeTrashDir(trashRoot)
   const dest = join(dir, `${randomUUID().slice(0, 8)}-${basename(abs)}`)
   await rename(abs, dest)
   await pruneTrash(dir).catch(() => {})
   return dest
+}
+
+async function nearestRepositoryRoot(abs: string): Promise<string> {
+  const fallback = dirname(resolve(abs))
+  let current = fallback
+  for (let depth = 0; depth < 64; depth += 1) {
+    const marker = await lstat(join(current, ".git")).catch(() => null)
+    if (marker) return current
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return fallback
 }
 
 async function pruneTrash(dir: string): Promise<void> {

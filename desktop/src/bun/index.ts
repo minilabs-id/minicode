@@ -9,7 +9,6 @@ import { basename } from "node:path"
 import type { MinicodeDesktopRPC } from "../shared/rpc.ts"
 import {
   DaemonManager,
-  discardStagedClipboardImage,
   formatWindowTitle,
   isAllowedExternalUrl,
   loadWindowFrame,
@@ -17,7 +16,6 @@ import {
   resolveDefaultDesktopCwd,
   saveLastDesktopCwd,
   saveWindowFrame,
-  stageClipboardImage,
 } from "./daemon-manager.ts"
 import { WorkspaceGrantSelections } from "./workspace-grants.ts"
 
@@ -89,18 +87,18 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
         } catch {}
         return { cancelled: false, state }
       },
-      pickImages: async () => {
+      pickFiles: async (params) => {
         const chosen = await Utils.openFileDialog({
           startingFolder: daemon.cwd,
-          allowedFileTypes: "png,jpg,jpeg,webp,gif",
           canChooseFiles: true,
           canChooseDirectory: false,
           allowsMultipleSelection: true,
         })
-        return { paths: chosen }
+        return daemon.pickAttachmentFiles(params.sid, chosen)
       },
-      stageClipboardImage: async (params) => stageClipboardImage(params),
-      discardStagedImage: async (params) => discardStagedClipboardImage(params.path),
+      stageClipboardImage: async (params) => daemon.stageClipboardAttachment(params),
+      stageDroppedFiles: async (params) => daemon.stageDroppedFiles(params),
+      discardAttachment: async (params) => daemon.discardAttachmentSelection(params.sid, params.selectionId),
       openWorkspace: async (params) => {
         const state = await daemon.openWorkspaceAndSession({
           cwd: params.cwd,

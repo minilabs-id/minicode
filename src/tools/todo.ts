@@ -296,23 +296,40 @@ function taskStatusToTodoStatus(status: TaskStatus): TodoStatus {
   }
 }
 
+/** Baca projection dari sumber canonical tanpa menulis file atau artefak plan. */
+function readCanonicalTodoView(sessionId: string, cwd: string): TodoItem[] | null {
+  const tasks = new TaskStore(cwd).listTasks(sessionId)
+  if (tasks.length === 0) return null
+  return [...tasks]
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+    .map((task) => {
+      const status = taskStatusToTodoStatus(task.status)
+      return {
+        content: task.title,
+        status,
+        ...(status === "blocked" ? { blockedReason: task.blockedReason ?? "blocked" } : {}),
+        taskId: task.id,
+      }
+    })
+}
+
+function tryReadCanonicalTodoView(sessionId: string, cwd: string): TodoItem[] | null {
+  try {
+    return readCanonicalTodoView(sessionId, cwd)
+  } catch (error) {
+    // Selaras dengan `hasCanonicalTasks`: domain error tetap terlihat, sementara
+    // store yang tak bisa dibuka membolehkan fallback ke view legacy.
+    if (error instanceof TaskError) throw error
+    return null
+  }
+}
+
 export async function syncTodoViewsFromTaskStore(
   sessionId: string,
   cwd: string,
 ): Promise<TodoItem[] | null> {
-  const tasks = new TaskStore(cwd).listTasks(sessionId)
-  if (!tasks.length) return null
-  const mapped: TodoItem[] = [...tasks]
-    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
-    .map((t: Task) => {
-      const status = taskStatusToTodoStatus(t.status)
-      return {
-        content: t.title,
-        status,
-        ...(status === "blocked" ? { blockedReason: t.blockedReason ?? "blocked" } : {}),
-        taskId: t.id,
-      }
-    })
+  const mapped = readCanonicalTodoView(sessionId, cwd)
+  if (!mapped) return null
   await saveTodos(sessionId, mapped, cwd)
   await savePlanSnapshot(sessionId, mapped, cwd).catch(() => {})
   return mapped
@@ -794,7 +811,7 @@ export const todoWriteTool: Tool = {
   name: "todo_write",
   // v7.33 (wire contract): tag PLAN (todo = rencana, bukan file/memori).
   description:
-    "PLAN: Write or patch the todo list (use updates:[{taskId,status}] for delta status updates, or todos as a full list, never a delta). Keep one item in_progress. New items: OMIT `taskId` (auto-assigned). Updating existing items via todos: call `todo_read` and echo exact `taskId` (ids are never invented; id-less full list auto-repairs only on exact content+count match, else REJECTED). Never reopen completed/cancelled tasks; claim completed only with passing verification (otherwise REFUSED → blocked).",
+    "PLAN: Call todo_read before changing existing tasks; echo their canonical taskIds unchanged, never invent IDs. Prefer delta writes: use updates:[{taskId,status}] for existing tasks and add:[{content,status}] for new tasks; this avoids resending the full list. Use todos only to initialize or reorder the full list, preserving every existing taskId. New items omit taskId (auto-assigned). Keep one item in_progress. Never reopen completed/cancelled tasks; completed without passing verification becomes blocked.",
   parameters: {
     type: "object",
     properties: {
@@ -844,15 +861,32 @@ export const todoWriteTool: Tool = {
           additionalProperties: false,
         },
       },
+      add: {
+        type: "array",
+        description: "append new tasks without resending existing tasks or their taskIds",
+        items: {
+          type: "object",
+          properties: {
+            content: { type: "string", description: "short, actionable task item" },
+            status: {
+              type: "string",
+              enum: ["pending", "in_progress", "completed", "cancelled"],
+            },
+          },
+          required: ["content", "status"],
+          additionalProperties: false,
+        },
+      },
     },
     required: [],
     additionalProperties: false,
   },
-  async execute({ todos, updates }, ctx) {
+  async execute({ todos, updates, add }, ctx) {
     ctx.signal.throwIfAborted()
-    if ((todos !== undefined) === (updates !== undefined)) {
+    const hasDelta = updates !== undefined || add !== undefined
+    if ((todos !== undefined && hasDelta) || (todos === undefined && !hasDelta)) {
       throw new Error(
-        "provide either todos (full list) or updates (delta status patches), not both or neither",
+        "provide either todos (full list) or delta fields updates/add, not both or neither",
       )
     }
     // PHASE 4A.4B - bind ONCE, before the first await. `sessionId` and `cwd` are
@@ -866,12 +900,16 @@ export const todoWriteTool: Tool = {
     const rawDeclaredCompleted = new Set<number>()
     let list: TodoItem[]
 
-    if (updates !== undefined) {
-      if (!Array.isArray(updates) || updates.length === 0) {
-        throw new Error("updates must be a non-empty array")
-      }
+    if (updates !== undefined && (!Array.isArray(updates) || updates.length === 0)) {
+      throw new Error("updates must be a non-empty array")
+    }
+    if (add !== undefined && (!Array.isArray(add) || add.length === 0)) {
+      throw new Error("add must be a non-empty array")
+    }
+
+    if (hasDelta) {
       const patchById = new Map<string, TodoStatus>()
-      for (const raw of updates) {
+      for (const raw of updates ?? []) {
         if (!raw || typeof raw !== "object") continue
         const u = raw as { taskId?: unknown; status?: unknown }
         if (!isTaskId(u.taskId)) {
@@ -885,13 +923,21 @@ export const todoWriteTool: Tool = {
         }
         patchById.set(u.taskId, u.status as TodoStatus)
       }
-      if (patchById.size === 0) throw new Error("updates must be a non-empty array")
+      if (updates !== undefined && patchById.size === 0) {
+        throw new Error("updates must be a non-empty array")
+      }
 
-      const existing = await loadTodos(sessionId, cwd)
-      if (existing.length === 0) {
-        const msg = hasCanonicalTasks(cwd, sessionId)
-          ? "canonical tasks exist on disk; call todo_read first to fetch their taskIds."
-          : "no existing todos yet; provide initial items via `todos` first."
+      const canonical = tryReadCanonicalTodoView(sessionId, cwd)
+      const hasStoredTasks = canonical !== null || hasCanonicalTasks(cwd, sessionId)
+      // TaskStore is authoritative. Build the delta base from it whenever it
+      // exists; stale or missing JSON projections must not reject valid IDs or
+      // overwrite newer canonical status. This is read-only preflight: the
+      // projection is persisted only after the whole delta validates.
+      const existing = canonical ?? (await loadTodos(sessionId, cwd))
+      if (updates !== undefined && existing.length === 0) {
+        const msg = hasStoredTasks
+          ? "canonical tasks could not be loaded; call todo_read and retry with the returned taskIds."
+          : "no existing todos yet; omit updates and create the initial list with `todos` or `add`."
         throw new TaskError("TASK_IDENTITY_REQUIRED", msg)
       }
       const knownIds = new Set(
@@ -928,6 +974,35 @@ export const todoWriteTool: Tool = {
             : item,
         )
       }
+      if (add !== undefined) {
+        if (existing.length + add.length > LIMITS.TODO_MAX_ITEMS) {
+          throw new Error(`todo list limit is ${LIMITS.TODO_MAX_ITEMS}; delta would exceed it`)
+        }
+        const additionBaseIndex = list.length
+        let validAdditionIndex = 0
+        for (const raw of add.slice(0, LIMITS.TODO_MAX_ITEMS)) {
+          if (!raw || typeof raw !== "object") continue
+          const item = raw as { content?: unknown; status?: unknown }
+          if (!String(item.content ?? "").trim()) continue
+          if (item.status === "completed") {
+            rawDeclaredCompleted.add(additionBaseIndex + validAdditionIndex)
+          }
+          validAdditionIndex++
+        }
+        const additions = normalizeTodos(add, evidence)
+        list = [...list, ...additions]
+        const activeIndex = list.reduce(
+          (found, item, index) => (item.status === "in_progress" ? index : found),
+          -1,
+        )
+        if (activeIndex !== -1) {
+          list = list.map((item, index) =>
+            index !== activeIndex && item.status === "in_progress"
+              ? { ...item, status: "pending" as const }
+              : item,
+          )
+        }
+      }
     } else {
       // Indeks item valid (setelah pemangkasan content kosong, persis urutan
       // `normalizeTodos`) yang diajukan `completed` oleh model. Dipakai saat
@@ -960,7 +1035,12 @@ export const todoWriteTool: Tool = {
     // PLACEMENT. Ini tetap SEBELUM `saveTodos`: penolakan adalah no-op penuh
     // (tanpa JSON, TaskStore, alokasi id, atau plan). Saat repair berhasil,
     // `list` sudah ber-identity sehingga sync kanonik di bawah berjalan normal.
-    if (list.length > 0 && !hasCanonicalIdentity(list) && hasCanonicalTasks(cwd, sessionId)) {
+    if (
+      todos !== undefined &&
+      list.length > 0 &&
+      !hasCanonicalIdentity(list) &&
+      hasCanonicalTasks(cwd, sessionId)
+    ) {
       const tasks = new TaskStore(cwd).listTasks(sessionId)
       const repaired = repairIdlessFullDeclaration(list, tasks)
       if (repaired) {
@@ -1113,14 +1193,14 @@ export const todoWriteTool: Tool = {
           // Audit deep: sama seperti jalur sync — bila tak ada id sah yang
           // bisa disebut, jangan menyarankan "those ids". Katakan sekali agar
           // jalur perbaikan yang diiklankan benar-benar bisa dijalankan.
-          const idsHint =
-            validIds.length > 0
-              ? `Valid taskIds now: ${validIds.join(", ")}. Call todo_read and re-send using exactly those ids; never invent a taskId.`
-              : `No canonical taskIds — re-send with no taskId (omit every taskId); never invent one.`
           throw new TaskError(
             "TASK_PERSISTENCE_FAILURE",
             `TaskStore committed the canonical tasks but the todo JSON write failed ` +
-              `(${(saveErr as Error).message}). ${idsHint}`,
+              `(${(saveErr as Error).message}). The new task is already committed; do not repeat ` +
+              `add, or it may create a duplicate. Call todo_read to reload the canonical list, ` +
+              (validIds.length > 0
+                ? `then use updates or the exact taskIds returned (${validIds.join(", ")}).`
+                : `then inspect the returned canonical state before writing again.`),
           )
         }
       }
@@ -1154,14 +1234,15 @@ export const todoWriteTool: Tool = {
 export const todoReadTool: Tool = {
   name: "todo_read",
   // v7.33 (wire contract): tag PLAN.
-  description: "PLAN: Read the current todo list (the last state written by todo_write).",
+  description:
+    "PLAN: Read the current todo list from canonical tasks when available, otherwise from the saved todo view.",
   parameters: { type: "object", properties: {}, additionalProperties: false },
   async execute(_args, ctx) {
     ctx.signal.throwIfAborted()
     // PHASE 4A.4B - same single entry capture as the write path. A concurrent
     // write rebinding the global must not decide which session this read observes.
     const { sessionId, cwd } = todoOperationContext(ctx)
-    const list = await loadTodos(sessionId, cwd)
+    const list = tryReadCanonicalTodoView(sessionId, cwd) ?? (await loadTodos(sessionId, cwd))
     if (list.length === 0) return "(no todos yet — use todo_write to create one)"
     return renderTodos(list)
   },

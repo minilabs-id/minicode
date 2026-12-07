@@ -19,7 +19,7 @@ import {
   sanitizeWindowFrame,
   saveWindowFrame,
   stageClipboardImage,
-  stagePromptImageAttachments,
+  stagePromptAttachments,
 } from "../src/bun/daemon-manager.ts"
 
 setDefaultTimeout(35_000)
@@ -249,7 +249,7 @@ describe("DaemonManager — background daemon lifecycle", () => {
     }
   })
 
-  test("stagePromptImageAttachments menyalin lampiran ke .minicode/attachments workspace dan bootstrap tanpa provider mengembalikan noProvider", async () => {
+  test("stagePromptAttachments menyalin semua jenis lampiran ke workspace dan bootstrap tanpa provider mengembalikan noProvider", async () => {
     const { dir, home } = makeEnv()
     writeFileSync(join(home, ".minicode", "config.json"), JSON.stringify({ providers: [] }), "utf8")
 
@@ -262,7 +262,7 @@ describe("DaemonManager — background daemon lifecycle", () => {
     const wsInner = join(dir, "in-ws.png")
     writeFileSync(wsInner, Buffer.from(onePxPngBase64, "base64"))
 
-    const moved = stagePromptImageAttachments(dir, "s-img", [staged.path!, wsInner])
+    const moved = stagePromptAttachments(dir, "s-img", [staged.path!, wsInner])
     expect(moved.error).toBeUndefined()
     expect(moved.paths).toHaveLength(2)
     expect(resolve(moved.paths[0]!).startsWith(resolve(join(dir, ".minicode", "attachments", "s-img")))).toBe(true)
@@ -270,16 +270,24 @@ describe("DaemonManager — background daemon lifecycle", () => {
     expect(existsSync(staged.path!)).toBe(false)
     expect(resolve(moved.paths[1]!)).toBe(resolve(wsInner))
 
-    const missing = stagePromptImageAttachments(dir, "s-img", [join(dir, "not-found.png")])
+    const missing = stagePromptAttachments(dir, "s-img", [join(dir, "not-found.png")])
     expect(missing.paths).toEqual([])
-    expect(missing.error).toContain("Gagal menyiapkan lampiran gambar")
+    expect(missing.error).toContain("Gagal menyiapkan lampiran berkas")
 
     const blockedRoot = join(dir, "blocked")
     writeFileSync(blockedRoot, "not-a-directory", "utf8")
-    const blocked = stagePromptImageAttachments(blockedRoot, "s-img", [wsInner])
+    const blocked = stagePromptAttachments(blockedRoot, "s-img", [wsInner])
     expect(blocked.paths).toEqual([])
-    expect(blocked.error).toContain("Gagal menyiapkan lampiran gambar")
+    expect(blocked.error).toContain("Gagal menyiapkan lampiran berkas")
     expect(blocked.error).not.toContain(wsInner)
+
+    const wsText = join(home, "notes.txt")
+    writeFileSync(wsText, "lampiran uji", "utf8")
+    const movedText = stagePromptAttachments(dir, "s-files", [wsText])
+    expect(movedText.error).toBeUndefined()
+    expect(movedText.paths).toHaveLength(1)
+    expect(movedText.paths[0]).toEndWith(".txt")
+    expect(existsSync(movedText.paths[0]!)).toBe(true)
 
     // discardStagedClipboardImage hanya boleh menghapus berkas di folder temp desktop.
     expect(discardStagedClipboardImage(wsInner).ok).toBe(false)

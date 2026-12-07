@@ -1,7 +1,7 @@
 // MiniCore — public surface. Everything the kernel exposes intentionally.
 // Providers, tools, memory, UI, and storage live outside this file.
 
-export type { Message, UserMessage, AssistantMessage, ToolResult, ToolCall, Content, ContentPart } from "./types.ts";
+export type { Message, UserMessage, AssistantMessage, ToolResult, ToolCall, ToolOutcome, Content, ContentPart } from "./types.ts";
 export { AgentError, ProviderError, abortError } from "./errors.ts";
 export type { AgentErrorKind, ProviderErrorCategory, RecoveryAction } from "./errors.ts";
 export type { ModelProvider, StreamRequest, ProviderEvent, FinishReason } from "./provider.ts";

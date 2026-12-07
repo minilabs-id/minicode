@@ -90,6 +90,8 @@ export interface ProviderEntry {
   providerHint?: string
   /** Knob generik reasoning effort — dipetakan per-wire (openai reasoning_effort, anthropic thinking, gemini). */
   reasoningEffort?: "low" | "medium" | "high"
+  /** Override reasoning effort per model; nilai lama `reasoningEffort` menjadi fallback. */
+  reasoningEfforts?: Record<string, "low" | "medium" | "high">
   /**
    * Sumber kredensial. `oauth` = ambil access token dari `~/.minicode/auth.json`
    * saat runtime, jangan simpan di config (config bisa ikut ter-commit).
@@ -259,9 +261,20 @@ export function normalizeConfig(raw: unknown): MinicodeConfig {
           const models = Array.isArray(p.models)
             ? p.models.filter((m): m is string => typeof m === "string" && m.length > 0)
             : []
+          const rawEfforts = (p as { reasoningEfforts?: unknown }).reasoningEfforts
+          const reasoningEfforts: Record<string, "low" | "medium" | "high"> = {}
+          if (rawEfforts && typeof rawEfforts === "object" && !Array.isArray(rawEfforts)) {
+            for (const [model, effort] of Object.entries(rawEfforts as Record<string, unknown>)) {
+              if (model && (effort === "low" || effort === "medium" || effort === "high")) {
+                reasoningEfforts[model] = effort
+              }
+            }
+          }
           return {
             ...p,
             models,
+            reasoningEfforts:
+              Object.keys(reasoningEfforts).length > 0 ? reasoningEfforts : undefined,
             contextWindows:
               contextWindows && Object.keys(contextWindows).length > 0 ? contextWindows : undefined,
             ...normalizeCapacityExtras(p, contextWindows),

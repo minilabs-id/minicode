@@ -199,11 +199,14 @@ export const editTool: Tool = {
   // for small", "prefer apply_patch for multiple", "prefer edit for small"),
   // sehingga model tak punya aturan deterministik saat memilih tool.
   description:
-    "FILE EDIT: Replace text in one file. 1 change → edit; ≥2 changes in one file → apply_patch; full rewrite/new file → write_file. Every search block must match exactly once — add surrounding lines if ambiguous. Whitespace/indentation fuzzy-tolerated. Workspace-only; secrets (.env, .ssh, node_modules, .minicode/hooks/) blocked (.minicode/ state allowed except sessions.db/config).",
+    "FILE EDIT: Replace text in one file. 1 change → edit; ≥2 changes in one file → apply_patch; full rewrite/new file → write_file. Every search block must match exactly once — add surrounding lines if ambiguous. Whitespace/indentation fuzzy-tolerated. Normally workspace-only; unrestricted accepts absolute or ../ paths to any repo/folder. Secrets (.env, .ssh, node_modules, .minicode/hooks/) stay blocked.",
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "path relative to the workspace (e.g. src/a.ts)" },
+      path: {
+        type: "string",
+        description: "file path in the workspace; unrestricted also accepts absolute paths and ../",
+      },
       oldString: {
         type: "string",
         description: "exact existing text to be replaced (must match once)",

@@ -44,7 +44,7 @@ bahasa user (`/lang`).
 
 Alias (jalan, tidak diiklankan di `/help`): `/models` → `/model`, `/providers` → `/provider`, `/usage` & `/cost` → `/status`, `/resume [id]` → `/sessions [id]`, `/quit`. Nama lama `/sync`, `/work-mode`, `/history`, `/compact`, `/thinking`, `/expand`, `/minimize`, dan `/fold` sudah pensiun (tidak ada alias) — `/help` dan pesan did-you-mean menuntun ke penggantinya.
 
-Perintah tersembunyi (sengaja tak tampil di `/help`/dropdown, per-sesi): `/unrestric` — jembatan jail luar workspace + bash-guard + allowlist dibuka, kredensial git sempit diteruskan, tetapi file sensitif (`.env`/`auth.json`/kredensial daemon) dan `.minicode/hooks/**` tetap ditolak — state `.minicode/` sendiri boleh ditulis sejak 2026-11-23; gerbang = kepercayaan operator (toggle; footer menampilkan `○` merah). Detail di [Keamanan](security.md).
+Perintah tersembunyi (sengaja tak tampil di `/help`/dropdown, per-sesi): `/unrestric` mengaktifkan `UNRESTRICTED + EXECUTE`. Shell dipercaya penuh di host dan melewati bash-guard/allowlist; tool file/search/Git dapat memakai path absolut atau relatif `..` untuk mengakses repo/folder lain tanpa grant tambahan. Tool file tetap menolak file sensitif (`.env`/`auth.json`/kredensial daemon) dan `.minicode/hooks/**`; `code_run` tetap membutuhkan backend sandbox. Root tambahan (maksimal 4) opsional sebagai alias. Gerbang = kepercayaan operator; footer menampilkan `○` merah. Detail di [Policy & Sandbox](policy-sandbox.md#unrestricted-dan-workspace-roots-tambahan).
 
 Did-you-mean: typo `/sessoons` → `Did you mean /sessions?` (jarak ≤ 2).
 

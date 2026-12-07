@@ -1,6 +1,6 @@
 # Dokumentasi MiniCode
 
-MiniCode adalah coding agent terminal berbasis kernel MiniCore: jalur interaktif memakai TUI fullscreen dengan chat kolom tengah tanpa sidebar; jalur one-shot/otomatis menulis ke scrollback atau stream mesin. Rincian perilaku terkini (baris live tool transien ikut tail dengan ratchet `scrollBack` per turn; history chat committed tetap kebal; rekap statis tanpa `└`, teks gagal tool ringkas, label locale OS, composer dua baris, bracketed paste, auto-update diagnostik) ada di [Kontrak Terminal](TERMINAL_CONTRACT.md).
+MiniCode menyediakan CLI/TUI dan aplikasi Desktop Electrobun di atas kernel MiniCore serta daemon sesi. TUI interaktif memakai layar penuh dengan kolom chat tengah; Desktop memakai WebView dan typed RPC ke proses host/daemon. One-shot dan otomasi menulis ke scrollback atau stream mesin. Kontrak TUI ada di [Kontrak Terminal](TERMINAL_CONTRACT.md), sedangkan peta hubungan CLI, kernel, daemon, Desktop, serta MCP ada di [Arsitektur](architecture.md).
 
 ## Mulai
 

@@ -69,4 +69,4 @@ Batas konteks dibaca per model dari `providers[].contextWindows` (exact model ID
 
 System prompt memuat repo-map regex (9 bahasa) + fallback LSP `workspace/symbol`. Cache `.minicode/repomap.json` (sig mtime). File diurut import-graph (60 files, 2.5k chars). `MINICODE_REPOMAP=regex` skip LSP. Tree-sitter sengaja tidak dipakai (alasan tercatat di `src/repo/repomap.ts`).
 
-Telemetry `.minicode/traces.jsonl` — satu baris per run (tokens, steps, cost, durasi); prompt di-scrub; chmod 600; rotate 1000 baris. Opt-out `MINICODE_TELEMETRY=0`. `minicode stats` tampilkan deny-rate dari `step-traces.jsonl`.
+Telemetry `.minicode/traces.jsonl` — satu baris per run (tokens, steps, cost, durasi); prompt di-scrub; chmod 600; rotate 1000 baris. Opt-out `MINICODE_TELEMETRY=0`. `step-traces.jsonl` mencatat satu kategori outcome per tool untuk menghitung denominator dan frekuensi success/empty/failure/cancelled/timeout_unknown; `minicode stats` merangkum kategorinya bersama deny-rate.

@@ -1,21 +1,18 @@
-// v7.35 — protokol todo_write diajarkan di wire contract, bukan hanya lewat
-// error. Sesi audit ef40d265 mengirim full-declaration tanpa taskId dan kena
-// TASK_IDENTITY_REQUIRED; deskripsi lama hanya bilang "Omit for a new task"
-// tanpa mengatakan WAJIB todo_read dulu untuk item yang sudah ada.
+// Kontrak todo_write diajarkan langsung pada schema yang dikirim ke model:
+// baca identitas kanonik, pilih delta atau daftar penuh, dan patuhi gerbang.
 
 import { expect, test } from "bun:test"
 import { todoWriteTool } from "../src/tools/todo.ts"
 
-test("todo_write: deskripsi mengajarkan todo_read + echo taskId sebelum re-send", () => {
+test("todo_write: deskripsi mengajarkan todo_read + echo taskId sebelum perubahan", () => {
   const d = todoWriteTool.description
   expect(d).toContain("todo_read")
   expect(d).toContain("taskId")
-  expect(d).toContain("REJECTED")
-  expect(d.toLowerCase()).toContain("never invented")
+  expect(d).toContain("never invent IDs")
 })
 
-test("todo_write: tetap menyatakan aturan full-declaration & verification gate", () => {
+test("todo_write: menjelaskan kapan memakai daftar penuh dan aturan verification gate", () => {
   const d = todoWriteTool.description
-  expect(d).toContain("full list, never a delta")
-  expect(d).toContain("REFUSED")
+  expect(d).toContain("Use todos only to initialize or reorder the full list")
+  expect(d).toContain("completed without passing verification becomes blocked")
 })

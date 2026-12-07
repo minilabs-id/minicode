@@ -166,6 +166,25 @@ Disetujui pemilik (2026-11-27) di atas kontrak `v0.52.1` tanpa mengubah geometri
 2. **Agregat `✦` per putaran (`wave`) & riwayat tetap di atas.** Setiap gelombang delegasi `delegate_task` membuat dan memperbarui baris `✦ N sub agent · T tool · F failed` sendiri. Saat gelombang masih berjalan dan sebagian sub-agent sudah selesai, baris tersebut menampilkan progres aktif (`✦ N sub agent (R running · D done) · …` / `(R berjalan · D selesai)`), lalu kembali bersih `✦ N sub agent · …` setelah seluruh root gelombang selesai. Saat putaran lama selesai dan putaran baru dimulai dalam turn yang sama, putaran lama tetap tertinggal di atas beserta baris kegagalan `delegate_task` berlabel tugasnya, sementara putaran baru membuka blok `✦` + live root putaran baru di bawahnya setelah satu jeda baris kosong (dan antar-baris aktivitas di dalam blok tetap rapat tanpa jeda kosong berulang).
 3. **Label tugas & diagnosis kegagalan.** `extractIntent()` merangkum frasa pertama `args.prompt` ketika `delegate_task` dipanggil tanpa `name`; `getPresentationSnapshot()` meneruskan `intent` ke `UiPresentationActivity` dan `minicode:child-link` non-placeholder menyinkronkan `activity.label` ke induk; `cleanDelegateRole()` memblokir placeholder `"delegate_task"` dan `"sub-agent (…) done:"`; `deriveSupersedes()` mencegah `delegate_task` berbeda tugas menimpa kegagalan putaran sebelumnya; serta `friendlyToolFailureTag()`/`agentFailureReason()` mengklasifikasikan `step limit reached` sebagai `stepLimit` (`step limit`/`batas langkah`).
 
+## Perubahan 2026-12-07 — `/unrestric` tanpa dialog tambahan
+
+Perintah TUI `/unrestric` dan alias `/unrestrict` langsung mengubah permission
+mode dan WorkMode tanpa membuka form/popup workspace root. Dalam
+`UNRESTRICTED + EXECUTE`, path absolut dan relatif `..` dapat menunjuk repo/folder
+lain tanpa grant root tambahan; grant yang sudah ada tetap bisa dipakai sebagai
+alias. Peta proteksi: `test/cli-regression.test.ts` menguji semantik grant
+runtime; `test/unrestricted-mode.test.ts`, `test/unrestricted-tools.test.ts`,
+dan `test/tool-context.test.ts` mengunci akses lintas-repo serta batas mode.
+
+## Perubahan 2026-12-07 — kategori outcome `minicode stats`
+
+`minicode stats` menambahkan frekuensi `success`, `empty`, `failure`,
+`cancelled`, `timeout_unknown`, dan `unclassified` ke baris ringkasan manusia
+serta `steps.outcomeCounts` pada `--json`. Ini hanya merangkum trace lokal; isi
+output tool tidak dimasukkan ke hitungan. Peta proteksi: `test/harness-p3.test.ts`
+menguji agregasi trace; pemformatan teks command `stats` belum punya assertion
+langsung.
+
 ## Perubahan v0.52.1 (perbaikan UI/UX & keterbacaan warna tema — amandemen atas v0.51)
 
 Entri ini menjaga seluruh geometri frame v0.43/v0.51 (termasuk bingkai `#36383E` dan palet gelap tunggal) tetap utuh dan menambal lima butir perilaku/visual pada runtime TUI & renderer:

@@ -322,8 +322,8 @@ export async function assertSafeWriteTarget(
   const realAbs = fileReal ?? resolve(realDir, basename(abs))
   if (!relaxed && isPathOutsideRoot(realAbs, realRoot))
     throw new Error(`symlink points outside workspace: ${abs}`)
-  if (!relaxed && isSensitive(realAbs)) throw new Error(`blocked sensitive file: ${abs}`)
-  if (!relaxed && isOwnedHook(realAbs)) throw new Error(`blocked hook path: ${abs}`)
+  if (isSensitive(realAbs)) throw new Error(`blocked sensitive file: ${abs}`)
+  if (isOwnedHook(realAbs)) throw new Error(`blocked hook path: ${abs}`)
   return realAbs
 }
 

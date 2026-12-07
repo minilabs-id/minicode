@@ -31,7 +31,7 @@ async function resolveOptionalGraphPath(
   if (!relaxed && isPathOutsideRoot(trimmed, sessionRoot)) {
     throw new Error(`path outside workspace: ${trimmed}`)
   }
-  if (!relaxed && isSensitive(trimmed)) {
+  if (isSensitive(trimmed)) {
     throw new Error(`blocked sensitive file: ${trimmed}`)
   }
   const abs = isAbsolute(trimmed) ? resolve(trimmed) : resolve(root, trimmed)
@@ -41,7 +41,7 @@ async function resolveOptionalGraphPath(
   ) {
     throw new Error(`path outside workspace: ${trimmed}`)
   }
-  if (!relaxed && isSensitiveReal(abs, sessionRoot)) {
+  if (isSensitiveReal(abs, sessionRoot)) {
     throw new Error(`blocked sensitive file: ${trimmed}`)
   }
   const rel = normalizeRepoPath(relative(root, abs))
@@ -72,7 +72,7 @@ export const depGraphTool: Tool = {
       path: {
         type: "string",
         description:
-          "file or directory path relative to the workspace root (required for file/impact)",
+          "file or directory path relative to cwd (required for file/impact); unrestricted can use an absolute cwd outside the workspace",
       },
       depth: {
         type: "number",
@@ -84,7 +84,8 @@ export const depGraphTool: Tool = {
       },
       cwd: {
         type: "string",
-        description: "workspace directory (default: session root)",
+        description:
+          "workspace directory (default: session root); unrestricted accepts an absolute path or ../",
       },
     },
     required: [],

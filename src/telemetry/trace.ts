@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs"
 import { appendFile, chmod, mkdir, readFile, unlink } from "node:fs/promises"
 import { join, resolve } from "node:path"
+import type { ToolOutcome } from "#minicore/core/types.ts"
 import { LIMITS } from "../constants.ts"
 import { atomicWriteText } from "../lib/atomic-write.ts"
 import { scrubSecrets } from "../policy/scrub.ts"
@@ -65,6 +66,10 @@ export interface StepTrace {
   tool?: string
   toolCallId?: string
   ok?: boolean
+  /** Kategori mesin untuk agregasi frekuensi tanpa menyimpan output tool. */
+  outcome?: ToolOutcome["status"]
+  /** Kode kategori aman (mis. `timeout`, `no_match`, `exit_1`). */
+  outcomeCode?: string
   /** true bila hasil diawali "permission denied"/"permission error". */
   denied?: boolean
   /** alasan deny yang sudah dinormalisasi (mis. bash-guard, jail, allowlist). */
@@ -170,9 +175,8 @@ export function denyReasonOf(result: { isError?: boolean; content: unknown }): s
   return reason.slice(0, 40)
 }
 
-// [Audit 2026-12-02 / R8] Baris trace untuk hasil gate (deny permission atau
-// validasi argumen) yang tidak punya `execution:*`. Fungsi murni (selain
-// timestamp default) agar bisa diuji tanpa createCliSession.
+// Baris trace untuk hasil gate yang tidak punya `execution:*`, termasuk tool
+// tak dikenal dan kegagalan validasi. Fungsi murni (selain timestamp default).
 export function buildGateToolTraceRows(input: {
   sessionId: string
   runId?: string
@@ -185,6 +189,7 @@ export function buildGateToolTraceRows(input: {
       name: string
       isError?: boolean
       content: unknown
+      outcome?: ToolOutcome
     }[]
   }
   tracedIds: Set<string>
@@ -206,7 +211,6 @@ export function buildGateToolTraceRows(input: {
     const content = typeof result.content === "string" ? result.content : resultText(result.content)
     const denied = classifyToolResult({ isError: true, content }) === "denied"
     const invalid = content.trimStart().startsWith("invalid arguments:")
-    if (!denied && !invalid) continue
     input.tracedIds.add(id)
     const call = calls.get(id)
     rows.push({
@@ -219,8 +223,14 @@ export function buildGateToolTraceRows(input: {
       tool: result.name,
       toolCallId: id,
       ok: false,
+      outcome: result.outcome?.status ?? "failure",
+      ...(result.outcome?.code ? { outcomeCode: result.outcome.code } : {}),
       ...(denied ? { denied: true } : {}),
-      denyReason: denied ? denyReasonOf({ isError: true, content }) : "invalid-arguments",
+      ...(denied
+        ? { denyReason: denyReasonOf({ isError: true, content }) }
+        : invalid
+          ? { denyReason: "invalid-arguments" }
+          : {}),
       args: summarizeArgs(call?.args),
       sandbox: input.sandbox ?? process.env.MINICODE_SANDBOX ?? "none",
       ...(input.totalTokens !== undefined ? { totalTokens: input.totalTokens } : {}),
@@ -436,6 +446,7 @@ export interface StepSummary {
   denyRate: number
   topDenied: { tool: string; n: number }[]
   topErrors: { tool: string; n: number }[]
+  outcomeCounts: Record<ToolOutcome["status"], number> & { unclassified: number }
   sandboxes: string[]
   topDenyReasons: { reason: string; n: number }[]
   /** F1.2: max totalTokens antar baris = taksiran akhir kumulatif sesi.
@@ -452,14 +463,28 @@ export function summarizeStepTraces(rows: StepTrace[]): StepSummary {
   const errBy = new Map<string, number>()
   const reasonBy = new Map<string, number>()
   const sandboxes = new Set<string>()
+  const outcomeCounts: StepSummary["outcomeCounts"] = {
+    success: 0,
+    empty: 0,
+    failure: 0,
+    cancelled: 0,
+    timeout_unknown: 0,
+    unclassified: 0,
+  }
   let peakTotalTokens = 0
   for (const t of tools) {
     const name = t.tool ?? "?"
+    const outcome =
+      t.outcome ?? (t.ok === true ? "success" : t.ok === false || t.denied ? "failure" : undefined)
+    if (outcome) outcomeCounts[outcome]++
+    else outcomeCounts.unclassified++
     if (t.denied) {
       denied++
       deniedBy.set(name, (deniedBy.get(name) ?? 0) + 1)
       const r = t.denyReason ?? "unknown"
       reasonBy.set(r, (reasonBy.get(r) ?? 0) + 1)
+    } else if (outcome === "cancelled") {
+      // Cancellation is terminal, but it is not a tool execution failure.
     } else if (t.ok === false) {
       errors++
       errBy.set(name, (errBy.get(name) ?? 0) + 1)
@@ -491,6 +516,7 @@ export function summarizeStepTraces(rows: StepTrace[]): StepSummary {
     denyRate: tools.length ? denied / tools.length : 0,
     topDenied: top(deniedBy),
     topErrors: top(errBy),
+    outcomeCounts,
     sandboxes: [...sandboxes],
     topDenyReasons: topReason,
     peakTotalTokens,

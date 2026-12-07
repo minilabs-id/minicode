@@ -365,7 +365,7 @@ async function collectGrepCandidates(opts: {
       const rel = relative(opts.root, full).replace(/\\/g, "/")
       if (isIgnored(rel, opts.ignoreMatchers)) continue
       if (e.isDirectory()) {
-        if (!opts.relaxed && isSensitive(full)) continue
+        if (isSensitive(full)) continue
         await walk(full)
         continue
       }
@@ -857,7 +857,7 @@ async function inspectGrepTarget(
     throw new Error(`path outside workspace: ${rawTarget}`)
   }
   const relToSession = relative(sessionRoot, targetAbs).replace(/\\/g, "/") || "."
-  if (!relaxed && (isSensitive(targetAbs) || isSensitive(relToSession))) {
+  if (isSensitive(targetAbs) || isSensitive(relToSession)) {
     throw new Error(`cannot search sensitive file: ${rawTarget}`)
   }
   const targetSt = await stat(targetAbs).catch(() => null)
@@ -866,7 +866,7 @@ async function inspectGrepTarget(
   if (!relaxed && isRealPathOutsideRoot(realTarget, sessionRoot)) {
     throw new Error(`path outside workspace: ${rawTarget}`)
   }
-  if (!relaxed && isSensitive(realTarget)) {
+  if (isSensitive(realTarget)) {
     throw new Error(`cannot search sensitive file: ${rawTarget}`)
   }
   const relToBase = relative(baseRootRoot, targetAbs).replace(/\\/g, "/") || relToSession
@@ -897,7 +897,7 @@ async function resolveGrepTargets(
     } else if (/\s/.test(rawPath)) {
       // Model kerap mengirim multi-direktori ala CLI (mis. `path: "src cli"`):
       // cek nama harfiah dulu; hanya pecah spasi jika seluruh tokennya ada
-      // di dalam workspace dan lolos penjagaan jalur/sensitif.
+      // di dalam root pencarian dan lolos penjagaan jalur/sensitif.
       const tokens = rawPath.split(/\s+/).filter(Boolean)
       if (tokens.length < 2) throw new Error(`file not found: ${rawPath}`)
       for (const tok of tokens) {
@@ -1051,14 +1051,20 @@ export const grepTool: Tool = {
       pattern: { type: "string", description: "regex pattern (e.g. log.*Error)" },
       path: {
         type: "string",
-        description: "file or dir relative to workspace",
+        description:
+          "file or dir in the workspace cwd; unrestricted also accepts absolute paths and ../",
       },
       paths: {
         type: "array",
         items: { type: "string" },
-        description: "list of file/dir paths relative to workspace",
+        description:
+          "file/dir paths in the workspace cwd; unrestricted also accepts absolute paths and ../",
       },
-      cwd: { type: "string", description: "root directory (default: workspace root)" },
+      cwd: {
+        type: "string",
+        description:
+          "root directory (default: workspace root); unrestricted accepts an absolute path or ../",
+      },
       include: { type: "string", description: "glob filter (e.g. *.ts)" },
       limit: { type: "number" },
       caseInsensitive: {
@@ -1105,7 +1111,7 @@ export const grepTool: Tool = {
     }
 
     const rawPath = typeof path === "string" && path.trim() !== "" ? path.trim() : undefined
-    if (!relaxed && (isSensitive(baseRoot.root) || isSensitiveReal(baseRoot.root, sessionRoot))) {
+    if (isSensitive(baseRoot.root) || isSensitiveReal(baseRoot.root, sessionRoot)) {
       throw new Error(`cannot search sensitive directory: ${baseRoot.rawRoot}`)
     }
 

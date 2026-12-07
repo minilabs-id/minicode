@@ -21,6 +21,7 @@
 import { LIMITS } from "../constants.ts"
 import { isPrivateHostWithDns } from "../lib/net.ts"
 import { PublicHttpError, publicHttp } from "../lib/public-http.ts"
+import { McpRemoteRpcError } from "./errors.ts"
 
 /**
  * Kemampuan transport yang dipakai `McpConnection` setelah koneksi terbuka.
@@ -226,8 +227,9 @@ export class McpHttpTransport implements McpTransportLike {
 
       if (!payload) throw new Error(`MCP http: ${method} returned no response`)
       if (payload.error) {
-        throw new Error(
+        throw new McpRemoteRpcError(
           `MCP http: ${method} → ${payload.error.message ?? JSON.stringify(payload.error)}`,
+          typeof payload.error.code === "number" ? payload.error.code : undefined,
         )
       }
       // Simpan protokol hasil negosiasi initialize.

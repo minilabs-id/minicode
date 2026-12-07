@@ -8,7 +8,7 @@ import type { StreamRequest, FinishReason } from "./provider.ts";
 import { lazySnapshotState, snapshotMessages, snapshotStep, snapshotToolCall, snapshotToolResult, snapshotToolSchemas } from "./snapshot.ts";
 import { estimateSessionContext, estimateSystem, estimateTools } from "./tokens.ts";
 import type { ToolSchema } from "./tool.ts";
-import type { ToolCall, ToolResult } from "./types.ts";
+import type { ToolCall, ToolOutcome, ToolResult } from "./types.ts";
 import type { SessionInternal, Step, TurnResult } from "./session.ts";
 
 /** Resolve the session permission mode for this turn's deps (a plain
@@ -494,8 +494,27 @@ function pairToolResults(calls: readonly ToolCall[], results: readonly ToolResul
     if (result.name !== call.name) {
       return toolErrorResult(call, `executor returned result for "${result.name}" but call expected "${call.name}"`);
     }
-    return snapshotToolResult(result);
+    const outcome = normalizeOutcome(result);
+    const isError = outcomeIsError(outcome);
+    return snapshotToolResult({ ...result, isError, outcome });
   });
+}
+
+function normalizeOutcome(result: ToolResult): ToolOutcome {
+  const outcome =
+    result.outcome ?? (result.isError === true ? { status: "failure" as const } : { status: "success" as const });
+  if (result.isError === true && (outcome.status === "success" || outcome.status === "empty")) {
+    return { status: "failure" };
+  }
+  return outcome;
+}
+
+function outcomeIsError(outcome: ToolOutcome): boolean {
+  return (
+    outcome.status === "failure" ||
+    outcome.status === "cancelled" ||
+    outcome.status === "timeout_unknown"
+  );
 }
 
 function toolErrorResult(call: ToolCall, message: string): ToolResult {
@@ -505,6 +524,7 @@ function toolErrorResult(call: ToolCall, message: string): ToolResult {
     name: call.name,
     content: message,
     isError: true,
+    outcome: { status: "failure" },
   };
 }
 

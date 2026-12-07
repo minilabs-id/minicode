@@ -1,7 +1,7 @@
 // Mode `unrestricted` di LAPISAN TOOL (defense-in-depth dalam tool):
 // flag `relaxed` dibaca dari `ToolContext.permissionMode === "unrestricted"`
 // (helper `contextUnrestricted`) — jail path luar-workspace DIBUKA, tapi
-// kredensial/sensitive `.env`/`.ssh`/`.minicode/` TETAP diblokir (full akses
+// kredensial/sensitive `.env`/`.ssh`/`.minicode/hooks/` TETAP diblokir (full akses
 // di sini = akses path bebas, bukan tulis/eksfiltrasi secret).
 // Kebalikan dari lapisan permission (short-circuit "allow") yang diuji di
 // `test/unrestricted-mode.test.ts` — di sini yang diuji adalah gerbang NYATA
@@ -10,12 +10,15 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import type { Tool, ToolContext } from "#minicore"
 import { sanitizeSpawnEnv } from "../src/policy/scrub.ts"
 import { GATED_TOOLS } from "../src/policy/tool-contract.ts"
+import { deleteFileTool } from "../src/tools/delete_file.ts"
 import { gitPushTool } from "../src/tools/git.ts"
 import { globTool } from "../src/tools/glob.ts"
+import { grepTool } from "../src/tools/grep.ts"
+import { moveFileTool } from "../src/tools/move_file.ts"
 import { readFileTool } from "../src/tools/read_file.ts"
 import { writeFileTool } from "../src/tools/write_file.ts"
 
@@ -53,7 +56,7 @@ async function runErr(tool: Tool, args: Record<string, unknown>, c: ToolContext)
 }
 
 describe("unrestricted di lapisan tool (relaxed via ToolContext.permissionMode)", () => {
-  test("write_file di luar workspace memerlukan root grant eksplisit", async () => {
+  test("write_file menulis ke repo lain dengan path absolut atau relatif tanpa grant", async () => {
     const root = makeRoot()
     const outside = makeRoot()
     const target = join(outside, "sub", "nested.txt")
@@ -62,11 +65,12 @@ describe("unrestricted di lapisan tool (relaxed via ToolContext.permissionMode)"
     expect(await runErr(writeFileTool, { path: target, content: "x" }, ctx(root))).toContain(
       "outside workspace",
     )
-    // Unrestricted tanpa grant tambahan tetap tidak boleh membuka arbitrary path.
-    expect(await runErr(writeFileTool, { path: target, content: "x" }, ctx(root, true))).toContain(
-      "outside workspace",
-    )
-    // Dengan grant eksplisit, alias memilih root yang tepat.
+    await writeFileTool.execute({ path: target, content: "absolute" }, ctx(root, true))
+    expect(readFileSync(target, "utf8")).toBe("absolute")
+    const relativeTarget = relative(root, join(outside, "sub", "relative.txt"))
+    await writeFileTool.execute({ path: relativeTarget, content: "relative" }, ctx(root, true))
+    expect(readFileSync(join(outside, "sub", "relative.txt"), "utf8")).toBe("relative")
+    // Alias root tetap kompatibel untuk pemanggil yang sudah memilikinya.
     const granted = {
       ...ctx(root, true),
       workspaceRoots: [{ id: "outside", path: outside }],
@@ -75,14 +79,18 @@ describe("unrestricted di lapisan tool (relaxed via ToolContext.permissionMode)"
     expect(readFileSync(target, "utf8")).toBe("halo-luar")
   })
 
-  test("read_file di luar workspace memerlukan root grant eksplisit", async () => {
+  test("read_file dan pencarian membaca repo lain tanpa grant tambahan", async () => {
     const root = makeRoot()
     const outside = makeRoot()
     const target = join(outside, "info.txt")
     writeFileSync(target, "isi-luar")
     expect(await runErr(readFileTool, { path: target }, ctx(root))).toContain("outside workspace")
-    expect(await runErr(readFileTool, { path: target }, ctx(root, true))).toContain(
-      "outside workspace",
+    expect(await run(readFileTool, { path: target }, ctx(root, true))).toContain("isi-luar")
+    expect(await run(globTool, { cwd: outside, pattern: "**/*.txt" }, ctx(root, true))).toContain(
+      "info.txt",
+    )
+    expect(await run(grepTool, { cwd: outside, pattern: "isi-luar" }, ctx(root, true))).toContain(
+      "info.txt",
     )
     const granted = {
       ...ctx(root, true),
@@ -90,6 +98,20 @@ describe("unrestricted di lapisan tool (relaxed via ToolContext.permissionMode)"
     } as ToolContext
     const out = await run(readFileTool, { path: "@outside/info.txt" }, granted)
     expect(out).toContain("isi-luar")
+  })
+
+  test("move_file dan delete_file bekerja pada file repo eksternal", async () => {
+    const root = makeRoot()
+    const outside = makeRoot()
+    mkdirSync(join(outside, ".git"))
+    const source = join(outside, "before.txt")
+    const destination = join(outside, "after.txt")
+    writeFileSync(source, "external")
+    await moveFileTool.execute({ path: source, destination }, ctx(root, true))
+    expect(readFileSync(destination, "utf8")).toBe("external")
+    const deleted = await run(deleteFileTool, { path: destination }, ctx(root, true))
+    expect(() => readFileSync(destination, "utf8")).toThrow()
+    expect(deleted.toLowerCase()).toContain(join(outside, ".minicode", ".trash").toLowerCase())
   })
 
   test("additional workspace roots work only in unrestricted and keep sensitive/symlink guards", async () => {
@@ -151,6 +173,13 @@ describe("unrestricted di lapisan tool (relaxed via ToolContext.permissionMode)"
       "sensitive",
     )
     expect(await runErr(readFileTool, { path: "@outside/.env" }, granted)).toContain("sensitive")
+    expect(await runErr(readFileTool, { path: envPath }, ctx(root, true))).toContain("sensitive")
+    expect(await runErr(writeFileTool, { path: envPath, content: "x" }, ctx(root, true))).toContain(
+      "sensitive",
+    )
+    expect(await runErr(grepTool, { path: envPath, pattern: "TOKEN" }, ctx(root, true))).toContain(
+      "sensitive",
+    )
   })
 
   test("git_push terdaftar sebagai tool gated (audit trail)", () => {

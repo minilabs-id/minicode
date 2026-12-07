@@ -4,6 +4,7 @@ import { sanitizeIncoming } from "../daemon/sanitize.ts"
 import { killProcessTree, killProcessTreeAsync } from "../lib/process-tree.ts"
 import { resolveSpawnTarget } from "../lib/trusted-exec.ts"
 import { sanitizeSpawnEnv } from "../policy/scrub.ts"
+import { McpRemoteRpcError } from "./errors.ts"
 
 const MAX_WRITE_QUEUE = 256
 
@@ -289,8 +290,14 @@ export class McpTransport {
         clearTimeout(p.timer)
         p.unsubscribe?.()
         this.pending.delete(msg.id)
-        if (msg.error) p.reject(new Error(msg.error.message || "MCP server returned an error"))
-        else p.resolve(msg.result)
+        if (msg.error) {
+          p.reject(
+            new McpRemoteRpcError(
+              msg.error.message || "MCP server returned an error",
+              typeof msg.error.code === "number" ? msg.error.code : undefined,
+            ),
+          )
+        } else p.resolve(msg.result)
       } else if (msg.method === "notifications/progress") {
         // Server masih melaporkan progres: perpanjang timeout request terkait (atau
         // semua request aktif bila progressToken tidak menunjuk id spesifik).

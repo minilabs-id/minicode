@@ -17,13 +17,26 @@ export type ThinkingFamily = "openai-reasoning" | "claude-legacy" | "claude-adap
 
 export type EffortLevel = "low" | "medium" | "high"
 
+/** Pilih override model; nilai provider lama tetap menjadi fallback kompatibel. */
+export function reasoningEffortForModel(
+  providerId: string,
+  modelId: string,
+  perModel: Readonly<Record<string, EffortLevel>> | undefined,
+  providerDefault?: EffortLevel,
+): EffortLevel | undefined {
+  const qualifiedPrefix = `${providerId}::`
+  const key = modelId.startsWith(qualifiedPrefix) ? modelId.slice(qualifiedPrefix.length) : modelId
+  return perModel?.[key] ?? providerDefault
+}
+
 /**
  * Keluarga thinking dari id model. Heuristik prefix/versi, bukan daftar
  * model (daftar membusuk tiap minggu; keluarga stabil tahunan).
  */
 export function thinkingFamily(modelId: string): ThinkingFamily {
   const lower = modelId.toLowerCase()
-  const m = lower.includes("/") ? lower.slice(lower.lastIndexOf("/") + 1) : lower
+  const qualified = lower.includes("::") ? lower.slice(lower.lastIndexOf("::") + 2) : lower
+  const m = qualified.includes("/") ? qualified.slice(qualified.lastIndexOf("/") + 1) : qualified
   // OpenAI reasoning: o-series + gpt-5/6 (reasoning_effort).
   if (/^(o1|o3|o4|gpt-5|gpt-6)([-._]|$)/.test(m)) return "openai-reasoning"
   if (m.startsWith("claude-")) {
@@ -77,6 +90,8 @@ const STRIP_TRIGGER: ReadonlySet<string> = new Set(["invalid_request", "server"]
 
 export interface StrippedRetryOptions {
   providerId: string
+  /** Resolve the effective model when the provider supplies a default. */
+  modelForRequest?: (request: StreamRequest) => string
   /**
    * Lewati primary untuk model ini (mis. keluarga yang pasti tak mendukung)
    * — langsung ke fallback tanpa request sia-sia.
@@ -110,7 +125,7 @@ export function withStrippedRetry(
     },
     async *stream(request, signal) {
       if (signal.aborted) throw abortError(signal)
-      const model = request.model ?? ""
+      const model = opts.modelForRequest?.(request) ?? request.model ?? ""
       const key = `${opts.providerId}::${model}`
       if (strippedModels.has(key) || opts.skipPrimary?.(model) || opts.skipWhen?.(request)) {
         yield* fallback.stream(request, signal)
@@ -165,11 +180,13 @@ export function withEffortFallback(
   opts: {
     providerId: string
     effort: string
+    modelForRequest?: (request: StreamRequest) => string
     shouldSend?: (model: string) => boolean
   },
 ): ModelProvider {
   return withStrippedRetry(primary, fallback, {
     providerId: opts.providerId,
+    modelForRequest: opts.modelForRequest,
     skipPrimary: opts.shouldSend ? (model) => !opts.shouldSend!(model) : undefined,
     skipWhen: (req) => req.disableThinking === true,
     onStrip: ({ model }) => {

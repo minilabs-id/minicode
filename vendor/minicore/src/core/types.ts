@@ -17,6 +17,18 @@ export interface ToolCall {
   readonly args: unknown;
 }
 
+/** Stable execution category shared by the host, kernel, and presentation adapters. */
+export type ToolOutcome =
+  | { readonly status: "success"; readonly code?: string }
+  | { readonly status: "empty"; readonly code?: string }
+  | { readonly status: "failure"; readonly code?: string }
+  | { readonly status: "cancelled"; readonly code?: string }
+  | {
+      readonly status: "timeout_unknown"
+      readonly code?: string
+      readonly sideEffectState: "unknown"
+    }
+
 /**
  * The observation produced by executing a tool call. `isError: true` marks a
  * failed execution (unknown tool, denied permission, invalid args, or a thrown
@@ -29,6 +41,8 @@ export interface ToolResult {
   readonly name: string;
   readonly content: unknown;
   readonly isError?: boolean;
+  /** Optional machine-readable outcome; content remains the model-facing text. */
+  readonly outcome?: ToolOutcome;
 }
 
 /** A user turn. The first message of every run is appended by the kernel. */

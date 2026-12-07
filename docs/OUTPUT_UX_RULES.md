@@ -207,6 +207,12 @@ Sembunyikan:
 - token counters tanpa relasi dengan task;
 - event trace.
 
+Di chat Desktop, rekap aktivitas tertutup tetap ringkas. Klik rekap selalu membuka daftar
+aktivitas, termasuk saat hanya ada satu tool. Setiap baris menampilkan nama tool, target
+atau ringkasan yang terekam, dan status. Klik baris membuka detail yang tersedia seperti
+tujuan, hasil, durasi, alasan gagal, dan receipt path. Detail hanya memakai metadata yang
+terekam; UI tidak membuat diff file sendiri atau menampilkan raw args dan raw output.
+
 ### Verbose
 
 Tambahkan:

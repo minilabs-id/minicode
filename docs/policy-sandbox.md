@@ -1,6 +1,6 @@
 # Policy & Sandbox
 
-WorkMode, persetujuan, tool access policy, penjaga perintah shell, dan isolasi eksekusi adalah kontrol yang berbeda. Hard deny path jail, file sensitif (`.env`, `auth.json`), dan `.minicode/hooks/**` tetap berlaku di atasnya — sejak keputusan owner 2026-11-23, `.minicode/` umum boleh ditulis agen maupun shell.
+WorkMode, persetujuan, tool access policy, penjaga perintah shell, dan isolasi eksekusi adalah kontrol yang berbeda. Pada mode biasa, jail, file sensitif, hooks, dan bash-guard memberi hard deny. `UNRESTRICTED` adalah pengecualian per-sesi: shell mendapat kepercayaan host penuh, sedangkan tool file tetap memeriksa file sensitif dan hook. Root tambahan menjadi alias opsional; detailnya ada di bawah.
 
 ## Tiga sumbu kontrol
 
@@ -13,6 +13,12 @@ WorkMode, persetujuan, tool access policy, penjaga perintah shell, dan isolasi e
 `PermissionMode` internal masih berupa union kompatibilitas yang juga memuat profil akses warisan. Untuk pilihan mode, flag, dan kombinasi yang menghadap pengguna, lihat [Memilih Mode](choosing-mode.md) dan [CLI](cli.md). Delegasi juga mewarisi batas parent; lihat [Sub-Agents & Tasks](agents.md).
 
 Set terkait: `INTERNAL_WRITE_TOOLS`, `FILE_WRITE_TOOLS`, `GATED_TOOLS` (+ `*.*` MCP), `NO_PROMPT_TOOLS`. `move_file`/`delete_file` dijail di permission layer (berlaku semua mode termasuk `--allow-all`).
+
+## UNRESTRICTED dan workspace roots tambahan
+
+`/unrestric` hanya berlaku untuk sesi `UNRESTRICTED + EXECUTE`. Shell mendapat akses host penuh dan bash-guard/allowlist bukan pagar. Tool file, pencarian, dan Git dapat menunjuk repo/folder mana pun lewat path absolut atau path relatif `..`; root tambahan tidak diperlukan dan tidak membatasi `bash`. LSP menerima path luar, tetapi koneksi server tetap dibuka dari root workspace utama, sehingga konfigurasi proyek di luar root itu mungkin tidak diterapkan. Pemeriksaan file sensitif dan hook tetap berlaku pada tool file. `code_run` tetap membutuhkan backend sandbox yang tersedia.
+
+Operator masih dapat memberi sampai empat direktori tambahan untuk sesi sebagai alias eksplisit. Host mengkanonisasi path dengan `realpath`, memastikan direktori ada, menolak lokasi sensitif dan overlap dengan workspace utama/root lain, lalu memberi ID alias. Tool file tertentu menerima `@<id>/<path>`; `grep`, `glob`, dan `dep_graph` dapat memilih root lewat `cwd: @<id>/...`. Alias yang tidak dikenal atau tak didukung ditolak. Di Desktop, folder dipilih lewat native picker; host mengonsumsi grant singkat yang terikat pada sesi sebelum mengirim root ke daemon. Path dari renderer saja bukan otorisasi. Lihat [arsitektur Desktop](architecture.md#desktop-client).
 
 ## Bash-guard ternormalisasi
 

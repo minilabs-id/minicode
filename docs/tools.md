@@ -90,7 +90,7 @@ Untuk halaman yang di-render JavaScript atau butuh klik/form/verifikasi UI, ada 
 | `read_memory` | Baca `MEMORY.md` + vector RAG hybrid | — |
 | `write_memory` | Tulis + vector store | `{category?, tags?}`, default `fact`. Kategori `fact|decision|preference|snippet|summary`, boost `decision` +0.1 |
 | `forget_memory` | Hapus cocok query | Menghapus vector + baris file di scope lokal DAN global (keduanya di-search; `MEMORY.md` root/`CLAUDE.md` tak ikut). Hitung-dulu-sebelum-DELETE (trigger FTS mengacaukan `sqlite3_changes`) |
-| `todo_write` / `todo_read` | Rencana per sesi (3+ langkah) | Kirim **seluruh daftar** tiap kali. Status `pending|in_progress|completed|cancelled`, satu `in_progress` dipertahankan. Disimpan `.minicode/todos/<session>.json` + artifact `.minicode/plans/<id>.md` |
+| `todo_write` / `todo_read` | Rencana per sesi (3+ langkah) | Pilih satu bentuk: `todos` untuk inisialisasi/penataan ulang daftar penuh sambil mempertahankan `taskId`, atau delta `updates` dan/atau `add` (boleh digabung) agar tidak mengirim ulang daftar. `TaskStore` adalah sumber kanonik; JSON todo adalah proyeksi. Status `pending|in_progress|completed|cancelled`, satu `in_progress` dipertahankan. |
 | `submit_result` | Hasil akhir JSON terstruktur 1× | NO_PROMPT, `exec --json` verbatim. `result.findings` eksplisit diproyeksikan sebagai `finding.detected`. Pengganti `response_format` |
 | `ask_user` | Tanya klarifikasi mid-run | Gated + render via injeksi `promptAskText` (fail-closed non-TTY) |
 

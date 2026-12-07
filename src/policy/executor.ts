@@ -4,6 +4,7 @@ import { runCall } from "#minicore/core/executor.ts"
 import type { ExecutorDeps, ToolExecutor } from "#minicore/core/index.ts"
 import type { ToolCall, ToolResult } from "#minicore/core/types.ts"
 import { LIMITS } from "../constants.ts"
+import { classifyToolOutcome } from "../tools/outcome.ts"
 // [Fase 2 / TOOL-01] Klasifikasi konkurensi diturunkan dari SATU registry
 // kontrak tool — dulu dua Set manual di file ini yang bisa menyimpang.
 import {
@@ -163,6 +164,7 @@ export function parallelExecutor(
     const baseDeps: ExecutorDeps = {
       ...rawDeps,
       registry: liveRegistry,
+      classifyToolOutcome,
       ...(effectivePm !== undefined ? { permissionMode: effectivePm } : {}),
       // seam aditif kernel: registry sudah difilter mode, jadi `bash` di
       // DISCUSS tak ada di sana. Beri redaksi actionable supaya model tak

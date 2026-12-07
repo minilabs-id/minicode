@@ -44,7 +44,9 @@ export async function runModelManager(opts: {
       p.models.map((model) => ({
         id: `${p.id}::${model}`,
         active: `${p.id}::${model}` === activeModel,
-        ...(p.reasoningEffort ? { effort: p.reasoningEffort } : {}),
+        ...((p.reasoningEfforts?.[model] ?? p.reasoningEffort)
+          ? { effort: p.reasoningEfforts?.[model] ?? p.reasoningEffort }
+          : {}),
       })),
     )
   // Tulis mutasi ke file scope tempat provider itu benar-benar hidup — BUKAN
@@ -121,9 +123,13 @@ export async function runModelManager(opts: {
     },
     onSetEffort: async (id, effort) => {
       const sep = id.indexOf("::")
-      await updateProviderInScopes(id.slice(0, sep), (p) => {
-        if (effort === "default") delete (p as { reasoningEffort?: string }).reasoningEffort
-        else (p as ProviderEntry).reasoningEffort = effort
+      const providerId = id.slice(0, sep)
+      const modelId = id.slice(sep + 2)
+      await updateProviderInScopes(providerId, (p) => {
+        const efforts = { ...(p.reasoningEfforts ?? {}) }
+        if (effort === "default") delete efforts[modelId]
+        else efforts[modelId] = effort
+        p.reasoningEfforts = Object.keys(efforts).length > 0 ? efforts : undefined
       })
       return rowsOf((await loadConfig(opts.cwd, { allowLocal: opts.allowLocalConfig })).providers)
     },

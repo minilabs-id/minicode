@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.70.0] - 2026-12-07
+
+### Added & aligned — runtime context, tool outcomes, and Desktop attachments
+- Synchronize the model context contract across CLI, TUI, daemon/Desktop, sub-agents, and autonomous sessions; clarify trusted policy versus untrusted repository context and keep live mode/workspace state in the prompt cache key.
+- Add typed `ToolOutcome` statuses through MiniCore, presentation events, journal, telemetry, Desktop, and MCP metadata. Preserve `timeout_unknown` when a dispatched MCP request loses its transport so the agent checks remote state before retrying.
+- Add `todo_write` delta updates and additions against canonical TaskStore state, plus per-model reasoning effort overrides with provider fallback.
+- Allow Desktop files to be selected, pasted, or dropped onto the composer. Host-owned session-bound attachment tickets keep local paths out of renderer RPC; all routes enforce 10 files, 15 MiB per file, and 30 MiB total.
+
+### Fixed — policy, provider, session, and packaging consistency
+- Align workspace grants and `UNRESTRICTED + EXECUTE` behavior across prompts, tools, UI, and docs; keep sensitive files/hooks protected and fail closed when path checks cannot establish safety.
+- Preserve explicit failure/unknown tool status through daemon and presentation adapters, including OpenAI-compatible default model/reasoning resolution.
+- Update Desktop session, settings, activity, and accessibility projections to match the host/daemon contracts; refresh architecture and output protocol documentation alongside the changes.
+
 ## [0.60.2] - 2026-12-06
 
 ### Fixed — Windows and Linux Desktop release packages

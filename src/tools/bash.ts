@@ -380,7 +380,8 @@ function makeBashTool(ownerSid: string | null): Tool {
         },
         cwd: {
           type: "string",
-          description: "working dir relative to workspace (default root)",
+          description:
+            "working dir relative to workspace (default root); unrestricted accepts an absolute path or ../",
         },
         timeoutMs: { type: "number", description: "timeout ms (default 30000)" },
         background: {

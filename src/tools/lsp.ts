@@ -165,7 +165,11 @@ function posTool(
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "file path relative to the workspace root" },
+        path: {
+          type: "string",
+          description:
+            "file path in the workspace; unrestricted also accepts absolute paths and ../",
+        },
         symbol: {
           type: "string",
           description: "symbol name in the file (alternative to line/character)",
@@ -228,7 +232,10 @@ export const lspDiagnosticsTool: Tool = {
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "file path relative to the workspace root" },
+      path: {
+        type: "string",
+        description: "file path in the workspace; unrestricted also accepts absolute paths and ../",
+      },
     },
     required: ["path"],
     additionalProperties: false,
@@ -335,7 +342,10 @@ export const lspSymbolsTool: Tool = {
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "file path relative to the workspace root" },
+      path: {
+        type: "string",
+        description: "file path in the workspace; unrestricted also accepts absolute paths and ../",
+      },
     },
     required: ["path"],
     additionalProperties: false,
@@ -463,7 +473,10 @@ export const lspRenameTool: Tool = {
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "file path relative to the workspace root" },
+      path: {
+        type: "string",
+        description: "file path in the workspace; unrestricted also accepts absolute paths and ../",
+      },
       symbol: {
         type: "string",
         description: "symbol name to rename (alternative to line/character)",

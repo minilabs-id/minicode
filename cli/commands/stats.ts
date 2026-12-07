@@ -88,10 +88,14 @@ export async function handleStats(
   if (steps.tools > 0) {
     const topDeny = steps.topDenied.map((t) => `${t.tool}×${t.n}`).join(", ")
     const topReason = steps.topDenyReasons.map((r) => `${r.reason}×${r.n}`).join(", ")
+    const outcomes = Object.entries(steps.outcomeCounts)
+      .filter(([, count]) => count > 0)
+      .map(([status, count]) => `${status} ${count}`)
+      .join(" · ")
     // F1.2: peak token kumulatif antar step — satu angka "seboros apa sesi ini".
     const peak = steps.peakTotalTokens > 0 ? ` · Peak tok: ${steps.peakTotalTokens}` : ""
     human.push(
-      `Tools: ${steps.tools} · Denied: ${steps.denied} (${(steps.denyRate * 100).toFixed(1)}%) · Errors: ${steps.errors}${topDeny ? ` · Top denied: ${topDeny}` : ""}${topReason ? ` · Reason: ${topReason}` : ""}${steps.sandboxes.length ? ` · Sandbox: ${steps.sandboxes.join(",")}` : ""}${peak}`,
+      `Tools: ${steps.tools} · Outcomes: ${outcomes} · Denied: ${steps.denied} (${(steps.denyRate * 100).toFixed(1)}%) · Errors: ${steps.errors}${topDeny ? ` · Top denied: ${topDeny}` : ""}${topReason ? ` · Reason: ${topReason}` : ""}${steps.sandboxes.length ? ` · Sandbox: ${steps.sandboxes.join(",")}` : ""}${peak}`,
     )
   }
   console.log(human.join("\n"))

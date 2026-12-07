@@ -136,6 +136,13 @@ mengarang final message.
 | `plan.updated` | planner/tool | rencana dan status langkah | ya bila adopted |
 | `diagnostic.raised` | adapter/policy | diagnostic actionable | ya |
 
+Terminal tool events may include `outcome` (`success`, `empty`, `failure`,
+`cancelled`, or `timeout_unknown`) and a bounded `outcomeCode`. The result text
+remains unchanged. `empty` is a completed call with no matches; `timeout_unknown`
+means the caller could not confirm whether execution completed or side effects
+were applied. Older durable events without these optional fields remain valid
+and are interpreted by lifecycle.
+
 Tool `completed` harus membawa `summary` dan `durationMs`, dan bila ada `receipt`.
 Field `expandRef` tetap ada sebagai `ContentRef` untuk content store, tetapi tidak
 lagi dipetakan ke perintah `/expand` dan collapsed buffer dihapus: sejak v0.34

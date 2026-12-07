@@ -3,6 +3,8 @@
 // token bootstrap daemon secara langsung.
 
 import type { RPCSchema } from "electrobun/bun"
+import type { DesktopAttachmentSelectionDto } from "./attachments.ts"
+export type { DesktopAttachmentSelectionDto } from "./attachments.ts"
 
 export type DesktopWorkMode = "DISCUSS" | "BUILD"
 export type DesktopPermissionMode = "auto" | "ask" | "readonly" | "plan" | "unrestricted"
@@ -98,7 +100,6 @@ export interface DesktopSessionListDto {
     turnCount?: number
   }>
 }
-
 export interface DesktopWorkspaceMetaDto {
   cwd: string
   lang: DesktopLang
@@ -106,6 +107,13 @@ export interface DesktopWorkspaceMetaDto {
     id: string
     baseUrl: string
     models: string[]
+    modelDetails?: Record<string, {
+      contextWindowTokens?: number
+      contextWindowSource?: string
+      reasoningOptions: Array<"default" | "low" | "medium" | "high">
+      reasoningEffort: "default" | "low" | "medium" | "high"
+      providerReasoningEffort?: "low" | "medium" | "high"
+    }>
     auth: string
     hasApiKey: boolean
   }>
@@ -167,16 +175,20 @@ export type MinicodeDesktopRPC = {
         params: { sid: string }
         response: { cancelled: boolean; path?: string; selectionId?: string }
       }
-      pickImages: {
-        params: undefined
-        response: { paths: string[] }
+      pickFiles: {
+        params: { sid: string }
+        response: { selections: DesktopAttachmentSelectionDto[]; error?: string }
       }
       stageClipboardImage: {
-        params: { mimeType: string; base64: string; name?: string }
-        response: { ok: boolean; path?: string; error?: string }
+        params: { sid: string; mimeType: string; base64: string; name?: string }
+        response: { ok: boolean; selection?: DesktopAttachmentSelectionDto; error?: string }
       }
-      discardStagedImage: {
-        params: { path: string }
+      stageDroppedFiles: {
+        params: { sid: string; files: Array<{ name: string; sizeBytes: number; base64: string }> }
+        response: { selections: DesktopAttachmentSelectionDto[]; error?: string }
+      }
+      discardAttachment: {
+        params: { sid: string; selectionId: string }
         response: { ok: boolean }
       }
       openWorkspace: {
@@ -205,7 +217,7 @@ export type MinicodeDesktopRPC = {
         response: { recentWorkspaces: DesktopRecentWorkspaceDto[] }
       }
       submitPrompt: {
-        params: { sid: string; prompt: string; imagePaths?: string[] }
+        params: { sid: string; prompt: string; attachmentSelectionIds?: string[] }
         response: { ok: boolean; error?: string; mentionNotes?: string[] }
       }
       steerTurn: {
@@ -250,6 +262,7 @@ export type MinicodeDesktopRPC = {
           ok: boolean
           state?: DesktopSessionStateDto
           restoredFiles?: string[]
+          prompt?: string
           error?: string
         }
       }
@@ -259,9 +272,12 @@ export type MinicodeDesktopRPC = {
       }
       saveConfig: {
         params: {
-          action: "lang" | "provider.save" | "provider.remove" | "provider.sync"
+          action: "lang" | "provider.save" | "provider.remove" | "provider.sync" | "model.reasoning"
           lang?: DesktopLang
           id?: string
+          providerId?: string
+          model?: string
+          effort?: "default" | "low" | "medium" | "high"
           keepExistingKey?: boolean
           provider?: {
             id: string
@@ -304,6 +320,7 @@ export type MinicodeDesktopRPC = {
       streamPhase: { sid: string; phase: "replay" | "live"; atSeq?: number }
       liveDelta: {
         sid: string
+        ts?: number
         textDelta?: string
         thinkingDelta?: string
         turnId?: number

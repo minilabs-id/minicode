@@ -68,8 +68,9 @@ export type ApprovalMode = "auto" | "ask"
  *   - `"plan"`       → ceiling WorkMode PLAN (perencanaan user-facing = PLAN).
  *   - `"allowlist"`  → kebijakan akses bash/tool (flag warisan --allowlist).
  *   - `"allow-all"`  → profil akses privileged (flag warisan --allow-all).
- *   - `"unrestricted"` → full akses tanpa gerbang apa pun (tanpa jail, tanpa
- *     bash-guard, tanpa sandbox/allowlist). Diaktifkan EKSPLISIT oleh operator
+ *   - `"unrestricted"` → akses host untuk shell dan path luar workspace
+ *     (tanpa jail/bash-guard/allowlist; code_run tetap mewajibkan sandbox).
+ *     Diaktifkan EKSPLISIT oleh operator
  *     via perintah `/unrestric` (per-sesi, tak pernah persist). Bukan default —
  *     satu-satunya gerbangnya adalah kepercayaan operator kepada model.
  */
@@ -1428,16 +1429,13 @@ export function createPermissionHandler(
         (_deps as { enforceJail?: boolean } | null | undefined)?.enforceJail === true
       const unrestricted = state.mode === "unrestricted" && !enforceJail
       const activeWorkspaceRoots = unrestricted ? workspaceRoots() : []
-      // Secondary file roots must never become process execution authority.
-      if (activeWorkspaceRoots.length > 0 && (call.name === "bash" || call.name === "code_run")) {
-        return deny(call, "workspace grant active: bash and code_run are disabled")
-      }
 
       // Jail groups dari TOOL_CONTRACTS (tool tulis baru otomatis masuk, tak fail-open).
-      // Jail mendahului allow-all, realpath-based: symlink keluar tetap tertangkap.
+      // Jail mendahului allow-all; mode biasa memakai realpath agar symlink keluar tertangkap.
       if (FILE_JAIL_TOOL_NAMES.has(call.name)) {
         // `move_file` dua ujung (path+destination); fallback from/to = kompatibilitas
-        // historis. Fail-closed: dua ujung wajib ada & di dalam root.
+        // historis. Fail-closed: dua ujung wajib ada; batas root berlaku di
+        // mode selain unrestricted.
         const targets =
           call.name === "move_file"
             ? [
@@ -1462,9 +1460,6 @@ export function createPermissionHandler(
           if (!unrestricted && isRealPathOutsideRoot(targetPath, targetRoot)) {
             return deny(call, "jail: outside workspace")
           }
-          if (unrestricted && !extra && isRealPathOutsideRoot(targetPath, targetRoot)) {
-            return deny(call, "jail: outside workspace; select an additional workspace root")
-          }
           if (isSensitive(targetPath) || isSensitiveReal(targetPath, targetRoot)) {
             return deny(call, "jail: sensitive file")
           }
@@ -1472,8 +1467,8 @@ export function createPermissionHandler(
       }
       const cwdArg = (earlyArgs?.cwd as string) ?? ""
       if (LSP_FILE_JAIL_TOOL_NAMES.has(call.name) || call.name === "dep_graph") {
-        // Tool LSP tetap primary-only. dep_graph dapat memakai search-root alias
-        // tambahan, tetapi hanya saat unrestricted.
+        // Path LSP dan dep_graph dijail di mode biasa; unrestricted dapat
+        // menunjuk repo lain. dep_graph juga mendukung alias root eksplisit.
         const f = (earlyArgs?.path as string) ?? (earlyArgs?.file as string) ?? ""
         const cwdAlias =
           call.name === "dep_graph" && typeof cwdArg === "string"
@@ -1487,7 +1482,7 @@ export function createPermissionHandler(
           return deny(call, "jail: unknown or unavailable workspace alias")
         const pathRoot = graphExtra ? resolve(graphExtra.path, cwdAlias?.[2] ?? ".") : root
         const target = f && !isAbsolute(f) && graphExtra ? resolve(pathRoot, f) : f
-        if (f && isRealPathOutsideRoot(target, pathRoot))
+        if (f && !unrestricted && isRealPathOutsideRoot(target, pathRoot))
           return deny(call, "jail: outside workspace")
         if (f && (isSensitive(target) || isSensitiveReal(target, pathRoot))) {
           return deny(call, "jail: sensitive file")
@@ -1507,7 +1502,7 @@ export function createPermissionHandler(
           return deny(call, "jail: invalid additional workspace path")
         }
         if (
-          (!unrestricted || !extra) &&
+          !unrestricted &&
           (isCwdOutsideRoot(cwdArg, root) || isRealPathOutsideRoot(directory, root))
         ) {
           return deny(call, "jail: cwd outside workspace")
@@ -1517,11 +1512,12 @@ export function createPermissionHandler(
           return deny(call, "jail: sensitive directory")
         }
       }
-      // git_commit: path yang di-stage juga dijail, bukan hanya cwd.
+      // git_commit: path yang di-stage juga dijail di mode biasa, bukan hanya cwd.
       if (call.name === "git_commit" && Array.isArray(earlyArgs?.paths)) {
         for (const p of earlyArgs.paths as unknown[]) {
           if (typeof p !== "string") continue
-          if (isRealPathOutsideRoot(p, root)) return deny(call, "jail: outside workspace")
+          if (!unrestricted && isRealPathOutsideRoot(p, root))
+            return deny(call, "jail: outside workspace")
           if (isSensitive(p) || isSensitiveReal(p, root)) return deny(call, "jail: sensitive file")
         }
       }

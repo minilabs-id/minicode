@@ -607,12 +607,16 @@ export function reduce(
           a.status = "completed"
           a.durationMs = event.durationMs
           a.summary = event.summary
+          if (event.outcome) a.outcome = event.outcome
+          if (event.outcomeCode) a.outcomeCode = event.outcomeCode
           a.expandRef = { ...event.expandRef }
           if (event.receipt)
             a.receipt = { ...event.receipt, sessionId: event.sessionId, turnId: event.turnId }
         } else if (event.type === "tool.failed") {
           a.status = "failed"
           a.durationMs = event.durationMs
+          if (event.outcome) a.outcome = event.outcome
+          if (event.outcomeCode) a.outcomeCode = event.outcomeCode
           a.error = {
             cause: event.cause,
             message: event.message,
@@ -625,6 +629,7 @@ export function reduce(
           a.summary = a.summary ?? `denied: ${event.reason}`
         } else {
           a.status = "cancelled"
+          a.outcome = event.outcome ?? "cancelled"
           a.summary = a.summary ?? `cancelled (${event.reason})`
         }
         refreshTurnSummary(state, event.sessionId, event.turnId)

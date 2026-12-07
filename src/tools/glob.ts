@@ -59,7 +59,11 @@ export const globTool: Tool = {
     type: "object",
     properties: {
       pattern: { type: "string", description: "glob pattern (e.g. **/*.ts)" },
-      cwd: { type: "string", description: "root directory (default: workspace root)" },
+      cwd: {
+        type: "string",
+        description:
+          "root directory (default: workspace root); unrestricted accepts an absolute path or ../",
+      },
       limit: { type: "number", description: "max results (default 100)" },
       includeDotfiles: {
         type: "boolean",

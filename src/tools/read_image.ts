@@ -151,7 +151,11 @@ export const readImageTool: Tool = {
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "path relative to the workspace root" },
+      path: {
+        type: "string",
+        description:
+          "image path in the workspace; unrestricted also accepts absolute paths and ../",
+      },
       binary: {
         type: "boolean",
         description:

@@ -8,6 +8,7 @@
 //   berjalan di latar belakang); stop penuh hanya jika operator memilih Stop Daemon.
 
 import { spawn } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import {
   closeSync,
   copyFileSync,
@@ -33,8 +34,15 @@ import {
 } from "../../../src/daemon/discovery.ts"
 import type { DaemonScope, ServerMessage } from "../../../src/daemon/protocol.ts"
 import { formatFriendlyError } from "../shared/errors.ts"
+import {
+  MAX_ATTACHMENT_COUNT,
+  MAX_ATTACHMENT_FILE_BYTES,
+  validateAttachmentSizes,
+} from "../shared/attachments.ts"
+import { AttachmentSelections, type AttachmentSelection } from "./attachment-selections.ts"
 import type {
   DesktopApprovalDto,
+  DesktopAttachmentSelectionDto,
   DesktopAskDto,
   DesktopDaemonInfo,
   DesktopLang,
@@ -68,6 +76,7 @@ export interface DaemonEmitSink {
   streamPhase: (p: { sid: string; phase: "replay" | "live"; atSeq?: number }) => void
   liveDelta: (p: {
     sid: string
+    ts?: number
     textDelta?: string
     thinkingDelta?: string
     turnId?: number
@@ -429,11 +438,34 @@ const MIME_TO_EXT: Record<string, string> = {
   "image/gif": "gif",
 }
 const MAX_CLIPBOARD_IMAGE_BYTES = 15 * 1024 * 1024
-const CLIPBOARD_TEMP_DIR = join(tmpdir(), "minicode-desktop-paste")
-const CLIPBOARD_TEMP_TTL_MS = 60 * 60 * 1000
-const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"])
+const TEMP_ATTACHMENT_DIR = join(tmpdir(), "minicode-desktop-paste")
+const TEMP_ATTACHMENT_TTL_MS = 60 * 60 * 1000
 
-function pruneStaleClipboardTempImages(dir = CLIPBOARD_TEMP_DIR, maxAgeMs = CLIPBOARD_TEMP_TTL_MS): void {
+function cleanAttachmentName(raw: string): string {
+  const leaf = raw.replace(/\\/g, "/").split("/").pop() ?? ""
+  const clean = leaf.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 180)
+  return clean || "attachment"
+}
+
+function decodeAttachmentBase64(raw: string, expectedSize: number): Buffer | null {
+  const maxEncodedChars = Math.ceil(MAX_ATTACHMENT_FILE_BYTES / 3) * 4
+  if (
+    raw.length > maxEncodedChars ||
+    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(raw)
+  ) {
+    return null
+  }
+  const bytes = Buffer.from(raw, "base64")
+  if (bytes.byteLength !== expectedSize || bytes.toString("base64") !== raw) return null
+  return bytes
+}
+
+function isPathWithin(rootPath: string, targetPath: string): boolean {
+  const rel = relative(resolve(rootPath), resolve(targetPath))
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
+}
+
+function pruneStaleTempAttachments(dir = TEMP_ATTACHMENT_DIR, maxAgeMs = TEMP_ATTACHMENT_TTL_MS): void {
   try {
     if (!existsSync(dir)) return
     const now = Date.now()
@@ -447,11 +479,11 @@ function pruneStaleClipboardTempImages(dir = CLIPBOARD_TEMP_DIR, maxAgeMs = CLIP
   } catch {}
 }
 
-/** Hapus satu berkas temp gambar clipboard bila masih berada di direktori temporer desktop. */
-export function discardStagedClipboardImage(rawPath: string): { ok: boolean } {
+/** Hapus berkas sementara hanya bila masih berada di direktori attachment Desktop. */
+export function discardStagedTempAttachment(rawPath: string): { ok: boolean } {
   try {
     const target = resolve(rawPath)
-    const root = resolve(CLIPBOARD_TEMP_DIR)
+    const root = resolve(TEMP_ATTACHMENT_DIR)
     const rel = relative(root, target)
     const inside = rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
     if (!inside) return { ok: false }
@@ -462,71 +494,137 @@ export function discardStagedClipboardImage(rawPath: string): { ok: boolean } {
   }
 }
 
-/**
- * Pastikan gambar lampiran berada di dalam workspace aktif (`<cwd>/.minicode/attachments/<sid>/`)
- * agar tool `read_image` lolos jail `safeOpenRead` pada permission mode normal.
- */
-export interface StagedPromptImageAttachments {
+// Alias untuk konsumen/test lama yang hanya mengenal gambar clipboard.
+export const discardStagedClipboardImage = discardStagedTempAttachment
+
+/** Pastikan semua lampiran tersedia di workspace aktif agar tool dapat membacanya. */
+export interface StagedPromptAttachments {
   paths: string[]
   error?: string
+  /** Salinan host-owned yang dapat dibersihkan bila daemon menolak turn. */
+  copiedPaths?: string[]
+  /** File clipboard sementara; dihapus hanya setelah daemon menerima turn. */
+  temporarySources?: string[]
 }
 
-export function stagePromptImageAttachments(
+const READABLE_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"])
+
+export function stagePromptAttachments(
   cwd: string,
   sid: string,
-  imagePaths: string[],
-): StagedPromptImageAttachments {
+  filePaths: string[],
+  opts: { deferTempCleanup?: boolean } = {},
+): StagedPromptAttachments {
+  if (!Array.isArray(filePaths)) {
+    return { paths: [], error: "Daftar lampiran tidak valid." }
+  }
+  if (filePaths.length === 0) return { paths: [] }
+  if (filePaths.length > MAX_ATTACHMENT_COUNT) {
+    return { paths: [], error: `Maksimal ${MAX_ATTACHMENT_COUNT} berkas per pesan.` }
+  }
   const wsRoot = resolve(cwd)
-  const tempRoot = resolve(CLIPBOARD_TEMP_DIR)
+  const tempRoot = resolve(TEMP_ATTACHMENT_DIR)
   const safeSid = sid.replace(/[^A-Za-z0-9_-]/g, "_") || "session"
   const destDir = join(wsRoot, ".minicode", "attachments", safeSid)
-  const out: string[] = []
+  const candidates: Array<{ src: string; insideWs: boolean; temporary: boolean; sizeBytes: number }> = []
   const failed: string[] = []
 
-  for (const raw of imagePaths) {
+  for (const raw of filePaths) {
+    if (typeof raw !== "string" || !raw.trim()) {
+      failed.push("berkas tidak valid")
+      continue
+    }
     let src: string
     try {
       src = resolve(raw)
     } catch {
+      failed.push("berkas tidak valid")
       continue
     }
     if (!existsSync(src)) {
-      failed.push(basename(src) || "gambar")
+      failed.push(basename(src) || "berkas")
+      continue
+    }
+    let sizeBytes: number
+    try {
+      const stat = statSync(src)
+      if (!stat.isFile()) {
+        failed.push(basename(src) || "berkas")
+        continue
+      }
+      if (stat.size > MAX_ATTACHMENT_FILE_BYTES) {
+        failed.push(`${basename(src) || "berkas"} (lebih dari 15 MiB)`)
+        continue
+      }
+      sizeBytes = stat.size
+    } catch {
+      failed.push(basename(src) || "berkas")
       continue
     }
     const relWs = relative(wsRoot, src)
     const insideWs = relWs !== "" && !relWs.startsWith("..") && !isAbsolute(relWs)
-    if (insideWs) {
-      out.push(src)
+    const relTemp = relative(tempRoot, src)
+    const temporary = relTemp !== "" && !relTemp.startsWith("..") && !isAbsolute(relTemp)
+    candidates.push({ src, insideWs, temporary, sizeBytes })
+  }
+  const sizeError = validateAttachmentSizes(candidates.map((candidate) => candidate.sizeBytes))
+  if (sizeError) failed.push(sizeError)
+  if (failed.length > 0) {
+    return {
+      paths: [],
+      error: `Gagal menyiapkan lampiran berkas: ${failed.join(", ")}. Periksa izin folder workspace dan coba lagi.`,
+    }
+  }
+
+  const out: string[] = []
+  const copiedPaths: string[] = []
+  const temporarySources: string[] = []
+  for (const candidate of candidates) {
+    if (candidate.insideWs) {
+      out.push(candidate.src)
       continue
     }
     try {
       mkdirSync(destDir, { recursive: true })
-      const rawExt = extname(src).toLowerCase()
-      const ext = ALLOWED_IMAGE_EXTS.has(rawExt) ? rawExt : ".png"
-      const stem = basename(src, rawExt).replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 32) || "image"
+      const rawExt = extname(candidate.src)
+      const ext = /^\.[A-Za-z0-9_-]{1,24}$/.test(rawExt) ? rawExt.toLowerCase() : ""
+      const stem = basename(candidate.src, rawExt).replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 48) || "attachment"
       const dest = join(destDir, `${stem}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ext}`)
-      copyFileSync(src, dest)
+      copyFileSync(candidate.src, dest)
       out.push(dest)
-
-      const relTemp = relative(tempRoot, src)
-      if (relTemp !== "" && !relTemp.startsWith("..") && !isAbsolute(relTemp)) {
+      copiedPaths.push(dest)
+      if (candidate.temporary) temporarySources.push(candidate.src)
+    } catch {
+      failed.push(basename(candidate.src) || "berkas")
+      for (const copied of copiedPaths) {
         try {
-          unlinkSync(src)
+          unlinkSync(copied)
         } catch {}
       }
-    } catch {
-      failed.push(basename(src) || "gambar")
+      return {
+        paths: [],
+        error: `Gagal menyiapkan lampiran berkas: ${failed.join(", ")}. Periksa izin folder workspace dan coba lagi.`,
+      }
     }
   }
-  if (failed.length > 0) {
-    return {
-      paths: [],
-      error: `Gagal menyiapkan lampiran gambar: ${failed.join(", ")}. Periksa izin folder workspace dan coba lagi.`,
+
+  if (!opts.deferTempCleanup) {
+    for (const source of temporarySources) {
+      try {
+        unlinkSync(source)
+      } catch {}
     }
   }
-  return { paths: out }
+  return {
+    paths: out,
+    copiedPaths,
+    ...(opts.deferTempCleanup && temporarySources.length > 0 ? { temporarySources } : {}),
+  }
 }
+
+// Alias untuk konsumen lama yang hanya mengirim gambar.
+export type StagedPromptImageAttachments = StagedPromptAttachments
+export const stagePromptImageAttachments = stagePromptAttachments
 
 /** Simpan gambar hasil Ctrl+V ke direktori temporer terisolasi untuk preview sebelum kirim. */
 export function stageClipboardImage(params: {
@@ -542,16 +640,17 @@ export function stageClipboardImage(params: {
   if (buf.byteLength === 0 || buf.byteLength > MAX_CLIPBOARD_IMAGE_BYTES) {
     return { ok: false, error: "Ukuran gambar melebihi batas 15 MB" }
   }
-  mkdirSync(CLIPBOARD_TEMP_DIR, { recursive: true })
-  pruneStaleClipboardTempImages()
+  mkdirSync(TEMP_ATTACHMENT_DIR, { recursive: true })
+  pruneStaleTempAttachments()
   const rawStem = (params.name ?? "clipboard").replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 24) || "clipboard"
-  const filePath = join(CLIPBOARD_TEMP_DIR, `${rawStem}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${ext}`)
+  const filePath = join(TEMP_ATTACHMENT_DIR, `${rawStem}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${ext}`)
   writeFileSync(filePath, buf)
   return { ok: true, path: filePath }
 }
 
 export class DaemonManager {
   readonly #sink: DaemonEmitSink
+  readonly #attachmentSelections = new AttachmentSelections()
   #cwd: string
   #client: DaemonClient | null = null
   #unsubClient: (() => void) | null = null
@@ -652,6 +751,7 @@ export class DaemonManager {
     if (!sid || (!textDelta && !thinkingDelta)) return
     this.#sink.liveDelta({
       sid,
+      ts: Date.now(),
       ...(textDelta ? { textDelta } : {}),
       ...(thinkingDelta ? { thinkingDelta } : {}),
       ...(turnId !== undefined ? { turnId } : {}),
@@ -1207,22 +1307,227 @@ export class DaemonManager {
   async submitPrompt(params: {
     sid: string
     prompt: string
-    imagePaths?: string[]
+    attachmentSelectionIds?: string[]
   }): Promise<{ ok: boolean; error?: string; mentionNotes?: string[] }> {
+    if (params.sid !== this.#activeSid) {
+      return { ok: false, error: "Sesi aktif berubah. Pilih sesi yang benar lalu coba lagi." }
+    }
+    const ids = params.attachmentSelectionIds ?? []
+    if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) {
+      return { ok: false, error: "Daftar lampiran tidak valid." }
+    }
+    this.#pruneAttachmentSelections()
+    const selections = this.#attachmentSelections.resolveMany(params.sid, ids)
+    if (!selections) return { ok: false, error: "Lampiran tidak berlaku untuk sesi ini. Pilih ulang berkasnya." }
+    const quotaError = validateAttachmentSizes(selections.map((selection) => selection.sizeBytes))
+    if (quotaError) return { ok: false, error: quotaError }
+
     const client = await this.#ensureClient(this.#cwd)
     let fullPrompt = params.prompt.trim()
-    if (params.imagePaths && params.imagePaths.length > 0) {
-      const staged = stagePromptImageAttachments(this.#cwd, params.sid, params.imagePaths)
+    let staged: StagedPromptAttachments | undefined
+    if (selections.length > 0) {
+      const sourcePaths = selections.map((selection) => selection.stagedPath ?? selection.path)
+      staged = stagePromptAttachments(this.#cwd, params.sid, sourcePaths, {
+        deferTempCleanup: true,
+      })
       if (staged.error) return { ok: false, error: staged.error }
+      const safeSid = params.sid.replace(/[^A-Za-z0-9_-]/g, "_") || "session"
+      const stagedRoot = join(this.#cwd, ".minicode", "attachments", safeSid)
+      for (let i = 0; i < selections.length; i++) {
+        const selection = selections[i]
+        const stagedPath = staged.paths[i]
+        if (selection && stagedPath) {
+          this.#attachmentSelections.updateStagedPath(selection.selectionId, stagedPath, stagedRoot)
+        }
+      }
       const refs = staged.paths
-        .map((p) => `[Attached image: ${p} — inspect via read_image if needed]`)
+        .map((p) =>
+          READABLE_IMAGE_EXTS.has(extname(p).toLowerCase())
+            ? `[Attached image: ${p} — inspect via read_image if needed]`
+            : `[Attached file: ${p} — read or inspect this file as needed]`,
+        )
         .join("\n")
       fullPrompt = fullPrompt ? `${fullPrompt}\n\n${refs}` : refs
     }
     const res = await client.interactive("turn.submit", { sid: params.sid, prompt: fullPrompt })
     if (!res.ok) return this.#failResult(res.refusal, "Gagal mengirim pesan")
     const data = res.result as { mentionNotes?: string[] }
-    return { ok: true, ...(data.mentionNotes ? { mentionNotes: data.mentionNotes } : {}) }
+    for (let i = 0; i < selections.length; i++) {
+      const selection = selections[i]
+      const stagedPath = staged?.paths[i]
+      if (!selection || !stagedPath) continue
+      if (selection.temporary) discardStagedTempAttachment(selection.path)
+      let sizeBytes = selection.sizeBytes
+      try {
+        sizeBytes = statSync(stagedPath).size
+      } catch {}
+      this.#attachmentSelections.promote(selection.selectionId, stagedPath, sizeBytes)
+    }
+    return {
+      ok: true,
+      ...(data.mentionNotes ? { mentionNotes: data.mentionNotes } : {}),
+    }
+  }
+
+  pickAttachmentFiles(sid: string, paths: string[]): { selections: DesktopAttachmentSelectionDto[]; error?: string } {
+    if (sid !== this.#activeSid) return { selections: [], error: "Sesi aktif berubah. Coba lampirkan lagi." }
+    this.#pruneAttachmentSelections()
+    if (!Array.isArray(paths)) return { selections: [], error: "Daftar berkas tidak valid." }
+    if (paths.length === 0) return { selections: [] }
+    if (paths.length > MAX_ATTACHMENT_COUNT) {
+      return { selections: [], error: `Maksimal ${MAX_ATTACHMENT_COUNT} berkas per pesan.` }
+    }
+
+    const candidates: Array<{ path: string; name: string; sizeBytes: number }> = []
+    for (const rawPath of paths) {
+      try {
+        const path = resolve(rawPath)
+        const stat = statSync(path)
+        if (!stat.isFile()) return { selections: [], error: "Pilih berkas biasa, bukan folder." }
+        candidates.push({ path, name: cleanAttachmentName(basename(path)), sizeBytes: stat.size })
+      } catch {
+        return { selections: [], error: "Satu atau beberapa berkas tidak dapat dibaca." }
+      }
+    }
+    const quotaError = validateAttachmentSizes(candidates.map((item) => item.sizeBytes))
+    if (quotaError) return { selections: [], error: quotaError }
+
+    const issued: AttachmentSelection[] = []
+    for (const candidate of candidates) {
+      const selection = this.#attachmentSelections.issue({
+        sid,
+        path: candidate.path,
+        name: candidate.name,
+        sizeBytes: candidate.sizeBytes,
+        temporary: false,
+      })
+      if (!selection) {
+        for (const previous of issued) this.#attachmentSelections.discard(sid, previous.selectionId)
+        return { selections: [], error: "Terlalu banyak lampiran yang masih menunggu. Hapus lampiran lama lalu coba lagi." }
+      }
+      issued.push(selection)
+    }
+    return { selections: issued.map((selection) => this.#attachmentDto(selection)) }
+  }
+
+  stageDroppedFiles(params: {
+    sid: string
+    files: Array<{ name: string; sizeBytes: number; base64: string }>
+  }): { selections: DesktopAttachmentSelectionDto[]; error?: string } {
+    if (params.sid !== this.#activeSid) return { selections: [], error: "Sesi aktif berubah. Coba jatuhkan berkas lagi." }
+    this.#pruneAttachmentSelections()
+    if (!Array.isArray(params.files)) return { selections: [], error: "Daftar berkas tidak valid." }
+    const quotaError = validateAttachmentSizes(params.files.map((file) => file?.sizeBytes))
+    if (quotaError) return { selections: [], error: quotaError }
+
+    const prepared: Array<{ name: string; bytes: Buffer }> = []
+    for (const file of params.files) {
+      if (typeof file?.name !== "string" || typeof file.base64 !== "string") {
+        return { selections: [], error: "Data berkas yang dijatuhkan tidak valid." }
+      }
+      const bytes = decodeAttachmentBase64(file.base64, file.sizeBytes)
+      if (!bytes) return { selections: [], error: "Data berkas tidak lengkap atau rusak. Coba jatuhkan lagi." }
+      prepared.push({ name: cleanAttachmentName(file.name), bytes })
+    }
+    if (prepared.length === 0) return { selections: [] }
+
+    mkdirSync(TEMP_ATTACHMENT_DIR, { recursive: true })
+    pruneStaleTempAttachments()
+    const written: string[] = []
+    const issued: AttachmentSelection[] = []
+    try {
+      for (const file of prepared) {
+        const rawExt = extname(file.name)
+        const ext = /^\.[A-Za-z0-9_-]{1,24}$/.test(rawExt) ? rawExt.toLowerCase() : ""
+        const path = join(TEMP_ATTACHMENT_DIR, `${randomUUID()}${ext}`)
+        writeFileSync(path, file.bytes, { flag: "wx" })
+        written.push(path)
+        const selection = this.#attachmentSelections.issue({
+          sid: params.sid,
+          path,
+          name: file.name,
+          sizeBytes: file.bytes.byteLength,
+          temporary: true,
+        })
+        if (!selection) throw new Error("quota")
+        issued.push(selection)
+      }
+    } catch {
+      for (const selection of issued) this.#attachmentSelections.discard(params.sid, selection.selectionId)
+      for (const path of written) {
+        try {
+          unlinkSync(path)
+        } catch {}
+      }
+      return { selections: [], error: "Tidak bisa menyiapkan lampiran sekarang. Hapus lampiran lama lalu coba lagi." }
+    }
+    return { selections: issued.map((selection) => this.#attachmentDto(selection)) }
+  }
+
+  stageClipboardAttachment(params: {
+    sid: string
+    mimeType: string
+    base64: string
+    name?: string
+  }): { ok: boolean; selection?: DesktopAttachmentSelectionDto; error?: string } {
+    if (params.sid !== this.#activeSid) return { ok: false, error: "Sesi aktif berubah. Coba tempel ulang gambar." }
+    this.#pruneAttachmentSelections()
+    const staged = stageClipboardImage(params)
+    if (!staged.ok || !staged.path) return staged
+    const name = cleanAttachmentName(params.name ?? `clipboard.${extname(staged.path).slice(1)}`)
+    let sizeBytes = 0
+    try {
+      sizeBytes = statSync(staged.path).size
+    } catch {
+      discardStagedTempAttachment(staged.path)
+      return { ok: false, error: "Gambar clipboard tidak dapat dibaca." }
+    }
+    const selection = this.#attachmentSelections.issue({
+      sid: params.sid,
+      path: staged.path,
+      name,
+      sizeBytes,
+      temporary: true,
+    })
+    if (!selection) {
+      discardStagedTempAttachment(staged.path)
+      return { ok: false, error: "Terlalu banyak lampiran yang masih menunggu. Hapus lampiran lama lalu coba lagi." }
+    }
+    return { ok: true, selection: this.#attachmentDto(selection) }
+  }
+
+  discardAttachmentSelection(sid: string, selectionId: string): { ok: boolean } {
+    const selection = this.#attachmentSelections.discard(sid, selectionId)
+    if (!selection) return { ok: false }
+    this.#cleanupAttachmentSelection(selection)
+    return { ok: true }
+  }
+
+  #attachmentDto(selection: AttachmentSelection): DesktopAttachmentSelectionDto {
+    return {
+      selectionId: selection.selectionId,
+      sid: selection.sid,
+      name: selection.name,
+      sizeBytes: selection.sizeBytes,
+    }
+  }
+
+  #pruneAttachmentSelections(): void {
+    for (const selection of this.#attachmentSelections.prune()) this.#cleanupAttachmentSelection(selection)
+  }
+
+  #cleanupAttachmentSelection(selection: AttachmentSelection): void {
+    if (selection.temporary) discardStagedTempAttachment(selection.path)
+    if (
+      selection.stagedPath &&
+      selection.stagedPath !== selection.path &&
+      selection.stagedRoot &&
+      isPathWithin(selection.stagedRoot, selection.stagedPath)
+    ) {
+      try {
+        if (existsSync(selection.stagedPath)) unlinkSync(selection.stagedPath)
+      } catch {}
+    }
   }
 
   #failResult(
@@ -1322,17 +1627,28 @@ export class DaemonManager {
     sid: string
     action: "undo" | "redo"
     turnOrdinal?: number
-  }): Promise<{ ok: boolean; state?: DesktopSessionStateDto; restoredFiles?: string[]; error?: string }> {
+  }): Promise<{
+    ok: boolean
+    state?: DesktopSessionStateDto
+    restoredFiles?: string[]
+    prompt?: string
+    error?: string
+  }> {
     return this.#withOpLock(async () => {
       const client = await this.#ensureClient(this.#cwd)
       const res = await client.interactive("session.rewind", params, undefined, 30_000)
       if (!res.ok) return this.#failResult(res.refusal, "Gagal melakukan rewind sesi")
-      const data = res.result as { branchId?: string; restoredFiles?: string[] }
+      const data = res.result as { branchId?: string; restoredFiles?: string[]; prompt?: string }
       const state = await this.#openWorkspaceAndSessionImpl({
         cwd: this.#cwd,
         ...(data.branchId ? { resumeId: data.branchId } : { sid: params.sid }),
       })
-      return { ok: true, state, restoredFiles: data.restoredFiles ?? [] }
+      return {
+        ok: true,
+        state,
+        restoredFiles: data.restoredFiles ?? [],
+        ...(typeof data.prompt === "string" ? { prompt: data.prompt } : {}),
+      }
     })
   }
 
@@ -1344,9 +1660,12 @@ export class DaemonManager {
   }
 
   async saveConfig(params: {
-    action: "lang" | "provider.save" | "provider.remove" | "provider.sync"
+    action: "lang" | "provider.save" | "provider.remove" | "provider.sync" | "model.reasoning"
     lang?: DesktopLang
     id?: string
+    providerId?: string
+    model?: string
+    effort?: "default" | "low" | "medium" | "high"
     keepExistingKey?: boolean
     provider?: {
       id: string

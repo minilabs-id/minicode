@@ -4,7 +4,7 @@ import { resolveSafePath } from "../lib/safe-open.ts"
 import { trashFile } from "../lib/trash.ts"
 import { closeLspDocument } from "../lsp/client.ts"
 import { invalidateRepoGraphCache, lookupDependentImporters } from "../repo/repomap.ts"
-import { requireToolCwd, resolveToolPath } from "./context.ts"
+import { resolveToolPath } from "./context.ts"
 
 export const deleteFileTool: Tool = {
   name: "delete_file",
@@ -14,7 +14,10 @@ export const deleteFileTool: Tool = {
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "path relative to the workspace root" },
+      path: {
+        type: "string",
+        description: "file path in the workspace; unrestricted also accepts absolute paths and ../",
+      },
     },
     required: ["path"],
     additionalProperties: false,
@@ -22,13 +25,7 @@ export const deleteFileTool: Tool = {
   async execute({ path }, ctx) {
     ctx.signal.throwIfAborted()
     const p = path as string
-    const primaryRoot = requireToolCwd(ctx)
     const resolved = resolveToolPath(p, ctx)
-    if (resolved.root !== primaryRoot) {
-      throw new Error(
-        "delete_file in additional workspaces is disabled until per-workspace trash is supported",
-      )
-    }
     const { root, relaxed, path: abs } = resolved
     // Verifikasi path terpusat (logis + target nyata) — detail di safe-open.ts.
     const { real } = await resolveSafePath(abs, root, relaxed)
