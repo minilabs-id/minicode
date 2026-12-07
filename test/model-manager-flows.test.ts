@@ -200,12 +200,14 @@ describe("model-manager: alur interactive", () => {
     await tty.send(KEY.down, 20) // low
     await tty.send(KEY.down, 20) // medium
     await tty.send(KEY.down, 20) // high
+    // Simpan epoch picker sebelum menutupnya. Judul "Thinking effort" masih
+    // ada di buffer output, jadi marker itu tidak membuktikan manager sudah
+    // memasang ulang listener setelah onSetEffort selesai.
+    const pickerEpoch = tty.listenerEpoch()
     await tty.send(KEY.enter, 30)
-    // Manager tetap terbuka (Tab tak menutup) — konfirmasi via notice.
-    await tty.waitForOutput(
-      (out) => out.includes("Upaya berpikir") || out.includes("Thinking effort"),
-      2000,
-    )
+    // Manager tetap terbuka (Tab tak menutup); tunggu listener baru sebelum
+    // mengirim Enter agar input tak jatuh di celah tutup-picker → resume.
+    await tty.waitForNewListener(pickerEpoch, 10_000)
     await tty.send(KEY.enter, 30) // pilih model
     await p
     expect(overrideLog).toEqual(["cap::o3-mini"])
@@ -223,10 +225,8 @@ describe("model-manager: alur interactive", () => {
       }[]
     ).find((x) => x.id === "cap")
     expect(localCap?.reasoningEfforts).toBeUndefined()
-    // v7.44: alur fake-TTY Tab→effort→Enter cuma ~4,5s terisolasi (juga
-    // dengan --coverage), tapi drift timer di bawah beban 6568 test
-    // ter-instrumentasi bisa menembus timeout global 30s gate:coverage.
-    // Timeout eksplisit menaikkan toleransi flake; asersi tak diubah.
+    // Timeout eksplisit memberi ruang untuk I/O config dan lifecycle modal
+    // ketika suite coverage sedang sibuk.
   }, 120_000)
 
   test("Esc di picker effort = batal effort saja (model tak jadi dipilih)", async () => {

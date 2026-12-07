@@ -402,7 +402,7 @@ export async function runModelManagerView(opts: ModelManagerViewOptions): Promis
       })
     }
 
-    // Picker effort dipakai alur Enter — HANYA bila modelnya mendukung
+    // Picker effort dipakai alur Tab — HANYA bila modelnya mendukung
     // (lihat callback `opts.getEfforts`): model tanpa thinking langsung select tanpa
     // picker dan tanpa menyentuh effort tersimpan. Dipanggil saat manager
     // di-suspend, sehingga raw mode/lisener milik picker, bukan manager.

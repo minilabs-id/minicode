@@ -811,7 +811,7 @@ export const todoWriteTool: Tool = {
   name: "todo_write",
   // v7.33 (wire contract): tag PLAN (todo = rencana, bukan file/memori).
   description:
-    "PLAN: Call todo_read before changing existing tasks; echo their canonical taskIds unchanged, never invent IDs. Prefer delta writes: use updates:[{taskId,status}] for existing tasks and add:[{content,status}] for new tasks; this avoids resending the full list. Use todos only to initialize or reorder the full list, preserving every existing taskId. New items omit taskId (auto-assigned). Keep one item in_progress. Never reopen completed/cancelled tasks; completed without passing verification becomes blocked.",
+    "PLAN: Call todo_read before changing existing tasks; echo their canonical taskIds unchanged, never invent IDs. Prefer delta writes: use updates:[{taskId,status}] for existing tasks and add:[{content,status}] for new tasks; this avoids resending the full list. Use todos only to initialize or reorder the full list, preserving every existing taskId. New items: OMIT taskId (auto-assigned). Keep one item in_progress. Never reopen completed/cancelled tasks; completed without passing verification becomes blocked.",
   parameters: {
     type: "object",
     properties: {

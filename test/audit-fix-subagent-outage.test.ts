@@ -75,6 +75,8 @@ test("isProviderOutage: hanya gangguan provider yang dikenali", () => {
 test("anak gagal karena provider → partial ditandai belum terverifikasi & cooldown aktif", async () => {
   __resetProviderCooldownForTest()
   const dir = mkdtempSync(join(tmpdir(), "mc-outage-"))
+  const previousOpenAiApiKey = process.env.OPENAI_API_KEY
+  process.env.OPENAI_API_KEY = "fixture-only-no-network"
   let spawns = 0
   try {
     const outageFactory = async () => {
@@ -107,6 +109,8 @@ test("anak gagal karena provider → partial ditandai belum terverifikasi & cool
     expect(second).toContain("[sub-agent skipped]")
     expect(spawns).toBe(1) // delegasi kedua benar-benar tak di-spawn
   } finally {
+    if (previousOpenAiApiKey === undefined) delete process.env.OPENAI_API_KEY
+    else process.env.OPENAI_API_KEY = previousOpenAiApiKey
     // Windows bisa menahan handle DB sebentar (EBUSY); OS membersihkan temp root.
     try {
       rmSync(dir, { recursive: true, force: true })

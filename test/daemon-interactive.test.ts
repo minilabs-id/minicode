@@ -747,6 +747,7 @@ describe("Fase 0 — daemon interaktif untuk Desktop", () => {
             string,
             {
               contextWindowTokens?: number
+              contextWindowSource?: string
               reasoningOptions: string[]
               reasoningEffort: string
             }
@@ -763,9 +764,10 @@ describe("Fase 0 — daemon interaktif untuk Desktop", () => {
         "medium",
         "high",
       ])
-      expect(
-        meta.providers[0]?.modelDetails?.["unknown-custom"]?.contextWindowTokens,
-      ).toBeUndefined()
+      expect(meta.providers[0]?.modelDetails?.["unknown-custom"]?.contextWindowTokens).toBe(131_072)
+      expect(meta.providers[0]?.modelDetails?.["unknown-custom"]?.contextWindowSource).toBe(
+        "safe-default",
+      )
 
       const effortSave = await client.interactive("config.save", {
         action: "model.reasoning",
