@@ -77,6 +77,10 @@ jobs:
           bun run release:check
           cd desktop
           bun install --frozen-lockfile
+      - name: Prepare Electrobun SDK for standalone typecheck
+        working-directory: desktop
+        shell: bash
+        run: node ./node_modules/electrobun/bin/electrobun.cjs prepare
       - name: Typecheck & test Desktop
         working-directory: desktop
         shell: bash

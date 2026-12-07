@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.70.2] - 2026-12-07
+
+### Fixed — Desktop release CI typecheck
+- Prepare the pinned Electrobun SDK before standalone Desktop typechecking so clean Linux and Windows runners use the same generated configuration types as local builds.
+- Keep the Windows single-file installer publication and smoke-test pipeline from v0.70.1.
+
 ## [0.70.1] - 2026-12-07
 
 ### Improved — Windows Desktop installer

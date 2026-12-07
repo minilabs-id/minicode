@@ -47,6 +47,11 @@ test("release workflow validates packages and smoke-tests Windows before npm pub
   )
   expect(desktopRelease).toContain("pull_request:")
   expect(desktopRelease).toContain("bun run release:check")
+  const prepareDevkit = "node ./node_modules/electrobun/bin/electrobun.cjs prepare"
+  expect(desktopRelease).toContain(prepareDevkit)
+  expect(desktopRelease.indexOf(prepareDevkit)).toBeLessThan(
+    desktopRelease.indexOf("Typecheck & test Desktop"),
+  )
   expect(desktopRelease).toContain("bun run gate:pack")
   expect(desktopRelease).toContain("bun run build:stable")
   expect(desktopRelease).toContain("windows-latest")
