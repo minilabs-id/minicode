@@ -219,20 +219,44 @@ jobs:
 
           $launcher = $installedFiles | Where-Object { $_ -notmatch 'uninstall' } | Select-Object -First 1
           if (-not $launcher) { throw "Installer reported no application launcher: $output" }
+          $uninstallRoot = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "id.minilabs.minicode\stable"
+          $appRoot = [IO.Path]::GetFullPath((Join-Path $uninstallRoot "app"))
+          $appRootPrefix = $appRoot.TrimEnd('\') + '\'
+          function Stop-InstalledAppProcesses {
+            $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+              try {
+                $_.Path -and [IO.Path]::GetFullPath($_.Path).StartsWith(
+                  $appRootPrefix,
+                  [StringComparison]::OrdinalIgnoreCase
+                )
+              } catch { $false }
+            })
+            foreach ($item in $running) {
+              try { $item.Kill($true) } catch { if (-not $item.HasExited) { throw } }
+            }
+            foreach ($item in $running) { $item.WaitForExit(10000) | Out-Null }
+            return $running.Count
+          }
+
           $process = Start-Process -FilePath $launcher -PassThru -WindowStyle Hidden
           Start-Sleep -Seconds 4
           if ($process.HasExited -and $process.ExitCode -ne 0) { throw "Installed app launcher exited with $($process.ExitCode)." }
           if (-not $process.HasExited) {
             $process.Kill($true)
-            $process.WaitForExit(10000)
+            if (-not $process.WaitForExit(10000)) { throw "Installed app launcher did not stop." }
           }
+          Stop-InstalledAppProcesses | Out-Null
 
-          $uninstallRoot = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "id.minilabs.minicode\stable"
           $uninstaller = Join-Path $uninstallRoot "uninstall.exe"
           if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) { throw "Installed app uninstaller was not found: $uninstaller" }
           & $uninstaller --quiet
           $uninstallExitCode = $LASTEXITCODE
           if ($uninstallExitCode -ne 0) { throw "Quiet uninstall failed ($uninstallExitCode)." }
+          $cleanupDeadline = [DateTime]::UtcNow.AddSeconds(15)
+          while ((Test-Path -LiteralPath $launcher) -and [DateTime]::UtcNow -lt $cleanupDeadline) {
+            Stop-InstalledAppProcesses | Out-Null
+            Start-Sleep -Milliseconds 500
+          }
           if (Test-Path -LiteralPath $launcher) { throw "Quiet uninstall left the application launcher behind: $launcher" }
       - name: Hide release if the Windows install smoke test fails
         if: failure()

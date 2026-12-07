@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.70.3] - 2026-12-08
+
+### Fixed — Windows installer smoke cleanup
+- Stop application processes launched from the installed app directory before quiet uninstall, and allow bounded time for Windows file cleanup.
+
 ## [0.70.2] - 2026-12-07
 
 ### Fixed — Desktop release CI typecheck
