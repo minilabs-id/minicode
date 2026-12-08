@@ -16,6 +16,7 @@ import type {
   DesktopAskDto,
   DesktopSessionListDto,
   DesktopSessionStateDto,
+  DesktopUpdateStatusDto,
   DesktopWorkMode,
   DesktopWorkspaceMetaDto,
   MinicodeDesktopRPC,
@@ -131,6 +132,7 @@ let footerReflowScheduled = false
 let lastSendStopMode = ""
 let lastSidebarSig = ""
 let lastFooterSig = ""
+let desktopUpdateStatus: DesktopUpdateStatusDto = { state: "checking" }
 const footerHtmlCache = new Map<string, string>()
 let lastComposerVal = ""
 let lastComposerWidth = -1
@@ -138,6 +140,8 @@ let lastComposerWidth = -1
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T
 const elLayout = $<HTMLElement>("layout")
 const elSidebar = $<HTMLElement>("sidebar")
+const elSidebarUpdate = $<HTMLButtonElement>("sb-update")
+const elSidebarUpdateLabel = $<HTMLElement>("sb-update-label")
 const elSidebarBackdrop = $<HTMLElement>("sidebar-backdrop")
 const elSidebarHeadLabel = $<HTMLElement>("sb-head-label")
 const elSidebarAddProject = $<HTMLButtonElement>("sb-add-project")
@@ -258,6 +262,35 @@ function tr(idText: string, enText: string): string {
   return state.lang === "en" ? enText : idText
 }
 
+function syncDesktopUpdateButton(): void {
+  const available = desktopUpdateStatus.state === "available" || desktopUpdateStatus.state === "updating"
+  const updating = desktopUpdateStatus.state === "updating"
+  elSidebarUpdate.classList.toggle("hidden", !available)
+  elSidebarUpdate.disabled = updating
+
+  const phaseLabel =
+    desktopUpdateStatus.phase === "installing"
+      ? tr("Memasang…", "Installing…")
+      : desktopUpdateStatus.phase === "downloading"
+        ? tr("Mengunduh…", "Downloading…")
+        : tr("Memeriksa…", "Checking…")
+  const label = updating ? phaseLabel : tr("Pasang pembaruan", "Install update")
+  const version = desktopUpdateStatus.version ? " (" + desktopUpdateStatus.version + ")" : ""
+  elSidebarUpdate.title = label + version
+  elSidebarUpdate.setAttribute("aria-label", label + version)
+  elSidebarUpdateLabel.textContent = updating ? phaseLabel : ""
+
+  const icon = elSidebarUpdate.querySelector<HTMLElement>(".bi-icon")
+  if (icon) {
+    icon.className = ["bi", "bi-icon", updating ? "bi-arrow-repeat spin" : "bi-arrow-down-circle"].join(" ")
+  }
+}
+
+function applyDesktopUpdateStatus(status: DesktopUpdateStatusDto): void {
+  desktopUpdateStatus = status
+  syncDesktopUpdateButton()
+}
+
 function formatContextWindow(tokens: number): string {
   if (tokens >= 1_000_000) {
     const value = Number((tokens / 1_000_000).toFixed(1))
@@ -332,6 +365,7 @@ function syncStaticLangUi(): void {
   lastSendStopMode = ""
   lastFooterSig = ""
   lastSidebarSig = ""
+  syncDesktopUpdateButton()
 }
 
 function scheduleLiveRender(scrollToBottom: boolean): void {
@@ -372,6 +406,9 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
   handlers: {
     requests: {},
     messages: {
+      updateStatus: (status) => {
+        applyDesktopUpdateStatus(status)
+      },
       daemonStatus: (info) => {
         const wasRunning = state.live?.runState.status === "RUNNING"
         markDaemonDisconnectedInStore(state, info)
@@ -556,6 +593,49 @@ function toastError(err: unknown, fallback?: string, ms = 4_500): void {
   const friendly = formatFriendlyError(err, { lang: state.lang, fallback })
   const text = friendly.hint ? `${friendly.summary} — ${friendly.hint}` : friendly.summary
   showToast(text, ms)
+}
+
+async function installDesktopUpdateFromUi(): Promise<void> {
+  if (desktopUpdateStatus.state !== "available") return
+  const previousVersion = desktopUpdateStatus.version
+  applyDesktopUpdateStatus({
+    state: "updating",
+    phase: "checking",
+    ...(previousVersion ? { version: previousVersion } : {}),
+  })
+  showToast(tr("Memulai pembaruan aplikasi…", "Starting app update…"), 5_000)
+
+  try {
+    const result = await rpc.request.installUpdate(undefined)
+    if (result.ok) {
+      showToast(
+        tr(
+          "Pembaruan sedang dipasang. Aplikasi akan terbuka kembali otomatis.",
+          "Installing update. The app will reopen automatically.",
+        ),
+        8_000,
+      )
+      return
+    }
+
+    const latest = await rpc.request.getUpdateStatus(undefined).catch(() => null)
+    if (latest) applyDesktopUpdateStatus(latest)
+    else {
+      applyDesktopUpdateStatus({
+        state: result.reason === "unavailable" ? "none" : "available",
+        ...(previousVersion ? { version: previousVersion } : {}),
+      })
+    }
+    showToast(
+      result.reason === "unavailable"
+        ? tr("Versi terbaru sudah terpasang.", "The latest version is already installed.")
+        : tr("Pembaruan gagal dipasang. Coba lagi nanti.", "The update could not be installed. Try again later."),
+      5_000,
+    )
+  } catch (error) {
+    applyDesktopUpdateStatus({ state: "available", ...(previousVersion ? { version: previousVersion } : {}) })
+    toastError(error, tr("Pembaruan gagal dipasang. Coba lagi nanti.", "The update could not be installed. Try again later."))
+  }
 }
 
 function renderOutageBanner(): void {
@@ -3724,6 +3804,7 @@ elSidebarBackdrop.onclick = () => {
 }
 elSidebarAddProject.onclick = () => void pickAndOpenWorkspaceFolder()
 $("sb-settings").onclick = () => void openSettings("workspace")
+elSidebarUpdate.onclick = () => void installDesktopUpdateFromUi()
 
 function syncSidebarSearchUi(): void {
   elSidebarHeadLabel.classList.toggle("hidden", sidebarSearchOpen)
@@ -4413,6 +4494,10 @@ async function boot(): Promise<void> {
   switchingSessionDepth++
   try {
     const dto = await rpc.request.bootstrap(undefined)
+    void rpc.request
+      .getUpdateStatus(undefined)
+      .then(applyDesktopUpdateStatus)
+      .catch(() => {})
     applySessionSnapshot(dto, true)
     renderTranscript(true)
     renderFooter()

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.70.4] - 2026-12-08
+
+### Added — Desktop auto-update
+- Check for Desktop updates at startup and every six hours; show an update action beside Settings only when a release is available.
+- Let one click download and prepare the update, then apply it with Electrobun's native updater and relaunch the app.
+- Show download and installation state in the update button, and keep the action available if installation fails.
+
 ## [0.70.3] - 2026-12-08
 
 ### Fixed — Windows installer smoke cleanup

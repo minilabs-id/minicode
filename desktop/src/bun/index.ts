@@ -5,8 +5,9 @@
 // koneksi client agar proses daemon tetap jalan di latar belakang.
 
 import Electrobun, { BrowserView, BrowserWindow, Utils } from "electrobun/bun"
+import { Updater } from "electrobun/main"
 import { basename } from "node:path"
-import type { MinicodeDesktopRPC } from "../shared/rpc.ts"
+import type { DesktopUpdateStatusDto, MinicodeDesktopRPC } from "../shared/rpc.ts"
 import {
   DaemonManager,
   formatWindowTitle,
@@ -20,9 +21,133 @@ import {
 import { WorkspaceGrantSelections } from "./workspace-grants.ts"
 
 const RPC_MAX_TIME_MS = 120_000
+const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1_000
 const pendingWorkspaceSelections = new WorkspaceGrantSelections()
 
 let rpcRef: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> | null = null
+let desktopUpdateStatus: DesktopUpdateStatusDto = { state: "checking" }
+let updateCheckPromise: Promise<DesktopUpdateStatusDto> | null = null
+let updateInstallPromise: Promise<{ ok: boolean; reason?: "unavailable" | "failed" }> | null = null
+
+function publishDesktopUpdateStatus(next: DesktopUpdateStatusDto): DesktopUpdateStatusDto {
+  desktopUpdateStatus = next
+  rpcRef?.send.updateStatus(next)
+  return next
+}
+
+async function checkForDesktopUpdate(): Promise<DesktopUpdateStatusDto> {
+  if (updateInstallPromise) return desktopUpdateStatus
+  if (desktopUpdateStatus.state === "updating") return desktopUpdateStatus
+  if (updateCheckPromise) return updateCheckPromise
+
+  updateCheckPromise = (async () => {
+    publishDesktopUpdateStatus({ state: "checking" })
+    try {
+      const update = await Updater.checkForUpdate()
+      if (update.error) throw new Error(update.error)
+      return publishDesktopUpdateStatus(
+        update.updateAvailable
+          ? { state: "available", version: update.version }
+          : { state: "none" },
+      )
+    } catch (error) {
+      // Update bersifat opsional; kegagalan jaringan tidak boleh menghambat startup.
+      console.warn("[MiniCode Desktop] Update check failed:", error)
+      return publishDesktopUpdateStatus({ state: "none" })
+    } finally {
+      updateCheckPromise = null
+    }
+  })()
+  return updateCheckPromise
+}
+
+async function installDesktopUpdate(): Promise<{ ok: boolean; reason?: "unavailable" | "failed" }> {
+  if (updateInstallPromise) return updateInstallPromise
+
+  updateInstallPromise = (async () => {
+    if (updateCheckPromise) await updateCheckPromise
+    const previousVersion = desktopUpdateStatus.version
+    publishDesktopUpdateStatus({
+      state: "updating",
+      phase: "checking",
+      ...(previousVersion ? { version: previousVersion } : {}),
+    })
+    try {
+      const update = await Updater.checkForUpdate()
+      if (update.error) throw new Error(update.error)
+      if (!update.updateAvailable) {
+        publishDesktopUpdateStatus({ state: "none" })
+        return { ok: false, reason: "unavailable" }
+      }
+
+      publishDesktopUpdateStatus({ state: "updating", phase: "downloading", version: update.version })
+      await Updater.downloadUpdate()
+      const prepared = Updater.updateInfo()
+      if (prepared.error) throw new Error(prepared.error)
+      if (!prepared.updateReady) throw new Error("Update package was not prepared")
+
+      publishDesktopUpdateStatus({ state: "updating", phase: "installing", version: update.version })
+      await Updater.applyUpdate()
+      return { ok: true }
+    } catch (error) {
+      console.error("[MiniCode Desktop] Update installation failed:", error)
+      let latest: ReturnType<typeof Updater.updateInfo> | null = null
+      try {
+        latest = Updater.updateInfo()
+      } catch {}
+      if (latest?.updateAvailable) {
+        publishDesktopUpdateStatus({ state: "available", version: latest.version || previousVersion })
+      } else if (previousVersion) {
+        // Pertahankan tombol agar pengguna dapat mencoba lagi bila pemeriksaan jaringan gagal.
+        publishDesktopUpdateStatus({ state: "available", version: previousVersion })
+      } else {
+        publishDesktopUpdateStatus({ state: "none" })
+      }
+      return { ok: false, reason: "failed" }
+    } finally {
+      updateInstallPromise = null
+    }
+  })()
+  return updateInstallPromise
+}
+
+Updater.onStatusChange((entry) => {
+  if (desktopUpdateStatus.state !== "updating") return
+  const installingStatuses = [
+    "applying",
+    "extracting",
+    "replacing-app",
+    "launching-new-version",
+    "complete",
+  ]
+  const downloadingStatuses = [
+    "downloading",
+    "download-starting",
+    "checking-local-tar",
+    "local-tar-found",
+    "local-tar-missing",
+    "fetching-patch",
+    "patch-found",
+    "patch-not-found",
+    "downloading-patch",
+    "applying-patch",
+    "patch-applied",
+    "patch-failed",
+    "extracting-version",
+    "patch-chain-complete",
+    "downloading-full-bundle",
+    "download-progress",
+    "decompressing",
+    "download-complete",
+  ]
+  if (installingStatuses.includes(entry.status)) {
+    if (desktopUpdateStatus.phase !== "installing") {
+      publishDesktopUpdateStatus({ ...desktopUpdateStatus, phase: "installing" })
+    }
+  } else if (downloadingStatuses.includes(entry.status) && desktopUpdateStatus.phase !== "downloading") {
+    publishDesktopUpdateStatus({ ...desktopUpdateStatus, phase: "downloading" })
+  }
+})
 
 const daemon = new DaemonManager(
   {
@@ -44,6 +169,8 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
   maxRequestTime: RPC_MAX_TIME_MS,
   handlers: {
     requests: {
+      getUpdateStatus: async () => desktopUpdateStatus,
+      installUpdate: async () => installDesktopUpdate(),
       bootstrap: async (params) => {
         const state = await daemon.openWorkspaceAndSession({ cwd: params?.cwd ?? daemon.cwd })
         try {
@@ -234,3 +361,6 @@ Electrobun.events.on("before-quit", () => {
   persistCurrentFrame()
   daemon.disconnect()
 })
+
+void checkForDesktopUpdate()
+setInterval(() => void checkForDesktopUpdate(), UPDATE_CHECK_INTERVAL_MS)

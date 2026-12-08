@@ -10,6 +10,12 @@ export type DesktopWorkMode = "DISCUSS" | "BUILD"
 export type DesktopPermissionMode = "auto" | "ask" | "readonly" | "plan" | "unrestricted"
 export type DesktopLang = "id" | "en"
 
+export interface DesktopUpdateStatusDto {
+  state: "checking" | "available" | "updating" | "none"
+  version?: string
+  phase?: "checking" | "downloading" | "installing"
+}
+
 export interface DesktopApprovalDto {
   approvalId: string
   sid: string
@@ -163,6 +169,14 @@ export interface DesktopSessionStateDto {
 export type MinicodeDesktopRPC = {
   bun: RPCSchema<{
     requests: {
+      getUpdateStatus: {
+        params: undefined
+        response: DesktopUpdateStatusDto
+      }
+      installUpdate: {
+        params: undefined
+        response: { ok: boolean; reason?: "unavailable" | "failed" }
+      }
       bootstrap: {
         params: { cwd?: string } | undefined
         response: DesktopSessionStateDto
@@ -314,6 +328,7 @@ export type MinicodeDesktopRPC = {
     requests: {}
     messages: {
       daemonStatus: DesktopDaemonInfo
+      updateStatus: DesktopUpdateStatusDto
       windowState: { maximized: boolean }
       streamReset: { sid: string; phase: "replay" | "live" }
       domainEvent: { sid: string; seq: number; provenance: string; event: unknown }
