@@ -292,7 +292,13 @@ const [
   { resolveRuntimeMode },
   { SessionBusyError },
   { AdoptionRefusedError, parseAdoptTaskArg },
-  { mintSessionId, SessionAliasError, SessionKeyCollisionError, SessionNotFoundError },
+  {
+    mintSessionId,
+    resolveSessionDisplayTarget,
+    SessionAliasError,
+    SessionKeyCollisionError,
+    SessionNotFoundError,
+  },
   { findSkill, renderSkill },
   { GATE_ENABLED, resolveSchedulerGate },
   { writeTrace },
@@ -412,6 +418,7 @@ const {
 } = parseRuntimeNumericFlags(getArg, warnStderr)
 const autonomous = hasFlag(args, "--autonomous")
 const takeover = hasFlag(args, "--takeover")
+const standalone = hasFlag(args, "--standalone")
 if (autonomous && workMode !== "EXECUTE") {
   warnStderr(
     "[warn] --autonomous in DISCUSS mode stays strictly read-only; pass --work-mode BUILD to allow autonomous workspace changes\n",
@@ -507,15 +514,62 @@ try {
 }
 
 // -- build session --
+const { createDaemonTuiSession, resolveDaemonTuiEligibility } = await import(
+  "./daemon-tui-session.ts"
+)
+const daemonEligibility = resolveDaemonTuiEligibility({
+  enterRepl,
+  standaloneFlag: standalone,
+  stdinIsTTY: process.stdin.isTTY === true,
+  stdoutIsTTY: process.stdout.isTTY === true,
+  envDaemonTui: process.env.MINICODE_DAEMON_TUI,
+  requestedSandbox,
+  budget,
+  budgetStrict,
+  ratelimitRpm,
+  toolScope,
+  adoptTask,
+  maxSteps,
+  contextWindowTokens,
+  providerOverride,
+  runtimeMode,
+  schedulerEnabled,
+  keepRecentTurns,
+  timeoutMs,
+  wallTimeoutMs,
+  maxEpochs,
+  maxCostPerHour,
+})
+
+// Jika berjalan standalone dan user me-resume sesi yang sedang terbuka IDLE di Desktop/daemon lokal,
+// minta pelepasan bersih (`session.release`) agar CLI langsung masuk tanpa `SessionBusyError`.
+let effectiveTakeover = takeover
+const explicitTargetSid = resumeId ?? (sessionFlag || undefined)
+if (!daemonEligibility.eligible && explicitTargetSid) {
+  try {
+    const { prepareCliSessionAccess } = await import("./commands.ts")
+    const canonical = resolveSessionDisplayTarget(explicitTargetSid, cwd)
+    const access = await prepareCliSessionAccess(canonical, cwd, {
+      allowDeadPidTakeover: takeover || enterRepl,
+    })
+    if (access.ok && access.takeover) {
+      effectiveTakeover = true
+    } else if (!access.ok && access.busyReason === "daemon-running") {
+      warnStderr(
+        `[session] sid=${canonical} sedang menjalankan turn di Desktop/daemon (PID ${access.holderPid ?? "?"}) — hentikan dulu atau cek \`minicode daemon sessions\`\n`,
+      )
+      process.exit(1)
+    }
+  } catch {}
+}
+
 const startupProgress = (await import("./tui.ts")).createStartupProgress({
   resume: Boolean(resumeId),
 })
 // finally: createCliSession yang melempar (provider/MCP gagal) tak boleh
 // membocorkan painter — tutup angka progres walau sesi gagal dibuat.
-let ctx: Awaited<ReturnType<typeof CreateCliSessionFn>>
-let setupOk = false
-try {
-  ctx = await createCliSession({
+async function createStandaloneSession() {
+  return createCliSession({
     cwd,
     sessionId: sessionFlag ?? "",
     resumeId,
@@ -548,7 +602,7 @@ try {
     timeoutMs,
     ...(wallTimeoutMs !== undefined ? { wallTimeoutMs } : {}),
     ...(autonomous ? { autonomous: true } : {}),
-    ...(takeover ? { takeover: true } : {}),
+    ...(effectiveTakeover ? { takeover: true } : {}),
     ...(maxEpochs !== undefined ? { maxEpochs } : {}),
     ...(maxCostPerHour !== undefined ? { maxCostHour: maxCostPerHour } : {}),
     rateLimiter,
@@ -556,6 +610,60 @@ try {
     // v7.44: angka saja, area sekitar bersih — tidak ada label fase/kalimat.
     onPhase: startupProgress.onPhase,
   })
+}
+
+let ctx: Awaited<ReturnType<typeof CreateCliSessionFn>>
+let setupOk = false
+try {
+  let daemonFallbackNotice: string | null = null
+  let daemonCtx: Awaited<ReturnType<typeof CreateCliSessionFn>> | null = null
+  if (daemonEligibility.eligible) {
+    try {
+      const explicitPermMode = explicitPermission
+        ? ask
+          ? "ask"
+          : allowAll
+            ? "allow-all"
+            : "allowlist"
+        : undefined
+      daemonCtx = await createDaemonTuiSession({
+        cwd,
+        sessionId: sessionFlag ?? "",
+        resumeId,
+        workMode,
+        workModeExplicit,
+        ...(explicitPermMode ? { permissionMode: explicitPermMode } : {}),
+        modelOverride,
+        allowLocalConfig: allowLocal,
+        verify,
+        autonomous,
+        takeover: effectiveTakeover,
+        onPhase: startupProgress.onPhase,
+      })
+    } catch (daemonErr) {
+      if (daemonErr instanceof NoProviderError) throw daemonErr
+      const dCode = (daemonErr as { code?: unknown } | null)?.code
+      if (dCode === "RUN_TERMINAL" || dCode === "LEASE_LOST") {
+        warnStderr(`${(daemonErr as Error).message}\n`)
+        process.exit(1)
+      }
+      // Fail-soft: bila daemon tidak bisa di-spawn/dihubungi di lingkungan terbatas,
+      // fallback ke standalone agar user tidak pernah terkunci keluar dari CLI.
+      daemonFallbackNotice = `[daemon] fallback standalone: ${(daemonErr as Error).message || String(daemonErr)}`
+    }
+  }
+
+  ctx = daemonCtx ?? (await createStandaloneSession())
+  if (!daemonCtx) {
+    if (daemonFallbackNotice) {
+      ctx.startupNotices = [...(ctx.startupNotices ?? []), daemonFallbackNotice]
+    } else if (!daemonEligibility.eligible && !daemonEligibility.silent) {
+      ctx.startupNotices = [
+        ...(ctx.startupNotices ?? []),
+        `[daemon] flag ${daemonEligibility.reason} aktif → berjalan mode standalone`,
+      ]
+    }
+  }
   setupOk = true
 } catch (e) {
   if (e instanceof NoProviderError) {
@@ -633,14 +741,16 @@ if (enterRepl) {
   // agar SETIAP kegagalan turn interaktif memancarkan baris yang identik dengan
   // jalur one-shot, lewat sink diagnostik yang sama — tidak menyentuh alt-screen
   // dengan writer baru dan tidak menulis jurnal/prompt.
-  const runPromptBase = ctx.runPromptWithVerify.bind(ctx)
-  ctx.runPromptWithVerify = async (p, signal) => {
-    const since = Date.now()
-    try {
-      return await runPromptBase(p, signal)
-    } catch (e) {
-      await emitDelegateRecoveryLines(ctx.sessionId, ctx.cwd, since)
-      throw e
+  if (!ctx.daemonBridge) {
+    const runPromptBase = ctx.runPromptWithVerify.bind(ctx)
+    ctx.runPromptWithVerify = async (p, signal) => {
+      const since = Date.now()
+      try {
+        return await runPromptBase(p, signal)
+      } catch (e) {
+        await emitDelegateRecoveryLines(ctx.sessionId, ctx.cwd, since)
+        throw e
+      }
     }
   }
   const { runTui } = await import("./tui.ts")

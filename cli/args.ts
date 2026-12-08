@@ -101,6 +101,8 @@ const CLI_FLAG_SPECS: Readonly<Record<string, CliFlagSpec>> = {
   "--max-epochs": { kind: "value" },
   "--max-cost-hour": { kind: "value" },
   "--takeover": { kind: "boolean" },
+  "--standalone": { kind: "boolean" },
+  "--idle-timeout-ms": { kind: "value" },
 }
 
 const VALUE_FLAGS = new Set(

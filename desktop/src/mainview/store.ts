@@ -14,6 +14,7 @@ import type {
   DesktopDaemonInfo,
   DesktopLang,
   DesktopLiveSummary,
+  DesktopReadOnlyWatchDto,
   DesktopSessionStateDto,
   DesktopTurnRecord,
 } from "../shared/rpc.ts"
@@ -122,9 +123,17 @@ function pushStoreLog(state: DesktopStoreState, line: string): void {
   }
 }
 
+export interface FailureBannerState {
+  message: string
+  hint?: string
+  prompt?: string
+  canRetry: boolean
+}
+
 export interface DesktopStoreState {
   daemon: DesktopDaemonInfo | null
   live: DesktopLiveSummary | null
+  readOnlyWatch: DesktopReadOnlyWatchDto | null
   pendingSid: string | null
   lang: DesktopLang
   streamPhase: "replay" | "live"
@@ -134,6 +143,7 @@ export interface DesktopStoreState {
   pendingApprovals: DesktopApprovalDto[]
   pendingAsks: DesktopAskDto[]
   retryToast: RetryToastState | null
+  failureBanner: FailureBannerState | null
   lastSeq: number
   seenEventSeqs: Set<number>
   /**
@@ -154,6 +164,7 @@ export function createInitialDesktopStore(): DesktopStoreState {
   return {
     daemon: null,
     live: null,
+    readOnlyWatch: null,
     pendingSid: null,
     lang: "id",
     streamPhase: "live",
@@ -163,6 +174,7 @@ export function createInitialDesktopStore(): DesktopStoreState {
     pendingApprovals: [],
     pendingAsks: [],
     retryToast: null,
+    failureBanner: null,
     lastSeq: -1,
     seenEventSeqs: new Set(),
     hydratedTurnsSnapshot: [],
@@ -589,6 +601,62 @@ export function dropOptimisticUserTurn(state: DesktopStoreState): void {
   turnIndexByState.delete(state)
 }
 
+/** True bila turn sudah menghasilkan kerja nyata (narasi, thinking, atau tool) yang patut dipertahankan. */
+export function turnHasVisibleWork(turn: Pick<DesktopTurnView, "assistantText" | "thinkingText" | "activities" | "childActivities">): boolean {
+  return (
+    turn.assistantText.trim().length > 0 ||
+    turn.thinkingText.trim().length > 0 ||
+    turn.activities.length > 0 ||
+    turn.childActivities.length > 0
+  )
+}
+
+/** Hapus satu turn (mis. turn gagal tanpa output) dari transkrip dan sinkronkan indeks lokal. */
+export function removeTurnById(state: DesktopStoreState, turnId: number): boolean {
+  const before = state.turns.length
+  if (before === 0) return false
+  state.turns = state.turns.filter((t) => t.turnId !== turnId)
+  if (state.turns.length === before) return false
+  turnIndexByState.delete(state)
+  return true
+}
+
+/**
+ * Bersihkan turn gagal/dibatalkan kosong (0 teks, 0 thinking, 0 tool) dari hasil replay
+ * agar sesi lama yang sempat terkena spam 429/5xx tetap terbaca rapi.
+ * Bila turn kosong gagal itu merupakan entri paling akhir yang membawa error,
+ * permukaannya dipindahkan ke `failureBanner` sementara agar konteks error tetap terlihat.
+ */
+export function pruneEmptyFailedTurnsAfterReplay(state: DesktopStoreState): void {
+  if (state.turns.length === 0) return
+  let trailingFailure: FailureBannerState | null = null
+  const lastIdx = state.turns.length - 1
+  const kept: DesktopTurnView[] = []
+  for (let i = 0; i < state.turns.length; i++) {
+    const turn = state.turns[i]!
+    const isEmptyFailed =
+      (turn.status === "failed" || turn.status === "cancelled") && !turnHasVisibleWork(turn)
+    if (!isEmptyFailed) {
+      kept.push(turn)
+      continue
+    }
+    if (i === lastIdx && turn.status === "failed" && turn.errorText) {
+      trailingFailure = {
+        message: turn.errorText,
+        ...(turn.userPrompt.trim() ? { prompt: turn.userPrompt } : {}),
+        canRetry: Boolean(turn.userPrompt.trim()),
+      }
+    }
+  }
+  if (kept.length !== state.turns.length) {
+    state.turns = kept
+    turnIndexByState.delete(state)
+  }
+  if (trailingFailure && !state.failureBanner) {
+    state.failureBanner = trailingFailure
+  }
+}
+
 /** Seed / gabungkan prompt histori dari turn sesi lama & memori lokal tanpa duplikat berurutan. */
 export function collectPromptHistory(
   state: Pick<DesktopStoreState, "turns" | "durableTurns">,
@@ -717,28 +785,90 @@ function mergeHydratedSegmentsIntoTurns(state: DesktopStoreState): void {
     return
   }
 
-  for (let idx = 0; idx < state.turns.length; idx++) {
-    const replayed = state.turns[idx]!
-    const hydrated =
-      state.hydratedTurnsSnapshot.find((h) => h.turnId === replayed.turnId) ??
-      state.hydratedTurnsSnapshot[idx]
-    if (!hydrated || hydrated.segments.length === 0) continue
-
-    const prefixByTool = new Map<string, DesktopTurnSegment[]>()
+  // Indeks global per-toolCallId melintasi SELURUH hydrated turns.
+  // Mengapa global (bukan mencocokkan turnId/indeks):
+  // 1. `buildTurnsFromMessages` memakai turnId 1-based sedangkan `presentation_events`
+  //    memakai 0-based (turn ke-2+ dulu cocok dengan turn sebelumnya → semua narasi hilang!).
+  // 2. Kompaksi ("Previous context (LLM summary)") atau steering (`role:"user"` di tengah turn)
+  //    menggeser indeks hydrated vs replayed, sementara `toolCallId` selalu unik per panggilan.
+  // 3. Tool paralel dapat mulai dalam urutan berbeda dari `AssistantMessage.toolCalls`, jadi
+  //    SEMUA `toolCallId` dalam satu batch menunjuk ke grup `pre` yang sama (sekali sisip).
+  interface StepPrefixGroup {
+    readonly pre: DesktopTurnSegment[]
+    inserted: boolean
+  }
+  const groupByToolId = new Map<string, StepPrefixGroup>()
+  const hydratedMeta = state.hydratedTurnsSnapshot.map((h) => {
+    const toolIds = new Set<string>()
     let pendingPre: DesktopTurnSegment[] = []
-    for (const seg of hydrated.segments) {
+    for (const seg of h.segments) {
       if (seg.kind === "thinking" || seg.kind === "text") {
         pendingPre.push(seg)
       } else if (seg.kind === "tools") {
-        const firstId = seg.items[0]?.toolCallId
-        if (firstId && pendingPre.length > 0) {
-          prefixByTool.set(firstId, pendingPre)
+        const group: StepPrefixGroup | null =
+          pendingPre.length > 0 ? { pre: pendingPre, inserted: false } : null
+        for (const item of seg.items) {
+          if (!item.toolCallId) continue
+          toolIds.add(item.toolCallId)
+          if (group) groupByToolId.set(item.toolCallId, group)
         }
         pendingPre = []
       }
     }
-    let trailingThinking = pendingPre.filter((s) => s.kind === "thinking")
-    if (prefixByTool.size === 0 && trailingThinking.length === 0) continue
+    const trailingThinking = pendingPre.filter((s) => s.kind === "thinking")
+    return {
+      turn: h,
+      toolIds,
+      normPrompt: h.userPrompt.trim(),
+      trailingThinking,
+      consumed: false,
+    }
+  })
+
+  const matchHydratedForTrailing = (replayed: DesktopTurnView) => {
+    // 1. Cocokkan lewat irisan `toolCallId` (paling akurat, tahan kompaksi & steering).
+    if (replayed.activities.length > 0) {
+      let best: (typeof hydratedMeta)[number] | undefined
+      let bestHits = 0
+      for (const m of hydratedMeta) {
+        if (m.toolIds.size === 0) continue
+        let hits = 0
+        for (const a of replayed.activities) {
+          if (m.toolIds.has(a.toolCallId)) hits++
+        }
+        // Pilih hydrated terakhir yang beririsan (untuk turn yang sempat di-steer,
+        // trailing thinking ada di hydrated terakhir milik turn tersebut).
+        if (hits > 0 && hits >= bestHits) {
+          bestHits = hits
+          best = m
+        }
+      }
+      if (best) {
+        best.consumed = true
+        return best
+      }
+    }
+    // 2. Untuk turn tanpa tool, cocokkan prompt user secara berurutan.
+    const norm = replayed.userPrompt.trim()
+    if (norm) {
+      const byPrompt = hydratedMeta.find((m) => !m.consumed && m.normPrompt === norm)
+      if (byPrompt) {
+        byPrompt.consumed = true
+        return byPrompt
+      }
+    }
+    return undefined
+  }
+
+  for (const replayed of state.turns) {
+    const matched = matchHydratedForTrailing(replayed)
+    if (!replayed.userPrompt.trim() && matched?.turn.userPrompt.trim()) {
+      replayed.userPrompt = matched.turn.userPrompt
+      replayed.revision++
+    }
+    let trailingThinking = matched ? [...matched.trailingThinking] : []
+    const hasToolPrefix = replayed.activities.some((a) => groupByToolId.has(a.toolCallId))
+    if (!hasToolPrefix && trailingThinking.length === 0) continue
 
     const merged: DesktopTurnSegment[] = []
     for (const seg of replayed.segments) {
@@ -751,8 +881,9 @@ function mergeHydratedSegmentsIntoTurns(state: DesktopStoreState): void {
           }
         }
         for (const item of seg.items) {
-          const pre = prefixByTool.get(item.toolCallId)
-          if (pre) {
+          const group = groupByToolId.get(item.toolCallId)
+          if (group && !group.inserted) {
+            group.inserted = true
             flushBatch()
             // Hindari duplikasi segmen bila teks/thinking sebelum batch sudah ada sejak segmen tools terakhir.
             let scan = merged.length - 1
@@ -763,12 +894,11 @@ function mergeHydratedSegmentsIntoTurns(state: DesktopStoreState): void {
               recentKeys.add(`${segItem.kind}:${segItem.text.trim()}`)
               scan--
             }
-            for (const p of pre) {
+            for (const p of group.pre) {
               if (p.kind !== "tools" && !recentKeys.has(`${p.kind}:${p.text.trim()}`)) {
                 merged.push({ ...p, id: nextSegId() })
               }
             }
-            prefixByTool.delete(item.toolCallId)
           }
           batch.push(item)
         }
@@ -793,15 +923,33 @@ function mergeHydratedSegmentsIntoTurns(state: DesktopStoreState): void {
   state.hydratedTurnsSnapshot = []
 }
 
+/**
+ * Pulihkan `userPrompt` yang kosong pada turn hasil replay/live parsial memakai
+ * tabel `turns` durable (`state.durableTurns` — sudah dicatat sebelum turn mulai).
+ */
+function backfillMissingTurnPrompts(state: DesktopStoreState): void {
+  if (state.durableTurns.length === 0 || state.turns.length === 0) return
+  for (const turn of state.turns) {
+    if (turn.userPrompt.trim().length > 0) continue
+    const rec =
+      state.durableTurns.find((d) => d.turnId === turn.turnId && d.prompt.trim().length > 0) ??
+      state.durableTurns.find((d) => d.ordinal - 1 === turn.turnId && d.prompt.trim().length > 0)
+    if (rec) {
+      turn.userPrompt = rec.prompt
+      turn.revision++
+    }
+  }
+}
+
 /** Hydrate snapshot awal saat terhubung ke workspace/sesi. */
 export function hydrateFromSessionState(state: DesktopStoreState, dto: DesktopSessionStateDto): void {
   const prevSid = state.live?.sid
   const targetSid = dto.live.sid
   const switchedSession = Boolean(prevSid && prevSid !== targetSid && state.pendingSid !== targetSid)
+  const samePendingSid = state.pendingSid ? state.pendingSid === targetSid : !prevSid || prevSid === targetSid
   const alreadyReplayedSameSid =
-    state.lastSeq >= 0 &&
-    state.turns.length > 0 &&
-    (state.pendingSid ? state.pendingSid === targetSid : !prevSid || prevSid === targetSid)
+    state.lastSeq >= 0 && state.turns.length > 0 && samePendingSid
+  const replayInProgressSameSid = state.streamPhase === "replay" && samePendingSid
 
   state.daemon = dto.daemon
   const dbU = dto.usageSummary
@@ -824,6 +972,7 @@ export function hydrateFromSessionState(state: DesktopStoreState, dto: DesktopSe
         }
       : liveU
   state.live = { ...dto.live, usage: hydratedUsage }
+  state.readOnlyWatch = dto.readOnlyWatch ?? null
   state.pendingSid = targetSid
   state.lang = dto.lang
   state.durableTurns = dto.turns ?? []
@@ -831,6 +980,7 @@ export function hydrateFromSessionState(state: DesktopStoreState, dto: DesktopSe
   state.pendingAsks = dto.live.openAsks ?? []
   if (switchedSession) {
     state.logs = []
+    state.failureBanner = null
   }
   if (dto.live.startupNotices?.length) {
     for (const rawLine of dto.live.startupNotices) {
@@ -842,9 +992,22 @@ export function hydrateFromSessionState(state: DesktopStoreState, dto: DesktopSe
   const hydratedTurns = buildTurnsFromMessages(dto.messages)
   if (alreadyReplayedSameSid) {
     // Subscribe replay sudah tiba lebih dulu dari response RPC: jangan timpa
-    // durationMs & receipt replay — cukup sisipkan narasi step antaranya.
+    // durationMs & receipt replay — cukup sisipkan narasi step antaranya dan
+    // rekonsiliasikan turn "running" yatim terhadap runState otoritatif daemon.
     state.hydratedTurnsSnapshot = hydratedTurns
     mergeHydratedSegmentsIntoTurns(state)
+    backfillMissingTurnPrompts(state)
+    if (state.streamPhase === "live") {
+      reconcileReplayedRunningTurns(state)
+    }
+    return
+  }
+
+  if (replayInProgressSameSid) {
+    // `streamReset(replay)` sudah tiba lebih dulu sebelum `replayBatch` & `tail_marker`:
+    // simpan snapshot narasi agar otomatis digabungkan saat `setStreamPhase("live")`
+    // tanpa menimpa atau menduplikasi `state.turns`.
+    state.hydratedTurnsSnapshot = hydratedTurns
     return
   }
 
@@ -853,6 +1016,110 @@ export function hydrateFromSessionState(state: DesktopStoreState, dto: DesktopSe
   state.seenEventSeqs.clear()
   state.lastSeq = -1
   turnIndexByState.delete(state)
+}
+
+function closeOrphanRunningTurn(turn: DesktopTurnView): boolean {
+  if (turn.status !== "running") return false
+  let lastTs = turn.startedAt
+  for (const a of turn.activities) {
+    if (a.tsEnd && a.tsEnd > lastTs) lastTs = a.tsEnd
+    else if (a.tsStart > lastTs) lastTs = a.tsStart
+    if (a.status === "running") {
+      a.status = "interrupted"
+      a.tsEnd = lastTs
+      a.durationMs = Math.max(0, lastTs - a.tsStart)
+    }
+  }
+  for (const a of turn.childActivities) {
+    if (a.tsEnd && a.tsEnd > lastTs) lastTs = a.tsEnd
+    else if (a.tsStart > lastTs) lastTs = a.tsStart
+    if (a.status === "running") {
+      a.status = "interrupted"
+      a.tsEnd = lastTs
+      a.durationMs = Math.max(0, lastTs - a.tsStart)
+    }
+  }
+  finalizeLastNarrative(turn, lastTs)
+  turn.status = "interrupted"
+  turn.endedAt = lastTs
+  turn.durationMs = Math.max(0, lastTs - turn.startedAt)
+  turn.recapText = buildRecapLine(turn.activities, turn.durationMs)
+  turn.revision++
+  return true
+}
+
+/**
+ * Pastikan turn/aktivitas yang tertinggal berstatus `"running"` setelah replay
+ * (mis. proses mati mendadak sebelum menulis `turn.cancelled`) ditutup sebagai
+ * `"interrupted"`. Saat run otoritatif sedang aktif, hanya turn terbaru yang
+ * boleh tetap `"running"` — seluruh turn lebih lama yang yatim tetap ditutup
+ * agar timer tidak pernah menangkap `startedAt` dari turn berjam-jam lalu.
+ */
+export function reconcileReplayedRunningTurns(state: DesktopStoreState): boolean {
+  const authoritativelyRunning =
+    state.live?.runState.status === "RUNNING" ||
+    (state.readOnlyWatch?.mode === "cli-active" && state.readOnlyWatch.running === true)
+  const stopBefore = authoritativelyRunning ? Math.max(0, state.turns.length - 1) : state.turns.length
+  let changed = false
+  for (let i = 0; i < stopBefore; i++) {
+    if (closeOrphanRunningTurn(state.turns[i]!)) changed = true
+  }
+  return changed
+}
+
+/** Cari turn `"running"` paling baru (pindai mundur agar tak pernah tertipu turn yatim lama). */
+export function findLatestRunningTurn(state: DesktopStoreState): DesktopTurnView | undefined {
+  for (let i = state.turns.length - 1; i >= 0; i--) {
+    const t = state.turns[i]!
+    if (t.status === "running") return t
+  }
+  return undefined
+}
+
+/**
+ * Resolusi timestamp mulai turn aktif untuk timer banner:
+ * utamakan `runState.startedAt` otoritatif dari daemon (tabel `runs`),
+ * lalu fallback ke `startedAt` turn running paling baru (termasuk mode watch CLI).
+ */
+export function resolveActiveRunStartedAt(
+  state: DesktopStoreState,
+  activeTurn?: DesktopTurnView,
+): number {
+  const authStartedAt =
+    state.live?.runState.status === "RUNNING" ? state.live.runState.startedAt : undefined
+  if (typeof authStartedAt === "number" && Number.isFinite(authStartedAt) && authStartedAt > 0) {
+    return authStartedAt
+  }
+  const latest = activeTurn ?? findLatestRunningTurn(state)
+  return latest && latest.startedAt > 0 ? latest.startedAt : 0
+}
+
+/**
+ * Rekonsiliasi status run lokal dengan status otoritatif daemon (mis. setelah
+ * `run.interrupt` ditolak `RUN_TERMINAL` karena proses sebenarnya sudah selesai).
+ */
+export function reconcileLiveRunState(
+  state: DesktopStoreState,
+  nextRunState: DesktopLiveSummary["runState"],
+): boolean {
+  let changed = false
+  if (state.live) {
+    const cur = state.live.runState
+    if (
+      cur.runId !== nextRunState.runId ||
+      cur.status !== nextRunState.status ||
+      cur.startedAt !== nextRunState.startedAt
+    ) {
+      state.live = { ...state.live, runState: { ...nextRunState } }
+      changed = true
+    }
+  }
+  if (nextRunState.status !== "RUNNING" && state.retryToast !== null) {
+    state.retryToast = null
+    changed = true
+  }
+  if (reconcileReplayedRunningTurns(state)) changed = true
+  return changed
 }
 
 export function resetForReplay(state: DesktopStoreState, phase: "replay" | "live", sid?: string): void {
@@ -864,6 +1131,7 @@ export function resetForReplay(state: DesktopStoreState, phase: "replay" | "live
     state.pendingApprovals = []
     state.pendingAsks = []
     state.logs = []
+    state.failureBanner = null
   } else if (phase === "replay" && state.turns.length > 0) {
     state.hydratedTurnsSnapshot = state.turns.map((t) => ({
       ...t,
@@ -887,6 +1155,19 @@ export function setStreamPhase(state: DesktopStoreState, phase: "replay" | "live
   state.streamPhase = phase
   if (phase !== "live") return
   mergeHydratedSegmentsIntoTurns(state)
+  backfillMissingTurnPrompts(state)
+  reconcileReplayedRunningTurns(state)
+  pruneEmptyFailedTurnsAfterReplay(state)
+}
+
+/** Terapkan satu batch event replay sekaligus di memori sebelum render tunggal pada fase `live`. */
+export function applyReplayBatchToStore(
+  state: DesktopStoreState,
+  events: ReadonlyArray<{ seq: number; provenance: string; event: unknown }>,
+): void {
+  for (const item of events) {
+    applyDomainEventToStore(state, item.seq, item.provenance, item.event)
+  }
 }
 
 export function applyDomainEventToStore(
@@ -932,15 +1213,37 @@ export function applyDomainEventToStore(
       break
     }
     case "turn.started": {
+      // Maksimal satu turn aktif pada satu waktu: tutup turn lama yang tertinggal
+      // `"running"` (mis. daemon sebelumnya mati mendadak) sebelum memulai turn baru.
+      for (const prev of state.turns) {
+        if (prev.turnId !== turnId && prev.status === "running") {
+          closeOrphanRunningTurn(prev)
+        }
+      }
       const turn = ensureTurn(state, turnId, ts)
       turn.startedAt = ts
       turn.status = "running"
       turn.optimistic = false
+      turn.errorText = undefined
       turn.revision++
-      if (state.live) {
-        state.live = {
-          ...state.live,
-          runState: { runId: state.live.runState.runId, status: "RUNNING" },
+      if (!isReplay) {
+        state.failureBanner = null
+        if (state.live) {
+          const prevRun = state.live.runState
+          const sameLiveRun =
+            prevRun.status === "RUNNING" &&
+            prevRun.runId !== null &&
+            typeof prevRun.startedAt === "number" &&
+            prevRun.startedAt > 0 &&
+            Math.abs(ts - prevRun.startedAt) <= 10_000
+          state.live = {
+            ...state.live,
+            runState: {
+              runId: prevRun.status === "RUNNING" ? prevRun.runId : null,
+              status: "RUNNING",
+              startedAt: sameLiveRun ? prevRun.startedAt : ts,
+            },
+          }
         }
       }
       break
@@ -978,6 +1281,9 @@ export function applyDomainEventToStore(
       const turn = ensureTurn(state, turnId, ts)
       const toolCallId = String(ev.toolCallId ?? "")
       if (!toolCallId) break
+      // Tool dimulai = narasi langkah sebelumnya sudah selesai; kunci waktunya
+      // agar footer tidak menunjuk segmen lama yang masih "hidup".
+      finalizeLastNarrative(turn, ts)
       const identity = (ev.identity ?? {}) as { name?: string; qualified?: string }
       const argsSummary = (ev.argsSummary ?? {}) as { target?: string; intent?: string }
       const parentLink = ev.parentLink as
@@ -1090,13 +1396,14 @@ export function applyDomainEventToStore(
       turn.revision++
       state.retryToast = null
       if (!isReplay) {
+        state.failureBanner = null
         state.pendingApprovals = []
         state.pendingAsks = []
-      }
-      if (state.live) {
-        state.live = {
-          ...state.live,
-          runState: { runId: state.live.runState.runId, status: "COMPLETED" },
+        if (state.live) {
+          state.live = {
+            ...state.live,
+            runState: { runId: state.live.runState.runId, status: "COMPLETED" },
+          }
         }
       }
       break
@@ -1116,13 +1423,14 @@ export function applyDomainEventToStore(
       turn.revision++
       state.retryToast = null
       if (!isReplay) {
+        state.failureBanner = null
         state.pendingApprovals = []
         state.pendingAsks = []
-      }
-      if (state.live) {
-        state.live = {
-          ...state.live,
-          runState: { runId: state.live.runState.runId, status: "FAILED" },
+        if (state.live) {
+          state.live = {
+            ...state.live,
+            runState: { runId: state.live.runState.runId, status: "FAILED" },
+          }
         }
       }
       break
@@ -1146,13 +1454,14 @@ export function applyDomainEventToStore(
       turn.revision++
       state.retryToast = null
       if (!isReplay) {
+        state.failureBanner = null
         state.pendingApprovals = []
         state.pendingAsks = []
-      }
-      if (state.live) {
-        state.live = {
-          ...state.live,
-          runState: { runId: state.live.runState.runId, status: "INTERRUPTED" },
+        if (state.live) {
+          state.live = {
+            ...state.live,
+            runState: { runId: state.live.runState.runId, status: "INTERRUPTED" },
+          }
         }
       }
       break

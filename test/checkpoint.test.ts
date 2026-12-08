@@ -224,3 +224,99 @@ test("checkpoint: snapshot hapus file (content null), jalur terlindungi, redo ta
   const mBranch = await loadCheckpointManifest(sid, testDir)
   expect(mBranch.checkpoints).toHaveLength(2)
 })
+
+test("checkpoint: filter secret path, skip >1 MiB, JSON ringkas, batas 16 MiB, & cleanup deleteSessionPermanently", async () => {
+  const { isCheckpointSecretPath, loadCheckpointManifest, snapshotCompleteFilesForTurn } =
+    await import("../src/session/checkpoint.ts")
+  const { deleteSessionPermanently, saveSession } = await import("../src/session/persistence.ts")
+  const { existsSync } = await import("node:fs")
+
+  // Deteksi jalur kunci/secret
+  expect(isCheckpointSecretPath(".makefun/key")).toBe(true)
+  expect(isCheckpointSecretPath("wallet/keypair.json")).toBe(true)
+  expect(isCheckpointSecretPath("tls/priv.key")).toBe(true)
+  expect(isCheckpointSecretPath("certs/cert.pem")).toBe(true)
+  expect(isCheckpointSecretPath("certs/store.p12")).toBe(true)
+  expect(isCheckpointSecretPath(".ssh/id_ed25519")).toBe(true)
+  expect(isCheckpointSecretPath(".vault/secret")).toBe(true)
+  expect(isCheckpointSecretPath(".auth/token")).toBe(true)
+  expect(isCheckpointSecretPath("src/key.ts")).toBe(false)
+  expect(isCheckpointSecretPath("config/keyboard.json")).toBe(false)
+  expect(isCheckpointSecretPath("src/token-parser.ts")).toBe(false)
+
+  // File secret dan file >1 MiB harus dilewati dari snapshot non-Git
+  await mkdir(join(testDir, ".makefun"), { recursive: true })
+  await writeFile(join(testDir, ".makefun", "key"), "super-secret-key", "utf8")
+  await writeFile(join(testDir, "keypair.json"), '{"sk":[1,2,3]}', "utf8")
+  await writeFile(join(testDir, "huge.txt"), "x".repeat(1_200_000), "utf8")
+  const snap = await snapshotCompleteFilesForTurn(testDir)
+  const paths = snap.map((s) => s.path)
+  expect(paths).toContain("test.txt")
+  expect(paths).not.toContain(".makefun/key")
+  expect(paths).not.toContain("keypair.json")
+  expect(paths).not.toContain("huge.txt")
+
+  // Manifest inline memakai JSON ringkas dan membatasi ukuran total (<= 16 MiB)
+  const sid = "test-cp-compact-cap"
+  const bigChunk = "a".repeat(3 * 1024 * 1024)
+  for (let i = 1; i <= 7; i++) {
+    await recordCheckpointFromSnapshots(
+      sid,
+      i,
+      [{ path: `chunk-${i}.txt`, content: bigChunk }],
+      `turn ${i}`,
+      testDir,
+      [{ path: `chunk-${i}.txt`, content: `done-${i}` }],
+    )
+  }
+  const manifestPath = join(testDir, ".minicode", "checkpoints", sid, "manifest.json")
+  const rawManifest = await readFile(manifestPath, "utf8")
+  expect(rawManifest.includes("\n  ")).toBe(false)
+  expect(Buffer.byteLength(rawManifest, "utf8")).toBeLessThanOrEqual(16 * 1024 * 1024 + 4096)
+  const loaded = await loadCheckpointManifest(sid, testDir)
+  expect(loaded.checkpoints.length).toBeLessThan(7)
+  expect(loaded.checkpoints.at(-1)?.turn).toBe(7)
+
+  // deleteSessionPermanently ikut membersihkan direktori `.minicode/checkpoints/<sid>/`
+  await saveSession(sid, testDir, "sys", [{ role: "user", content: "hi" }], {})
+  expect(existsSync(join(testDir, ".minicode", "checkpoints", sid))).toBe(true)
+  expect(deleteSessionPermanently(sid, testDir)).toBe(true)
+  expect(existsSync(join(testDir, ".minicode", "checkpoints", sid))).toBe(false)
+})
+
+test("shadow-git: snapshotTreeDetailed mengembalikan alasan timeout / stderr spesifik", async () => {
+  const { __resetShadowGitCachesForTest, __setShadowGitRunnerForTest, snapshotTreeDetailed } =
+    await import("../src/session/shadow-git.ts")
+  try {
+    __resetShadowGitCachesForTest()
+    __setShadowGitRunnerForTest(async (args) => {
+      if (args.includes("--absolute-git-dir"))
+        return { code: 0, stdout: `${join(testDir, ".git")}\n`, stderr: "" }
+      if (args.includes("add")) return { code: 124, stdout: "", stderr: "git timed out" }
+      return { code: 0, stdout: "", stderr: "" }
+    })
+    const timedOut = await snapshotTreeDetailed(testDir, "sid-timeout", "pre-1")
+    expect(timedOut.snapshot).toBeNull()
+    expect(timedOut.reason).toBe("git-add-timeout")
+
+    __resetShadowGitCachesForTest()
+    __setShadowGitRunnerForTest(async (args) => {
+      if (args.includes("--absolute-git-dir"))
+        return { code: 0, stdout: `${join(testDir, ".git")}\n`, stderr: "" }
+      if (args.includes("add")) {
+        return {
+          code: 128,
+          stdout: "",
+          stderr: "fatal: Unable to create index.lock: File exists\n",
+        }
+      }
+      return { code: 0, stdout: "", stderr: "" }
+    })
+    const locked = await snapshotTreeDetailed(testDir, "sid-lock", "pre-2")
+    expect(locked.snapshot).toBeNull()
+    expect(locked.reason).toBe("git-add-failed: fatal: Unable to create index.lock: File exists")
+  } finally {
+    __setShadowGitRunnerForTest(null)
+    __resetShadowGitCachesForTest()
+  }
+})

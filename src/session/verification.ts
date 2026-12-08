@@ -1198,6 +1198,7 @@ export async function observeGitCommit(
         cwd: root,
         encoding: "utf8",
         timeout: GIT_OBSERVE_TIMEOUT_MS,
+        windowsHide: true,
       },
     )
     if (result.status === 0) return "present"
@@ -1805,6 +1806,7 @@ function spawnGitStdoutAsync(
         cwd: root,
         stdio: ["ignore", "pipe", "ignore"],
         env: sanitizeSpawnEnv(process.env),
+        windowsHide: true,
       })
     } catch {
       resolvePromise({ ok: false, stdout: "" })
@@ -2003,6 +2005,7 @@ function gitBaselineContent(root: string, rel: string): string | null {
         timeout: GIT_OBSERVE_TIMEOUT_MS,
         maxBuffer: INTEGRITY_MAX_BYTES,
         env: sanitizeSpawnEnv(process.env),
+        windowsHide: true,
       },
     )
     return result.status === 0 && typeof result.stdout === "string" ? result.stdout : null

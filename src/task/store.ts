@@ -25,7 +25,11 @@
 //
 // All SQL lives here. Other subsystems may only use the domain API.
 
+import { Database } from "bun:sqlite"
 import { randomUUID } from "node:crypto"
+import { existsSync } from "node:fs"
+import { resolve } from "node:path"
+import { LIMITS } from "../constants.ts"
 import {
   closeTaskStoreHandle,
   dbFile,
@@ -36,6 +40,7 @@ import {
   resetTaskStoreHandles,
   rowToTask,
   txDepth,
+  withBusyRetrySync,
 } from "./db/schema.ts"
 import {
   ADOPTABLE_STATUS_SET,
@@ -53,6 +58,7 @@ import {
   type NewTaskInput,
   nowIso,
   type PatchOptions,
+  registerTaskTransitionSink,
   setTaskTransitionSink,
   sqlList,
   TASK_DATA_VERSION,
@@ -117,7 +123,13 @@ export type {
   UpsertOptions,
   VerificationGateOutcome,
 }
-export { buildVerificationTaskEvidence, legacyDigest, resetTaskStoreHandles, setTaskTransitionSink }
+export {
+  buildVerificationTaskEvidence,
+  legacyDigest,
+  registerTaskTransitionSink,
+  resetTaskStoreHandles,
+  setTaskTransitionSink,
+}
 
 const incarnationKey = (sessionId: string): string => `session_incarnation:${sessionId}`
 
@@ -1964,5 +1976,81 @@ export class TaskStore {
   holdsSessionAuthority(sessionId: string, ownerToken: string, now = Date.now()): boolean {
     const a = this.getSessionAuthority(sessionId)
     return a !== null && a.ownerToken === ownerToken && a.leaseExpiresAt > now
+  }
+
+  /** Daftar seluruh lease sesi yang masih belum kedaluwarsa pada workspace ini (read-only). */
+  listActiveSessionAuthorities(now = Date.now()): SessionAuthority[] {
+    const rows = handle(this.cwd)
+      .prepare(
+        `SELECT session_id AS sessionId,
+                incarnation,
+                owner_token AS ownerToken,
+                owner_pid AS ownerPid,
+                acquired_at AS acquiredAt,
+                lease_expires_at AS leaseExpiresAt
+           FROM session_authority
+          WHERE lease_expires_at > ?`,
+      )
+      .all(now) as Array<Record<string, unknown>>
+    return rows.map((row) => ({
+      sessionId: String(row.sessionId),
+      incarnation: Number(row.incarnation),
+      ownerToken: String(row.ownerToken),
+      ownerPid: Number(row.ownerPid),
+      acquiredAt: Number(row.acquiredAt),
+      leaseExpiresAt: Number(row.leaseExpiresAt),
+    }))
+  }
+}
+
+/**
+ * Baca daftar lease `session_authority` aktif secara read-only tanpa membuat
+ * berkas/direktori `<cwd>/.minicode/tasks.db`.
+ */
+export function readActiveSessionAuthoritiesReadOnly(
+  cwd?: string,
+  now = Date.now(),
+): SessionAuthority[] {
+  const p = resolve(cwd ?? process.cwd(), ".minicode", "tasks.db")
+  if (!existsSync(p)) return []
+  try {
+    const rows = withBusyRetrySync(() => {
+      const db = new Database(p, { readonly: true })
+      try {
+        try {
+          db.exec(`PRAGMA busy_timeout=${LIMITS.SQLITE_BUSY_TIMEOUT_MS}`)
+        } catch {}
+        const hasTable = db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_authority'",
+          )
+          .get()
+        if (!hasTable) return []
+        return db
+          .prepare(
+            `SELECT session_id AS sessionId,
+                    incarnation,
+                    owner_token AS ownerToken,
+                    owner_pid AS ownerPid,
+                    acquired_at AS acquiredAt,
+                    lease_expires_at AS leaseExpiresAt
+               FROM session_authority
+              WHERE lease_expires_at > ?`,
+          )
+          .all(now) as Array<Record<string, unknown>>
+      } finally {
+        db.close()
+      }
+    })
+    return (rows ?? []).map((row) => ({
+      sessionId: String(row.sessionId),
+      incarnation: Number(row.incarnation),
+      ownerToken: String(row.ownerToken),
+      ownerPid: Number(row.ownerPid),
+      acquiredAt: Number(row.acquiredAt),
+      leaseExpiresAt: Number(row.leaseExpiresAt),
+    }))
+  } catch {
+    return []
   }
 }

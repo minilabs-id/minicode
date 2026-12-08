@@ -7,14 +7,11 @@
 // - Saat jendela desktop ditutup: cukup disconnect `DaemonClient` (daemon tetap
 //   berjalan di latar belakang); stop penuh hanya jika operator memilih Stop Daemon.
 
-import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import {
-  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
   statSync,
@@ -31,8 +28,18 @@ import {
   isPidAlive,
   readEndpoint,
   terminateStuckDaemonProcess,
+  terminateVerifiedCliProcess,
 } from "../../../src/daemon/discovery.ts"
+import { DEFAULT_AUTO_DAEMON_IDLE_MS, ensureDaemonRunning } from "../../../src/daemon/launcher.ts"
 import type { DaemonScope, ServerMessage } from "../../../src/daemon/protocol.ts"
+import { isProcessAlive } from "../../../src/session/authority.ts"
+import {
+  deleteSessionPermanently,
+  listRunningSessionsReadOnly,
+  listSessionSummariesReadOnly,
+  setSessionFlags,
+} from "../../../src/session/persistence.ts"
+import { readActiveSessionAuthoritiesReadOnly } from "../../../src/task/store.ts"
 import { formatFriendlyError } from "../shared/errors.ts"
 import {
   MAX_ATTACHMENT_COUNT,
@@ -48,8 +55,10 @@ import type {
   DesktopLang,
   DesktopLiveSummary,
   DesktopPermissionMode,
+  DesktopReadOnlyWatchDto,
   DesktopRecentWorkspaceDto,
   DesktopSessionListDto,
+  DesktopSessionOwnerDto,
   DesktopSessionStateDto,
   DesktopTurnRecord,
   DesktopWorkMode,
@@ -68,11 +77,30 @@ const CAPABILITY_TTL_MS = 12 * 60 * 60 * 1000
 const DAEMON_SPAWN_WAIT_MS = 15_000
 const DELTA_FLUSH_MS = 20
 const ACK_COALESCE_MS = 180
+const MAX_POOLED_CLIENTS = 4
+const REPLAY_BATCH_CHUNK = 400
+
+interface PooledClient {
+  key: string
+  cwd: string
+  client: DaemonClient
+  issuedAt: number
+  unsub: () => void
+  ep?: DaemonEndpoint | null
+}
+
+function poolKeyForCwd(cwd: string): string {
+  return resolve(cwd).replace(/[\\/]+$/, "").toLowerCase()
+}
 
 export interface DaemonEmitSink {
   daemonStatus: (info: DesktopDaemonInfo) => void
   streamReset: (p: { sid: string; phase: "replay" | "live" }) => void
   domainEvent: (p: { sid: string; seq: number; provenance: string; event: unknown }) => void
+  replayBatch?: (p: {
+    sid: string
+    events: Array<{ seq: number; provenance: string; event: unknown }>
+  }) => void
   streamPhase: (p: { sid: string; phase: "replay" | "live"; atSeq?: number }) => void
   liveDelta: (p: {
     sid: string
@@ -85,6 +113,7 @@ export interface DaemonEmitSink {
     metrics?: unknown
     notice?: string
     sessionTitle?: string
+    sessionReleased?: { sid: string; reason?: string }
   }) => void
   approvalRequested: (a: DesktopApprovalDto) => void
   approvalSettled?: (p: { approvalId: string; sid: string; state: string }) => void
@@ -93,6 +122,14 @@ export interface DaemonEmitSink {
     askId: string
     sid: string
     reason: "answered" | "declined" | "expired" | "cancelled"
+  }) => void
+  stateChanged?: (p: {
+    kind: "session_state" | "sessions_changed" | "config_changed"
+    sid?: string
+    live?: DesktopLiveSummary
+    activeSid?: string | null
+    lang?: DesktopLang
+    providersChanged?: boolean
   }) => void
 }
 
@@ -108,6 +145,8 @@ interface DesktopPersistedState {
   lastCwd?: string
   recentCwds?: string[]
   windowFrame?: DesktopWindowFrame
+  sidebarWidth?: number
+  sidebarOpen?: boolean
 }
 
 const MAX_RECENT_WORKSPACES = 8
@@ -197,6 +236,121 @@ function desktopStatePath(): string {
   return join(base, ".minicode", "desktop-state.json")
 }
 
+function sharedHistoryPath(): string {
+  const base = process.env.MINICODE_HOME?.trim() || homedir()
+  return join(base, ".minicode", "history")
+}
+
+const MAX_SHARED_HISTORY_ENTRIES = 1_000
+
+/** Baca histori prompt bersama `~/.minicode/history` (format identik dengan CLI). */
+export function loadSharedPromptHistory(limit = 200): string[] {
+  try {
+    const raw = readFileSync(sharedHistoryPath(), "utf8")
+    const out: string[] = []
+    for (const line of raw.split("\n")) {
+      if (!line) continue
+      if (line.startsWith('"')) {
+        try {
+          const parsed: unknown = JSON.parse(line)
+          if (typeof parsed === "string" && parsed.trim()) {
+            out.push(parsed)
+            continue
+          }
+        } catch {}
+      }
+      const trimmed = line.trim()
+      if (trimmed) out.push(trimmed)
+    }
+    return out.slice(-Math.max(1, limit))
+  } catch {
+    return []
+  }
+}
+
+/** Tambahkan entri prompt ke `~/.minicode/history` secara atomik agar sinkron ke CLI. */
+export function appendSharedPromptHistory(entry: string): void {
+  const clean = entry.trim()
+  if (!clean) return
+  try {
+    const file = sharedHistoryPath()
+    const existing = loadSharedPromptHistory(MAX_SHARED_HISTORY_ENTRIES).filter((e) => e !== clean)
+    existing.push(clean)
+    const capped = existing.slice(-MAX_SHARED_HISTORY_ENTRIES)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, `${capped.map((e) => JSON.stringify(e)).join("\n")}\n`, "utf8")
+  } catch {}
+}
+
+/**
+ * Baca snapshot sesi & status aktif proyek lain secara READ-ONLY tanpa membuat berkas
+ * maupun men-spawn daemon baru, agar sidebar multi-proyek selalu lengkap & sinkron.
+ */
+export function readWorkspaceSessionsSnapshotReadOnly(
+  wsCwd: string,
+  now = Date.now(),
+): DesktopSessionListDto {
+  const storedRows = listSessionSummariesReadOnly(wsCwd, {
+    excludeEmpty: false,
+    localOnly: true,
+  })
+  if (storedRows.length === 0) return { hosted: [], stored: [] }
+  const authorities = readActiveSessionAuthoritiesReadOnly(wsCwd, now)
+  const authBySid = new Map(authorities.map((a) => [a.sessionId, a]))
+  const runningBySid = listRunningSessionsReadOnly(wsCwd, { localOnly: true })
+  const disc = discover(wsCwd, now)
+  const daemonPid = disc.lease?.pid ?? null
+  const hosted: DesktopSessionListDto["hosted"] = []
+  const stored: DesktopSessionListDto["stored"] = storedRows.map((s) => {
+    const auth = authBySid.get(s.id)
+    let activeOwner: DesktopSessionOwnerDto | undefined
+    if (auth) {
+      const alive = isProcessAlive(auth.ownerPid)
+      if (alive) {
+        const isDaemon = daemonPid !== null && auth.ownerPid === daemonPid
+        const run = runningBySid.get(s.id)
+        activeOwner = {
+          source: isDaemon ? "daemon" : "cli",
+          pid: auth.ownerPid,
+          alive: true,
+          running: Boolean(run),
+          ...(run?.runId ? { runId: run.runId } : {}),
+        }
+        if (isDaemon && run) {
+          hosted.push({
+            sid: s.id,
+            hosted: true,
+            cwd: s.cwd || wsCwd,
+            runId: run.runId,
+            runStatus: "RUNNING",
+          })
+        }
+      } else {
+        activeOwner = {
+          source: "cli",
+          pid: auth.ownerPid,
+          alive: false,
+          running: false,
+          staleDeadLease: true,
+        }
+      }
+    }
+    return {
+      sid: s.id,
+      createdAt: s.created_at,
+      updatedAt: s.updated_at,
+      cwd: s.cwd || wsCwd,
+      ...(s.title ? { title: s.title } : {}),
+      ...(s.preview ? { preview: s.preview } : {}),
+      ...(s.pinned ? { pinned: true } : {}),
+      ...(s.archived ? { archived: true } : {}),
+      turnCount: s.turnCount,
+      ...(activeOwner ? { activeOwner } : {}),
+    }
+  })
+  return { hosted, stored }
+}
+
 function readDesktopState(): DesktopPersistedState {
   try {
     const raw = readFileSync(desktopStatePath(), "utf8")
@@ -261,6 +415,32 @@ export function saveWindowFrame(frame: DesktopWindowFrame): void {
     return
   }
   writeDesktopState({ windowFrame: cleaned })
+}
+
+export function loadDesktopUiPrefs(): { sidebarWidth?: number; sidebarOpen?: boolean } {
+  const s = readDesktopState()
+  const out: { sidebarWidth?: number; sidebarOpen?: boolean } = {}
+  if (typeof s.sidebarWidth === "number" && Number.isFinite(s.sidebarWidth)) {
+    out.sidebarWidth = Math.max(180, Math.min(440, Math.round(s.sidebarWidth)))
+  }
+  if (typeof s.sidebarOpen === "boolean") {
+    out.sidebarOpen = s.sidebarOpen
+  }
+  return out
+}
+
+export function saveDesktopUiPrefs(patch: {
+  sidebarWidth?: number
+  sidebarOpen?: boolean
+}): void {
+  const next: Partial<DesktopPersistedState> = {}
+  if (typeof patch.sidebarWidth === "number" && Number.isFinite(patch.sidebarWidth)) {
+    next.sidebarWidth = Math.max(180, Math.min(440, Math.round(patch.sidebarWidth)))
+  }
+  if (typeof patch.sidebarOpen === "boolean") {
+    next.sidebarOpen = patch.sidebarOpen
+  }
+  if (Object.keys(next).length > 0) writeDesktopState(next)
 }
 
 export function formatWindowTitle(_cwd?: string): string {
@@ -651,12 +831,14 @@ export function stageClipboardImage(params: {
 export class DaemonManager {
   readonly #sink: DaemonEmitSink
   readonly #attachmentSelections = new AttachmentSelections()
+  /** Pool LRU koneksi TCP daemon lintas proyek (maks 4) agar bolak-balik proyek instan tanpa handshake ulang. */
+  readonly #clientPool = new Map<string, PooledClient>()
   #cwd: string
   #client: DaemonClient | null = null
   #unsubClient: (() => void) | null = null
   #activeSid: string | null = null
   #lastAckSeq = -1
-  #connectSeq = 0
+  #openSeq = 0
   #clientIssuedAt = 0
   #intentionalDisconnect = false
   #haltedReason: string | null = null
@@ -664,6 +846,11 @@ export class DaemonManager {
   #reconnectAttempts = 0
   #connectPromise: { cwd: string; promise: Promise<DaemonClient> } | null = null
   #opTail: Promise<void> = Promise.resolve()
+
+  // Buffer batching replay event: mengumpulkan semua event antara `subscribed(replay)`
+  // hingga `tail_marker(live)` agar sesi berat dikirim dalam 1-2 panggilan IPC, bukan ribuan.
+  #replayActiveSid: string | null = null
+  #replayBuffer: Array<{ seq: number; provenance: string; event: unknown }> = []
 
   // Buffer koalesensi delta live (~20ms) agar Webview tidak kebanjiran frame IPC.
   #deltaSid: string | null = null
@@ -708,6 +895,56 @@ export class DaemonManager {
     }
     this.#pendingAckSid = null
     this.#pendingAckSeq = -1
+  }
+
+  #clearReplayBuffer(): void {
+    this.#replayActiveSid = null
+    this.#replayBuffer = []
+  }
+
+  #flushReplayBuffer(): void {
+    const sid = this.#replayActiveSid
+    if (!sid || this.#replayBuffer.length === 0) return
+    const batch = this.#replayBuffer
+    this.#replayBuffer = []
+    if (this.#sink.replayBatch) {
+      this.#sink.replayBatch({ sid, events: batch })
+    } else {
+      for (const item of batch) {
+        this.#sink.domainEvent({ sid, ...item })
+      }
+    }
+  }
+
+  #closePooledEntry(entry: PooledClient, reason = "desktop-disconnect"): void {
+    try {
+      entry.unsub()
+    } catch {}
+    try {
+      entry.client.close(reason)
+    } catch {}
+    if (this.#clientPool.get(entry.key) === entry) {
+      this.#clientPool.delete(entry.key)
+    }
+    if (this.#client === entry.client) {
+      this.#client = null
+      this.#unsubClient = null
+      this.#clientIssuedAt = 0
+    }
+  }
+
+  #evictClientPoolOverflow(): void {
+    while (this.#clientPool.size > MAX_POOLED_CLIENTS) {
+      let victim: PooledClient | undefined
+      for (const entry of this.#clientPool.values()) {
+        if (entry.client !== this.#client) {
+          victim = entry
+          break
+        }
+      }
+      if (!victim) break
+      this.#closePooledEntry(victim, "desktop-pool-evict")
+    }
   }
 
   #flushAck(): void {
@@ -799,8 +1036,15 @@ export class DaemonManager {
     this.#flushAck()
     this.#clearDeltaBuffer()
     this.#clearAckBuffer()
+    this.#clearReplayBuffer()
+    for (const entry of [...this.#clientPool.values()]) {
+      this.#closePooledEntry(entry, "desktop-disconnect")
+    }
+    this.#clientPool.clear()
     if (this.#unsubClient) {
-      this.#unsubClient()
+      try {
+        this.#unsubClient()
+      } catch {}
       this.#unsubClient = null
     }
     if (this.#client) {
@@ -810,6 +1054,7 @@ export class DaemonManager {
       this.#client = null
     }
     this.#clientIssuedAt = 0
+    this.#activeSid = null
   }
 
   #withOpLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -835,49 +1080,14 @@ export class DaemonManager {
   }
 
   async #spawnDetachedDaemon(cwd: string): Promise<DaemonEndpoint> {
-    const { cmd, argsPrefix } = resolveDaemonCommand(cwd)
-    const minicodeDir = join(cwd, ".minicode")
-    mkdirSync(minicodeDir, { recursive: true })
-    const logPath = join(minicodeDir, "daemon.log")
-    const logFd = openSync(logPath, "a")
-
-    let exitedCode: number | null = null
-    let spawnErr: Error | null = null
-    try {
-      const child = spawn(cmd, [...argsPrefix, "daemon", "start", "--cwd", cwd], {
-        cwd,
-        detached: true,
-        windowsHide: true,
-        stdio: ["ignore", logFd, logFd],
-        env: process.env,
-      })
-      child.once("error", (e) => {
-        spawnErr = e
-      })
-      child.once("exit", (code) => {
-        exitedCode = code ?? 1
-      })
-      child.unref()
-    } finally {
-      try {
-        closeSync(logFd)
-      } catch {}
-    }
-
-    const deadline = Date.now() + DAEMON_SPAWN_WAIT_MS
-    let attempt = 0
-    while (Date.now() < deadline) {
-      if (spawnErr) throw spawnErr
-      if (exitedCode !== null && exitedCode !== 0) {
-        throw new Error(`minicode daemon berhenti saat startup (exit ${exitedCode}); lihat ${logPath}`)
-      }
-      const probe = await probeDaemon(cwd, 250)
-      const ep = probe.alive ? (probe.discovery.endpoint ?? readEndpoint(cwd)) : null
-      if (probe.alive && ep) return ep
-      attempt++
-      await sleep(attempt < 8 ? 40 : 80)
-    }
-    throw new Error(`Timeout menunggu minicode daemon siap di ${cwd}; lihat ${logPath}`)
+    const res = await ensureDaemonRunning({
+      cwd,
+      spawnCommand: resolveDaemonCommand(cwd),
+      waitMs: DAEMON_SPAWN_WAIT_MS,
+      idleTimeoutMs: DEFAULT_AUTO_DAEMON_IDLE_MS,
+      consumer: "desktop",
+    })
+    return res.endpoint
   }
 
   async #ensureClient(cwd: string): Promise<DaemonClient> {
@@ -899,16 +1109,55 @@ export class DaemonManager {
         } catch {}
       }
       if (!sameWorkspacePath(targetCwd, this.#cwd)) {
-        this.disconnect()
+        // Pindah proyek: hentikan langganan sesi lama, biarkan koneksi TCP proyek lama
+        // tetap hangat di `#clientPool` agar pindah bolak-balik tidak perlu handshake ulang.
+        this.#flushAck()
+        this.#clearDeltaBuffer()
+        this.#clearAckBuffer()
+        this.#clearReplayBuffer()
+        if (this.#activeSid && this.#client && !this.#client.closed) {
+          try {
+            this.#client.unsubscribe(this.#activeSid)
+          } catch {}
+        }
         this.#cwd = targetCwd
         this.#activeSid = null
-      } else if (this.#client && !this.#client.closed && Date.now() - this.#clientIssuedAt >= CAPABILITY_TTL_MS - 10 * 60_000) {
-        // Capability hampir kedaluwarsa: putus koneksi lama lalu terbitkan token baru yang segar.
-        this.disconnect()
+        this.#client = null
+        this.#unsubClient = null
+        this.#clientIssuedAt = 0
+      } else if (
+        this.#client &&
+        !this.#client.closed &&
+        Date.now() - this.#clientIssuedAt >= CAPABILITY_TTL_MS - 10 * 60_000
+      ) {
+        // Capability hampir kedaluwarsa: tutup entry proyek ini lalu terbitkan token baru yang segar.
+        const stale = this.#clientPool.get(poolKeyForCwd(targetCwd))
+        if (stale) this.#closePooledEntry(stale, "desktop-cap-refresh")
+        else this.disconnect()
       }
       this.#intentionalDisconnect = false
       if (this.#client && !this.#client.closed) {
         return this.#client
+      }
+
+      // Cek pool koneksi hangat untuk proyek sasaran terlebih dahulu (0ms switch).
+      const targetKey = poolKeyForCwd(this.#cwd)
+      const pooled = this.#clientPool.get(targetKey)
+      if (pooled) {
+        const pooledFresh = Date.now() - pooled.issuedAt < CAPABILITY_TTL_MS - 10 * 60_000
+        if (!pooled.client.closed && pooledFresh) {
+          this.#clientPool.delete(targetKey)
+          this.#clientPool.set(targetKey, pooled)
+          this.#client = pooled.client
+          this.#unsubClient = pooled.unsub
+          this.#clientIssuedAt = pooled.issuedAt
+          this.#haltedReason = null
+          this.#reconnectAttempts = 0
+          const info = this.#buildInfoFromDiscovery(this.#cwd, true, pooled.ep)
+          this.#sink.daemonStatus(info)
+          return pooled.client
+        }
+        this.#closePooledEntry(pooled, "desktop-pool-stale")
       }
 
       const probe = await probeDaemon(this.#cwd, 350)
@@ -966,17 +1215,19 @@ export class DaemonManager {
         }
       }
 
-      const myEpoch = ++this.#connectSeq
-      this.#client = client
-      this.#clientIssuedAt = Date.now()
-      this.#haltedReason = null
-      this.#reconnectAttempts = 0
-      this.#unsubClient = client.on((ev) => {
-        if (myEpoch !== this.#connectSeq) return
+      const issuedAt = Date.now()
+      const boundCwd = this.#cwd
+      const boundKey = poolKeyForCwd(boundCwd)
+      const unsub = client.on((ev) => {
         if (ev.kind === "closed") {
+          const entry = this.#clientPool.get(boundKey)
+          if (entry?.client === client) this.#clientPool.delete(boundKey)
+          if (this.#client !== client) return
           this.#clearDeltaBuffer()
           this.#clearAckBuffer()
+          this.#clearReplayBuffer()
           this.#client = null
+          this.#unsubClient = null
           this.#clientIssuedAt = 0
           const halted = this.#haltedReason
           if (!halted) {
@@ -1005,9 +1256,26 @@ export class DaemonManager {
           }
           return
         }
+        // Koneksi dari pool proyek lain tidak boleh membocorkan pesan ke tampilan proyek aktif.
+        if (this.#client !== client) return
         if (ev.kind !== "message") return
         this.#handleServerMessage(ev.msg)
       })
+      const pooledEntry: PooledClient = {
+        key: boundKey,
+        cwd: boundCwd,
+        client,
+        issuedAt,
+        unsub,
+        ep,
+      }
+      this.#clientPool.set(boundKey, pooledEntry)
+      this.#client = client
+      this.#unsubClient = unsub
+      this.#clientIssuedAt = issuedAt
+      this.#haltedReason = null
+      this.#reconnectAttempts = 0
+      this.#evictClientPoolOverflow()
 
       const info = this.#buildInfoFromDiscovery(this.#cwd, true, ep)
       this.#sink.daemonStatus(info)
@@ -1029,12 +1297,28 @@ export class DaemonManager {
       case "subscribed": {
         this.#flushAck()
         this.#clearDeltaBuffer()
+        this.#clearReplayBuffer()
         this.#lastAckSeq = Math.max(-1, msg.cursor)
+        if (msg.phase === "replay" && this.#sink.replayBatch) {
+          this.#replayActiveSid = msg.sid
+        }
         this.#sink.streamReset({ sid: msg.sid, phase: msg.phase })
         break
       }
       case "event": {
         this.#flushDeltas()
+        if (this.#replayActiveSid === msg.sid && this.#sink.replayBatch) {
+          this.#replayBuffer.push({
+            seq: msg.seq,
+            provenance: msg.provenance,
+            event: msg.event,
+          })
+          if (this.#replayBuffer.length >= REPLAY_BATCH_CHUNK) {
+            this.#flushReplayBuffer()
+          }
+          this.#queueAck(msg.sid, msg.seq)
+          break
+        }
         this.#sink.domainEvent({
           sid: msg.sid,
           seq: msg.seq,
@@ -1049,6 +1333,8 @@ export class DaemonManager {
         break
       }
       case "tail_marker": {
+        this.#flushReplayBuffer()
+        this.#replayActiveSid = null
         this.#flushAck()
         this.#sink.streamPhase({ sid: msg.sid, phase: msg.phase, atSeq: msg.atSeq })
         break
@@ -1070,9 +1356,26 @@ export class DaemonManager {
         } else if (msg.kind === "metrics") {
           this.#sink.liveDelta({ sid: msg.sid, metrics: msg.data })
         } else if (msg.kind === "notice") {
-          const d = msg.data as { line?: string; sessionTitle?: string } | undefined
+          const d = msg.data as
+            | {
+                line?: string
+                sessionTitle?: string
+                sessionReleased?: { sid?: string; reason?: string }
+              }
+            | undefined
           if (typeof d?.sessionTitle === "string" && d.sessionTitle.trim()) {
             this.#sink.liveDelta({ sid: msg.sid, sessionTitle: d.sessionTitle.trim() })
+          }
+          if (d?.sessionReleased && typeof d.sessionReleased.sid === "string") {
+            this.#sink.liveDelta({
+              sid: msg.sid,
+              sessionReleased: {
+                sid: d.sessionReleased.sid,
+                ...(typeof d.sessionReleased.reason === "string"
+                  ? { reason: d.sessionReleased.reason }
+                  : {}),
+              },
+            })
           }
           const line = d?.line
           if (typeof line === "string" && line.trim()) {
@@ -1100,10 +1403,22 @@ export class DaemonManager {
         this.#sink.askSettled?.({ askId: msg.askId, sid: msg.sid, reason: msg.reason })
         break
       }
+      case "state_changed": {
+        this.#sink.stateChanged?.({
+          kind: msg.kind,
+          ...(msg.sid !== undefined ? { sid: msg.sid } : {}),
+          ...(msg.live !== undefined ? { live: msg.live as DesktopLiveSummary } : {}),
+          ...(msg.activeSid !== undefined ? { activeSid: msg.activeSid } : {}),
+          ...(msg.lang === "id" || msg.lang === "en" ? { lang: msg.lang } : {}),
+          ...(msg.providersChanged !== undefined ? { providersChanged: msg.providersChanged } : {}),
+        })
+        break
+      }
       case "halt": {
         this.#haltedReason = msg.reason
         this.#clearDeltaBuffer()
         this.#clearAckBuffer()
+        this.#clearReplayBuffer()
         this.#sink.daemonStatus({
           alive: false,
           cwd: this.#cwd,
@@ -1118,23 +1433,178 @@ export class DaemonManager {
     }
   }
 
+  #supersededState(cwd: string): DesktopSessionStateDto {
+    return {
+      superseded: true,
+      daemon: this.#buildInfoFromDiscovery(cwd, Boolean(this.#client && !this.#client.closed)),
+      live: {
+        sid: this.#activeSid ?? "",
+        cwd,
+        workMode: "DISCUSS",
+        permissionMode: "auto",
+        model: "",
+        contextTokens: 0,
+        contextWindow: 0,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        runState: { runId: null, status: null },
+        toolsCount: 0,
+        openApprovals: [],
+        openAsks: [],
+        startupNotices: [],
+      },
+      messages: [],
+      turns: [],
+      usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null },
+      lang: "id",
+    }
+  }
+
+  #mergeCrossProjectSessions(activeList: DesktopSessionListDto): DesktopSessionListDto {
+    const activeCwd = this.#cwd
+    const hostedBySid = new Map<string, DesktopSessionListDto["hosted"][number]>()
+    for (const h of activeList.hosted) {
+      hostedBySid.set(h.sid, { ...h, cwd: h.cwd ?? activeCwd })
+    }
+    const storedBySid = new Map<string, DesktopSessionListDto["stored"][number]>()
+    for (const s of activeList.stored) {
+      storedBySid.set(s.sid, s)
+    }
+    for (const rw of loadRecentDesktopWorkspaces()) {
+      if (sameWorkspacePath(rw.cwd, activeCwd)) continue
+      try {
+        const snap = readWorkspaceSessionsSnapshotReadOnly(rw.cwd)
+        for (const h of snap.hosted) {
+          if (!hostedBySid.has(h.sid)) hostedBySid.set(h.sid, h)
+        }
+        for (const s of snap.stored) {
+          if (!storedBySid.has(s.sid)) storedBySid.set(s.sid, s)
+        }
+      } catch {}
+    }
+    return {
+      hosted: [...hostedBySid.values()],
+      stored: [...storedBySid.values()],
+    }
+  }
+
+  async #openReadOnlyWatchSession(params: {
+    client: DaemonClient
+    targetCwd: string
+    watchSid: string
+    watch: DesktopReadOnlyWatchDto
+    listDto?: DesktopSessionListDto
+    recentWorkspaces: DesktopRecentWorkspaceDto[]
+  }): Promise<DesktopSessionStateDto> {
+    const { client, targetCwd, watchSid, watch, recentWorkspaces } = params
+    const prevActiveSid = this.#activeSid
+    if (prevActiveSid && prevActiveSid !== watchSid) {
+      try {
+        client.unsubscribe(prevActiveSid)
+      } catch {}
+    }
+    this.#activeSid = watchSid
+
+    const [histRes, metaRes, postListRes] = await Promise.all([
+      client.interactive("session.history", { sid: watchSid }),
+      client.interactive("workspace.meta", { fast: true }),
+      params.listDto ? Promise.resolve(null) : client.interactive("session.listAll", {}),
+    ])
+    const hist = histRes.ok
+      ? (histRes.result as {
+          messages: unknown[]
+          turns: DesktopTurnRecord[]
+          usageSummary: DesktopSessionStateDto["usageSummary"]
+          live?: DesktopLiveSummary
+        })
+      : {
+          messages: [],
+          turns: [],
+          usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null },
+        }
+    const metaDto = metaRes.ok ? (metaRes.result as DesktopWorkspaceMetaDto) : undefined
+    const lang: DesktopLang = metaDto?.lang === "en" ? "en" : "id"
+    const mergedSessions = this.#mergeCrossProjectSessions(
+      postListRes?.ok
+        ? (postListRes.result as DesktopSessionListDto)
+        : (params.listDto ?? { hosted: [], stored: [] }),
+    )
+    const storedEntry = mergedSessions.stored.find((s) => s.sid === watchSid)
+    const fallbackLive: DesktopLiveSummary = hist.live ?? {
+      sid: watchSid,
+      ...(storedEntry?.title ? { title: storedEntry.title } : {}),
+      cwd: storedEntry?.cwd || targetCwd,
+      workMode: metaDto?.live?.workMode ?? "DISCUSS",
+      permissionMode: metaDto?.live?.permissionMode ?? "auto",
+      model: metaDto?.live?.model ?? "",
+      contextTokens: 0,
+      contextWindow: 0,
+      usage: {
+        inputTokens: hist.usageSummary?.inputTokens ?? 0,
+        outputTokens: hist.usageSummary?.outputTokens ?? 0,
+        totalTokens: hist.usageSummary?.totalTokens ?? 0,
+        ...(hist.usageSummary?.cost != null ? { cost: hist.usageSummary.cost } : {}),
+      },
+      // Mode pantau baca-saja tidak memiliki run daemon interaktif untuk sid ini.
+      runState: { runId: null, status: null },
+      toolsCount: 0,
+      openApprovals: [],
+      openAsks: [],
+      startupNotices: [],
+    }
+
+    client.subscribe(watchSid, 0)
+
+    return {
+      daemon: this.#buildInfoFromDiscovery(this.#cwd, !client.closed),
+      live: { ...fallbackLive, runState: { runId: null, status: null } },
+      messages: hist.messages ?? [],
+      turns: hist.turns ?? [],
+      usageSummary: hist.usageSummary ?? {
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        cost: null,
+      },
+      lang,
+      sessions: mergedSessions,
+      ...(metaDto ? { meta: metaDto } : {}),
+      recentWorkspaces,
+      readOnlyWatch: watch,
+      promptHistory: loadSharedPromptHistory(),
+      uiPrefs: loadDesktopUiPrefs(),
+    }
+  }
+
   async openWorkspaceAndSession(opts: {
     cwd?: string
     sid?: string
     resumeId?: string
     createNew?: boolean
   }): Promise<DesktopSessionStateDto> {
-    return this.#withOpLock(async () => this.#openWorkspaceAndSessionImpl(opts))
+    // Latest-wins: jika klik baru masuk saat klik lama masih antre di `#withOpLock`,
+    // klik lama langsung di-skip tanpa membebani daemon/TCP/IPC.
+    const seq = ++this.#openSeq
+    const fallbackCwd = resolve(opts.cwd ?? this.#cwd)
+    return this.#withOpLock(async () => {
+      if (seq !== this.#openSeq) return this.#supersededState(fallbackCwd)
+      return this.#openWorkspaceAndSessionImpl(opts, seq)
+    })
   }
 
-  async #openWorkspaceAndSessionImpl(opts: {
-    cwd?: string
-    sid?: string
-    resumeId?: string
-    createNew?: boolean
-  }): Promise<DesktopSessionStateDto> {
+  async #openWorkspaceAndSessionImpl(
+    opts: {
+      cwd?: string
+      sid?: string
+      resumeId?: string
+      createNew?: boolean
+    },
+    openSeq?: number,
+  ): Promise<DesktopSessionStateDto> {
     const targetCwd = resolve(opts.cwd ?? this.#cwd)
+    const isStale = () => openSeq !== undefined && openSeq !== this.#openSeq
+    if (isStale()) return this.#supersededState(targetCwd)
     const client = await this.#ensureClient(targetCwd)
+    if (isStale()) return this.#supersededState(targetCwd)
     const recentWorkspaces = recordRecentDesktopCwd(targetCwd)
 
     let targetSid = opts.sid
@@ -1142,10 +1612,22 @@ export class DaemonManager {
     let listDto: DesktopSessionListDto | undefined
     if (!targetSid && !targetResume && !opts.createNew) {
       const listRes = await client.interactive("session.listAll", {})
+      if (isStale()) return this.#supersededState(targetCwd)
       if (listRes.ok) {
         listDto = listRes.result as DesktopSessionListDto
         if (listDto.hosted.length > 0) {
           targetSid = listDto.hosted[0]!.sid
+        } else {
+          // Saat membuka proyek yang daemon-nya baru hidup, resume sesi tersimpan terbaru
+          // milik proyek tersebut alih-alih selalu membuat sesi kosong baru.
+          const latestStored = listDto.stored.find(
+            (s) =>
+              !s.archived &&
+              sameWorkspacePath(s.cwd, targetCwd) &&
+              !(s.activeOwner?.alive && s.activeOwner.source === "cli") &&
+              ((s.turnCount ?? 0) > 0 || Boolean(s.preview?.trim())),
+          )
+          if (latestStored) targetResume = latestStored.sid
         }
       }
     }
@@ -1160,8 +1642,49 @@ export class DaemonManager {
       undefined,
       30_000,
     )
+    if (isStale()) return this.#supersededState(targetCwd)
     if (!opened.ok) {
-      const msg = opened.refusal?.message ?? "gagal membuka sesi di daemon"
+      const refusal = opened.refusal
+      const watchSid = targetResume ?? targetSid
+      if (
+        watchSid &&
+        refusal?.code === "LEASE_LOST" &&
+        refusal.detail?.ownerAlive === true
+      ) {
+        const pid = typeof refusal.detail.ownerPid === "number" ? refusal.detail.ownerPid : undefined
+        const running = refusal.detail.running === true
+        return this.#openReadOnlyWatchSession({
+          client,
+          targetCwd,
+          watchSid,
+          watch: {
+            mode: "cli-active",
+            ...(pid !== undefined ? { pid } : {}),
+            running,
+          },
+          listDto,
+          recentWorkspaces,
+        })
+      }
+      if (
+        watchSid &&
+        refusal?.code === "RUN_TERMINAL" &&
+        typeof refusal.detail?.busySid === "string" &&
+        refusal.detail.busySid !== watchSid
+      ) {
+        return this.#openReadOnlyWatchSession({
+          client,
+          targetCwd,
+          watchSid,
+          watch: {
+            mode: "daemon-busy",
+            busySid: refusal.detail.busySid,
+          },
+          listDto,
+          recentWorkspaces,
+        })
+      }
+      const msg = refusal?.message ?? "gagal membuka sesi di daemon"
       if (/NO_PROVIDER|no provider configured/i.test(msg)) {
         // First-run tanpa provider tetap izinkan desktop boot agar user bisa menambah provider di Pengaturan.
         this.#activeSid = null
@@ -1174,6 +1697,7 @@ export class DaemonManager {
         if (postListRes?.ok) {
           listDto = postListRes.result as DesktopSessionListDto
         }
+        const mergedSessions = listDto ? this.#mergeCrossProjectSessions(listDto) : undefined
         return {
           noProvider: true,
           daemon: this.#buildInfoFromDiscovery(this.#cwd, !client.closed),
@@ -1196,9 +1720,11 @@ export class DaemonManager {
           turns: [],
           usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null },
           lang,
-          ...(listDto ? { sessions: listDto } : {}),
+          ...(mergedSessions ? { sessions: mergedSessions } : {}),
           ...(metaDto ? { meta: metaDto } : {}),
           recentWorkspaces,
+          promptHistory: loadSharedPromptHistory(),
+      uiPrefs: loadDesktopUiPrefs(),
         }
       }
       throw new Error(msg)
@@ -1210,13 +1736,17 @@ export class DaemonManager {
     }
     this.#activeSid = live.sid
 
-    // Jalankan history + meta cepat (+ refresh daftar bila sesi baru dibuka/resume) secara paralel.
-    const needListRefresh = !listDto || !listDto.hosted.some((h) => h.sid === live.sid)
+    // Jalankan history + meta cepat (+ refresh daftar hanya bila sesi belum ada di `listDto`).
+    const needListRefresh =
+      !listDto ||
+      (!listDto.hosted.some((h) => h.sid === live.sid) &&
+        !listDto.stored.some((s) => s.sid === live.sid))
     const [histRes, metaRes, postListRes] = await Promise.all([
       client.interactive("session.history", { sid: live.sid }),
       client.interactive("workspace.meta", { fast: true }),
       needListRefresh ? client.interactive("session.listAll", {}) : Promise.resolve(null),
     ])
+    if (isStale()) return this.#supersededState(targetCwd)
     const hist = histRes.ok
       ? (histRes.result as {
           messages: unknown[]
@@ -1235,6 +1765,7 @@ export class DaemonManager {
     if (postListRes?.ok) {
       listDto = postListRes.result as DesktopSessionListDto
     }
+    const mergedSessions = listDto ? this.#mergeCrossProjectSessions(listDto) : undefined
 
     client.subscribe(live.sid, 0)
 
@@ -1250,9 +1781,11 @@ export class DaemonManager {
         cost: null,
       },
       lang,
-      ...(listDto ? { sessions: listDto } : {}),
+      ...(mergedSessions ? { sessions: mergedSessions } : {}),
       ...(metaDto ? { meta: metaDto } : {}),
       recentWorkspaces,
+      promptHistory: loadSharedPromptHistory(),
+      uiPrefs: loadDesktopUiPrefs(),
     }
   }
 
@@ -1260,11 +1793,12 @@ export class DaemonManager {
     const client = await this.#ensureClient(this.#cwd)
     const res = await client.interactive("session.listAll", {})
     if (!res.ok) throw new Error(res.refusal?.message ?? "gagal memuat daftar sesi")
-    return res.result as DesktopSessionListDto
+    return this.#mergeCrossProjectSessions(res.result as DesktopSessionListDto)
   }
 
   async manageSession(params: {
     sid: string
+    cwd?: string
     action: "pin" | "unpin" | "archive" | "unarchive" | "delete"
   }): Promise<{
     ok: boolean
@@ -1274,8 +1808,57 @@ export class DaemonManager {
   }> {
     return this.#withOpLock(async () => {
       try {
+        const targetCwd = params.cwd?.trim() ? resolve(params.cwd.trim()) : this.#cwd
+        const isForeignProject = !sameWorkspacePath(targetCwd, this.#cwd)
+        if (isForeignProject) {
+          // Aksi klik kanan pada sesi milik proyek latar: gunakan koneksi pool proyek
+          // tersebut bila hangat, atau mutasi langsung DB lokal secara aman (tolak jika aktif).
+          const pooled = this.#clientPool.get(poolKeyForCwd(targetCwd))
+          if (pooled && !pooled.client.closed) {
+            const remoteRes = await pooled.client.interactive("session.manage", {
+              sid: params.sid,
+              action: params.action,
+            })
+            if (!remoteRes.ok) return this.#failResult(remoteRes.refusal, "Gagal memperbarui sesi")
+          } else {
+            if (params.action === "delete" || params.action === "archive") {
+              const auth = readActiveSessionAuthoritiesReadOnly(targetCwd).find(
+                (a) => a.sessionId === params.sid,
+              )
+              const running = listRunningSessionsReadOnly(targetCwd, { localOnly: true }).has(
+                params.sid,
+              )
+              if (auth && isProcessAlive(auth.ownerPid) && running) {
+                return {
+                  ok: false,
+                  error:
+                    "Sesi sedang aktif berjalan di proyek lain; hentikan dulu sebelum mengarsipkan atau menghapus.",
+                }
+              }
+            }
+            if (params.action === "pin" || params.action === "unpin") {
+              if (!setSessionFlags(params.sid, { pinned: params.action === "pin" }, targetCwd)) {
+                return { ok: false, error: "Sesi tidak ditemukan untuk diperbarui." }
+              }
+            } else if (params.action === "archive" || params.action === "unarchive") {
+              if (
+                !setSessionFlags(params.sid, { archived: params.action === "archive" }, targetCwd)
+              ) {
+                return { ok: false, error: "Sesi tidak ditemukan untuk diperbarui." }
+              }
+            } else {
+              deleteSessionPermanently(params.sid, targetCwd)
+            }
+          }
+          const sessions = await this.listSessions()
+          return { ok: true, sessions }
+        }
+
         const client = await this.#ensureClient(this.#cwd)
-        const res = await client.interactive("session.manage", params)
+        const res = await client.interactive("session.manage", {
+          sid: params.sid,
+          action: params.action,
+        })
         if (!res.ok) return this.#failResult(res.refusal, "Gagal memperbarui sesi")
         const data = res.result as {
           wasCurrent?: boolean
@@ -1283,19 +1866,25 @@ export class DaemonManager {
         }
         let replacement: DesktopSessionStateDto | undefined
         if (data.wasCurrent && (params.action === "delete" || params.action === "archive")) {
-          const nextSid = data.sessions?.stored.find((s) => !s.archived && s.sid !== params.sid)?.sid
+          const nextSid = data.sessions?.stored.find(
+            (s) =>
+              !s.archived &&
+              s.sid !== params.sid &&
+              !(s.activeOwner?.alive && s.activeOwner.source === "cli"),
+          )?.sid
           replacement = await this.#openWorkspaceAndSessionImpl({
             cwd: this.#cwd,
             ...(nextSid ? { resumeId: nextSid } : { createNew: true }),
           })
         }
+        const mergedSessions = replacement?.sessions
+          ? replacement.sessions
+          : data.sessions
+            ? this.#mergeCrossProjectSessions(data.sessions)
+            : undefined
         return {
           ok: true,
-          ...(replacement?.sessions
-            ? { sessions: replacement.sessions }
-            : data.sessions
-              ? { sessions: data.sessions }
-              : {}),
+          ...(mergedSessions ? { sessions: mergedSessions } : {}),
           ...(replacement ? { replacement } : {}),
         }
       } catch (e) {
@@ -1351,6 +1940,7 @@ export class DaemonManager {
     }
     const res = await client.interactive("turn.submit", { sid: params.sid, prompt: fullPrompt })
     if (!res.ok) return this.#failResult(res.refusal, "Gagal mengirim pesan")
+    if (params.prompt.trim()) appendSharedPromptHistory(params.prompt)
     const data = res.result as { mentionNotes?: string[] }
     for (let i = 0; i < selections.length; i++) {
       const selection = selections[i]
@@ -1544,17 +2134,118 @@ export class DaemonManager {
     return res.result as { steered: boolean }
   }
 
-  async interruptRun(params: { sid: string; runId?: string | null }): Promise<{ ok: boolean; message?: string }> {
+  async interruptRun(params: {
+    sid: string
+    runId?: string | null
+    force?: boolean
+  }): Promise<{
+    ok: boolean
+    code?: string
+    message?: string
+    runState?: DesktopLiveSummary["runState"]
+    forced?: boolean
+    recovered?: boolean
+  }> {
     const client = await this.#ensureClient(this.#cwd)
+    if (params.force) {
+      const forcedRes = await client.interactive("session.forceStop", { sid: params.sid })
+      if (!forcedRes.ok) {
+        return {
+          ok: false,
+          ...(forcedRes.refusal?.code ? { code: forcedRes.refusal.code } : {}),
+          message: formatFriendlyError(forcedRes.refusal?.message, {
+            fallback: "Gagal menghentikan paksa sesi",
+          }).summary,
+        }
+      }
+      const data = (forcedRes.result ?? {}) as {
+        forced?: boolean
+        recovered?: boolean
+        runState?: DesktopLiveSummary["runState"]
+      }
+      return {
+        ok: true,
+        forced: Boolean(data.forced),
+        recovered: Boolean(data.recovered),
+        ...(data.runState ? { runState: data.runState } : {}),
+      }
+    }
+
     const res = await client.control(
       "run.interrupt",
       { sid: params.sid, ...(params.runId !== undefined ? { runId: params.runId } : {}) },
       `int-${Date.now()}`,
     )
     if (!res.ok) {
-      return { ok: false, message: formatFriendlyError(res.refusal?.message, { fallback: "Gagal menghentikan sesi" }).summary }
+      const code = res.refusal?.code
+      let runState: DesktopLiveSummary["runState"] | undefined
+      if (code === "RUN_TERMINAL" || code === "SESSION_MISMATCH" || code === "LEASE_LOST") {
+        // Ambil status run otoritatif: bisa jadi run memang sudah selesai, ATAU
+        // `params.runId` yang dikirim UI masih basi dari turn sebelumnya.
+        try {
+          const hist = await client.interactive("session.history", { sid: params.sid })
+          const live = hist.ok
+            ? (hist.result as { live?: DesktopLiveSummary } | undefined)?.live
+            : undefined
+          runState = live?.runState ?? { runId: null, status: null }
+        } catch {
+          runState = { runId: null, status: null }
+        }
+        // Bila run ternyata MASIH RUNNING dengan runId baru (stale runId race),
+        // langsung coba ulang `run.interrupt` memakai runId otoritatif yang benar!
+        if (
+          code === "RUN_TERMINAL" &&
+          runState?.status === "RUNNING" &&
+          runState.runId &&
+          runState.runId !== params.runId
+        ) {
+          const retryRes = await client.control(
+            "run.interrupt",
+            { sid: params.sid, runId: runState.runId },
+            `int-retry-${Date.now()}`,
+          )
+          if (retryRes.ok) {
+            return { ok: true, runState }
+          }
+        }
+      }
+      return {
+        ok: false,
+        ...(code ? { code } : {}),
+        message: formatFriendlyError(res.refusal?.message, { fallback: "Gagal menghentikan sesi" }).summary,
+        ...(runState ? { runState } : {}),
+      }
     }
     return { ok: true }
+  }
+
+  async terminateExternalCli(params: {
+    sid: string
+    cwd?: string
+    pid: number
+  }): Promise<{ ok: boolean; state?: DesktopSessionStateDto; error?: string }> {
+    return this.#withOpLock(async () => {
+      const targetCwd = params.cwd?.trim() ? resolve(params.cwd.trim()) : this.#cwd
+      const res = await terminateVerifiedCliProcess(params.pid)
+      if (!res.terminated) {
+        return {
+          ok: false,
+          error:
+            res.reason === "pid-not-verified-cli"
+              ? "Proses tidak terverifikasi sebagai CLI Minicode — penghentian dibatalkan demi keamanan."
+              : "Gagal menghentikan proses CLI eksternal.",
+        }
+      }
+      const deadline = Date.now() + 800
+      while (Date.now() < deadline && isProcessAlive(params.pid)) {
+        await sleep(60)
+      }
+      const state = await this.#openWorkspaceAndSessionImpl({
+        cwd: targetCwd,
+        resumeId: params.sid,
+      })
+      return { ok: true, state }
+    })
   }
 
   async setWorkspaceRoots(params: {
@@ -1726,7 +2417,17 @@ export class DaemonManager {
         } catch {}
       }
     }
-    this.disconnect()
+    const stoppedEntry = this.#clientPool.get(poolKeyForCwd(cwd))
+    if (stoppedEntry) {
+      this.#flushAck()
+      this.#clearDeltaBuffer()
+      this.#clearAckBuffer()
+      this.#clearReplayBuffer()
+      this.#closePooledEntry(stoppedEntry, "desktop-user")
+      this.#activeSid = null
+    } else {
+      this.disconnect()
+    }
 
     // Tunggu daemon benar-benar mati agar restart tidak pernah bertabrakan dengan proses lama.
     const deadline = Date.now() + 2_500

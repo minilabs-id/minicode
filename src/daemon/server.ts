@@ -25,7 +25,7 @@ import {
   type InteractiveDeps,
   toInteractiveMessage,
 } from "./interactive.ts"
-import type { ApprovalView, AskView, LiveDeltaKind } from "./protocol.ts"
+import type { ApprovalView, AskView, DaemonStateChangeKind, LiveDeltaKind } from "./protocol.ts"
 import {
   DAEMON_PROTOCOL,
   type DaemonScope,
@@ -75,6 +75,12 @@ export interface DaemonServerDeps {
   preAuthTimeoutMs?: number
   /** Dipanggil saat daemon menerima koneksi (diagnostik). */
   onConnection?: (info: { remote: string; consumer: string }) => void
+  /** Dipanggil ketika jumlah koneksi terautentikasi (`ready`) berubah (untuk idle watchdog). */
+  onConnectionChange?: (readyCount: number) => void
+  /** Versi core daemon (aditif untuk welcome handshake). */
+  coreVersion?: string
+  /** Kapabilitas aditif yang didukung daemon ini. */
+  capabilities?: readonly string[]
 }
 
 interface Conn {
@@ -132,6 +138,15 @@ export class DaemonServer {
 
   get connectionCount(): number {
     return this.#conns.size
+  }
+
+  /** Jumlah koneksi yang sudah lulus handshake `hello` dan masih terbuka. */
+  get readyConnectionCount(): number {
+    let n = 0
+    for (const c of this.#conns.values()) {
+      if (!c.closed && c.state === "ready") n++
+    }
+    return n
   }
 
   get closing(): boolean {
@@ -227,6 +242,7 @@ export class DaemonServer {
 
   #teardown(conn: Conn): void {
     if (conn.closed) return
+    const wasReady = conn.state === "ready"
     conn.closed = true
     if (conn.authTimer) {
       clearTimeout(conn.authTimer)
@@ -241,6 +257,11 @@ export class DaemonServer {
     }
     this.#conns.delete(conn.id)
     conn.subs.clear()
+    if (wasReady) {
+      try {
+        this.#deps.onConnectionChange?.(this.readyConnectionCount)
+      } catch {}
+    }
     try {
       // `end()` dulu agar frame tertunda (mis. control_result) terkirim;
       // `destroy()` langsung membuangnya → CLI gagal padahal perintah sukses.
@@ -388,11 +409,18 @@ export class DaemonServer {
       scopes: payload.scopes,
       consumer: conn.consumerId,
       ...(this.#deps.interactive ? { interactive: true } : {}),
+      ...(this.#deps.coreVersion ? { coreVersion: this.#deps.coreVersion } : {}),
+      ...(this.#deps.capabilities && this.#deps.capabilities.length > 0
+        ? { capabilities: [...this.#deps.capabilities] }
+        : {}),
     })
     this.#deps.onConnection?.({
       remote: conn.socket.remoteAddress ?? "?",
       consumer: conn.consumerId,
     })
+    try {
+      this.#deps.onConnectionChange?.(this.readyConnectionCount)
+    } catch {}
   }
 
   /** Verifikasi ulang TTL & pencabutan capability pada koneksi persisten. */
@@ -521,8 +549,10 @@ export class DaemonServer {
     if (fromSeq <= head) {
       let cursor = fromSeq - 1
       for (;;) {
+        const prevCursor = cursor
         const page = feed.readRange(cursor + 1, REPLAY_PAGE_LIMIT)
-        if (page.events.length === 0) break
+        const scanned = page.events.length + page.rejected
+        if (scanned === 0) break
         for (const ev of page.events) {
           const seq = numberOr(ev.eventSeq, -1)
           if (seq < fromSeq) continue
@@ -536,7 +566,14 @@ export class DaemonServer {
             return false
           }
         }
-        if (page.events.length < REPLAY_PAGE_LIMIT) break
+        // Majukan kursor melewati baris yang ditolak di ujung halaman agar halaman berikutnya
+        // tidak berulang atau memutus replay di tengah sesi saat `page.rejected > 0`.
+        if (typeof page.lastSeq === "number" && page.lastSeq > cursor) {
+          cursor = page.lastSeq
+          sub.cursor = Math.max(sub.cursor, cursor)
+        }
+        if (scanned < REPLAY_PAGE_LIMIT || cursor >= head) break
+        if (cursor <= prevCursor) break
       }
       replayTo = sub.cursor
     }
@@ -626,8 +663,26 @@ export class DaemonServer {
     this.#send(conn, toInteractiveMessage(outcome, id))
   }
 
-  /** Segarkan binding live setelah sesi yang sebelumnya store-only menjadi hosted. */
+  /**
+   * Segarkan binding live untuk `sid`: lepaskan listener feed lama terlebih dulu
+   * (penting saat sesi di-remount pasca forceStop / release / evict agar klien
+   * yang masih tersubscribe tidak terjebak di CliSession lama), lalu ikat feed aktif.
+   */
   refreshLive(sid: string): void {
+    const prevUnsub = this.#liveUnsub.get(sid)
+    if (prevUnsub) {
+      try {
+        prevUnsub()
+      } catch {}
+      this.#liveUnsub.delete(sid)
+    }
+    const prevDelta = this.#liveDeltaUnsub.get(sid)
+    if (prevDelta) {
+      try {
+        prevDelta()
+      } catch {}
+      this.#liveDeltaUnsub.delete(sid)
+    }
     const wanted = [...this.#conns.values()].some((c) => !c.closed && c.subs.has(sid))
     if (wanted) this.#ensureLive(sid)
   }
@@ -775,6 +830,24 @@ export class DaemonServer {
           : msg.t === "ask"
             ? { t: "ask", consumer: conn.consumerId ?? "", ask: msg.ask }
             : msg
+      if (this.#send(conn, wire)) n++
+    }
+    return n
+  }
+
+  /** Siarkan perubahan state sesi/daftar sesi/konfigurasi ke semua klien ber-cakupan subscribe. */
+  broadcastState(payload: {
+    kind: DaemonStateChangeKind
+    sid?: string
+    live?: unknown
+    activeSid?: string | null
+    lang?: string
+    providersChanged?: boolean
+  }): number {
+    let n = 0
+    const wire: ServerMessage = { t: "state_changed", ...payload }
+    for (const conn of [...this.#conns.values()]) {
+      if (conn.closed || conn.state !== "ready" || !conn.scopes.includes("subscribe")) continue
       if (this.#send(conn, wire)) n++
     }
     return n

@@ -4,7 +4,14 @@
 // - Perhitungan prioritas elemen footer satu baris saat jendela menyempit.
 import { deriveFallbackSessionTitle, normalizeSessionTitle } from "../../../src/session/title.ts"
 import type { DesktopLang } from "../shared/rpc.ts"
-import type { DesktopActivityItem, DesktopTurnSegment, DesktopTurnView } from "./store.ts"
+import {
+  type CompactToolCategory,
+  compactDesktopCategory,
+  formatElapsed,
+  type DesktopActivityItem,
+  type DesktopTurnSegment,
+  type DesktopTurnView,
+} from "./store.ts"
 
 const MULTI_PART_TLDS = new Set([
   "co.id",
@@ -225,6 +232,8 @@ export interface SidebarSessionInput {
   archived?: boolean
   turnCount?: number
   running?: boolean
+  /** Sumber pemilik aktif bila sesi sedang dibuka di CLI/daemon lain. */
+  ownerSource?: "daemon" | "cli"
 }
 
 export interface SidebarSessionGroup {
@@ -265,12 +274,44 @@ export function countArchivedSessions(sessions: ReadonlyArray<SidebarSessionInpu
   return count
 }
 
+export interface SidebarArchivedItem extends SidebarSessionInput {
+  projectLabel: string
+  projectPath: string
+}
+
+/** Pisahkan sesi arsip untuk bagian khusus "Diarsipkan" di bawah sidebar tanpa mencampurnya ke folder proyek. */
+export function listArchivedSidebarSessions(
+  sessions: ReadonlyArray<SidebarSessionInput>,
+  opts?: { lang?: DesktopLang; currentCwd?: string },
+): SidebarArchivedItem[] {
+  const isEn = opts?.lang === "en"
+  return sessions
+    .filter((s) => Boolean(s.archived))
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .map((item) => {
+      const path = (item.cwd ?? "").trim() || opts?.currentCwd?.trim() || ""
+      const normalized = normalizeSidebarWorkspacePath(path)
+      const parts = normalized.split("/").filter(Boolean)
+      return {
+        ...item,
+        projectPath: normalized,
+        projectLabel: parts[parts.length - 1] || (isEn ? "Other workspace" : "Workspace lain"),
+      }
+    })
+}
+
 /** Filter sesi lalu kelompokkan berdasarkan workspace/proyek. */
 export function groupSidebarSessions(
   sessions: ReadonlyArray<SidebarSessionInput>,
   query = "",
   _nowMs = Date.now(),
-  opts?: { includeArchived?: boolean; lang?: DesktopLang; currentCwd?: string },
+  opts?: {
+    includeArchived?: boolean
+    lang?: DesktopLang
+    currentCwd?: string
+    /** Daftar path workspace aktif/terakhir agar proyek baru yang masih kosong tetap terlihat di sidebar. */
+    knownWorkspaces?: ReadonlyArray<string>
+  },
 ): SidebarSessionGroup[] {
   const q = query.trim().toLowerCase()
   const showArchived = Boolean(q) || opts?.includeArchived === true
@@ -289,10 +330,8 @@ export function groupSidebarSessions(
 
   const currentPath = normalizeSidebarWorkspacePath(opts?.currentCwd ?? "")
   const groups = new Map<string, SidebarSessionGroup>()
-  for (const item of sorted) {
-    if (item.archived && !showArchived) continue
-    const path = (item.cwd ?? "").trim() || opts?.currentCwd?.trim() || ""
-    const normalized = normalizeSidebarWorkspacePath(path)
+  const ensureGroup = (rawPath: string): SidebarSessionGroup => {
+    const normalized = normalizeSidebarWorkspacePath(rawPath)
     const key = normalized.toLowerCase() || "__unknown_workspace__"
     let group = groups.get(key)
     if (!group) {
@@ -306,7 +345,35 @@ export function groupSidebarSessions(
       }
       groups.set(key, group)
     }
-    group.items.push(item)
+    return group
+  }
+
+  for (const item of sorted) {
+    if (item.archived && !showArchived) continue
+    const path = (item.cwd ?? "").trim() || opts?.currentCwd?.trim() || ""
+    ensureGroup(path).items.push(item)
+  }
+
+  // Catat workspace yang semua sesinya diarsipkan agar proyek non-aktif tidak tampil kosong "0" di atas.
+  const archivedOnlyKeys = new Set<string>()
+  const activeSessionKeys = new Set<string>()
+  for (const s of sessions) {
+    const k = normalizeSidebarWorkspacePath((s.cwd ?? "").trim() || opts?.currentCwd?.trim() || "").toLowerCase()
+    if (!k) continue
+    if (s.archived) archivedOnlyKeys.add(k)
+    else activeSessionKeys.add(k)
+  }
+
+  // Saat tidak sedang mencari, pastikan proyek aktif dan recent workspace tetap tampil walau 0 sesi.
+  if (!q && opts?.knownWorkspaces) {
+    for (const rawPath of opts.knownWorkspaces) {
+      if (!rawPath.trim()) continue
+      const normalized = normalizeSidebarWorkspacePath(rawPath)
+      const k = normalized.toLowerCase()
+      const isCurrent = Boolean(currentPath && k === currentPath.toLowerCase())
+      if (!isCurrent && archivedOnlyKeys.has(k) && !activeSessionKeys.has(k)) continue
+      ensureGroup(rawPath)
+    }
   }
 
   const result = [...groups.values()]
@@ -331,7 +398,7 @@ function normalizeSidebarWorkspacePath(path: string): string {
   return path.trim().replace(/\\/g, "/").replace(/\/+$/, "")
 }
 
-export const SIDEBAR_DEFAULT_WIDTH = 280
+export const SIDEBAR_DEFAULT_WIDTH = 312
 export const SIDEBAR_MIN_WIDTH = 180
 export const SIDEBAR_MAX_WIDTH = 440
 export const SIDEBAR_SNAP_CLOSE_PX = 125
@@ -343,11 +410,15 @@ export function isSidebarNarrowViewport(viewportWidth: number): boolean {
 
 /** Batasi lebar sidebar terhadap batas minimum/maksimum dan lebar viewport agar konten chat tetap leluasa. */
 export function clampSidebarWidth(rawWidth: number, viewportWidth = 1280): number {
+  // Saat boot awal WebView2 sebelum jendela selesai layout/maximize, `window.innerWidth`
+  // dapat terbaca 0 — jangan pernah memeras lebar sidebar ke 180px karenanya.
+  const effectiveViewport =
+    Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1280
   const maxAllowed = Math.max(
     SIDEBAR_MIN_WIDTH,
-    Math.min(SIDEBAR_MAX_WIDTH, Math.floor(viewportWidth * 0.48)),
+    Math.min(SIDEBAR_MAX_WIDTH, Math.floor(effectiveViewport * 0.48)),
   )
-  if (!Number.isFinite(rawWidth)) return SIDEBAR_DEFAULT_WIDTH
+  if (!Number.isFinite(rawWidth)) return Math.min(maxAllowed, SIDEBAR_DEFAULT_WIDTH)
   return Math.max(SIDEBAR_MIN_WIDTH, Math.min(maxAllowed, Math.round(rawWidth)))
 }
 
@@ -476,4 +547,202 @@ export function buildTurnDisplayBlocks(
   }
 
   return blocks
+}
+
+/** Label kategori rekap tool mengikuti bahasa UI agar chip tidak campur bahasa. */
+export function formatCompactCategoryLabel(category: CompactToolCategory, lang: DesktopLang): string {
+  if (lang === "en") return category
+  const id: Record<CompactToolCategory, string> = {
+    command: "perintah",
+    edit: "edit",
+    read: "baca",
+    subagent: "subagent",
+    web: "web",
+    mcp: "mcp",
+    other: "lainnya",
+  }
+  return id[category]
+}
+
+export interface SubagentTreeGroup {
+  parent: DesktopActivityItem | null
+  children: DesktopActivityItem[]
+}
+
+/** Kelompokkan tool anak di bawah induk `delegate_task` agar subagent paralel tidak tercampur. */
+export function groupSubagentHierarchy(
+  subagents: readonly DesktopActivityItem[],
+  childTools: readonly DesktopActivityItem[],
+): SubagentTreeGroup[] {
+  const parents = [...subagents].sort((a, b) => a.tsStart - b.tsStart)
+  const byId = new Map<string, SubagentTreeGroup>()
+  const groups: SubagentTreeGroup[] = parents.map((parent) => {
+    const g: SubagentTreeGroup = { parent, children: [] }
+    byId.set(parent.toolCallId, g)
+    return g
+  })
+  const orphans: DesktopActivityItem[] = []
+  for (const child of [...childTools].sort((a, b) => a.tsStart - b.tsStart)) {
+    const owner = child.parentToolCallId ? byId.get(child.parentToolCallId) : undefined
+    if (owner) owner.children.push(child)
+    else orphans.push(child)
+  }
+  if (orphans.length > 0) groups.push({ parent: null, children: orphans })
+  return groups
+}
+
+export interface TurnFooterSummary {
+  durationMs?: number
+  editedFileCount: number
+  liveLabel: string
+}
+
+/** Ringkasan footer turn tunggal: durasi total, berkas diubah, dan label aksi live. */
+export function summarizeTurnFooter(turn: DesktopTurnView, lang: DesktopLang): TurnFooterSummary {
+  const isEn = lang === "en"
+  const durationMs =
+    turn.durationMs ?? (turn.endedAt !== undefined ? Math.max(0, turn.endedAt - turn.startedAt) : undefined)
+
+  const files = new Set<string>()
+  for (const a of [...turn.activities, ...turn.childActivities]) {
+    if (compactDesktopCategory(a.name) !== "edit" || a.name === "todo_write") continue
+    if (a.status === "failed" || a.status === "denied" || a.status === "cancelled") continue
+    const paths = a.receiptPaths.filter((p) => p.trim().length > 0)
+    if (paths.length > 0) for (const p of paths) files.add(p.replace(/\\/g, "/"))
+    else if (a.target?.trim()) files.add(a.target.trim().replace(/\\/g, "/"))
+  }
+
+  let liveLabel = isEn ? "Working…" : "Memproses…"
+  const running = [...turn.activities, ...turn.childActivities]
+    .filter((a) => a.status === "running")
+    .sort((a, b) => b.tsStart - a.tsStart)
+  // Anak (tool subagent) lebih spesifik daripada induk delegate_task yang juga running.
+  const pick = running.find((a) => a.parentToolCallId) ?? running[0]
+  if (pick) {
+    const target = (pick.target ?? "").replace(/\s+/g, " ").trim().slice(0, 48)
+    liveLabel = `${isEn ? "Running" : "Menjalankan"} ${pick.name}${target ? ` · ${target}` : ""}`
+  } else {
+    const last = turn.segments[turn.segments.length - 1]
+    if (last?.kind === "thinking") liveLabel = isEn ? "Thinking…" : "Berpikir…"
+    else if (last?.kind === "text") liveLabel = isEn ? "Writing response…" : "Menulis jawaban…"
+  }
+
+  return {
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    editedFileCount: files.size,
+    liveLabel,
+  }
+}
+
+/** Format durasi tool: tampilkan milidetik untuk aksi cepat (<1 dtk) agar tidak berderet `0s`. */
+export function formatToolDuration(ms: number): string {
+  const safe = Math.max(0, ms)
+  if (safe < 1_000) return `${Math.max(1, Math.round(safe))}ms`
+  return formatElapsed(safe)
+}
+
+/** Format durasi total turn untuk footer: `<1s` bila di bawah 1 detik agar tidak tampil `0s`. */
+export function formatTurnDuration(ms: number): string {
+  const safe = Math.max(0, ms)
+  if (safe < 1_000) return "<1s"
+  return formatElapsed(safe)
+}
+
+/** Normalisasi label versi aplikasi Desktop (mis. `0.70.4` -> `v0.70.4`) untuk tab Umum di Pengaturan. */
+export function formatDesktopAppVersion(version?: string | null): string {
+  const trimmed = (version ?? "").trim()
+  if (!trimmed) return "—"
+  return /^v/i.test(trimmed) ? `v${trimmed.slice(1)}` : `v${trimmed}`
+}
+
+/**
+ * Turunkan ID provider otomatis dari Base URL.
+ * Memakai nama situs ringkas untuk domain publik, dan fallback aman (`host`/`host-port`)
+ * untuk alamat lokal seperti `http://localhost:11434/v1` atau IP agar form cukup meminta Base URL + API key.
+ */
+export function deriveProviderIdFromBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return ""
+  const site = extractProviderSiteName(trimmed)
+  if (site) return site
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+    const parsed = new URL(withScheme)
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "")
+    if (!host) return ""
+    const rawId = parsed.port ? `${host}-${parsed.port}` : host
+    return rawId
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64)
+  } catch {
+    return ""
+  }
+}
+
+/**
+ * Hitung koordinat popup context menu agar selalu berada di dalam viewport
+ * dan membalik arah bila ruang di kanan atau bawah tidak cukup.
+ */
+export function clampContextMenuPosition(
+  clientX: number,
+  clientY: number,
+  menuWidth: number,
+  menuHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  margin = 8,
+): { left: number; top: number } {
+  const safeW = Math.max(0, viewportWidth)
+  const safeH = Math.max(0, viewportHeight)
+  const maxLeft = Math.max(margin, safeW - menuWidth - margin)
+  const maxTop = Math.max(margin, safeH - menuHeight - margin)
+  const preferredLeft = clientX + menuWidth + margin > safeW ? clientX - menuWidth : clientX
+  const preferredTop = clientY + menuHeight + margin > safeH ? clientY - menuHeight : clientY
+  return {
+    left: Math.min(maxLeft, Math.max(margin, Math.round(preferredLeft))),
+    top: Math.min(maxTop, Math.max(margin, Math.round(preferredTop))),
+  }
+}
+
+export type DesktopStatusNoticeTone = "info" | "warn" | "error"
+
+export interface DesktopStatusNotice {
+  id: number
+  msg: string
+  tone: DesktopStatusNoticeTone
+}
+
+export type RunningBannerView =
+  | { kind: "hidden" }
+  | { kind: "notice"; id: number; msg: string; tone: DesktopStatusNoticeTone }
+  | { kind: "running"; label: string; startedAt: number }
+
+/**
+ * Resolusi satu slot tunggal `#running-banner`:
+ * notifikasi/peringatan status sekilas menggantikan sementara status running,
+ * lalu otomatis kembali ke status running + timer aktif begitu TTL habis.
+ */
+export function resolveRunningBannerView(input: {
+  notice: DesktopStatusNotice | null
+  running: boolean
+  runningLabel: string
+  startedAt: number
+}): RunningBannerView {
+  if (input.notice && input.notice.msg.trim().length > 0) {
+    return {
+      kind: "notice",
+      id: input.notice.id,
+      msg: input.notice.msg,
+      tone: input.notice.tone,
+    }
+  }
+  if (input.running) {
+    return {
+      kind: "running",
+      label: input.runningLabel,
+      startedAt: input.startedAt,
+    }
+  }
+  return { kind: "hidden" }
 }

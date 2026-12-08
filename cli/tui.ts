@@ -981,7 +981,6 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
   const {
     cfg,
     cwd,
-    sessionId,
     modelRef,
     permissionMode,
     permissions,
@@ -997,7 +996,9 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     close,
     productionScheduler,
     schedulerObservability,
+    daemonBridge,
   } = ctx
+  let activeSessionId = ctx.sessionId
   const { session } = ctx
   // [Area A · PROMPT 06] State UI sesi. `runTui` juga dijalankan fixture tes
   // dengan CliSession parsial — absen berarti pakai instance default (dipakai
@@ -1206,11 +1207,14 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     pushSessionLog(line)
   }
   try {
-    // Pakai counter dari tracker (sudah diinisialisasi dari session.state sekali).
-    if (contextTokens.getTurnCount() > 0) {
+    if (daemonBridge) {
+      const replay = daemonBridge.getInitialReplayEvents()
+      if (replay.length > 0) transcript.replayHistory(replay)
+    } else if (contextTokens.getTurnCount() > 0) {
+      // Pakai counter dari tracker (sudah diinisialisasi dari session.state sekali).
       const { loadPresentationEvents } = await import("../src/session/persistence.ts")
       const { toPresentationEvent } = await import("./setup.ts")
-      const durable = await loadPresentationEvents(sessionId, cwd)
+      const durable = await loadPresentationEvents(activeSessionId, cwd)
       if (durable.length > 0) {
         const events = durable
           .map((e) => toPresentationEvent(e))
@@ -1225,7 +1229,9 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
   let sessionClosedForSpawn = false
   const commandCtx: CommandContext = {
     cwd,
-    sessionId,
+    get sessionId() {
+      return activeSessionId
+    },
     allowLocalConfig,
     // [P1 Hygiene F1b] Mode runtime sesi ini — diteruskan ke proses popup-resume
     // agar owned/constructed tidak turun diam-diam menjadi off.
@@ -1285,7 +1291,111 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
         cfg.providers[0]?.providerHint
       )
     },
-    setModelOverride: (m) => persistModelChoice(m, modelRef),
+    setModelOverride: (m) => {
+      persistModelChoice(m, modelRef)
+      if (daemonBridge) void daemonBridge.setModel(m)
+    },
+    ...(daemonBridge
+      ? {
+          onInPlaceSwitch: async (targetSid, switchOpts) => {
+            const res = await daemonBridge.switchSession(targetSid, {
+              ...(switchOpts?.draft !== undefined ? { draft: switchOpts.draft } : {}),
+              ...(switchOpts?.notice !== undefined ? { notice: switchOpts.notice } : {}),
+            })
+            if (!res.ok) {
+              app.showToast(sanitizeAnsiLine(res.error ?? t("tui.daemonSwitchFailed")))
+              return false
+            }
+            return true
+          },
+          onDaemonContext: async (arg) => {
+            const res = await daemonBridge.contextCommand(arg)
+            return res.ok ? (res.lines ?? []) : [res.error ?? t("tui.daemonContextFailed")]
+          },
+          onDaemonScheduler: async (arg) => {
+            const res = await daemonBridge.schedulerCommand(arg)
+            return res.ok ? (res.lines ?? []) : [res.error ?? t("tui.daemonSchedulerFailed")]
+          },
+          onDaemonUndo: async (arg) => {
+            const raw = arg.trim().toLowerCase()
+            const { listUserTurns } = await import("../src/session/rewind.ts")
+            const rootCwd = cwd ?? process.cwd()
+            const turns = listUserTurns(activeSessionId, rootCwd)
+            if (turns.length === 0) {
+              app.showToast(t("undo.none"))
+              return
+            }
+            if (raw === "list") {
+              await showCommandOutput(
+                t("undo.listHead"),
+                turns.map(
+                  (turn) => `  ${turn.ordinal}. ${sanitizeAnsiLine(turn.prompt).slice(0, 88)}`,
+                ),
+              )
+              return
+            }
+            let ordinal: number | undefined
+            if (!raw && process.stdin.isTTY && process.stdout.isTTY) {
+              const { runPicker } = await import("../src/ui/screens/picker.ts")
+              let picked: string | undefined
+              await runPicker({
+                title: t("undo.listHead"),
+                showTitle: true,
+                filterable: true,
+                items: [...turns].reverse().map((turn) => ({
+                  name: `${turn.ordinal}. ${sanitizeAnsiLine(turn.prompt).slice(0, 88)}`,
+                  provider:
+                    turn.checkpointId && turn.checkpointId !== "none" ? t("undo.filesTag") : "",
+                  value: String(turn.ordinal),
+                })),
+                onPick: (value) => {
+                  picked = value
+                },
+                onCancel: () => {},
+              })
+              if (!picked) return
+              ordinal = Number(picked)
+            } else if (raw && raw !== "last") {
+              const n = Number(raw)
+              if (!Number.isInteger(n) || n < 1) {
+                app.showToast(t("undo.usage", { max: turns.length }))
+                return
+              }
+              ordinal = n
+            }
+            const res = await daemonBridge.rewindSession("undo", ordinal)
+            if (!res.ok || !res.branchId) {
+              app.showToast(sanitizeAnsiLine(res.error ?? t("undo.none")))
+              return
+            }
+            const targetOrd = ordinal ?? turns[turns.length - 1]!.ordinal
+            const notice = t("undo.branchNotice", { n: targetOrd, id: activeSessionId })
+            const sw = await daemonBridge.switchSession(res.branchId, {
+              ...(res.prompt !== undefined ? { draft: res.prompt } : {}),
+              notice,
+            })
+            if (!sw.ok) app.showToast(sanitizeAnsiLine(sw.error ?? t("tui.daemonUndoBranchFailed")))
+          },
+          onDaemonRedo: async () => {
+            const res = await daemonBridge.rewindSession("redo")
+            if (!res.ok || !res.branchId) {
+              app.showToast(sanitizeAnsiLine(res.error ?? t("redo.none")))
+              return
+            }
+            const notice = t("redo.branchNotice", {
+              id: res.branchId,
+              files: res.restoredFiles?.length ?? 0,
+            })
+            const sw = await daemonBridge.switchSession(res.branchId, { notice })
+            if (!sw.ok) app.showToast(sanitizeAnsiLine(sw.error ?? t("tui.daemonRedoBranchFailed")))
+          },
+          onDaemonProviderSync: async () => {
+            const res = await daemonBridge.syncProviders()
+            if (!res.ok) throw new Error(res.error ?? t("tui.daemonProviderSyncFailed"))
+            return { updated: res.updated ?? [], failed: res.failed ?? [] }
+          },
+        }
+      : {}),
     // Spawn anak stdio-inherit (/sessions <id>): keluar alt-screen + cooked
     // mode DULU dan tutup lease sesi induk agar anak tidak ditolak WRITER_REFUSED.
     onBeforeSpawn: async () => {
@@ -1658,7 +1768,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     let turnPausedOnMaxSteps = false
     try {
       let finalPrompt = prompt
-      if (prompt.includes("@")) {
+      if (!daemonBridge && prompt.includes("@")) {
         let expanded: { prompt: string; notes: string[] } | null = null
         try {
           expanded = await expandMentions(prompt, cwd ?? process.cwd(), ctrl.signal)
@@ -2129,8 +2239,12 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       setSessionLocale(next)
       // Simpan permanen (best-effort); sesi ini langsung berlaku via session.
       try {
-        const { saveLang } = await import("../src/config.ts")
-        await saveLang(next)
+        if (daemonBridge) {
+          await daemonBridge.saveLang(next)
+        } else {
+          const { saveLang } = await import("../src/config.ts")
+          await saveLang(next)
+        }
       } catch {}
       // v7.30: hapus duplikasi transkrip — toast di footer sudah menyampaikan hasilnya.
       app.showToast(t("tui.langLine", { v: next }))
@@ -2422,7 +2536,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
   const host: TuiHost = {
     bus: session.events as unknown as TuiHost["bus"],
     getStatus: () => {
-      const busy = abort != null
+      const busy = abort != null || (daemonBridge?.isRemoteRunning() ?? false)
       const liveMode = livePermissionMode()
       // F-05: satu pembacaan token per paint (dua pemakaian di footer). Tracker
       // menjamin angka ini cache-backed & tanpa deep clone riwayat.
@@ -2450,7 +2564,9 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
           metrics: fmtUsageMetrics(ctx, ctxTokens),
           // Jumlah job background hidup — dihitung di sini karena badge footer
           // adalah view murni (src/ui dilarang impor src/ non-UI).
-          backgroundJobs: countLiveBackgroundJobs(),
+          backgroundJobs: daemonBridge
+            ? daemonBridge.getBackgroundJobsCount()
+            : countLiveBackgroundJobs(),
           queuedCount: queuedPrompts.length + queuedCommands.length,
         },
         busy,
@@ -2525,7 +2641,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
         return true
       }
       const chatW = app.getChatWidth()
-      if (line.includes("@") && ctx.session.steer) {
+      if (!daemonBridge && line.includes("@") && ctx.session.steer) {
         // Ekspansi `@mention` asinkron sebelum menyuntik steer (atau antre bila
         // turn berakhir lebih dulu), lalu gema placeholder ke transkrip.
         const gen = turnGen
@@ -2604,7 +2720,18 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     abort: () => {
       turnState.markAbortRequested()
       contextTokens.invalidate()
-      abort?.abort()
+      if (abort) {
+        const alreadyAborted = abort.signal.aborted
+        abort.abort()
+        // Pada ketukan Esc/Ctrl+C kedua saat turn daemon masih menggantung,
+        // `abort.abort()` adalah no-op — eskalasikan langsung ke `session.forceStop`.
+        if (alreadyAborted && daemonBridge) {
+          void daemonBridge.requestInterruptOrForceStop()
+        }
+      } else if (daemonBridge?.isRemoteRunning()) {
+        // Turn dimulai oleh klien lain (mis. Desktop): kirim interrupt/forceStop ke daemon.
+        void daemonBridge.requestInterruptOrForceStop()
+      }
     },
     onTeardown: () => ctx.finalizeRunOnSignal?.(),
     cycleWorkMode: (dir) => {
@@ -2628,11 +2755,12 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
   if (loadRewindDraft) {
     try {
       const { readRewindRecord } = await import("../src/session/rewind.ts")
-      const record = await readRewindRecord(sessionId, cwd ?? process.cwd())
-      if (record?.branchSessionId === sessionId) initialDraft = record.prompt
+      const record = await readRewindRecord(activeSessionId, cwd ?? process.cwd())
+      if (record?.branchSessionId === activeSessionId) initialDraft = record.prompt
     } catch {}
   }
   const app = new TuiApp(transcript, host, { initialDraft })
+  let unsubscribeDaemonUi: (() => void) | null = null
   // [6AD] Scheduler lifecycle → micro-toast SATU baris di footer, BUKAN entri
   // transkrip. Sink-nya `app.showToast` sudah ada di App: tak ada writer
   // stdout/stderr baru. Dipasang setelah TuiApp terbentuk; notice yang muncul
@@ -2831,6 +2959,98 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       moveCursor: (row, col) => app.moveCursor(row, col),
       clearRegion: () => app.clearRegion(),
     })
+    // Pasang bridge UI SETELAH approvalSink siap supaya modal approval/ask yang
+    // sudah terbuka di daemon tidak tampil di luar alt-screen.
+    unsubscribeDaemonUi = daemonBridge
+      ? daemonBridge.attachUi({
+          repaint: () => app.repaint(),
+          showToast: (msg) => app.showToast(msg),
+          onRemoteUserMessage: (text) => {
+            transcript.pushUser(text, app.getChatWidth())
+            app.repaint()
+          },
+          onRemoteTurnSettled: (outcome) => {
+            contextTokens.invalidate()
+            steeredEchoes.splice(0)
+            if (outcome.kind === "failed") {
+              const errMsg = sanitizeAnsiLine(outcome.message || "turn failed")
+              pushSessionLog(`[turn] ${errMsg}`)
+              transcript.pushError(errMsg)
+              const dropped =
+                queuedPrompts.splice(0).filter((q) => q.needsEcho).length +
+                queuedCommands.splice(0).length
+              if (dropped > 0) app.showToast(t("tui.queueDropped", { n: String(dropped) }))
+              app.repaint()
+              return
+            }
+            if (outcome.kind === "cancelled") {
+              app.showToast(t("tui.stopped"))
+              const dropped =
+                queuedPrompts.splice(0).filter((q) => q.needsEcho).length +
+                queuedCommands.splice(0).length
+              if (dropped > 0) app.showToast(t("tui.queueDropped", { n: String(dropped) }))
+              app.repaint()
+              return
+            }
+            // Turn remote (mis. Desktop) selesai: kuras prompt/command yang sempat
+            // diantrikan user di CLI TUI selama turn remote berjalan.
+            if (
+              !turnLoopActive &&
+              abort === null &&
+              !app.isSuspended() &&
+              (queuedPrompts.length > 0 || queuedCommands.length > 0)
+            ) {
+              const nextPrompt = queuedPrompts.shift()
+              if (nextPrompt) {
+                disarmAbortQuitIfAvailable(app)
+                if (nextPrompt.needsEcho) {
+                  transcript.pushUser(nextPrompt.echoText ?? nextPrompt.text, app.getChatWidth())
+                }
+                app.repaint()
+                void runTurn(nextPrompt.text)
+                  .then((turnRes) => {
+                    if (turnRes?.quit) app.requestQuit()
+                  })
+                  .catch((err) => {
+                    const msg = err instanceof Error ? err.message : String(err)
+                    transcript.pushError(sanitizeAnsiLine(msg))
+                    app.repaint()
+                  })
+              } else if (!drainingDeferredCommands) {
+                drainingDeferredCommands = true
+                void (async () => {
+                  try {
+                    let n = 0
+                    while (queuedCommands.length > 0 && n < MAX_DEFERRED_COMMANDS_PER_CYCLE) {
+                      const cmd = queuedCommands.shift()!
+                      n++
+                      const cmdRes = await submit(cmd)
+                      if (cmdRes?.quit) {
+                        app.requestQuit()
+                        return
+                      }
+                    }
+                  } finally {
+                    drainingDeferredCommands = false
+                  }
+                })()
+              }
+            }
+          },
+          onSessionSwitched: (newSid, replay, swOpts) => {
+            activeSessionId = newSid
+            app.clearView()
+            if (replay.length > 0) transcript.replayHistory(replay)
+            if (swOpts?.notice) transcript.pushInfo([c.muted(sanitizeAnsiLine(swOpts.notice))])
+            if (swOpts?.draft !== undefined) app.setDraft(swOpts.draft)
+            app.repaint()
+          },
+          onFatalDisconnect: (reason) => {
+            transcript.pushError(`Daemon terputus: ${sanitizeAnsiLine(reason)}`)
+            app.requestQuit()
+          },
+        })
+      : null
     const res = await app.run()
     tuiStarted = res.started
     if (!res.started) {
@@ -2847,6 +3067,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
   } finally {
     setApprovalSink(null)
     activeTuiInfoSink = null
+    unsubscribeDaemonUi?.()
     unsubscribeJobFinished()
     unsubscribePresentationLogs()
     unsubscribeChildRecap()
@@ -2859,18 +3080,30 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     // Blok penutup ditulis PALING AKHIR: app.run() sudah menutup alt-screen
     // lewat cleanupRun(), jadi teks ini jadi scrollback permanen, bukan frame
     // yang hilang saat layar di-restore.
+    let detachedRunningSid: string | null = null
     try {
-      await close()
+      if (daemonBridge) {
+        const detachInfo = await daemonBridge.detach()
+        if (detachInfo.wasRunning) detachedRunningSid = detachInfo.sid
+      } else {
+        await close()
+      }
     } finally {
       if (tuiStarted) {
         // Blok penutup adalah kosmetik scrollback: kegagalan mengumpulkan
         // statisitk TIDAK boleh mengubah status keluar sesi.
         try {
-          await writeSessionSummary(ctx, startedAt, (s) => process.stdout.write(s), {
+          const writeExitStdout = (s: string) => process.stdout.write(s)
+          await writeSessionSummary(ctx, startedAt, writeExitStdout, {
             model: modelRef.current || undefined,
             mode: `${displayWorkMode(workModeControl?.getWorkMode() ?? "DISCUSS")}/${livePermissionMode().toUpperCase()}`,
             turns: contextTokens.getTurnCount(),
           })
+          if (detachedRunningSid) {
+            writeExitStdout(
+              `${c.muted(t("tui.detachedRunning", { id: sanitizeAnsiLine(detachedRunningSid) }))}\n`,
+            )
+          }
         } catch {}
       }
     }

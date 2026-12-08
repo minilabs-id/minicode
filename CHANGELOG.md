@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.70.5] - 2026-12-09
+
+### Added & aligned — Single-Engine CLI–Desktop sync & Desktop polish
+- Connect interactive CLI TUI to the per-workspace daemon host by default (`cli/daemon-tui-session.ts`, `src/daemon/launcher.ts`) with multi-session isolation, smooth handoff/takeover, and automatic idle reap (`MINICODE_DAEMON_IDLE_MS`, `MINICODE_DAEMON_TUI`).
+- Route all Desktop alerts/confirmations into unified flat modals, move transient notifications into a single `#running-banner` slot that preempts and restores running status cleanly, add resizable sidebar width with persisted state, and ship pixel-grid-aligned transparent frameless app icons (`desktop/assets/icon.ico`, `desktop/assets/icon.png`).
+- Hide transient console windows on Windows subprocesses (`windowsHide: true` across `src/`), and track authoritative turn `startedAt` so resumed/reconnected turns show turn elapsed time rather than session age.
+
+### Fixed — replay integrity, gateway outages, checkpoints, & daemon hygiene
+- Preserve intermediate step narratives on Desktop session reopen/replay, fix `reasoning.completed` replay shape validation and cursor advancement across rejected rows, and recover/suppress empty-prompt orphan turn cards.
+- Prevent gateway outages (`502`/`503`/`504`/`520–530` and Cloudflare HTML pages) from triggering false stripped-thinking fallbacks, compact HTML error diagnostics to one-line summaries before durable storage, avoid false `RUN_CURSOR_FOREIGN` on zero-message early failures, and retry session auto-title up to 3 times on transient errors.
+- Exclude key/secret paths (`isCheckpointSecretPath`) and files >1 MiB from non-Git checkpoints, cap inline manifest JSON size at 16 MiB, surface exact `shadow-git` failure reasons (`snapshotTreeDetailed`), clean `.minicode/checkpoints/<id>/` on permanent session delete, prune redundant `before_messages` on `turn_ledger` (2 MiB cap), hide non-TTY plaintext admin tokens from `daemon.log`, populate real `workspace` in `daemon-endpoint.json`, and rotate oversized `daemon.log`.
+
 ## [0.70.4] - 2026-12-08
 
 ### Added — Desktop auto-update

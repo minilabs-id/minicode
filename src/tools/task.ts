@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import { existsSync } from "node:fs"
 import { dirname } from "node:path"
 import type { ModelProvider, Tool } from "#minicore"
@@ -500,13 +501,43 @@ let sessionFactory: SubAgentSessionFactory | undefined
  * Fail-soft: absen = jalur lama (heuristik satu pending di adaptor).
  */
 let activeDelegateCallId: string | undefined
+const activeDelegateCallIdBySession = new Map<string, string>()
 
-export function setActiveDelegateCallId(id: string | undefined): void {
+export interface DelegateSessionScope {
+  readonly parentRouting: () => SubAgentParentRouting
+  readonly parentRunId: () => string | null
+  readonly workMode: () => WorkMode | undefined
+  readonly governance: () => SubAgentGovernance
+  readonly executionRunner?: () => ProductionExecutionRunner | undefined
+}
+
+const delegateSessionScopeStore = new AsyncLocalStorage<DelegateSessionScope>()
+
+export function setActiveDelegateCallId(id: string | undefined, sessionId?: string): void {
+  if (sessionId) {
+    if (id === undefined) activeDelegateCallIdBySession.delete(sessionId)
+    else activeDelegateCallIdBySession.set(sessionId, id)
+    return
+  }
   activeDelegateCallId = id
 }
 
-function getActiveDelegateCallId(): string | undefined {
+function getActiveDelegateCallId(sessionId?: string): string | undefined {
+  if (sessionId) {
+    const scoped = activeDelegateCallIdBySession.get(sessionId)
+    if (scoped !== undefined) return scoped
+  }
   return activeDelegateCallId
+}
+
+function activeParentRouting(): SubAgentParentRouting {
+  return delegateSessionScopeStore.getStore()?.parentRouting() ?? parentRouting
+}
+
+function activeChildExecutionRunner(): ProductionExecutionRunner | undefined {
+  const store = delegateSessionScopeStore.getStore()
+  if (store?.executionRunner) return store.executionRunner()
+  return childExecutionRunner
 }
 
 export function setSubAgentSessionFactory(factory: SubAgentSessionFactory): void {
@@ -548,6 +579,7 @@ export function clearSubAgentSessionFactory(): void {
   parentRunIdFn = () => null
   // Isolasi test: id call delegasi tak boleh bocor ke eksekusi berikutnya.
   activeDelegateCallId = undefined
+  activeDelegateCallIdBySession.clear()
   // P12 S2.2 — reset WorkMode & governance induk agar test terisolasi.
   subAgentWorkModeFn = () => undefined
   subAgentGovernanceFn = () => ({})
@@ -589,7 +621,8 @@ export function setSubAgentParentRunId(fn: () => string | null): void {
 /** Diperuhi/test: lineage parent Run untuk anak berikutnya. */
 export function subAgentParentRunId(): string | null {
   try {
-    return parentRunIdFn()
+    const store = delegateSessionScopeStore.getStore()
+    return store ? store.parentRunId() : parentRunIdFn()
   } catch {
     return null
   }
@@ -611,7 +644,8 @@ export function setSubAgentWorkMode(fn: () => WorkMode | undefined): void {
 /** WorkMode induk saat ini (live); error di callback fail-closed ke DISCUSS. */
 export function subAgentWorkMode(): WorkMode {
   try {
-    const v = subAgentWorkModeFn()
+    const store = delegateSessionScopeStore.getStore()
+    const v = store ? store.workMode() : subAgentWorkModeFn()
     return v === undefined ? "EXECUTE" : v === "EXECUTE" ? "EXECUTE" : "DISCUSS"
   } catch {
     return "DISCUSS"
@@ -634,7 +668,13 @@ export function setSubAgentGovernance(fn: () => SubAgentGovernance): void {
 
 function subAgentGovernance(): SubAgentGovernance {
   try {
-    return subAgentGovernanceFn() ?? { restrictBash: true, allowLocalConfig: false }
+    const store = delegateSessionScopeStore.getStore()
+    return (
+      (store ? store.governance() : subAgentGovernanceFn()) ?? {
+        restrictBash: true,
+        allowLocalConfig: false,
+      }
+    )
   } catch {
     // Fail-closed bila callback governance gagal: tahan bash dan tolak local config.
     return { restrictBash: true, allowLocalConfig: false }
@@ -791,7 +831,8 @@ export const delegateTaskTool: Tool = {
       typeof (ctx as { sessionId?: unknown }).sessionId === "string"
         ? (ctx as { sessionId: string }).sessionId
         : ""
-    const routingProvider = parentRouting.defaultProviderId ?? "default"
+    const routing = activeParentRouting()
+    const routingProvider = routing.defaultProviderId ?? "default"
     const routingKey = `${routingProvider}|${rawCwd}`
     // v0.33: jangan fan-out buta saat provider sedang mati. Tolak CEPAT dengan
     // alasan jujur — bukan error anak — supaya kuota tak terbuang 3× berturut.
@@ -804,7 +845,7 @@ export const delegateTaskTool: Tool = {
     // `execution:started` delegate_task dengan pemanggilan execute ini dalam
     // satu tick sinkron — jadi walau executor menjalankan 3 delegasi paralel,
     // masing-masing membaca id miliknya (bukan id delegasi terakhir).
-    const parentToolCallId = getActiveDelegateCallId()
+    const parentToolCallId = getActiveDelegateCallId(rawSid || undefined)
     // Parent plan/readonly memaksa sub-agen read-only agar tidak jadi celah
     // izin (paksa explore). Mode live diambil dari ToolContext.permissionMode
     // yang diteruskan kernel per turn, bukan dari teks prompt.
@@ -1194,7 +1235,7 @@ export const delegateTaskTool: Tool = {
           const gov = subAgentGovernance()
           let provider: Awaited<ReturnType<typeof getProvider>>
           try {
-            provider = await getProvider(parentRouting, {
+            provider = await getProvider(activeParentRouting(), {
               cwd: parentCwd,
               allowLocalConfig: gov.allowLocalConfig === true,
             })
@@ -1541,7 +1582,7 @@ export const delegateTaskTool: Tool = {
             // M7 lewat admission M13), jadi lineage tetap satu parental, bukan
             // dua mechanism penomoran.
             const runChild = () => session.run(String(prompt), { signal: ctx.signal })
-            const runner = childExecutionRunner
+            const runner = activeChildExecutionRunner()
             // Parent lineage diambil dari runner (turn parent yang sedang berjalan),
             // bukan dari ToolContext: vendor ToolContext tak membawa execution id,
             // dan mengarangnya di sini berarti lineage child jadi mechanism kedua.
@@ -1854,4 +1895,15 @@ export const delegateTaskTool: Tool = {
       })
     }
   },
+}
+
+/** Instans `delegate_task` terikat per sesi (isolasi penuh saat multi-session berjalan paralel). */
+export function createDelegateTaskTool(scope: DelegateSessionScope): Tool {
+  return {
+    name: delegateTaskTool.name,
+    description: delegateTaskTool.description,
+    parameters: delegateTaskTool.parameters,
+    execute: (args, ctx) =>
+      delegateSessionScopeStore.run(scope, () => delegateTaskTool.execute(args, ctx)),
+  }
 }

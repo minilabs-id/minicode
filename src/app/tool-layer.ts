@@ -121,6 +121,7 @@ export async function setupToolLayer(
   jobOwnerSid?: string,
   workMode: "DISCUSS" | "EXECUTE" = "EXECUTE",
   cwd?: string,
+  scopedOverrides?: { askUser?: Tool; delegateTask?: Tool },
 ): Promise<{
   sessionTools: Tool[]
   evidenceMode: ToolEvidenceMode
@@ -151,6 +152,13 @@ export async function setupToolLayer(
       ["bash_output", owned.bashOutput],
       ["bash_kill", owned.bashKill],
     ])
+    if (scopedOverrides?.askUser) rebind.set("ask_user", scopedOverrides.askUser)
+    if (scopedOverrides?.delegateTask) rebind.set("delegate_task", scopedOverrides.delegateTask)
+    sessionTools = sessionTools.map((t) => rebind.get(t.name) ?? t)
+  } else if (scopedOverrides?.askUser || scopedOverrides?.delegateTask) {
+    const rebind = new Map<string, Tool>()
+    if (scopedOverrides.askUser) rebind.set("ask_user", scopedOverrides.askUser)
+    if (scopedOverrides.delegateTask) rebind.set("delegate_task", scopedOverrides.delegateTask)
     sessionTools = sessionTools.map((t) => rebind.get(t.name) ?? t)
   }
   try {

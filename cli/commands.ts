@@ -1,12 +1,17 @@
 import { existsSync } from "node:fs"
 import { basename, resolve as resolvePath } from "node:path"
 import { loadConfig, saveLastModel } from "../src/config.ts"
+import { issueCapabilityFromEndpoint } from "../src/daemon/capability.ts"
+import { DaemonClient, probeDaemon } from "../src/daemon/client.ts"
+import { discover } from "../src/daemon/discovery.ts"
 import type { Usage } from "../src/policy/usage.ts"
 import { refreshProviderModels } from "../src/providers/provision.ts"
 import type { RuntimeProductionMode } from "../src/runtime/production-execution.ts"
 import { describeSessionHolder, isProcessAlive } from "../src/session/authority.ts"
 import { resolveSessionDisplayTarget } from "../src/session/identity.ts"
 import {
+  listRunningSessionsReadOnly,
+  listSessionSummariesReadOnly,
   listSessions,
   loadSession,
   messageHead,
@@ -25,6 +30,7 @@ import {
   describeOperatorState,
   type SchedulerObservability,
 } from "../src/task/scheduler-observability.ts"
+import { readActiveSessionAuthoritiesReadOnly } from "../src/task/store.ts"
 import { type MsgKey, t } from "../src/ui/i18n/locale.ts"
 import { formatError } from "../src/ui/render/errors.ts"
 import { formatUsd } from "../src/ui/render/money.ts"
@@ -107,6 +113,24 @@ export interface CommandContext {
   sandbox?: string
   /** Batas biaya sesi USD (untuk diteruskan saat /sessions resume). */
   budget?: number
+  /** Hook opsional untuk ganti sesi in-place via daemon tanpa respawn proses CLI. */
+  onInPlaceSwitch?: (
+    targetSid: string,
+    opts?: { allowEmpty?: boolean; isRewindFlow?: boolean; draft?: string; notice?: string },
+  ) => Promise<boolean>
+  /** Hook opsional `/context` via daemon agar reload provider & broadcast sinkron. */
+  onDaemonContext?: (arg: string) => Promise<string[]>
+  /** Hook opsional `/scheduler` via daemon. */
+  onDaemonScheduler?: (arg: string) => Promise<string[]>
+  /** Hook opsional `/undo` via daemon (rewind + switch in-place). */
+  onDaemonUndo?: (arg: string) => Promise<void>
+  /** Hook opsional `/redo` via daemon (restore + switch in-place). */
+  onDaemonRedo?: () => Promise<void>
+  /** Hook opsional `/provider sync` via daemon agar router daemon ikut tersinkron. */
+  onDaemonProviderSync?: () => Promise<{
+    updated: { id: string; from: number; to: number }[]
+    failed: { id: string; reason: string }[]
+  }>
 }
 
 /** Dua objek yang dibutuhkan `/scheduler`, disuntik composition root. */
@@ -338,6 +362,71 @@ function printStatus(ctx: CommandContext): void {
 // FUNGSI, bukan konstanta: `glyphs` adalah getter yang memeriksa dukungan UTF-8
 // saat dipakai. Menyimpannya ke `const` di module scope membekukan nilai pada
 // saat import — kesalahan yang sama seperti objek warna `c` dan glyph di TUI.
+/**
+ * Siapkan akses penulis CLI untuk sesi target:
+ * - Jika lease dipegang PID mati dan `allowDeadPidTakeover` aktif → izinkan `--takeover`.
+ * - Jika lease dipegang proses daemon workspace hidup yang sedang IDLE → minta `session.release`
+ *   secara bersih agar CLI bisa melanjutkan tanpa error `SessionBusyError`.
+ * - Jika sedang `RUNNING` di daemon atau dipakai CLI hidup lain → tolak jujur.
+ */
+export async function prepareCliSessionAccess(
+  canonicalSessionId: string,
+  cwd: string | undefined,
+  opts?: { allowDeadPidTakeover?: boolean },
+): Promise<
+  | { ok: true; takeover: boolean; releasedFromDaemon?: boolean }
+  | { ok: false; busyReason: "daemon-running" | "cli-alive"; holderPid: number | null }
+> {
+  let holder: ReturnType<typeof describeSessionHolder>
+  try {
+    holder = describeSessionHolder(canonicalSessionId, cwd)
+  } catch {
+    return { ok: true, takeover: false }
+  }
+  if (!holder.active || holder.pid === process.pid) {
+    return { ok: true, takeover: false }
+  }
+  if (holder.pid !== null && !isProcessAlive(holder.pid)) {
+    return { ok: true, takeover: opts?.allowDeadPidTakeover !== false }
+  }
+  // Pemegang lease masih hidup: cek apakah ia daemon workspace lokal yang sedang IDLE.
+  try {
+    const probe = await probeDaemon(cwd, 350)
+    const ep = probe.alive ? probe.discovery.endpoint : null
+    const daemonPid = probe.discovery.lease?.pid ?? null
+    if (ep && daemonPid !== null && daemonPid === holder.pid) {
+      const cap = issueCapabilityFromEndpoint(ep, {
+        scopes: ["control:session"],
+        who: "cli-handoff",
+      })
+      const client = await DaemonClient.connect({
+        target: { host: ep.host, port: ep.port },
+        capability: cap,
+        consumer: "cli-handoff",
+      })
+      try {
+        const rel = await client.interactive(
+          "session.release",
+          { sid: canonicalSessionId, reason: "cli-handoff" },
+          undefined,
+          2_500,
+        )
+        if (rel.ok) {
+          return { ok: true, takeover: false, releasedFromDaemon: true }
+        }
+        if (rel.refusal?.code === "RUN_TERMINAL") {
+          return { ok: false, busyReason: "daemon-running", holderPid: holder.pid }
+        }
+      } finally {
+        client.close("cli-handoff")
+      }
+    }
+  } catch {
+    // Gagal menghubungi daemon: jatuh ke penolakan fail-closed di bawah.
+  }
+  return { ok: false, busyReason: "cli-alive", holderPid: holder.pid }
+}
+
 /** Resume ke sesi by id: validasi + spawn anak stdio-inherit. Dipakai jalur
  * argumen langsung (`/sessions <id>`) dan pilihan picker popup.
  * Return true bila anak di-spawn (false = sesi tak ditemukan, tanpa jejak). */
@@ -361,6 +450,12 @@ async function resumeById(
     printCommandLines([t("sess.alreadyCurrent", { id: sanitizeAnsiLine(canonical) })])
     return false
   }
+  if (ctx.onInPlaceSwitch) {
+    return ctx.onInPlaceSwitch(canonical, {
+      ...(opts?.allowEmpty !== undefined ? { allowEmpty: opts.allowEmpty } : {}),
+      ...(opts?.isRewindFlow !== undefined ? { isRewindFlow: opts.isRewindFlow } : {}),
+    })
+  }
   const rawSessCwd = typeof sess.cwd === "string" ? sess.cwd : ""
   const safeSessCwd =
     rawSessCwd.length > 0 && !/[\p{Cc}\p{Cf}]/u.test(rawSessCwd) && existsSync(rawSessCwd)
@@ -368,22 +463,22 @@ async function resumeById(
       : undefined
   const targetCwd = safeSessCwd ?? ctx.cwd
 
-  // Cek status lease sebelum melepas TUI induk: PID hidup -> tolak rapi di TUI
-  // yang masih hidup; PID mati -> teruskan `--takeover` otomatis.
-  let needsDeadPidTakeover = false
-  try {
-    const holder = describeSessionHolder(canonical, targetCwd)
-    if (holder.active && holder.pid !== process.pid) {
-      if (holder.pid !== null && !isProcessAlive(holder.pid)) {
-        needsDeadPidTakeover = true
-      } else {
-        printCommandLines([t("sess.busy", { id: sanitizeAnsiLine(canonical) })])
-        return false
-      }
+  // Cek status lease sebelum melepas TUI induk: PID hidup daemon IDLE -> handoff bersih;
+  // PID mati -> teruskan `--takeover` otomatis; sedang RUNNING / CLI hidup -> tolak rapi.
+  const access = await prepareCliSessionAccess(canonical, targetCwd, {
+    allowDeadPidTakeover: true,
+  })
+  if (!access.ok) {
+    if (access.busyReason === "daemon-running") {
+      printCommandLines([
+        `[session] ${sanitizeAnsiLine(canonical)} sedang menjalankan turn di Desktop/daemon (PID ${access.holderPid ?? "?"}) — hentikan dulu atau cek \`minicode daemon sessions\``,
+      ])
+    } else {
+      printCommandLines([t("sess.busy", { id: sanitizeAnsiLine(canonical) })])
     }
-  } catch {
-    // Biarkan startup anak yang melakukan verifikasi otoritatif bila pembacaan lease gagal.
+    return false
   }
+  const needsDeadPidTakeover = access.takeover
 
   // Anak stdio-inherit memakai terminal yang sama; App TUI sudah melepas
   // terminal + menutup lease sesi induk lewat onBeforeSpawn, dan fungsi ini
@@ -922,11 +1017,19 @@ export async function handleBuiltinCommand(
       return { handled: true, shouldExit: true }
 
     case "undo": {
+      if (ctx.onDaemonUndo) {
+        await ctx.onDaemonUndo(args)
+        return { handled: true }
+      }
       await handleUndoCommand(args, ctx)
       return { handled: true }
     }
 
     case "redo": {
+      if (ctx.onDaemonRedo) {
+        await ctx.onDaemonRedo()
+        return { handled: true }
+      }
       await handleRedoCommand(ctx)
       return { handled: true }
     }
@@ -954,6 +1057,10 @@ export async function handleBuiltinCommand(
     }
 
     case "scheduler": {
+      if (ctx.onDaemonScheduler) {
+        printCommandLines(await ctx.onDaemonScheduler(args))
+        return { handled: true }
+      }
       // [PHASE 6AB] Pemicu yang benar-benar bisa dijangkau produksi. Blocker 6AA:
       // `fire()` tak punya caller — handle ada, memegang lease, tapi tak bisa
       // dijangkau dari mana pun. Case inilah caller-nya.
@@ -962,6 +1069,10 @@ export async function handleBuiltinCommand(
     }
 
     case "context": {
+      if (ctx.onDaemonContext) {
+        printCommandLines(await ctx.onDaemonContext(args))
+        return { handled: true }
+      }
       // `/context` = bagian "temukan" dari fitur jendela konteks manual. Tanpa
       // entri di /help dan dropdown, fitur ini praktis tidak ada (temuan audit:
       // pengguna tidak menemukannya sama sekali). Tanpa argumen = tabel angka
@@ -993,11 +1104,13 @@ export async function handleBuiltinCommand(
       let updated: { id: string; from: number; to: number }[] = []
       let failed: { id: string; reason: string }[] = []
       try {
-        ;({ updated, failed } = await refreshProviderModels({
-          cwd: ctx.cwd,
-          allowLocal: ctx.allowLocalConfig,
-          signal: ctx.signal,
-        }))
+        ;({ updated, failed } = ctx.onDaemonProviderSync
+          ? await ctx.onDaemonProviderSync()
+          : await refreshProviderModels({
+              cwd: ctx.cwd,
+              allowLocal: ctx.allowLocalConfig,
+              signal: ctx.signal,
+            }))
       } catch (error) {
         if (ctx.signal?.aborted || (error as { name?: string })?.name === "AbortError") {
           return { handled: true }
@@ -1071,29 +1184,61 @@ export async function handleBuiltinCommand(
           return sanitizeAnsiLine(id)
         }
       }
-      const rows = listSessions(ctx.cwd, args ? undefined : { excludeEmpty: true }).slice(0, 25)
+      const argLower = args.toLowerCase()
+      const filterArchivedOnly = cmd === "sessions" && argLower === "archived"
+      const includeAll = cmd === "sessions" && argLower === "all"
+      const isFilterKeyword = filterArchivedOnly || includeAll
+      const summaryRows = listSessionSummariesReadOnly(ctx.cwd, {
+        excludeEmpty: !args || isFilterKeyword,
+      })
+      const authorities = readActiveSessionAuthoritiesReadOnly(ctx.cwd)
+      const authBySid = new Map(authorities.map((a) => [a.sessionId, a]))
+      const runningBySid = listRunningSessionsReadOnly(ctx.cwd)
+      const disc = discover(ctx.cwd)
+      const daemonPid = disc.lease?.pid ?? null
+      const statusTagFor = (sid: string): string => {
+        if (sid === ctx.sessionId) return t("sess.currentTag")
+        const auth = authBySid.get(sid)
+        if (!auth || !isProcessAlive(auth.ownerPid)) return ""
+        const src = daemonPid !== null && auth.ownerPid === daemonPid ? "daemon" : "cli"
+        return runningBySid.has(sid) ? `${src} · running` : src
+      }
+      const rows = summaryRows
+        .filter((r) => {
+          if (filterArchivedOnly) return Boolean(r.archived)
+          if (includeAll || (args && !isFilterKeyword)) return true
+          return !r.archived
+        })
+        .slice(0, 25)
       if (rows.length === 0) {
         console.log(`\n${t("cmd.noSessions")}`)
-      } else if (!args) {
+      } else if (!args || isFilterKeyword) {
         // Picker popup bila interaktif; tabel cetak bila bukan (kontrak I6 +
         // one-shot). Pilihan picker mengalir ke resumeById yang sama dengan
         // jalur argumen langsung.
         if (process.stdin.isTTY && process.stdout.isTTY) {
           const { runPicker } = await import("../src/ui/screens/picker.ts")
-          // ID di DEPAN (truncasi memakan ekor — ekor berisi tanggal/cwd,
-          // id adalah info terpenting dan harus selamat).
           const shortDir = (d: string): string => basename(d) || "(cwd)"
           let pickedId: string | null = null
           await runPicker({
             title: t("sess.title"),
-            // Jendela command: judul konsisten dengan /model, /provider, dll.
             showTitle: true,
-            items: rows.map((r) => ({
-              name: `${humanName(r.id, r.created_at)} · ${r.cwd ? sanitizeAnsiLine(shortDir(r.cwd)) : "(cwd)"} · ${sanitizeAnsiLine(r.id)} · ${new Date(r.created_at).toLocaleString()}`,
-              provider: r.id === ctx.sessionId ? t("sess.currentTag") : "",
-              value: r.id,
-              category: "session",
-            })),
+            items: rows.map((r) => {
+              const displayTitle = r.title
+                ? sanitizeAnsiLine(r.title)
+                : r.preview
+                  ? sanitizeAnsiLine(r.preview.slice(0, 56))
+                  : humanName(r.id, r.created_at)
+              const pinMark = r.pinned ? "★ " : ""
+              const archMark = r.archived ? "[arsip] " : ""
+              const turnsPart = r.turnCount > 0 ? ` · ${r.turnCount}t` : ""
+              return {
+                name: `${pinMark}${archMark}${displayTitle} · ${r.cwd ? sanitizeAnsiLine(shortDir(r.cwd)) : "(cwd)"}${turnsPart} · ${sanitizeAnsiLine(r.id)}`,
+                provider: statusTagFor(r.id),
+                value: r.id,
+                category: "session",
+              }
+            }),
             filterable: true,
             onPick: (id) => {
               pickedId = id
@@ -1104,16 +1249,21 @@ export async function handleBuiltinCommand(
           return { handled: true }
         }
         console.log(`\n${t("sess.listHead")}`)
-        // Tanpa indeks: pemilihan selalu lewat id (`/sessions <id>`), jadi
-        // angka `[i]` hanya menawarkan affordance yang tidak bisa dipakai.
         rows.forEach((r) => {
+          const displayTitle = r.title
+            ? sanitizeAnsiLine(r.title)
+            : r.preview
+              ? sanitizeAnsiLine(r.preview.slice(0, 40))
+              : humanName(r.id, r.created_at)
+          const tag = statusTagFor(r.id)
+          const pin = r.pinned ? "* " : "  "
           console.log(
-            `  - ${humanName(r.id, r.created_at).padEnd(22)} ${sanitizeAnsiLine(r.id).padEnd(10)} ${new Date(r.created_at).toLocaleString().padEnd(24)} ${sanitizeAnsiLine(r.cwd || "(cwd)")}`,
+            `${pin}- ${displayTitle.padEnd(28)} ${sanitizeAnsiLine(r.id).padEnd(10)} ${tag ? `[${tag}] `.padEnd(18) : ""}${new Date(r.updated_at).toLocaleString().padEnd(22)} ${sanitizeAnsiLine(r.cwd || "(cwd)")}`,
           )
         })
         console.log(t("sess.listHint"))
       }
-      if (rows.length > 0 && args) {
+      if (rows.length > 0 && args && !isFilterKeyword) {
         if (await resumeById(args, ctx)) console.log("")
         return { handled: true }
       }

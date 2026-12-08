@@ -436,7 +436,7 @@ export async function buildSystemPrompt(
           const { stdout } = await execFileAsync(
             resolveTrustedExecutable("git"),
             [...GIT_SAFE_BASE, "ls-files"],
-            { cwd, timeout: 2000, encoding: "utf8" },
+            { cwd, timeout: 2000, encoding: "utf8", windowsHide: true },
           )
           const files = stdout.trim().split("\n").filter(Boolean).slice(0, 60).join("\n")
           return files ? { heading: "\n# Repo files (sample)\n", body: files } : null

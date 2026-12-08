@@ -289,19 +289,25 @@ export async function pinShadowRef(
   return null
 }
 
+function firstStderrLine(stderr: string): string {
+  const line = stderr
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .find((s) => s.length > 0)
+  return line ? line.slice(0, 140) : ""
+}
+
 /**
- * Ambil snapshot state kerja saat ini sebagai tree git.
- *
- * `scope` membatasi ke subdirektori (`cwd` relatif terhadap toplevel repo) agar
- * menjalankan minicode di dalam subfolder tidak menarik seluruh monorepo.
+ * Ambil snapshot state kerja saat ini sebagai tree git beserta alasan gagal spesifik
+ * (timeout vs stderr git) agar warning checkpoint dapat didiagnosis.
  */
-export async function snapshotTree(
+export async function snapshotTreeDetailed(
   cwd: string,
   sessionId: string,
   label: string,
-): Promise<ShadowSnapshot | null> {
+): Promise<{ snapshot: ShadowSnapshot | null; reason?: string }> {
   const dir = await gitDir(cwd)
-  if (!dir) return null
+  if (!dir) return { snapshot: null, reason: "not-a-git-repo" }
   // Index sementara per-snapshot: unik agar dua sesi paralel tidak saling
   // menimpa, dan dibuang setelah dipakai. Potong safeId di nama berkas index
   // agar tetap jauh di bawah Windows MAX_PATH (260).
@@ -316,21 +322,44 @@ export async function snapshotTree(
     const neutral = await cachedGitFilterNeutralizers(cwd)
     // `-- .` membatasi ke cwd dan mengecualikan `.minicode/` (SQLite WAL & .tmp).
     const add = await git([...neutral, ...SHADOW_ADD_ARGS], cwd, { env })
-    if (add.code !== 0) return null
+    if (add.code !== 0) {
+      const detail = firstStderrLine(add.stderr)
+      const reason =
+        detail === "git timed out"
+          ? "git-add-timeout"
+          : detail
+            ? `git-add-failed: ${detail}`
+            : "git-add-failed"
+      return { snapshot: null, reason }
+    }
     // Audit #10 P0: `git write-tree` MENERAPKAN ULANG clean filter pada
     // entri index (trace: run_command node setelah write-tree). Override
     // `-c filter.*.clean=cat` WAJIB ikut ke write-tree juga — bukan hanya add.
     const write = await git([...neutral, "write-tree"], cwd, { env })
-    if (write.code !== 0) return null
+    if (write.code !== 0) {
+      const detail = firstStderrLine(write.stderr)
+      return {
+        snapshot: null,
+        reason: detail ? `git-write-tree-failed: ${detail}` : "git-write-tree-failed",
+      }
+    }
     const tree = write.stdout.trim()
-    if (!/^[0-9a-f]{40,64}$/.test(tree)) return null
+    if (!/^[0-9a-f]{40,64}$/.test(tree)) return { snapshot: null, reason: "git-invalid-tree" }
 
     const ref = await pinShadowRef(cwd, sessionId, label, tree)
-    if (!ref) return null
-    return { tree, ref }
+    if (!ref) return { snapshot: null, reason: "git-pin-ref-failed" }
+    return { snapshot: { tree, ref } }
   } finally {
     await rm(idx, { force: true }).catch(() => {})
   }
+}
+
+export async function snapshotTree(
+  cwd: string,
+  sessionId: string,
+  label: string,
+): Promise<ShadowSnapshot | null> {
+  return (await snapshotTreeDetailed(cwd, sessionId, label)).snapshot
 }
 
 /**

@@ -13,12 +13,15 @@ import { type ControlActions, IdempotencyStore } from "./control.ts"
 import {
   clearDiscovery,
   type DaemonEndpoint,
+  type DaemonStartLock,
   discover,
+  readDaemonCoreVersion,
+  tryAcquireDaemonStartLock,
   writeEndpoint,
   writeLease,
 } from "./discovery.ts"
 import type { InteractiveActions } from "./interactive.ts"
-import type { DaemonScope } from "./protocol.ts"
+import { DAEMON_CAPABILITIES, type DaemonScope } from "./protocol.ts"
 import { ResourceMonitor } from "./resource.ts"
 import { sanitizeLabel } from "./sanitize.ts"
 import { DaemonServer, type FeedRegistry } from "./server.ts"
@@ -63,6 +66,12 @@ export interface DaemonHostOptions {
   maxQueuePerSubscription?: number
   /** Seam uji batas antrean per konsumen logis (tertahan tanpa efek ke lain). */
   maxQueuePerConsumer?: (consumerId: string) => number | undefined
+  /** Versi core daemon (default baca package.json). */
+  coreVersion?: string
+  /** Kapabilitas aditif daemon (default mengikuti ketersediaan `interactive`). */
+  capabilities?: readonly string[]
+  /** Dipanggil setiap jumlah koneksi `ready` berubah (untuk idle auto-reap). */
+  onConnectionChange?: (readyCount: number) => void
 }
 
 export class DaemonHost {
@@ -78,6 +87,8 @@ export class DaemonHost {
   readonly #secret: Buffer
   readonly #opts: DaemonHostOptions
   readonly #warn: (msg: string) => void
+  readonly #coreVersion: string
+  readonly #capabilities: readonly string[]
   #leaseTimer: ReturnType<typeof setInterval> | null = null
   #closing = false
   #shutdownSteps: ShutdownStep[] = []
@@ -89,6 +100,12 @@ export class DaemonHost {
   private constructor(opts: DaemonHostOptions) {
     this.#opts = opts
     this.#warn = opts.warn ?? ((msg) => process.stderr.write(`${msg}\n`))
+    this.#coreVersion = opts.coreVersion ?? readDaemonCoreVersion()
+    this.#capabilities = opts.capabilities
+      ? [...opts.capabilities]
+      : opts.interactive
+        ? [...DAEMON_CAPABILITIES]
+        : []
     this.incarnation = `inc_${randomUUID()}`
     // Secret hanya di memori: berkas yang bocor = siapa pun bisa menerbitkan capability admin.
     this.#secret = randomBytes(32)
@@ -141,6 +158,9 @@ export class DaemonHost {
       ...(opts.maxQueuePerConsumer !== undefined
         ? { maxQueuePerConsumer: opts.maxQueuePerConsumer }
         : {}),
+      coreVersion: this.#coreVersion,
+      capabilities: this.#capabilities,
+      ...(opts.onConnectionChange ? { onConnectionChange: opts.onConnectionChange } : {}),
     })
     this.resource = new ResourceMonitor({
       ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
@@ -167,28 +187,54 @@ export class DaemonHost {
   }
 
   async #boot(): Promise<void> {
-    const existing = discover(this.#opts.cwd)
-    if (existing.endpoint && (await probeDaemon(this.#opts.cwd, 500)).alive) {
-      throw new Error(
-        `daemon sudah berjalan untuk workspace ini (incarnation ${existing.endpoint.incarnation}); hubungkan ke daemon yang ada atau hentikan dahulu`,
-      )
+    // Kunci boot singkat mencegah dua `minicode daemon start` yang berpacu pada
+    // milidetik yang sama saling menimpa `daemon-endpoint.json`.
+    let bootLock: DaemonStartLock | null = null
+    const lockDeadline = Date.now() + 4_000
+    while (!bootLock) {
+      bootLock = tryAcquireDaemonStartLock(this.#opts.cwd, {
+        lockFile: "daemon-boot.lock",
+        staleMs: 15_000,
+      })
+      if (bootLock) break
+      const existingWhileWaiting = discover(this.#opts.cwd)
+      if (existingWhileWaiting.endpoint && (await probeDaemon(this.#opts.cwd, 400)).alive) {
+        throw new Error(
+          `daemon sudah berjalan untuk workspace ini (incarnation ${existingWhileWaiting.endpoint.incarnation}); hubungkan ke daemon yang ada atau hentikan dahulu`,
+        )
+      }
+      if (Date.now() >= lockDeadline) break
+      await new Promise((r) => setTimeout(r, 40))
     }
 
-    const { port } = await this.server.start()
-    this.#port = port
+    try {
+      const existing = discover(this.#opts.cwd)
+      if (existing.endpoint && (await probeDaemon(this.#opts.cwd, 500)).alive) {
+        throw new Error(
+          `daemon sudah berjalan untuk workspace ini (incarnation ${existing.endpoint.incarnation}); hubungkan ke daemon yang ada atau hentikan dahulu`,
+        )
+      }
 
-    const ep: DaemonEndpoint = {
-      version: 1,
-      port,
-      host: this.#opts.host ?? "127.0.0.1",
-      incarnation: this.incarnation,
-      startedAt: Date.now(),
-      workspace: sanitizeLabel(this.#opts.workspace ?? "", 120),
-      // Akar kepercayaan bagi klien menerbitkan capability sendiri (lihat endpoint).
-      bootstrap: this.#secret.toString("base64url"),
+      const { port } = await this.server.start()
+      this.#port = port
+
+      const ep: DaemonEndpoint = {
+        version: 1,
+        port,
+        host: this.#opts.host ?? "127.0.0.1",
+        incarnation: this.incarnation,
+        startedAt: Date.now(),
+        workspace: sanitizeLabel(this.#opts.workspace ?? "", 120),
+        // Akar kepercayaan bagi klien menerbitkan capability sendiri (lihat endpoint).
+        bootstrap: this.#secret.toString("base64url"),
+        coreVersion: this.#coreVersion,
+        ...(this.#capabilities.length > 0 ? { capabilities: [...this.#capabilities] } : {}),
+      }
+      this.#endpointPath = writeEndpoint(ep, this.#opts.cwd)
+      this.#beatLease()
+    } finally {
+      bootLock?.release()
     }
-    this.#endpointPath = writeEndpoint(ep, this.#opts.cwd)
-    this.#beatLease()
     const interval = Math.max(1_000, this.#opts.leaseIntervalMs ?? 5_000)
     this.#leaseTimer = setInterval(() => {
       try {

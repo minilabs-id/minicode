@@ -440,6 +440,7 @@ function defaultBunRunner(): InstallRunner {
         timeout: BUN_SPAWN_TIMEOUT_MS,
         cwd: opts?.cwd ?? tmpdir(),
         env: safeEnv,
+        windowsHide: true,
       })
       const timedOut = !!(r.error && (r.error as NodeJS.ErrnoException).code === "ETIMEDOUT")
       return {

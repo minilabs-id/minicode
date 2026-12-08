@@ -88,6 +88,29 @@ export function __resetEffortMemoryForTest(): void {
 
 const STRIP_TRIGGER: ReadonlySet<string> = new Set(["invalid_request", "server"])
 
+/**
+ * Deteksi error gateway / outage upstream (502/503/504, Cloudflare 52x, HTML error page).
+ * Gangguan gateway BUKAN penolakan parameter thinking/effort — langsung teruskan ke
+ * lapisan recovery/backoff alih-alih menembak ulang tanpa thinking effort.
+ */
+export function isGatewayOrOutageServerError(err: ProviderError): boolean {
+  if (err.category !== "server") return false
+  const status = (err as { status?: unknown }).status
+  if (
+    typeof status === "number" &&
+    (status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 530))
+  ) {
+    return true
+  }
+  const msg = err.message ?? ""
+  return (
+    /\b(?:502|503|504|52[0-9])\b/.test(msg) ||
+    /bad gateway|service unavailable|gateway time[- ]?out|<!doctype\s+html|<html\b|cloudflare/i.test(
+      msg,
+    )
+  )
+}
+
 export interface StrippedRetryOptions {
   providerId: string
   /** Resolve the effective model when the provider supplies a default. */
@@ -149,7 +172,11 @@ export function withStrippedRetry(
         return
       } catch (e) {
         if (signal.aborted) throw e
-        if (e instanceof ProviderError && trigger.has(e.category)) {
+        if (
+          e instanceof ProviderError &&
+          trigger.has(e.category) &&
+          !isGatewayOrOutageServerError(e)
+        ) {
           if (hasYieldedContent) throw e
           if (e.category === "invalid_request") strippedModels.add(key)
           try {

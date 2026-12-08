@@ -23,9 +23,23 @@ export interface TaskTransition {
 }
 
 let taskTransitionSink: ((transition: TaskTransition) => void) | null = null
+const scopedTaskTransitionSinks = new Map<string, (transition: TaskTransition) => void>()
 
 export function setTaskTransitionSink(sink: ((transition: TaskTransition) => void) | null): void {
   taskTransitionSink = sink
+}
+
+/** Daftarkan observer transisi task khusus satu sesi (aman untuk multi-session daemon). */
+export function registerTaskTransitionSink(
+  sessionId: string,
+  sink: (transition: TaskTransition) => void,
+): () => void {
+  scopedTaskTransitionSinks.set(sessionId, sink)
+  return () => {
+    if (scopedTaskTransitionSinks.get(sessionId) === sink) {
+      scopedTaskTransitionSinks.delete(sessionId)
+    }
+  }
 }
 
 /** Emit SETELAH commit; kegagalan observer tak boleh menggagalkan transisi. */
@@ -34,9 +48,16 @@ export function emitTaskTransition(
   task: Task,
   previousStatus: TaskStatus | null,
 ): void {
+  const payload: TaskTransition = { kind, task, previousStatus }
   try {
-    taskTransitionSink?.({ kind, task, previousStatus })
+    taskTransitionSink?.(payload)
   } catch {}
+  const scoped = scopedTaskTransitionSinks.get(task.sessionId)
+  if (scoped) {
+    try {
+      scoped(payload)
+    } catch {}
+  }
 }
 
 export interface TaskRow {

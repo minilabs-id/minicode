@@ -2,17 +2,21 @@ import { Database } from "bun:sqlite"
 import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { LIMITS } from "../../src/constants.ts"
+import { discover } from "../../src/daemon/discovery.ts"
 import { homeDir } from "../../src/lib/db-path.ts"
+import { isProcessAlive } from "../../src/session/authority.ts"
 import { blobPath, collectImageMarkers } from "../../src/session/blobs.ts"
 import { resolveSessionDisplayTarget } from "../../src/session/identity.ts"
 import { deleteJournalFile, findOrphanJournals } from "../../src/session/journal.ts"
 import {
   getSessionTtlDays,
-  listSessions,
+  listRunningSessionsReadOnly,
+  listSessionSummariesReadOnly,
   loadSession,
   purgeExpired,
   sweepBlobsForDatabase,
 } from "../../src/session/persistence.ts"
+import { readActiveSessionAuthoritiesReadOnly } from "../../src/task/store.ts"
 import { t } from "../../src/ui/i18n/locale.ts"
 import { sanitizeAnsiLine } from "../../src/ui/render/sanitize.ts"
 import { renderTable } from "../../src/ui/render/table.ts"
@@ -39,30 +43,60 @@ export async function handleSessions(
   }
   if (sub === "list" || !sub) {
     const cwdArg = getArg("--cwd")
-    const rows = listSessions(cwdArg)
-    // resolveDbPath jatuh ke global ~/.minicode bila workspace tanpa
-    // .minicode/ — umumkan scope agar daftar lintas-workspace tak dibaca
-    // sebagai isi workspace ini (temuan F-C audit terminal UI/UX).
+    const showAll = args.includes("--all")
+    const onlyArchived = args.includes("--archived")
+    // Hitung scope lokal SEBELUM pembacaan apa pun agar status `.minicode` selalu jujur.
     const base = cwdArg ?? process.cwd()
     const usesLocal =
       existsSync(resolve(base, ".minicode", "sessions.db")) ||
       existsSync(resolve(base, ".minicode"))
+    const rawRows = listSessionSummariesReadOnly(cwdArg, { excludeEmpty: false })
+    const rows = rawRows.filter((r) => {
+      if (onlyArchived) return Boolean(r.archived)
+      if (showAll) return true
+      return !r.archived
+    })
+    const authorities = usesLocal ? readActiveSessionAuthoritiesReadOnly(cwdArg) : []
+    const authBySid = new Map(authorities.map((a) => [a.sessionId, a]))
+    const runningBySid = listRunningSessionsReadOnly(cwdArg)
+    const disc = usesLocal ? discover(cwdArg) : null
+    const daemonPid = disc?.lease?.pid ?? null
+    const formatStatus = (sid: string): string => {
+      const auth = authBySid.get(sid)
+      if (!auth || !isProcessAlive(auth.ownerPid)) return c.dim("-")
+      const src = daemonPid !== null && auth.ownerPid === daemonPid ? "daemon" : "cli"
+      return runningBySid.has(sid) ? c.yellow(`${src}:run`) : c.green(src)
+    }
     if (!usesLocal)
       out(c.dim(`(global scope — no local .minicode/sessions.db in ${sanitizeAnsiLine(base)})`))
     if (rows.length === 0) out(c.dim("(no recorded sessions yet)"))
     else {
-      const tableData = rows.map((r) => ({
-        id: c.cyan(sanitizeAnsiLine(r.id)),
-        date: new Date(r.created_at).toLocaleString(),
-        cwd: c.dim(sanitizeAnsiLine(r.cwd)),
-      }))
+      const tableData = rows.map((r) => {
+        const label = r.title
+          ? sanitizeAnsiLine(r.title)
+          : r.preview
+            ? sanitizeAnsiLine(r.preview.slice(0, 34))
+            : ""
+        const prefix = r.pinned ? "* " : r.archived ? "[arsip] " : ""
+        return {
+          id: c.cyan(sanitizeAnsiLine(r.id)),
+          title: `${prefix}${label || c.dim("(untitled)")}`,
+          status: formatStatus(r.id),
+          turns: String(r.turnCount),
+          date: new Date(r.updated_at).toLocaleString(),
+          cwd: c.dim(sanitizeAnsiLine(r.cwd)),
+        }
+      })
       out(
         `\n${c.bold("Recent Sessions")}\n` +
           renderTable(
             [
-              { header: "Session ID", key: "id", width: 14 },
-              { header: "Created", key: "date", width: 22 },
-              { header: "Workspace", key: "cwd", width: 40 },
+              { header: "Session ID", key: "id", width: 12 },
+              { header: "Title", key: "title", width: 32 },
+              { header: "Active", key: "status", width: 11 },
+              { header: "Turns", key: "turns", width: 5 },
+              { header: "Updated", key: "date", width: 20 },
+              { header: "Workspace", key: "cwd", width: 30 },
             ],
             tableData,
           ) +

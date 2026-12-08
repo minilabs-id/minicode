@@ -102,6 +102,42 @@ test("noteUserMessage menerbitkan user.message semantic dengan turnId eksplisit"
   a.dispose()
 })
 
+test("continueCurrentTurn mempertahankan turnId saat auto-retry tanpa menerbitkan turn.started ganda", () => {
+  const bus = fakeBus()
+  const a = createPresentationAdapter(bus, { sessionId: "s1" })
+  const events = collect(a)
+  a.noteUserMessage({ text: "kerjakan semua", turnId: 0 })
+  bus.emit("turn:started", { turn: 0 })
+  bus.emit("execution:started", {
+    execution: { call: { id: "c1", name: "read_file", args: { path: "a.txt" } }, result: {} },
+  })
+  bus.emit("execution:completed", {
+    execution: {
+      call: { id: "c1", name: "read_file", args: { path: "a.txt" } },
+      result: { isError: false, content: "ok" },
+    },
+  })
+  // Percobaan retry transien berikutnya di dalam logical turn yang sama:
+  a.continueCurrentTurn()
+  bus.emit("turn:started", { turn: 0 })
+  bus.emit("turn:completed", { result: { finalText: "selesai" } })
+  // Turn user berikutnya yang normal tetap menaikkan turnId.
+  bus.emit("turn:started", { turn: 1 })
+  bus.emit("turn:completed", { result: { finalText: "berikutnya" } })
+
+  const started = events.filter((e) => e.type === "turn.started")
+  const completed = events.filter((e) => e.type === "turn.completed")
+  const failed = events.filter((e) => e.type === "turn.failed")
+  expect(started).toHaveLength(2)
+  expect(started[0]!.turnId).toBe(0)
+  expect(started[1]!.turnId).toBe(1)
+  expect(completed).toHaveLength(2)
+  expect(completed[0]!.turnId).toBe(0)
+  expect(completed[1]!.turnId).toBe(1)
+  expect(failed).toHaveLength(0)
+  a.dispose()
+})
+
 // ── Lifecycle tool ──
 
 test("execution:started/completed → tool.started/completed (durasi ≥ 0)", () => {

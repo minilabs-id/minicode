@@ -2506,6 +2506,12 @@ export class TuiApp {
     this.paintCurrent()
   }
 
+  /** Isi draft composer secara terprogram (dipakai `/undo` in-place via daemon). */
+  setDraft(text: string): void {
+    this.setLine(text)
+    this.paintCurrent()
+  }
+
   private startActivityClock(): void {
     if (this.activityTimer || this.quitRequested) return
     const interval = this.transcript.hasLiveAnimation() ? TYPEWRITER_INTERVAL_MS : DOT_INTERVAL_MS

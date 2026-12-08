@@ -183,11 +183,13 @@ const jobs = new Map<string, BackgroundJob>()
  * "job X selesai dengan exit N" — tak tahu apa pun soal UI/prompt. Set agar
  * unsubscribe idempoten dan aman saat listener menghapus dirinya saat emit.
  */
-const finishListeners = new Set<(id: string, code: number | null) => void>()
+const finishListeners = new Set<
+  (id: string, code: number | null, ownerSid: string | null) => void
+>()
 
 /** Daftarkan pendengar selesai job. Return = fungsi unsubscribe (idempoten). */
 export function onBackgroundJobFinished(
-  listener: (id: string, code: number | null) => void,
+  listener: (id: string, code: number | null, ownerSid: string | null) => void,
 ): () => void {
   finishListeners.add(listener)
   return () => {
@@ -195,12 +197,12 @@ export function onBackgroundJobFinished(
   }
 }
 
-function emitBackgroundJobFinished(id: string, code: number | null): void {
+function emitBackgroundJobFinished(id: string, code: number | null, ownerSid: string | null): void {
   // Satu listener yang melempar tak boleh menahan listener lain ATAU
   // menggagalkan handler `close` proses anak.
   for (const listener of [...finishListeners]) {
     try {
-      listener(id, code)
+      listener(id, code, ownerSid)
     } catch {}
   }
 }
@@ -269,8 +271,30 @@ export async function killAllBackgroundJobsAsync(): Promise<void> {
   if (kills.length > 0) await Promise.allSettled(kills)
 }
 
-export function listBackgroundJobs(): { id: string; cmd: string; done: boolean }[] {
-  return [...jobs.values()].map((j) => ({ id: j.id, cmd: j.cmd, done: j.done }))
+/** Hentikan seluruh background job milik SATU sesi (anti-gangguan lintas sesi di daemon). */
+export async function killBackgroundJobsForSessionAsync(ownerSid: string): Promise<void> {
+  if (!ownerSid) return
+  const cleanEnv = sanitizeSpawnEnv(process.env)
+  const kills: Promise<void>[] = []
+  for (const [id, j] of jobs) {
+    if (j.ownerSid !== ownerSid) continue
+    if (!j.done) {
+      kills.push(killProcessTreeAsync(j.proc, { env: cleanEnv }).catch(() => {}))
+    }
+    jobs.delete(id)
+  }
+  if (kills.length > 0) await Promise.allSettled(kills)
+}
+
+export function listBackgroundJobs(
+  ownerSid?: string,
+): { id: string; cmd: string; done: boolean; ownerSid: string | null }[] {
+  const out: { id: string; cmd: string; done: boolean; ownerSid: string | null }[] = []
+  for (const j of jobs.values()) {
+    if (ownerSid !== undefined && j.ownerSid !== ownerSid) continue
+    out.push({ id: j.id, cmd: j.cmd, done: j.done, ownerSid: j.ownerSid })
+  }
+  return out
 }
 
 function startBackground(
@@ -305,6 +329,7 @@ function startBackground(
     // grup (POSIX kill(-pid)). Tanpa ini yang bisa dibunuh cuma wrapper shell
     // dan cucu (dev server, watcher) jadi yatim saat bash_kill/shutdown.
     detached: process.platform !== "win32",
+    windowsHide: true,
   })
   const job: BackgroundJob = {
     id,
@@ -333,7 +358,7 @@ function startBackground(
     if (emitted) return
     emitted = true
     job.finishedAt = Date.now()
-    emitBackgroundJobFinished(id, code)
+    emitBackgroundJobFinished(id, code, ownerSid)
   }
   proc.on("error", (e) => {
     job.chunks.push(`[error] ${e.message}`)
@@ -545,6 +570,7 @@ function makeBashTool(ownerSid: string | null): Tool {
           // detached agar shell jadi group leader → killTree bisa bunuh
           // seluruh grup (POSIX kill(-pid)). Tanpa ini cucu yatim menahan pipe.
           detached: process.platform !== "win32",
+          windowsHide: true,
         })
         const buf = new CappedBuffer(LIMITS.BASH_OUTPUT_MAX_CHARS)
         // Progres inkremental: command panjang (bun test, build) tidak lagi

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { existsSync } from "node:fs"
+import { existsSync, rmSync } from "node:fs"
 import { mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises"
 import { join, relative, resolve } from "node:path"
 import { LIMITS } from "../constants.ts"
@@ -20,7 +20,7 @@ import {
   isGitRepo,
   pinShadowRef,
   restoreTree,
-  snapshotTree,
+  snapshotTreeDetailed,
 } from "./shadow-git.ts"
 
 /** Alias back-compat: satu-satunya sanitizer kini di lib/session-id.ts (F-17). */
@@ -62,6 +62,50 @@ async function withCheckpointLock<T>(path: string, fn: () => Promise<T>): Promis
 
 // v7.31: pakai konstanta terpusat supaya tak drift dengan LIMITS.
 const MAX_CHECKPOINTS = LIMITS.CHECKPOINT_MAX_COUNT
+/** Batas ukuran per berkas untuk snapshot non-Git (1 MiB) agar bundle/dataset besar tak meledakkan manifest.json. */
+const MAX_NON_GIT_FILE_BYTES = 1 * 1024 * 1024
+/** Batas total berkas manifest.json non-Git (16 MiB); checkpoint tertua dieviksi bila melebihi pagu. */
+const MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+
+/**
+ * Filter path kunci privat / kredensial khusus snapshot checkpoint non-Git
+ * (mencegah `.makefun/key`, `keypair.json`, `*.key`, `*.pem` tersalin plaintext ke manifest.json).
+ */
+export function isCheckpointSecretPath(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase()
+  const parts = norm.split("/").filter(Boolean)
+  const base = parts[parts.length - 1] ?? ""
+  if (!base) return false
+  if (
+    base === "keypair.json" ||
+    base === "id_rsa" ||
+    base === "id_ed25519" ||
+    base === "id_ecdsa" ||
+    base === "id_dsa" ||
+    /\.(key|pem|p12|pfx|jks|keystore)$/.test(base)
+  ) {
+    return true
+  }
+  // File bernama tepat `key` / `secret` / `token` di dalam dot-folder proyek (mis. `.makefun/key`).
+  if (
+    (base === "key" || base === "secret" || base === "token") &&
+    parts.slice(0, -1).some((seg) => seg.startsWith("."))
+  ) {
+    return true
+  }
+  return false
+}
+
+/** Hapus direktori checkpoint milik satu sesi secara fail-soft (dipanggil saat hapus sesi permanen). */
+export function deleteSessionCheckpointsSync(sessionId: string, cwd?: string): void {
+  try {
+    const base = resolve(cwd ?? process.cwd(), ".minicode", "checkpoints")
+    const dir = getCheckpointDir(sessionId, cwd)
+    // Fail-closed: pastikan sasaran hapus tetap anak langsung di dalam `.minicode/checkpoints`.
+    if (dir === base || isPathOutsideRoot(dir, base)) return
+    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
+  } catch {}
+}
 
 export interface FileSnapshot {
   path: string // relative path
@@ -220,7 +264,14 @@ export async function saveCheckpointManifest(
   const dir = getCheckpointDir(manifest.sessionId, cwd)
   await mkdir(dir, { recursive: true }).catch(() => {})
   const path = getManifestPath(manifest.sessionId, cwd)
-  await atomicWriteText(path, JSON.stringify(manifest, null, 2))
+  const hasInlineSnapshots =
+    Array.isArray(manifest.checkpoints) &&
+    manifest.checkpoints.some(
+      (c) => (c?.snapshots?.length ?? 0) > 0 || (c?.redoSnapshots?.length ?? 0) > 0,
+    )
+  // Pakai JSON ringkas untuk manifest dengan snapshot inline agar tidak boros spasi/disk.
+  const payload = hasInlineSnapshots ? JSON.stringify(manifest) : JSON.stringify(manifest, null, 2)
+  await atomicWriteText(path, payload)
 }
 
 // P3 — validasi resume: workspace berubah sejak checkpoint terakhir?
@@ -345,6 +396,7 @@ export async function snapshotWorkspace(
         timeout: 2000,
         encoding: "utf8",
         env: sanitizeSpawnEnv(process.env),
+        windowsHide: true,
       },
     )
     if (r.status === 0 && r.stdout) {
@@ -409,11 +461,13 @@ export async function beginTurnSnapshot(
   | { mode: "unavailable"; reason: string }
 > {
   try {
-    const shadow = await snapshotTree(cwd, sessionId, "pre")
-    if (shadow) return { mode: "git", tree: shadow.tree }
+    const detailed = await snapshotTreeDetailed(cwd, sessionId, "pre")
+    if (detailed.snapshot) return { mode: "git", tree: detailed.snapshot.tree }
     // Fallback file snapshot dibatasi 200 path. Memakainya saat repo Git gagal
     // membuat snapshot dapat memberi kesan rollback lengkap padahal parsial.
-    if (await isGitRepo(cwd)) return { mode: "unavailable", reason: "git-snapshot-failed" }
+    if (await isGitRepo(cwd)) {
+      return { mode: "unavailable", reason: detailed.reason || "git-snapshot-failed" }
+    }
   } catch (error) {
     try {
       if (await isGitRepo(cwd)) {
@@ -458,9 +512,11 @@ async function snapshotCompleteWorkspace(cwd: string): Promise<FileSnapshot[]> {
   const visit = async (directory: string): Promise<void> => {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const absolute = resolve(directory, entry.name)
+      const relPath = relative(cwd, absolute).replace(/\\/g, "/")
       if (
         isOwnedState(absolute) ||
         isSensitive(absolute) ||
+        isCheckpointSecretPath(relPath) ||
         entry.name === "node_modules" ||
         entry.name === ".git"
       ) {
@@ -473,9 +529,10 @@ async function snapshotCompleteWorkspace(cwd: string): Promise<FileSnapshot[]> {
         continue
       }
       if (!entry.isFile()) throw new Error("workspace snapshot contains unsupported entries")
-      // Cek ukuran berkas lewat stat() SEBELUM readFile() agar satu berkas besar
-      // (mis. artefak biner ratusan MB) tidak pernah dimuat penuh ke RAM.
+      // Cek ukuran berkas lewat stat() SEBELUM readFile() agar berkas besar (>1 MiB
+      // seperti bundle/dataset) dilewati simetris dan tidak meledakkan manifest.json.
       const st = await stat(absolute)
+      if (st.size > MAX_NON_GIT_FILE_BYTES) continue
       if (snapshots.length >= 5000 || bytes + st.size > 32 * 1024 * 1024)
         throw new Error("workspace snapshot exceeds safety budget")
       const content = await readFile(absolute)
@@ -491,7 +548,7 @@ async function snapshotCompleteWorkspace(cwd: string): Promise<FileSnapshot[]> {
       if (snapshots.length >= 5000 || bytes > 32 * 1024 * 1024)
         throw new Error("workspace snapshot exceeds safety budget")
       snapshots.push({
-        path: relative(cwd, absolute).replace(/\\/g, "/"),
+        path: relPath,
         content: text,
       })
     }
@@ -594,9 +651,15 @@ export async function recordCheckpointFromSnapshots(
     }
 
     manifest.checkpoints.push(cp)
-    // Cap manifest agar tidak membengkak tanpa batas (keep N terakhir)
+    // Cap manifest agar tidak membengkak tanpa batas (keep N terakhir + pagu byte 16 MiB).
     if (manifest.checkpoints.length > MAX_CHECKPOINTS) {
       manifest.checkpoints = manifest.checkpoints.slice(-MAX_CHECKPOINTS)
+    }
+    while (
+      manifest.checkpoints.length > 1 &&
+      Buffer.byteLength(JSON.stringify(manifest), "utf8") > MAX_MANIFEST_BYTES
+    ) {
+      manifest.checkpoints.shift()
     }
     manifest.currentIndex = manifest.checkpoints.length - 1
 
@@ -615,7 +678,7 @@ async function applySnapshots(snapshots: FileSnapshot[], cwd: string): Promise<s
       applied.push(`${snap.path} (skipped: outside workspace)`)
       continue
     }
-    if (isSensitive(absPath) || isOwnedState(absPath)) {
+    if (isSensitive(absPath) || isOwnedState(absPath) || isCheckpointSecretPath(snap.path)) {
       applied.push(`${snap.path} (skipped: protected path)`)
       continue
     }
@@ -709,7 +772,8 @@ export async function applyWorkspacePaths(
       isPathOutsideRoot(absolute, cwd) ||
       isRealPathOutsideRoot(absolute, cwd) ||
       isSensitive(absolute) ||
-      isOwnedState(absolute)
+      isOwnedState(absolute) ||
+      isCheckpointSecretPath(path)
     )
       throw new Error(`unsafe restore path: ${path}`)
   }

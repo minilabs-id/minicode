@@ -6,7 +6,11 @@
 import { expect, test } from "bun:test"
 import { ProviderError } from "#minicore/core/errors.ts"
 import type { ModelProvider } from "#minicore/core/provider.ts"
-import { withEffortFallback, withStrippedRetry } from "../src/providers/effort.ts"
+import {
+  isGatewayOrOutageServerError,
+  withEffortFallback,
+  withStrippedRetry,
+} from "../src/providers/effort.ts"
 
 function provider(
   id: string,
@@ -91,4 +95,73 @@ test("extension reasoning juga dihitung sebagai konten (cermin router)", async (
   expect(text).toBe("")
   expect(err?.category).toBe("server")
   expect(fallback.calls()).toBe(0)
+})
+
+test("502/503/504/522 gateway outage TIDAK memicu stripped effort fallback (langsung ke recovery)", async () => {
+  expect(
+    isGatewayOrOutageServerError(
+      new ProviderError(
+        "server",
+        "server error (502): <!DOCTYPE html><title>502: Bad gateway</title>",
+      ),
+    ),
+  ).toBe(true)
+  expect(
+    isGatewayOrOutageServerError(new ProviderError("server", "HTTP 503 Service Unavailable")),
+  ).toBe(true)
+  expect(
+    isGatewayOrOutageServerError(new ProviderError("server", "HTTP 504 Gateway Timeout")),
+  ).toBe(true)
+  expect(
+    isGatewayOrOutageServerError(
+      new ProviderError("server", "Cloudflare 522 connection timed out"),
+    ),
+  ).toBe(true)
+  expect(
+    isGatewayOrOutageServerError(
+      new ProviderError("invalid_request", "unsupported reasoning_effort"),
+    ),
+  ).toBe(false)
+  expect(
+    isGatewayOrOutageServerError(new ProviderError("server", "internal parameter error")),
+  ).toBe(false)
+
+  const primary = provider("p", async function* () {
+    const empty: unknown[] = []
+    yield* empty
+    throw new ProviderError(
+      "server",
+      "server error (502): <!DOCTYPE html><html><head><title>api.example.com | 502: Bad gateway</title></head></html>",
+    )
+  })
+  const fallback = provider("f", async function* () {
+    yield { type: "text", text: "tidak-boleh-dipanggil" }
+  })
+  const w = withEffortFallback(primary.p, fallback.p, {
+    providerId: "p",
+    effort: "high",
+  })
+  const { text, err } = await drain(w)
+  expect(text).toBe("")
+  expect(err?.category).toBe("server")
+  expect(fallback.calls()).toBe(0)
+})
+
+test("invalid_request (400) tetap memicu stripped effort fallback", async () => {
+  const primary = provider("p", async function* () {
+    const empty: unknown[] = []
+    yield* empty
+    throw new ProviderError("invalid_request", "unknown parameter: reasoning_effort")
+  })
+  const fallback = provider("f", async function* () {
+    yield { type: "text", text: "pulih-tanpa-effort" }
+  })
+  const w = withEffortFallback(primary.p, fallback.p, {
+    providerId: "p",
+    effort: "high",
+  })
+  const { text, err } = await drain(w)
+  expect(text).toBe("pulih-tanpa-effort")
+  expect(err).toBeUndefined()
+  expect(fallback.calls()).toBe(1)
 })

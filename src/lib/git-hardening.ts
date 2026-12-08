@@ -95,7 +95,7 @@ function discoverFilterDriversSync(cwd: string): FilterDriver[] {
       "--get-regexp",
       "^filter\\..*\\.(clean|smudge|process)$",
     ],
-    { cwd, encoding: "utf8", timeout: 10_000, env },
+    { cwd, encoding: "utf8", timeout: 10_000, env, windowsHide: true },
   )
   if (r.error) throw new Error(`unable to inspect Git filter configuration: ${r.error.message}`)
   // v7.40 re-audit: `--local` di luar repo (cwd tanpa `.git`) exit 128 dengan
@@ -127,7 +127,7 @@ function discoverFilterDriversSync(cwd: string): FilterDriver[] {
       "--get-regexp",
       "^filter\\..*\\.(clean|smudge|process)$",
     ],
-    { cwd, encoding: "utf8", timeout: 10_000, env },
+    { cwd, encoding: "utf8", timeout: 10_000, env, windowsHide: true },
   )
   if (wt.status === 0 && wt.stdout?.trim()) {
     lines.push(...wt.stdout.split("\n"))

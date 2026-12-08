@@ -7,6 +7,7 @@
 import Electrobun, { BrowserView, BrowserWindow, Utils } from "electrobun/bun"
 import { Updater } from "electrobun/main"
 import { basename } from "node:path"
+import desktopPkg from "../../package.json"
 import type { DesktopUpdateStatusDto, MinicodeDesktopRPC } from "../shared/rpc.ts"
 import {
   DaemonManager,
@@ -15,6 +16,7 @@ import {
   loadWindowFrame,
   removeRecentDesktopCwd,
   resolveDefaultDesktopCwd,
+  saveDesktopUiPrefs,
   saveLastDesktopCwd,
   saveWindowFrame,
 } from "./daemon-manager.ts"
@@ -25,14 +27,36 @@ const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1_000
 const pendingWorkspaceSelections = new WorkspaceGrantSelections()
 
 let rpcRef: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> | null = null
-let desktopUpdateStatus: DesktopUpdateStatusDto = { state: "checking" }
+// Fallback dari package.json agar versi selalu tersedia baik di dev maupun bundle terpasang.
+let desktopAppVersion = typeof desktopPkg.version === "string" ? desktopPkg.version.trim() : ""
+let desktopUpdateStatus: DesktopUpdateStatusDto = {
+  state: "checking",
+  ...(desktopAppVersion ? { currentVersion: desktopAppVersion } : {}),
+}
 let updateCheckPromise: Promise<DesktopUpdateStatusDto> | null = null
 let updateInstallPromise: Promise<{ ok: boolean; reason?: "unavailable" | "failed" }> | null = null
 
 function publishDesktopUpdateStatus(next: DesktopUpdateStatusDto): DesktopUpdateStatusDto {
-  desktopUpdateStatus = next
-  rpcRef?.send.updateStatus(next)
-  return next
+  const currentVersion = next.currentVersion?.trim() || desktopAppVersion
+  const normalized: DesktopUpdateStatusDto = {
+    ...next,
+    ...(currentVersion ? { currentVersion } : {}),
+  }
+  desktopUpdateStatus = normalized
+  rpcRef?.send.updateStatus(normalized)
+  return normalized
+}
+
+async function refreshInstalledDesktopVersion(): Promise<void> {
+  try {
+    const version = (await Updater.localInfo.version()).trim()
+    if (version && version !== desktopAppVersion) {
+      desktopAppVersion = version
+      publishDesktopUpdateStatus({ ...desktopUpdateStatus, currentVersion: version })
+    }
+  } catch {
+    // Abaikan di mode dev tanpa metadata version.json; fallback package.json tetap dipakai.
+  }
 }
 
 async function checkForDesktopUpdate(): Promise<DesktopUpdateStatusDto> {
@@ -154,12 +178,14 @@ const daemon = new DaemonManager(
     daemonStatus: (info) => rpcRef?.send.daemonStatus(info),
     streamReset: (p) => rpcRef?.send.streamReset(p),
     domainEvent: (p) => rpcRef?.send.domainEvent(p),
+    replayBatch: (p) => rpcRef?.send.replayBatch(p),
     streamPhase: (p) => rpcRef?.send.streamPhase(p),
     liveDelta: (p) => rpcRef?.send.liveDelta(p),
     approvalRequested: (a) => rpcRef?.send.approvalRequested(a),
     approvalSettled: (p) => rpcRef?.send.approvalSettled(p),
     askRequested: (a) => rpcRef?.send.askRequested(a),
     askSettled: (p) => rpcRef?.send.askSettled(p),
+    stateChanged: (p) => rpcRef?.send.stateChanged(p),
   },
   resolveDefaultDesktopCwd(),
 )
@@ -176,7 +202,7 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
         try {
           mainWindow.setTitle(formatWindowTitle(state.live.cwd))
         } catch {}
-        return state
+        return desktopAppVersion ? { ...state, appVersion: desktopAppVersion } : state
       },
       pickAdditionalWorkspaceFolder: async (params) => {
         const chosen = await Utils.openFileDialog({
@@ -232,18 +258,26 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
           ...(params.resumeId ? { resumeId: params.resumeId } : {}),
           ...(params.createNew ? { createNew: params.createNew } : {}),
         })
-        try {
-          mainWindow.setTitle(formatWindowTitle(state.live.cwd))
-        } catch {}
+        if (!state.superseded) {
+          try {
+            mainWindow.setTitle(formatWindowTitle(state.live.cwd))
+          } catch {}
+        }
         return state
       },
       openSession: async (params) => {
-        return daemon.openWorkspaceAndSession({
+        const state = await daemon.openWorkspaceAndSession({
           cwd: daemon.cwd,
           ...(params.sid ? { sid: params.sid } : {}),
           ...(params.resumeId ? { resumeId: params.resumeId } : {}),
           ...(params.createNew ? { createNew: params.createNew } : {}),
         })
+        if (!state.superseded) {
+          try {
+            mainWindow.setTitle(formatWindowTitle(state.live.cwd))
+          } catch {}
+        }
+        return state
       },
       listSessions: async () => daemon.listSessions(),
       removeRecentWorkspace: async (params) => ({
@@ -253,6 +287,7 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
       submitPrompt: async (params) => daemon.submitPrompt(params),
       steerTurn: async (params) => daemon.steerTurn(params),
       interruptRun: async (params) => daemon.interruptRun(params),
+      terminateExternalCli: async (params) => daemon.terminateExternalCli(params),
       setMode: async (params) => daemon.setMode(params),
       setModel: async (params) => daemon.setModel(params),
       decideApproval: async (params) => daemon.decideApproval(params),
@@ -281,6 +316,10 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
         } catch {
           return { maximized: false }
         }
+      },
+      saveUiPrefs: async (params) => {
+        saveDesktopUiPrefs(params)
+        return { ok: true }
       },
     },
     messages: {},
@@ -362,5 +401,6 @@ Electrobun.events.on("before-quit", () => {
   daemon.disconnect()
 })
 
+void refreshInstalledDesktopVersion()
 void checkForDesktopUpdate()
 setInterval(() => void checkForDesktopUpdate(), UPDATE_CHECK_INTERVAL_MS)

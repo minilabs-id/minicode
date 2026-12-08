@@ -138,12 +138,14 @@ function captureGitDigest(cwd: string): string | null {
       encoding: "utf8",
       timeout: 2_000,
       env,
+      windowsHide: true,
     })
     const status = spawnSync(git, [...GIT_SAFE_BASE, ...neutral, "status", "--porcelain"], {
       cwd,
       encoding: "utf8",
       timeout: 2_000,
       env,
+      windowsHide: true,
     })
     if (status.status !== 0) return null
     const headOut = head.status === 0 ? head.stdout.trim() : "UNBORN"

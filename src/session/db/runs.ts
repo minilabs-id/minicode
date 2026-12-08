@@ -1,8 +1,13 @@
-import type { Database } from "bun:sqlite"
+import { Database } from "bun:sqlite"
 import { randomUUID } from "node:crypto"
+import { existsSync } from "node:fs"
+import { resolve } from "node:path"
+import { LIMITS } from "../../constants.ts"
 import {
   assertWriterEpochInTxn,
+  dbPath,
   sessionRowExistsInTxn,
+  withBusyRetrySync,
   withSessionDb,
   withSessionRetryTxn,
 } from "./schema.ts"
@@ -113,6 +118,57 @@ export function getActiveRun(sessionId: string, cwd?: string): RunRow | null {
       .get(sessionId) as RunRow | null
     return row ? rowToRun(row) : null
   })
+}
+
+export interface RunningSessionInfo {
+  readonly sessionId: string
+  readonly runId: string
+  readonly startedAt: number
+}
+
+/**
+ * Baca daftar sesi berstatus `RUNNING` secara read-only tanpa membuat berkas DB.
+ * Bila `localOnly = true`, hanya membaca `<cwd>/.minicode/sessions.db` agar
+ * agregasi lintas proyek tidak jatuh ke DB global `~/.minicode/sessions.db`.
+ */
+export function listRunningSessionsReadOnly(
+  cwd?: string,
+  opts?: { localOnly?: boolean },
+): Map<string, RunningSessionInfo> {
+  const out = new Map<string, RunningSessionInfo>()
+  const p = opts?.localOnly
+    ? resolve(cwd ?? process.cwd(), ".minicode", "sessions.db")
+    : dbPath(cwd)
+  if (!existsSync(p)) return out
+  try {
+    const rows = withBusyRetrySync(() => {
+      const db = new Database(p, { readonly: true })
+      try {
+        try {
+          db.exec(`PRAGMA busy_timeout=${LIMITS.SQLITE_BUSY_TIMEOUT_MS}`)
+        } catch {}
+        return db
+          .prepare(
+            "SELECT session_id, run_id, started_at FROM runs WHERE status = 'RUNNING' ORDER BY started_at DESC",
+          )
+          .all() as Array<{ session_id: string; run_id: string; started_at: number }>
+      } finally {
+        db.close()
+      }
+    })
+    for (const r of rows ?? []) {
+      if (!out.has(r.session_id)) {
+        out.set(r.session_id, {
+          sessionId: r.session_id,
+          runId: r.run_id,
+          startedAt: Number(r.started_at ?? 0),
+        })
+      }
+    }
+  } catch {
+    // DB rusak atau belum memiliki tabel runs → gagal-jujur kosong tanpa crash.
+  }
+  return out
 }
 
 export function assessRunRecoveryStatus(run: RunRow): "NONE" | "UNKNOWN" {

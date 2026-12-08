@@ -540,6 +540,7 @@ export function ripgrepAvailable(): boolean {
       stdio: "ignore",
       timeout: 3000,
       env,
+      windowsHide: true,
     })
     rgPath = r.status === 0 ? executable : null
   } catch {

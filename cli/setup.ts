@@ -4,7 +4,7 @@ import { readFileSync, statSync } from "node:fs"
 import { resolve as resolvePath } from "node:path"
 import type { Message, Session, Tool } from "#minicore"
 import { AgentError } from "#minicore"
-import { createProviderLayer } from "../src/app/provider-layer.ts"
+import { createProviderLayer, unregisterProviderLayer } from "../src/app/provider-layer.ts"
 import { createRagLayer } from "../src/app/rag-layer.ts"
 import {
   createMinicodeSession,
@@ -176,6 +176,7 @@ import {
 } from "../src/session/pending-tools.ts"
 import {
   appendPresentationEvents,
+  appendPresentationEventsSync,
   backfillHistoryEventIds,
   beginSessionTurn,
   completeRun,
@@ -214,6 +215,7 @@ import { recoverRewindWorkspace } from "../src/session/rewind.ts"
 import { collectOperationalState } from "../src/session/runtime-header.ts"
 import { snapshotTree } from "../src/session/shadow-git.ts"
 import { buildSessionTitlePrompt, normalizeSessionTitle } from "../src/session/title.ts"
+import { clearTurnActive } from "../src/session/turn-marker.ts"
 import {
   captureSessionEvaluationBaseline,
   checkWorkspaceIntegrity,
@@ -229,7 +231,7 @@ import {
 } from "../src/task/production-scheduler.ts"
 import { SchedulerObservability } from "../src/task/scheduler-observability.ts"
 import { SESSION_RENEW_INTERVAL_MS } from "../src/task/session-authority.ts"
-import { setTaskTransitionSink, TaskStore } from "../src/task/store.ts"
+import { registerTaskTransitionSink, setTaskTransitionSink, TaskStore } from "../src/task/store.ts"
 import { createTaskIdentityResolver, settleSessionVerifyingTasks } from "../src/task/sync.ts"
 import {
   buildGateToolTraceRows,
@@ -238,9 +240,19 @@ import {
   summarizeArgs,
   writeStepTrace,
 } from "../src/telemetry/trace.ts"
-import { type AskTextFn, setAskApprovalHook, setAskTextFn } from "../src/tools/ask_user.ts"
-import { killAllBackgroundJobs, killAllBackgroundJobsAsync } from "../src/tools/bash.ts"
 import {
+  type AskTextFn,
+  createAskUserTool,
+  setAskApprovalHook,
+  setAskTextFn,
+} from "../src/tools/ask_user.ts"
+import {
+  killAllBackgroundJobs,
+  killAllBackgroundJobsAsync,
+  killBackgroundJobsForSessionAsync,
+} from "../src/tools/bash.ts"
+import {
+  createDelegateTaskTool,
   setSubAgentExecutionRunner,
   setSubAgentGovernance,
   setSubAgentParentRouting,
@@ -379,6 +391,8 @@ export interface CliSessionOptions {
   verbose: boolean
   allowAll: boolean
   ask: boolean
+  /** Izinkan beberapa sesi berjalan serentak dalam 1 proses host (semua tool/hook diikat per-sesi). */
+  allowConcurrentSession?: boolean
   /**
    * [P13.6] Pengganti ask permission TTY untuk jalur headless (daemon).
    * Default TIDAK diset: `promptAsk` dipakai, dan non-TTY ⇒ deny (fail-closed)
@@ -489,6 +503,11 @@ export interface CliSessionOptions {
   /** Tahan notice startup ke `startupNotices` agar tidak bocor ke stderr daemon. */
   quietStartup?: boolean
   /**
+   * Lewati `validateResumeWorkspace()` (`git add -A` + `git write-tree`) saat resume sesi
+   * di daemon interaktif agar pindah sesi Desktop tidak terhambat scan tree repo penuh.
+   */
+  skipResumeWorkspaceCheck?: boolean
+  /**
    * Hook fase startup (bar loading). Dipanggil saat fase panjang mulai:
    * "provider-layer", "rag-layer", "tool-layer", "kernel-session", "resume".
    * Optional — absen = tanpa progres (perilaku lama).
@@ -574,6 +593,8 @@ export interface CliSession {
   runState: () => {
     runId: string | null
     status: "RUNNING" | "COMPLETED" | "FAILED" | "INTERRUPTED" | null
+    /** Timestamp epoch ms saat run aktif/terakhir dibuat di jurnal `runs` (sumber tunggal timer). */
+    startedAt?: number
   }
   /**
    * Finalisasi sinkron `currentRunId` pada jalur sinyal (SIGTERM/SIGHUP) tepat
@@ -596,7 +617,7 @@ export interface CliSession {
   runtimeContextMetadata?: RuntimeContextMetadata
   /** Kontrol mode permission saat runtime (Shift+Tab / /mode di REPL). */
   permissions?: PermissionControl
-  close: () => Promise<void>
+  close: (opts?: { keepSharedSubprocesses?: boolean }) => Promise<void>
   /** Counter reducer presentasi (divergensi harus 0). */
   getShadowDiagnostics: () => {
     divergence: number
@@ -663,6 +684,8 @@ export interface CliSession {
    * cli/tui.ts. Absen/undefined = tidak ada deferral (perilaku lama).
    */
   startupNotices?: string[]
+  /** Jembatan thin-client daemon saat TUI tersambung ke host bersama. */
+  daemonBridge?: import("./daemon-tui-session.ts").DaemonTuiBridge
 }
 
 export { createChildCompaction, parseVerifyTestEvidence, toPresentationEvent }
@@ -1152,6 +1175,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // sehingga kursor tak pernah maju di baris terminal). Crash di antaranya =
   // baris RUNNING → kuburan resume (tombstone) menandainya INTERRUPTED/UNKNOWN.
   let currentRunId: string | null = null
+  let currentRunStartedAt: number | undefined
   // Run terakhir yang sudah terminal, dipertahankan sampai turn berikutnya
   // mulai. `markPreviousRunTerminal` sengaja menutup run segera (agar tak ada
   // RUNNING yatim), tetapi konsumen `runState()` berhak melihat outcome
@@ -1160,6 +1184,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   let lastTerminalRun: {
     runId: string
     status: "COMPLETED" | "FAILED" | "INTERRUPTED"
+    startedAt?: number
   } | null = null
   let lastTurnOutcome: "completed" | "failed" | "interrupted" | null = null
   // [Fase 1 / LOOP-INV-03] Handle jurnal yang dipakai barrier pre-efek.
@@ -1171,8 +1196,10 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   function markPreviousRunTerminal(): void {
     if (currentRunId === null || lastTurnOutcome === null) return
     const runId = currentRunId
+    const startedAt = currentRunStartedAt
     const outcome = lastTurnOutcome
     currentRunId = null
+    currentRunStartedAt = undefined
     lastTurnOutcome = null
     lastTerminalRun = {
       runId,
@@ -1182,13 +1209,14 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
           : outcome === "interrupted"
             ? "INTERRUPTED"
             : "FAILED",
+      ...(startedAt !== undefined ? { startedAt } : {}),
     }
     // [Fase 1 / LOOP-INV-06, LOOP-INV-10] Hanya run yang berakhir NORMAL yang
     // membersihkan `pending_tool_ids`. Untuk INTERRUPTED/FAILED daftar sengaja
     // DIBIARKAN: ia bukti forensik bahwa operasi masih terbuka, dan recovery
     // tidak boleh menyimpulkan "selesai" dari ketiadaan bukti.
-    if (outcome === "completed") clearPendingTools()
-    setPendingToolsRun(null, cwd)
+    if (outcome === "completed") clearPendingTools(sessionId)
+    setPendingToolsRun(null, cwd, sessionId)
     if (outcome === "completed") completeRun(runId, cwd, { expectedEpoch })
     else if (outcome === "interrupted") interruptRun(runId, cwd, { expectedEpoch })
     else failRun(runId, cwd, { expectedEpoch })
@@ -1667,9 +1695,13 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         // P3 — validasi resume: bukan replay buta. Bila workspace berubah
         // sejak checkpoint terakhir (edit manual / run lain), beri tahu —
         // /undo tersedia bila perlu kembali. Best-effort, tak menggagalkan resume.
-        const div = await startupPhase("resume-workspace", async () =>
-          validateResumeWorkspace(cwd ?? ".", sessionId).catch(() => null),
-        )
+        // Di daemon interaktif (`skipResumeWorkspaceCheck`), scan tree git penuh
+        // dilewati agar pindah sesi di Desktop tetap cepat.
+        const div = opts.skipResumeWorkspaceCheck
+          ? null
+          : await startupPhase("resume-workspace", async () =>
+              validateResumeWorkspace(cwd ?? ".", sessionId).catch(() => null),
+            )
         if (div && div.diverged > 0) {
           startupConsoleError(
             c.yellow(
@@ -2130,6 +2162,48 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   let turnTodoWriteSeq = 0
   // Naik tiap step selesai / kompaksi agar observasi read-only (`git status`, `dir`)
   // pasca-kompaksi tak terkunci kunci `:gen` lama sementara retry dalam satu step tetap ter-dedup.
+  let workModeControl: WorkModeControl | undefined
+  let executionRunnerRef: ProductionExecutionRunner | undefined
+  const hiddenWireTools = computeUnavailableWireTools(cfg, {
+    sandboxMode: process.env.MINICODE_SANDBOX,
+    interactiveAsk: Boolean(
+      enterRepl || opts.allowNonTtyAsk === true || (!machineOutput && process.stdin.isTTY),
+    ),
+  })
+  const resolvedAskTextFn: AskTextFn = opts.askTextFn
+    ? opts.askTextFn
+    : (question, options, signal) => promptAskText(question, options, signal)
+  const sessionParentRouting = {
+    ...(rateLimiter ? { rateLimiter } : {}),
+    ...(providerOverride ? { defaultProviderId: providerOverride } : {}),
+    contextWindowTokensForModel: getContextWindowTokens,
+  }
+  const sessionWorkModeGetter = () => workModeControl?.getWorkMode() ?? effectiveWorkMode
+  const sessionGovernanceGetter = () => ({
+    restrictBash,
+    allowLocalConfig: allowLocalConfig === true,
+    ...(cfg.bashAllowlist ? { bashAllowlist: cfg.bashAllowlist } : {}),
+    hiddenWireTools,
+  })
+  const scopedToolsOverrides = opts.allowConcurrentSession
+    ? {
+        askUser: createAskUserTool({
+          askTextFn: resolvedAskTextFn,
+          allowNonTty: opts.allowNonTtyAsk === true,
+          onApproval: (e) => {
+            presentation?.publishApproval(e)
+          },
+        }),
+        delegateTask: createDelegateTaskTool({
+          parentRouting: () => sessionParentRouting,
+          parentRunId: () => currentRunId,
+          workMode: sessionWorkModeGetter,
+          governance: sessionGovernanceGetter,
+          executionRunner: () => (executionRunnerRef?.owns ? executionRunnerRef : undefined),
+        }),
+      }
+    : undefined
+
   let bashObservationEpoch = 0
   const {
     sessionTools,
@@ -2170,6 +2244,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       effectiveWorkMode,
       // P2.3: pin skema MCP per-workspace.
       cwd,
+      scopedToolsOverrides,
     ),
   )
 
@@ -2177,54 +2252,22 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // terikat pada identitas kanonik (P2.1: satu sid untuk semua komponen).
   todoSession.id = sessionId
   todoSession.cwd = cwd
-  // View pertanyaan ask_user — composition root meng-inject, tool menolak
-  // jalan tanpanya (fail-closed, sama seperti `ask` pada permission).
-  // v7.32: teruskan AbortSignal turn ke modal ask_user.
-  if (opts.askTextFn) {
-    setAskTextFn(opts.askTextFn, { allowNonTty: opts.allowNonTtyAsk === true })
-  } else {
-    setAskTextFn((question, options, signal) => promptAskText(question, options, signal))
+  // Pada mode multi-session konkuren, tool `ask_user` & `delegate_task` sudah
+  // terikat leksikal per sesi via `scopedToolsOverrides` — jangan menimpa global.
+  if (!opts.allowConcurrentSession) {
+    if (opts.askTextFn) {
+      setAskTextFn(opts.askTextFn, { allowNonTty: opts.allowNonTtyAsk === true })
+    } else {
+      setAskTextFn(resolvedAskTextFn)
+    }
+    setAskApprovalHook((e) => {
+      presentation?.publishApproval(e)
+    })
+    setSubAgentParentRouting(sessionParentRouting)
+    setSubAgentParentRunId(() => currentRunId)
+    setSubAgentWorkMode(sessionWorkModeGetter)
+    setSubAgentGovernance(sessionGovernanceGetter)
   }
-  // Cermin observability ask_user → adaptor presentasi (perilaku tool utuh).
-  setAskApprovalHook((e) => {
-    presentation?.publishApproval(e)
-  })
-  // Warisan routing sub-agen (audit #14): anak memakai limiter BERSAMA
-  // (satu bucket — tak memicu 429 yang baru dihindari parent) dan menghormati
-  // --provider parent. Model diwarisi live via ToolContext (lihat task.ts).
-  setSubAgentParentRouting({
-    ...(rateLimiter ? { rateLimiter } : {}),
-    ...(providerOverride ? { defaultProviderId: providerOverride } : {}),
-    contextWindowTokensForModel: getContextWindowTokens,
-  })
-  // P2.9 — lineage parent Run untuk anak Sub-Agent. Composition root satu-
-  //-satunya pemilik Run hidup; tooltak pernah mengarang id ini (vendor
-  // ToolContext tak membawa execution id).
-  setSubAgentParentRunId(() => currentRunId)
-  // P12 S2.2 Slice 5 — WorkMode RUNTIME. Handle kontrol diambil dari session
-  // (onWorkMode) lalu dibaca LIVE di mana pun WorkMode dibutuhkan, supaya
-  // transisi operator (command `/work-mode`) berlaku pada sesi yang sedang
-  // berjalan — bukan snapshot saat session dibuat.
-  let workModeControl: WorkModeControl | undefined
-  // Warisan WorkMode ke sub-agen: composition root adalah satu-satunya pemilik
-  // WorkMode efektif. Suntikkan sebagai fn LIVE (dibaca saat delegate_task
-  // execute) supaya delegasi berikutnya mewarisi WorkMode parent yang AKTIF
-  // saat itu — bukan snapshot lama. Tanpa ini ToolContext.permissionMode
-  // (hanya PM, bukan WorkMode) membuat delegate_task melahirkan anak tanpa
-  // ceiling WorkMode.
-  const hiddenWireTools = computeUnavailableWireTools(cfg, {
-    sandboxMode: process.env.MINICODE_SANDBOX,
-    interactiveAsk: Boolean(
-      enterRepl || opts.allowNonTtyAsk === true || (!machineOutput && process.stdin.isTTY),
-    ),
-  })
-  setSubAgentWorkMode(() => workModeControl?.getWorkMode() ?? effectiveWorkMode)
-  setSubAgentGovernance(() => ({
-    restrictBash,
-    allowLocalConfig: allowLocalConfig === true,
-    ...(cfg.bashAllowlist ? { bashAllowlist: cfg.bashAllowlist } : {}),
-    hiddenWireTools,
-  }))
 
   let permissions: PermissionControl | undefined
   let noProgressDetector: NoProgressDetector | null = null
@@ -2476,7 +2519,12 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     if (call?.name === "todo_write") emitTaskStatuses()
   })
   // P2.3: proyeksi transisi AUTHORITATIVE pasca-commit DB.
-  setTaskTransitionSink(({ task }) => noteTaskChanged(task))
+  const unsubScopedTaskSink = opts.allowConcurrentSession
+    ? registerTaskTransitionSink(sessionId, ({ task }) => noteTaskChanged(task))
+    : null
+  if (!opts.allowConcurrentSession) {
+    setTaskTransitionSink(({ task }) => noteTaskChanged(task))
+  }
   try {
     if (!shadowState) shadowState = createInitialState(sessionId)
     if (!shadowDiag) shadowDiag = createReducerDiagnostics()
@@ -2543,12 +2591,12 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   session.events.on("execution:started", (e) => {
     const ev = e as unknown as { execution?: { call?: { id?: unknown } } }
     const id = typeof ev.execution?.call?.id === "string" ? ev.execution.call.id : ""
-    if (id !== "") beginToolInFlight(id)
+    if (id !== "") beginToolInFlight(id, sessionId)
   })
   session.events.on("execution:completed", (e) => {
     const ev = e as unknown as { execution?: { call?: { id?: unknown } } }
     const id = typeof ev.execution?.call?.id === "string" ? ev.execution.call.id : ""
-    if (id !== "") endToolInFlight(id)
+    if (id !== "") endToolInFlight(id, sessionId)
   })
 
   // ── Shadow checkpoint ──
@@ -2704,6 +2752,11 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         redo = await snapshotCompleteFilesForTurn(cwd ?? ".")
       } catch {}
       if (pre.snapshots.length === 0 && redo.length === 0) return "none"
+      const changed = await workspaceChangedPaths(
+        pre,
+        { mode: "files", snapshots: redo },
+        cwd ?? process.cwd(),
+      )
       const checkpoint = await recordCheckpointFromSnapshots(
         sessionId,
         turn,
@@ -2716,7 +2769,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         presentation?.noteCheckpoint({
           checkpointId: checkpoint.id,
           turnId: turn,
-          paths: (redo ?? []).map((snapshot) => snapshot.path),
+          paths: changed,
         })
       }
       return checkpoint?.id ?? "none"
@@ -3291,7 +3344,11 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
    * provider/jurnal. Release di finally — termasuk saat turn melempar.
    */
   async function runPromptWithVerify(p: string, signal?: AbortSignal): Promise<void> {
-    if (activeAgentSessionId !== null && activeAgentSessionId !== sessionId) {
+    if (
+      !opts.allowConcurrentSession &&
+      activeAgentSessionId !== null &&
+      activeAgentSessionId !== sessionId
+    ) {
       throw new ConcurrentAgentSessionError(activeAgentSessionId, sessionId)
     }
     // v7.41 (audit #1): naikkan generasi DI LUAR loop retry. Retry transien
@@ -3301,7 +3358,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     // baru = tulis identik yang memang berbeda tetap diizinkan.
     recoveryGeneration++
     const previous = activeAgentSessionId
-    activeAgentSessionId = sessionId
+    if (!opts.allowConcurrentSession) activeAgentSessionId = sessionId
     const activeAgentPrevious = activeAgentSessionId
     void activeAgentPrevious
     const deadline = createRunDeadline()
@@ -3330,119 +3387,277 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         ? AbortSignal.any([signal, deadline.signal])
         : deadline.signal
       : signal
+    const settlePresentationOnExit = (error: unknown): void => {
+      try {
+        presentation?.noteRunSettled(error, {
+          aborted:
+            runSignal?.aborted === true || (error as { kind?: unknown } | null)?.kind === "aborted",
+          parentAborted: signal?.aborted === true && deadline.signal?.aborted !== true,
+        })
+      } catch {
+        // Diagnostik adaptor tak boleh menutupi error turn.
+      }
+    }
+    let turnStarted = false
     try {
-      // [T-009 OBSERVATION.md] Resume otomatis untuk kegagalan TRANSIEN.
-      //
-      // KENAPA memakai LEDGER BERSAMA: retry provider (lapisan recovery) dan
-      // resume turn (di sini) adalah dua lapisan. Memberi masing-masing anggaran
-      // sendiri membuat biayanya BERKALI — pola *retry amplification* yang
-      // menahan user ~82 dtk untuk provider yang mati. Satu ledger per prompt
-      // berarti satu anggaran waktu dan satu kuota percobaan dipakai bersama,
-      // sehingga biaya total konstan berapa pun lapisannya.
-      const ledger = createRecoveryLedger(Date.now, networkProfile)
-      for (;;) {
+      if (runSignal?.aborted) {
+        const reason = runSignal.reason
+        if ((reason as { kind?: unknown } | undefined)?.kind === "timeout") {
+          const message =
+            reason instanceof Error ? reason.message : "run exceeded wall-clock timeout"
+          process.stderr.write(`[timeout] ${message}\n`)
+          throw reason
+        }
+        throw new AgentError("aborted", "turn aborted", { cause: reason })
+      }
+      // P2.2: pagar pra-turn (lihat ensureWriterFresh). Basi → turn dilewati
+      // sebelum provider dibelanjakan; histori tak tersentuh.
+      if (!ensureWriterFresh()) return
+
+      // Satu prompt user = tepat SATU Run + SATU logicalTurn + SATU user.message,
+      // termasuk bila loop recovery melakukan auto-retry transien di dalamnya.
+      // Memisahkan batas turn dari percobaan retry mencegah duplikasi prompt 4x
+      // dan mencegah `turn.failed` prematur saat daemon masih tidur menunggu backoff.
+      markPreviousRunTerminal()
+      const thread = ensureDefaultThread(sessionId, cwd, { expectedEpoch })
+      const created = createRun(sessionId, thread.thread_id, cwd, { expectedEpoch })
+      transitionRun(created.run_id, "RUNNING", cwd, { expectedEpoch })
+      currentRunId = created.run_id
+      currentRunStartedAt = created.started_at
+      lastTerminalRun = null
+      // [Fase 1 / LOOP-INV-10] Ikat pelacakan in-flight ke run yang baru hidup.
+      setPendingToolsRun(created.run_id, cwd, sessionId)
+      lastTurnOutcome = null
+      activeTurnOrdinal = session.state.turnCount + 1
+      attachUI()
+      try {
+        await captureBeforeTurn()
+        logicalTurn = beginSessionTurn(
+          sessionId,
+          {
+            runId: created.run_id,
+            prompt: p,
+            beforeMessages: loadThreadHistoryWithSeq(sessionId, thread.thread_id, cwd).map(
+              (row) => row.message,
+            ),
+            beforeEventSeq: presentationHead(sessionId, cwd) + 1,
+          },
+          cwd ?? process.cwd(),
+          { expectedEpoch },
+        )
+        lastTurnOrdinal = logicalTurn.ordinal
+      } catch (error) {
+        lastTurnOutcome = "failed"
         try {
-          return await runPromptWithVerifyImpl(p, runSignal, ledger)
-        } catch (error) {
-          // Jangan retry atau tidur bila pengguna membatalkan atau batas waktu sudah habis.
-          if (runSignal?.aborted) throw error
-          const failure = classifyFailure(error, {
-            userAborted: signal?.aborted === true && deadline.signal?.aborted !== true,
-          })
-          let decision = decideTurnResume(failure, ledger, p.trim().length > 0)
-          let tier2Cooldown = false
-          // Tier-2 cooldown outage panjang (hingga 30 mnt / 4 jam) hanya untuk
-          // `--autonomous` ATAU sesi interaktif REPL/TUI (`enterRepl`, yang punya
-          // countdown Esc cancel) — one-shot/headless CLI gagal bersih pasca Tier-1.
-          const outageMaxWaitMs = autonomous
-            ? Math.max(AUTONOMOUS_OUTAGE_MAX_WAIT_MS, recoveryProfile.outageMaxWaitMs)
-            : enterRepl || opts.allowNonTtyAsk === true
-              ? recoveryProfile.outageMaxWaitMs
-              : 0
-          if (
-            decision.action !== "retry" &&
-            (autonomous || process.env.MINICODE_TURN_AUTO_RESUME !== "0") &&
-            outageMaxWaitMs > 0
-          ) {
-            if (outageStartedAtMs === null) outageStartedAtMs = Date.now()
-            const cooldown = planAutonomousOutageCooldown({
-              failure: {
-                ...failure,
-                message: error instanceof Error ? error.message : String(error),
-              },
-              elapsedOutageMs: Date.now() - outageStartedAtMs,
-              cooldownAttempt: outageCooldownAttempt,
-              hasPrompt: p.trim().length > 0,
-              maxWaitMs: outageMaxWaitMs,
-              ...(!autonomous && networkProfile !== "patient"
-                ? { stepsMs: recoveryProfile.outageStepsMs }
-                : {}),
+          markPreviousRunTerminal()
+        } catch {}
+        detachUI()
+        throw error
+      }
+      turnStarted = true
+      try {
+        presentation?.noteUserMessage({
+          text: p,
+          turnId: logicalTurn ? Math.max(0, logicalTurn.ordinal - 1) : session.state.turnCount,
+        })
+      } catch {}
+      const { clearTurnActive, markTurnActive } = await import(
+        "../src/session/turn-marker.ts"
+      ).catch(() => ({}) as { clearTurnActive?: unknown; markTurnActive?: unknown })
+      try {
+        ;(markTurnActive as ((cwd?: string, id?: string) => void) | undefined)?.(cwd, sessionId)
+      } catch {}
+
+      try {
+        // [T-009 OBSERVATION.md] Resume otomatis untuk kegagalan TRANSIEN.
+        //
+        // KENAPA memakai LEDGER BERSAMA: retry provider (lapisan recovery) dan
+        // resume turn (di sini) adalah dua lapisan. Memberi masing-masing anggaran
+        // sendiri membuat biayanya BERKALI — pola *retry amplification* yang
+        // menahan user ~82 dtk untuk provider yang mati. Satu ledger per prompt
+        // berarti satu anggaran waktu dan satu kuota percobaan dipakai bersama,
+        // sehingga biaya total konstan berapa pun lapisannya.
+        const ledger = createRecoveryLedger(Date.now, networkProfile)
+        const historyLenBeforeTurn = session.state.history.length
+        let attemptIndex = 0
+        for (;;) {
+          if (attemptIndex > 0) {
+            presentation?.continueCurrentTurn()
+          }
+          // Bila percobaan sebelumnya sudah menyimpan step aman lewat safeTurnBoundary(),
+          // lanjutkan tanpa mengulang teks prompt user penuh ke histori LLM.
+          const attemptPrompt =
+            attemptIndex > 0 && session.state.history.length > historyLenBeforeTurn
+              ? "Continue from the completed progress above and finish the user's request without repeating completed work."
+              : p
+          try {
+            await runPromptWithVerifyInner(attemptPrompt, runSignal, ledger)
+            lastTurnOutcome = "completed"
+            return
+          } catch (error) {
+            // Jangan retry atau tidur bila pengguna membatalkan atau batas waktu sudah habis.
+            if (runSignal?.aborted) {
+              lastTurnOutcome = classifyTurnError(error, true)
+              settlePresentationOnExit(error)
+              throw error
+            }
+            const failure = classifyFailure(error, {
+              userAborted: signal?.aborted === true && deadline.signal?.aborted !== true,
             })
-            if (cooldown.action === "retry") {
-              outageCooldownAttempt = cooldown.attempt
-              decision = cooldown
-              tier2Cooldown = true
-              ledger.resetEpisode()
+            let decision = decideTurnResume(failure, ledger, p.trim().length > 0)
+            let tier2Cooldown = false
+            // Tier-2 cooldown outage panjang (hingga 30 mnt / 4 jam) hanya untuk
+            // `--autonomous` ATAU sesi interaktif REPL/TUI (`enterRepl`, yang punya
+            // countdown Esc cancel) — one-shot/headless CLI gagal bersih pasca Tier-1.
+            const outageMaxWaitMs = autonomous
+              ? Math.max(AUTONOMOUS_OUTAGE_MAX_WAIT_MS, recoveryProfile.outageMaxWaitMs)
+              : enterRepl || opts.allowNonTtyAsk === true
+                ? recoveryProfile.outageMaxWaitMs
+                : 0
+            if (
+              decision.action !== "retry" &&
+              (autonomous || process.env.MINICODE_TURN_AUTO_RESUME !== "0") &&
+              outageMaxWaitMs > 0
+            ) {
+              if (outageStartedAtMs === null) outageStartedAtMs = Date.now()
+              const cooldown = planAutonomousOutageCooldown({
+                failure: {
+                  ...failure,
+                  message: error instanceof Error ? error.message : String(error),
+                },
+                elapsedOutageMs: Date.now() - outageStartedAtMs,
+                cooldownAttempt: outageCooldownAttempt,
+                hasPrompt: p.trim().length > 0,
+                maxWaitMs: outageMaxWaitMs,
+                ...(!autonomous && networkProfile !== "patient"
+                  ? { stepsMs: recoveryProfile.outageStepsMs }
+                  : {}),
+              })
+              if (cooldown.action === "retry") {
+                outageCooldownAttempt = cooldown.attempt
+                decision = cooldown
+                tier2Cooldown = true
+                ledger.resetEpisode()
+              }
+            }
+            if (decision.action !== "retry") {
+              lastTurnOutcome = classifyTurnError(error, false)
+              settlePresentationOnExit(error)
+              throw error
+            }
+            // Satu baris footer TUI / banner Desktop (micro-toast) membaca event ini; countdown live.
+            try {
+              session.events.emit({
+                type: "provider:extension",
+                kind: "minicode:retry",
+                data: {
+                  attempt: decision.attempt,
+                  quota: tier2Cooldown ? decision.attempt : ledger.profile.attemptQuota,
+                  ...(failure.category !== undefined ? { category: failure.category } : {}),
+                  stalledMs: 0,
+                  delayMs: decision.delayMs,
+                  phase: tier2Cooldown ? "outage" : "retry",
+                  nextRetryAtMs: Date.now() + decision.delayMs,
+                  remainingWindowMs: decision.remainingMs,
+                },
+              })
+            } catch {
+              // Observability tak boleh menggagalkan pemulihan.
+            }
+            // Tunda timer inaktivitas selama jeda retry/outage terencana agar
+            // tidur pemulihan panjang tak langsung diputus watchdog inaktivitas.
+            deadline.suspendInactivity()
+            const secs = (decision.delayMs / 1000).toFixed(1)
+            const left = Math.max(0, Math.round(decision.remainingMs / 1000))
+            if (tier2Cooldown) {
+              warnLine(
+                `[recovery:outage] jeda cooldown otonom #${decision.attempt} (${secs} dtk, sisa jendela ${left} dtk)`,
+              )
+            } else {
+              process.stderr.write(
+                `[recovery] gangguan penyedia — melanjutkan turn otomatis ` +
+                  `(percobaan ${decision.attempt}, jeda ${secs} dtk, sisa anggaran ${left} dtk)\n`,
+              )
+            }
+            // Esc/Ctrl+C atau deadline memutus jeda seketika
+            // alih-alih menahan giliran sampai delayMs selesai.
+            try {
+              await new Promise<void>((resolve) => {
+                if (runSignal?.aborted) {
+                  resolve()
+                  return
+                }
+                const onAbort = () => {
+                  clearTimeout(timer)
+                  resolve()
+                }
+                const timer = setTimeout(() => {
+                  runSignal?.removeEventListener("abort", onAbort)
+                  resolve()
+                }, decision.delayMs)
+                runSignal?.addEventListener("abort", onAbort, { once: true })
+              })
+            } finally {
+              deadline.resumeInactivity()
+            }
+            // Pengguna menekan Esc/Ctrl+C saat menunggu jeda retry: tutup turn sebagai dibatalkan.
+            if (runSignal?.aborted) {
+              lastTurnOutcome = "interrupted"
+              settlePresentationOnExit(new AgentError("aborted", "turn aborted"))
+              throw error
+            }
+            attemptIndex++
+          }
+        }
+      } finally {
+        if (turnStarted) {
+          // [Fase 1 / LOOP-INV-03] Bukti terminal jurnal harus TUNTAS sebelum turn dinyatakan selesai.
+          if (journalHandle !== null) {
+            await journalHandle.flushPending().catch(() => {})
+          }
+          const outcome = lastTurnOutcome
+          const checkpointId = await finalizeTurnCheckpoint(outcome)
+          activeTurnOrdinal = null
+          if (logicalTurn) {
+            const status =
+              outcome === "completed"
+                ? "COMPLETED"
+                : outcome === "interrupted"
+                  ? "INTERRUPTED"
+                  : "FAILED"
+            try {
+              settleSessionTurn(
+                sessionId,
+                logicalTurn.ordinal,
+                status,
+                checkpointId === "none" ? "none" : checkpointId,
+                cwd ?? process.cwd(),
+                { expectedEpoch },
+              )
+            } catch (error) {
+              warnLine(`turn ledger settle failed: ${(error as Error).message}`)
+            }
+            logicalTurn = null
+          }
+          if (outcome !== null && outcome !== "completed") {
+            try {
+              await persistCurrent(usage.get(modelRef.current))
+            } catch (error) {
+              warnLine(`failed-turn persist failed: ${(error as Error).message}`)
+            }
+            try {
+              markPreviousRunTerminal()
+            } catch (error) {
+              warnLine(`failed-turn run finalize failed: ${(error as Error).message}`)
             }
           }
-          if (decision.action !== "retry") throw error
-          // Satu baris footer TUI (micro-toast) membaca event ini; countdown live.
+          detachUI()
           try {
-            session.events.emit({
-              type: "provider:extension",
-              kind: "minicode:retry",
-              data: {
-                attempt: decision.attempt,
-                quota: tier2Cooldown ? decision.attempt : ledger.profile.attemptQuota,
-                ...(failure.category !== undefined ? { category: failure.category } : {}),
-                stalledMs: 0,
-                delayMs: decision.delayMs,
-                phase: tier2Cooldown ? "outage" : "retry",
-                nextRetryAtMs: Date.now() + decision.delayMs,
-                remainingWindowMs: decision.remainingMs,
-              },
-            })
-          } catch {
-            // Observability tak boleh menggagalkan pemulihan.
-          }
-          // Tunda timer inaktivitas selama jeda retry/outage terencana agar
-          // tidur pemulihan panjang tak langsung diputus watchdog inaktivitas.
-          deadline.suspendInactivity()
-          const secs = (decision.delayMs / 1000).toFixed(1)
-          const left = Math.max(0, Math.round(decision.remainingMs / 1000))
-          if (tier2Cooldown) {
-            warnLine(
-              `[recovery:outage] jeda cooldown otonom #${decision.attempt} (${secs} dtk, sisa jendela ${left} dtk)`,
+            ;(clearTurnActive as ((cwd?: string, id?: string) => void) | undefined)?.(
+              cwd,
+              sessionId,
             )
-          } else {
-            process.stderr.write(
-              `[recovery] gangguan penyedia — melanjutkan turn otomatis ` +
-                `(percobaan ${decision.attempt}, jeda ${secs} dtk, sisa anggaran ${left} dtk)\n`,
-            )
-          }
-          // Esc/Ctrl+C atau deadline memutus jeda seketika
-          // alih-alih menahan giliran sampai delayMs selesai.
-          try {
-            await new Promise<void>((resolve) => {
-              if (runSignal?.aborted) {
-                resolve()
-                return
-              }
-              const onAbort = () => {
-                clearTimeout(timer)
-                resolve()
-              }
-              const timer = setTimeout(() => {
-                runSignal?.removeEventListener("abort", onAbort)
-                resolve()
-              }, decision.delayMs)
-              runSignal?.addEventListener("abort", onAbort, { once: true })
-            })
-          } finally {
-            deadline.resumeInactivity()
-          }
-          // Pengguna menekan Ctrl+C saat menunggu: berhenti, jangan lanjut.
-          if (runSignal?.aborted) throw error
+          } catch {}
         }
       }
     } finally {
@@ -3532,161 +3747,6 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       },
       { hasPrompt },
     )
-  }
-
-  async function runPromptWithVerifyImpl(
-    p: string,
-    signal?: AbortSignal,
-    recoveryLedger?: RecoveryLedger,
-  ): Promise<void> {
-    if (signal?.aborted) {
-      const reason = signal.reason
-      if ((reason as { kind?: unknown } | undefined)?.kind === "timeout") {
-        const message = reason instanceof Error ? reason.message : "run exceeded wall-clock timeout"
-        process.stderr.write(`[timeout] ${message}\n`)
-        throw reason
-      }
-      throw new AgentError("aborted", "turn aborted", { cause: reason })
-    }
-    // Sinyal per-prompt berlaku pada persiapan turn, provider retry, tool, dan
-    // verify. Kernel memiliki timeout lapis kedua khusus eksekusi model.
-    const composedSignal = signal
-    // P2.2: pagar pra-turn (lihat ensureWriterFresh). Basi → turn dilewati
-    // sebelum provider dibelanjakan; histori tak tersentuh.
-    if (!ensureWriterFresh()) return
-    // P2.6: tutup Run sebelumnya (terminal dari outcome-nya), lalu buka Run
-    // RUNNING baru untuk invokasi ini. Urutan penting: terminal LAMA dulu
-    // (UNIQUE RUNNING per sesi), lalu create. Gagal di sini = gagal loud
-    // (lebih baik daripada fork diam-diam).
-    markPreviousRunTerminal()
-    const thread = ensureDefaultThread(sessionId, cwd, { expectedEpoch })
-    const created = createRun(sessionId, thread.thread_id, cwd, { expectedEpoch })
-    transitionRun(created.run_id, "RUNNING", cwd, { expectedEpoch })
-    currentRunId = created.run_id
-    lastTerminalRun = null
-    // [Fase 1 / LOOP-INV-10] Ikat pelacakan in-flight ke run yang baru hidup.
-    // Sejak titik ini setiap tool yang dieksekusi dicatat durable ke
-    // `runs.pending_tool_ids` sebelum efeknya, lalu dilepas saat selesai.
-    setPendingToolsRun(created.run_id, cwd)
-    lastTurnOutcome = null
-    activeTurnOrdinal = session.state.turnCount + 1
-    // Listener UI segar tiap turn (pagar turn yatim — lihat attachUI).
-    attachUI()
-    // Fase 0: prefix kanonik + ledger turn direkam SEBELUM prompt masuk ke
-    // histori/event. beforeEventSeq diambil sebelum noteUserMessage supaya
-    // cabang rewind memotong tepat sebelum prompt turn ini, bukan sesudahnya.
-    // Kegagalan menulis ledger = fail-closed: run diselesaikan lebih dulu agar
-    // tak ada RUNNING yatim, lalu error diteruskan (turn tak dijalankan).
-    try {
-      await captureBeforeTurn()
-      logicalTurn = beginSessionTurn(
-        sessionId,
-        {
-          runId: created.run_id,
-          prompt: p,
-          beforeMessages: loadThreadHistoryWithSeq(sessionId, thread.thread_id, cwd).map(
-            (row) => row.message,
-          ),
-          beforeEventSeq: presentationHead(sessionId, cwd) + 1,
-        },
-        cwd ?? process.cwd(),
-        { expectedEpoch },
-      )
-      lastTurnOrdinal = logicalTurn.ordinal
-    } catch (error) {
-      lastTurnOutcome = "failed"
-      try {
-        markPreviousRunTerminal()
-      } catch {}
-      // Lepas listener UI yang sudah terpasang sebelum melempar, agar turn
-      // gagal di fase ledger tidak meninggalkan listener duplikat.
-      detachUI()
-      throw error
-    }
-    try {
-      presentation?.noteUserMessage({
-        text: p,
-        turnId: logicalTurn ? Math.max(0, logicalTurn.ordinal - 1) : session.state.turnCount,
-      })
-    } catch {}
-    // Tandai turn aktif: bila proses mati di tengah (segfault/kill), sesi
-    // berikutnya menemukan marker yatim dan memberi tahu (bukan hilang bisu).
-    // Dihapus di finally di bawah pada SEMUA jalur settle.
-    const { clearTurnActive, markTurnActive } = await import("../src/session/turn-marker.ts").catch(
-      () => ({}) as { clearTurnActive?: unknown; markTurnActive?: unknown },
-    )
-    try {
-      ;(markTurnActive as ((cwd?: string, id?: string) => void) | undefined)?.(cwd, sessionId)
-    } catch {}
-    try {
-      await runPromptWithVerifyInner(p, composedSignal, recoveryLedger)
-      lastTurnOutcome = "completed"
-    } catch (e) {
-      lastTurnOutcome = classifyTurnError(e, composedSignal?.aborted === true)
-      throw e
-    } finally {
-      // [Fase 1 / LOOP-INV-03] Bukti terminal jurnal harus TUNTAS sebelum turn
-      // dinyatakan selesai (return/throw). Tanpa await ini, turn bisa berakhir
-      // saat append terminal masih di jalan — konsumen melihat "selesai" tanpa
-      // bukti. Best-effort: kegagalan sudah dicatat degraded oleh jurnal.
-      if (journalHandle !== null) {
-        await journalHandle.flushPending().catch(() => {})
-      }
-      const outcome = lastTurnOutcome
-      // Checkpoint harus selesai sebelum turn dianggap settle: provider/abort
-      // bisa meninggalkan perubahan berkas yang belum tercatat. Kegagalan
-      // snapshot tidak boleh menutupi outcome turn.
-      const checkpointId = await finalizeTurnCheckpoint(outcome)
-      activeTurnOrdinal = null
-      // Fase 0: tutup ledger turn dengan status terminal + id checkpoint.
-      // Urutan penting: checkpoint dulu, baru settle supaya checkpoint_id ikut
-      // tersimpan dan rewind tahu batas berkas turn ini. Sentinel "none" dari
-      // checkpoint (turn tanpa perubahan) dinormalisasi jadi null di ledger.
-      if (logicalTurn) {
-        const status =
-          outcome === "completed"
-            ? "COMPLETED"
-            : outcome === "interrupted"
-              ? "INTERRUPTED"
-              : "FAILED"
-        try {
-          settleSessionTurn(
-            sessionId,
-            logicalTurn.ordinal,
-            status,
-            checkpointId === "none" ? "none" : checkpointId,
-            cwd ?? process.cwd(),
-            { expectedEpoch },
-          )
-        } catch (error) {
-          warnLine(`turn ledger settle failed: ${(error as Error).message}`)
-        }
-        logicalTurn = null
-      }
-      // Prompt yang gagal sebelum persist (mis. provider 503) tetap harus
-      // durable; tanpa ini user tak bisa melihat/meng-undo prompt tersebut.
-      // Sukses tetap dipersist oleh pemanggil (TUI/one-shot) seperti semula.
-      if (outcome !== null && outcome !== "completed") {
-        try {
-          await persistCurrent(usage.get(modelRef.current))
-        } catch (error) {
-          warnLine(`failed-turn persist failed: ${(error as Error).message}`)
-        }
-        // Jangan biarkan run FAILED/INTERRUPTED berstatus RUNNING sampai turn
-        // berikutnya: tombstone/proses lain harus melihat terminal segera.
-        // Bungkus try/catch agar kegagalan SQLite di sini tidak pernah melewati
-        // detachUI() dan clearTurnActive() di bawahnya.
-        try {
-          markPreviousRunTerminal()
-        } catch (error) {
-          warnLine(`failed-turn run finalize failed: ${(error as Error).message}`)
-        }
-      }
-      detachUI()
-      try {
-        ;(clearTurnActive as ((cwd?: string, id?: string) => void) | undefined)?.(cwd, sessionId)
-      } catch {}
-    }
   }
 
   async function runPromptWithVerifyInner(
@@ -3793,52 +3853,40 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         )
       })
       try {
-        try {
-          // [P1 M15] SATU jalur eksekusi turn. Mode `off`/`constructed`:
-          // `session.run` dipanggil apa adanya (perilaku sebelum M15, nol
-          // overhead). Mode `owned`: lebih dulu admission M13 → Kernel, lalu
-          // `session.run` yang SAMA dieksekusi di dalam eksekusi itu dan
-          // didaftarkan ke `track()` (drain M14 menutup turn yang masih jalan).
-          // Tidak pernah dua kali: legacy run tetap SATU-SATUNYA eksekusi fisik.
-          await executionRunner.run(
-            {
-              kind: "turn",
-              schedulerSource: "cli-session",
-              authorityHeld: true,
-              ownerId: sessionId,
-              provenance: { requestedBy: "user", reason: "prompt" },
-            },
-            () =>
-              (
-                session.run as (
-                  input: string,
-                  opts?: {
-                    signal?: AbortSignal
-                    model?: string
-                    recoveryLedger?: RecoveryLedger
-                  },
-                ) => Promise<unknown>
-              )(prompt, {
-                model: modelRef.current,
-                signal: ctl.signal,
-                ...(recoveryLedger ? { recoveryLedger } : {}),
-              }),
-            { signal: ctl.signal },
-          )
-        } catch (e) {
-          // Kernel diam pada gagal/abort/timeout (turn:completed hanya sukses):
-          // adaptor merekonstruksi turn.failed/cancelled dari sini. Error asli
-          // selalu dilempar ulang — observability tak menutupi kegagalan.
-          try {
-            presentation?.noteRunSettled(e, {
-              aborted: ctl.signal.aborted,
-              parentAborted: s?.aborted === true,
-            })
-          } catch {
-            // Diagnostik adaptor tak boleh menutupi error turn.
-          }
-          throw e
-        }
+        // [P1 M15] SATU jalur eksekusi turn. Mode `off`/`constructed`:
+        // `session.run` dipanggil apa adanya (perilaku sebelum M15, nol
+        // overhead). Mode `owned`: lebih dulu admission M13 → Kernel, lalu
+        // `session.run` yang SAMA dieksekusi di dalam eksekusi itu dan
+        // didaftarkan ke `track()` (drain M14 menutup turn yang masih jalan).
+        // Tidak pernah dua kali: legacy run tetap SATU-SATUNYA eksekusi fisik.
+        // Catatan: `presentation.noteRunSettled()` dipanggil SATU kali di batas
+        // `runPromptWithVerify()` saat turn benar-benar berakhir terminal, bukan di
+        // tiap percobaan retry transien.
+        await executionRunner.run(
+          {
+            kind: "turn",
+            schedulerSource: "cli-session",
+            authorityHeld: true,
+            ownerId: sessionId,
+            provenance: { requestedBy: "user", reason: "prompt" },
+          },
+          () =>
+            (
+              session.run as (
+                input: string,
+                opts?: {
+                  signal?: AbortSignal
+                  model?: string
+                  recoveryLedger?: RecoveryLedger
+                },
+              ) => Promise<unknown>
+            )(prompt, {
+              model: modelRef.current,
+              signal: ctl.signal,
+              ...(recoveryLedger ? { recoveryLedger } : {}),
+            }),
+          { signal: ctl.signal },
+        )
       } finally {
         stopWatch()
         stopContextGuard()
@@ -4298,7 +4346,10 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
 
   // Runner dipasang ke tool sub-agen hanya saat runtime memiliki kepemilikan
   // eksekusi (mode `owned`); pada mode lain setter tidak dipanggil.
-  if (executionRunner.owns) setSubAgentExecutionRunner(executionRunner)
+  executionRunnerRef = executionRunner
+  if (!opts.allowConcurrentSession && executionRunner.owns) {
+    setSubAgentExecutionRunner(executionRunner)
+  }
 
   // ── [PHASE 6U] AUTONOMOUS SCHEDULER COMPOSITION ────────────────────────────
   //
@@ -4560,6 +4611,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         const runId = currentRunId
         const outcome = lastTurnOutcome
         currentRunId = null
+        currentRunStartedAt = undefined
         lastTurnOutcome = null
         if (outcome === "completed") completeRun(runId, cwd, { expectedEpoch })
         else if (outcome === "interrupted") interruptRun(runId, cwd, { expectedEpoch })
@@ -4567,6 +4619,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       } else if (currentRunId !== null) {
         const runId = currentRunId
         currentRunId = null
+        currentRunStartedAt = undefined
         lastTurnOutcome = null
         interruptRun(runId, cwd, { expectedEpoch })
       }
@@ -4579,8 +4632,32 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     }
   }
 
-  /** Teardown sinkron jalur sinyal (`SIGTERM`/`SIGHUP`): tutup run & lepas lease. */
+  /** Teardown sinkron jalur sinyal (`SIGTERM`/`SIGHUP`): tutup run, tulis turn.cancelled, bersihkan marker & lepas lease. */
   function finalizeRunOnSignal(): void {
+    const hadActiveRun = currentRunId !== null && lastTurnOutcome === null
+    // Selesaikan event presentasi aktif secara sinkron sebelum run ditutup agar
+    // replay di Desktop/CLI tidak meninggalkan turn.started yatim tanpa turn.cancelled.
+    if (hadActiveRun) {
+      try {
+        presentation?.noteRunSettled(new Error("signal"), {
+          aborted: true,
+          parentAborted: true,
+        })
+      } catch {}
+    }
+    try {
+      if (presentationFlushTimer !== undefined) {
+        clearTimeout(presentationFlushTimer)
+        presentationFlushTimer = undefined
+      }
+      const pendingBatch = pendingPresentationEvents.splice(0)
+      if (pendingBatch.length > 0 && !opts.presentationAppend) {
+        appendPresentationEventsSync(sessionId, cwd, pendingBatch, { expectedEpoch })
+      }
+    } catch {}
+    try {
+      clearTurnActive(cwd, sessionId)
+    } catch {}
     finalizeActiveRunSync()
     try {
       process.off("exit", cleanupWriterOnStartupFailure)
@@ -4596,7 +4673,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     } catch {}
   }
 
-  async function close(): Promise<void> {
+  async function close(closeOpts?: { keepSharedSubprocesses?: boolean }): Promise<void> {
     // [PHASE 6U] SHUTDOWN ORDERING. Stop autonomous work FIRST, before the
     // presentation layer is detached and before background jobs are killed.
     //
@@ -4636,13 +4713,15 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     // [P1 M15] Lepas DI sub-agen saat teardown: proses boleh punya beberapa sesi
     // dalam masa pakainya (test/embed), dan runner milik sesi yang sudah tutup
     // tak boleh menerima turn baru.
-    if (executionRunner.owns) setSubAgentExecutionRunner(undefined)
+    if (!opts.allowConcurrentSession && executionRunner.owns) {
+      setSubAgentExecutionRunner(undefined)
+    }
     // [P13.1] Lepas seam status runtime: setelah runtime berhenti, penyedia yang
     // menunjuk handle tertutup tak boleh presenting status basi.
-    installRuntimeStatusProvider(null)
-    // [P13.2] Lepas registrar proses: tak ada runtime aktif ⇒ tak ada pemilik
-    // proses anak yang boleh diklaim.
-    setLspProcessSupervisor(null)
+    if (!opts.allowConcurrentSession || !closeOpts?.keepSharedSubprocesses) {
+      installRuntimeStatusProvider(null)
+      setLspProcessSupervisor(null)
+    }
     try {
       await productionRuntime.stop()
     } catch {
@@ -4679,12 +4758,19 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       presentation?.dispose()
     } catch {}
     presentation = null
-    setAskApprovalHook(undefined)
-    // P2.3: lepas sink transisi task milik sesi ini (single-session).
-    setTaskTransitionSink(null)
-    // background job, MCP & LSP ditutup paralel agar teardown cepat tanpa meninggalkan yatim.
-    await killAllBackgroundJobsAsync()
-    await Promise.allSettled([mcpCloseAll(), lspCloseAll()])
+    unregisterProviderLayer(router)
+    if (opts.allowConcurrentSession) {
+      unsubScopedTaskSink?.()
+      await killBackgroundJobsForSessionAsync(sessionId)
+    } else {
+      setAskApprovalHook(undefined)
+      // P2.3: lepas sink transisi task milik sesi ini (single-session).
+      setTaskTransitionSink(null)
+      await killAllBackgroundJobsAsync()
+    }
+    if (!closeOpts?.keepSharedSubprocesses) {
+      await Promise.allSettled([mcpCloseAll(), lspCloseAll()])
+    }
     // P2.2 — lepas pagar penulis TERAKHIR (setelah scheduler berhenti, agar
     // token bersama tak dilepas sebelum stop-nya selesai; token-guarded jadi
     // urutan tak kritis). Best-effort + diam (kontrak teardown OAP-008).
@@ -4699,19 +4785,24 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     stopWriterRenewTimer()
     releaseSessionWriter(sessionId, writerToken, cwd)
     releaseDbScope()
-    try {
-      TaskStore.close(cwd ?? process.cwd())
-    } catch {}
-    // SATU-SATUNYA pause() mid-process yang tersisa: teardown sesi. stdin
-    // TTY kini mengalir seumur proses (tanpa pause per prompt) agar siklus
-    // pause→resume tak membunuh 'data' di Bun Windows; tanpa pause di sini
-    // event-loop tak pernah kering dan one-shot/exec tak pernah exit.
-    try {
-      process.stdin.setRawMode(false)
-    } catch {}
-    try {
-      process.stdin.pause()
-    } catch {}
+    // Saat `keepSharedSubprocesses` aktif (mis. evict/release/rebuild 1 sesi pada
+    // host multi-sesi), JANGAN tutup handle `tasks.db` bersama atau mem-pause stdin
+    // karena sesi lain di workspace yang sama masih memakainya.
+    if (!closeOpts?.keepSharedSubprocesses) {
+      try {
+        TaskStore.close(cwd ?? process.cwd())
+      } catch {}
+      // SATU-SATUNYA pause() mid-process yang tersisa: teardown sesi. stdin
+      // TTY kini mengalir seumur proses (tanpa pause per prompt) agar siklus
+      // pause→resume tak membunuh 'data' di Bun Windows; tanpa pause di sini
+      // event-loop tak pernah kering dan one-shot/exec tak pernah exit.
+      try {
+        process.stdin.setRawMode(false)
+      } catch {}
+      try {
+        process.stdin.pause()
+      } catch {}
+    }
   }
 
   // v7.40 (re-audit): titik tepat di mana startup dinyatakan SELESAI — semua
@@ -4829,6 +4920,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
               : lastTurnOutcome === "interrupted"
                 ? "INTERRUPTED"
                 : "RUNNING",
+        ...(currentRunStartedAt !== undefined ? { startedAt: currentRunStartedAt } : {}),
       }
     },
     // P11.1 — baca TERAKHIR-menang: self-heal menimpa lastVerify tiap

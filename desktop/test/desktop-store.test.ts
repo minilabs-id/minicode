@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { existsSync, readFileSync, rmSync } from "node:fs"
 import { resolve } from "node:path"
+import { inflateSync } from "node:zlib"
 import { isAllowedExternalUrl, stageClipboardImage } from "../src/bun/daemon-manager.ts"
 import {
   buildSessionTitlePrompt,
@@ -22,18 +23,28 @@ import {
   resolveDeviconForTool,
 } from "../src/mainview/devicons.ts"
 import {
+  clampContextMenuPosition,
   clampSidebarWidth,
   computeDraggedSidebarWidth,
   computeKeyboardSidebarWidth,
   countArchivedSessions,
+  deriveProviderIdFromBaseUrl,
   extractProviderSiteName,
   FOOTER_HIDE_ORDER,
+  formatCompactCategoryLabel,
+  formatDesktopAppVersion,
+  formatToolDuration,
   formatTranscriptTurnAnnouncement,
+  formatTurnDuration,
   formatModelDisplay,
   formatProviderDisplayName,
   groupSidebarSessions,
+  groupSubagentHierarchy,
   isSidebarNarrowViewport,
+  listArchivedSidebarSessions,
+  summarizeTurnFooter,
   buildTurnDisplayBlocks,
+  resolveRunningBannerView,
   resolveSidebarSessionTitle,
   selectHiddenFooterIds,
   SIDEBAR_DEFAULT_WIDTH,
@@ -51,16 +62,25 @@ import {
   applyAskSettledToStore,
   applyDomainEventToStore,
   applyLiveDeltaToStore,
+  applyReplayBatchToStore,
   collectPromptHistory,
   compactDesktopCategory,
   createInitialDesktopStore,
+  dropOptimisticUserTurn,
+  findLatestRunningTurn,
   findTurnActivity,
   hydrateFromSessionState,
   markDaemonDisconnectedInStore,
+  pruneEmptyFailedTurnsAfterReplay,
   pushOptimisticUserTurn,
+  reconcileLiveRunState,
+  reconcileReplayedRunningTurns,
+  removeTurnById,
   resetForReplay,
+  resolveActiveRunStartedAt,
   setStreamPhase,
   summarizeToolGroup,
+  turnHasVisibleWork,
   type DesktopActivityItem,
 } from "../src/mainview/store.ts"
 
@@ -550,12 +570,82 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain('id="p-add"')
     expect(mainTs).toContain('id="p-cancel-edit"')
     expect(mainTs).toContain('id="p-save"')
+    expect(mainTs).toContain('id="p-url"')
+    expect(mainTs).toContain('id="p-key"')
+    expect(mainTs).toContain('for="p-url">Base URL</label>')
+    expect(mainTs).toContain('for="p-key">API Key</label>')
+    expect(mainTs).toContain('auth: "apikey"')
+    expect(mainTs).toContain("const isProviderFormVisible = providerFormOpen || Boolean(editingProviderId)")
+    expect(mainTs).not.toContain("data-p-auth")
+    expect(mainTs).not.toContain('id="p-id"')
+    expect(mainTs).not.toContain('id="p-models"')
+    expect(mainTs).toContain('isEn ? `Remove provider ${provLabel}?` : `Hapus provider ${provLabel}?`')
     expect(mainTs).toContain('data-rm-prov=')
     expect(css).toContain(".model-search-control")
     expect(css).toContain(".model-search-toggle")
+    expect(css).toContain(".settings-version-value")
+    expect(css).toContain(".provider-form")
+    expect(css).toContain(".provider-field")
+    expect(css).toContain(".provider-form-error")
+    expect(css).not.toContain(".provider-auth")
+    expect(mainTs).toContain('class="provider-form-error" role="alert"')
+    expect(mainTs).toContain("workModeBeforeUnrestricted")
+    expect(
+      mainTs.slice(
+        mainTs.indexOf("async function togglePermissionMode"),
+        mainTs.indexOf("type SettingsTab"),
+      ),
+    ).toContain("workModeBeforeUnrestricted")
+
+    // ID provider diturunkan otomatis dari Base URL termasuk localhost/IP.
+    expect(deriveProviderIdFromBaseUrl("https://api.openai.com/v1")).toBe("openai")
+    expect(deriveProviderIdFromBaseUrl("https://openrouter.ai/api/v1")).toBe("openrouter")
+    expect(deriveProviderIdFromBaseUrl("http://localhost:11434/v1")).toBe("localhost-11434")
+    expect(deriveProviderIdFromBaseUrl("http://127.0.0.1:8000/v1")).toBe("127-0-0-1-8000")
+    expect(deriveProviderIdFromBaseUrl("   ")).toBe("")
+
+    // Tab Umum (workspace) menampilkan versi aplikasi Desktop dalam bahasa id/en.
+    expect(formatDesktopAppVersion("0.70.4")).toBe("v0.70.4")
+    expect(formatDesktopAppVersion("V0.70.4")).toBe("v0.70.4")
+    expect(formatDesktopAppVersion("  ")).toBe("—")
+    expect(formatDesktopAppVersion(undefined)).toBe("—")
+    expect(mainTs).toContain('isEn ? "App version" : "Versi aplikasi"')
+    expect(mainTs).toContain('id="settings-app-version"')
+    expect(mainTs).toContain('id="settings-app-version-meta"')
+    // Mode Bebas (unrestricted) langsung aktif 1 klik tanpa wizard konfirmasi/tambah folder.
+    expect(mainTs).toContain('if (permissionMode === "unrestricted") {\n          await applyUnrestrictedMode()')
+    expect(mainTs).not.toContain("data-activate-unrestricted")
+    expect(mainTs).not.toContain("data-continue-unrestricted")
+    expect(mainTs).not.toContain("data-grant-access")
+    const bunTs = readFileSync(resolve(import.meta.dir, "..", "src", "bun", "index.ts"), "utf8")
+    expect(bunTs).toContain("appVersion: desktopAppVersion")
+    expect(bunTs).toContain("currentVersion")
+
+    // Fallback tipe Electrobun untuk checkout CI bersih tetap mencakup Updater & release.
+    const bunTypes = readFileSync(resolve(import.meta.dir, "..", "types", "electrobun", "bun.d.ts"), "utf8")
+    const idxTypes = readFileSync(resolve(import.meta.dir, "..", "types", "electrobun", "index.d.ts"), "utf8")
+    expect(bunTypes).toContain("export const Updater:")
+    expect(bunTypes).toContain("version(): Promise<string>")
+    expect(idxTypes).toContain("release?: Record<string, unknown>")
+
+    // Klik kanan native custom: cegah menu browser, dukung posisi aman viewport & menu kontekstual.
+    const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
+    expect(html).toContain('id="app-context-menu" class="ctx-menu hidden" role="menu" tabindex="-1"')
+    expect(mainTs).toContain('document.addEventListener("contextmenu"')
+    expect(mainTs).toContain('elContextMenu.addEventListener("mousedown"')
+    expect(mainTs).toContain("buildContextMenuItems")
+    expect(mainTs).toContain("attachClipboardImageBlob")
+    expect(mainTs).toContain("insertComposerPastedText")
+    expect(css).toContain(".ctx-menu")
+    expect(css).toMatch(/\.ctx-menu\s*\{[^}]*z-index:\s*80;/s)
+    expect(css).toContain(".ctx-menu-item")
+    expect(clampContextMenuPosition(100, 120, 180, 140, 1280, 720)).toEqual({ left: 100, top: 120 })
+    expect(clampContextMenuPosition(1250, 700, 180, 140, 1280, 720)).toEqual({ left: 1070, top: 560 })
+    expect(clampContextMenuPosition(4, 4, 180, 140, 200, 160)).toEqual({ left: 8, top: 8 })
   })
 
-  test("kontrak composer: semua berkas, copy/undo prompt, dan pemulihan saat turn gagal", () => {
+  test("kontrak composer: semua berkas, copy/undo prompt, pemulihan turn gagal bersih, & bebas [replay]", () => {
+    const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
     const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
     const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
     const recovery = mainTs.slice(
@@ -563,6 +653,7 @@ describe("Webview store reducer", () => {
       mainTs.indexOf("async function submitComposer"),
     )
 
+    expect(html).toContain('id="failure-banner"')
     expect(mainTs).toContain("rpc.request.pickFiles({ sid })")
     expect(mainTs).toContain("rpc.request.discardAttachment({ sid: file.sid, selectionId: file.selectionId })")
     expect(mainTs).toContain("attachmentSelectionIds: files.map((file) => file.selectionId)")
@@ -570,15 +661,91 @@ describe("Webview store reducer", () => {
     expect(mainTs).not.toContain("filePaths: files")
     expect(mainTs).toContain('data-copy-prompt="${turn.turnId}"')
     expect(mainTs).toContain('data-undo-prompt="${turnOrdinal}"')
+    expect(mainTs).toContain('data-continue-turn="${turn.turnId}"')
+    expect(mainTs).toContain("data-outage-stop")
+    expect(mainTs).toContain("data-failure-retry")
+    expect(mainTs).toContain("data-failure-dismiss")
+    expect(mainTs).toContain("dropOptimisticUserTurn(state)")
+    expect(mainTs).not.toContain("markOptimisticPromptFailed")
     expect(mainTs).not.toContain("data-reuse-prompt")
+    expect(mainTs).not.toContain('class="badge-prov"')
     expect(mainTs).toContain('restorePromptToComposer(res.prompt, [], true)')
     expect(mainTs).toContain("recovery.restored = true")
     expect(mainTs).toContain("turn.promptRestored = true")
     expect(recovery).toContain('type === "turn.completed" || recovery.restored')
-    expect(recovery).toContain("turn.assistantText.trim().length > 0 || turn.activities.length > 0")
+    expect(recovery).toContain("turnHasVisibleWork(turn)")
+    expect(recovery).toContain("removeTurnById(state, turnId)")
     expect(recovery).toContain("restorePromptToComposer(prompt, recovery.attachments)")
+    expect(css).toContain(".failure-banner")
+    expect(css).toContain(".turn-continue-btn")
     expect(css).toMatch(/\.user-prompt-actions\s*\{[^}]*display:\s*flex;/s)
     expect(css).toMatch(/\.user-prompt-action\s*\{[^}]*background:\s*transparent;/s)
+
+    // Uji unit store: turn gagal kosong (429/cancel) dibuang saat replay, kerja partial tetap utuh,
+    // dan kegagalan kosong paling akhir dipindahkan ke 1 failureBanner.
+    const st = createInitialDesktopStore()
+    st.lang = "en"
+    applyDomainEventToStore(st, 1, "REPLAY", { type: "user.message", turnId: 0, text: "lanjut" })
+    applyDomainEventToStore(st, 2, "REPLAY", { type: "turn.started", turnId: 0 })
+    applyDomainEventToStore(st, 3, "REPLAY", {
+      type: "turn.failed",
+      turnId: 0,
+      error: { cause: "provider", message: "HTTP 429 Too Many Requests" },
+    })
+    applyDomainEventToStore(st, 4, "REPLAY", { type: "user.message", turnId: 1, text: "kerjakan semua" })
+    applyDomainEventToStore(st, 5, "REPLAY", { type: "turn.started", turnId: 1 })
+    applyDomainEventToStore(st, 6, "REPLAY", {
+      type: "tool.started",
+      turnId: 1,
+      toolCallId: "tc-1",
+      identity: { name: "read_file", qualified: "read_file" },
+    })
+    applyDomainEventToStore(st, 7, "REPLAY", {
+      type: "tool.completed",
+      turnId: 1,
+      toolCallId: "tc-1",
+      summary: "ok",
+    })
+    applyDomainEventToStore(st, 8, "REPLAY", {
+      type: "turn.failed",
+      turnId: 1,
+      error: { cause: "provider", message: "HTTP 502 Bad Gateway" },
+    })
+    applyDomainEventToStore(st, 9, "REPLAY", { type: "user.message", turnId: 2, text: "lanjut" })
+    applyDomainEventToStore(st, 10, "REPLAY", { type: "turn.started", turnId: 2 })
+    applyDomainEventToStore(st, 11, "REPLAY", {
+      type: "turn.failed",
+      turnId: 2,
+      error: { cause: "provider", message: "HTTP 429 Too Many Requests" },
+    })
+
+    expect(st.turns).toHaveLength(3)
+    expect(turnHasVisibleWork(st.turns[0]!)).toBe(false)
+    expect(turnHasVisibleWork(st.turns[1]!)).toBe(true)
+    expect(turnHasVisibleWork(st.turns[2]!)).toBe(false)
+
+    setStreamPhase(st, "live")
+    // Dua turn 429 kosong terbuang; turn yang sempat jalan read_file tetap dipertahankan; error terakhir pindah ke banner.
+    expect(st.turns).toHaveLength(1)
+    expect(st.turns[0]!.turnId).toBe(1)
+    expect(st.failureBanner?.prompt).toBe("lanjut")
+    expect(st.failureBanner?.canRetry).toBe(true)
+
+    // dropOptimisticUserTurn & removeTurnById menjaga daftar bersih.
+    const opt = pushOptimisticUserTurn(st, "gagal kirim")
+    expect(st.turns).toHaveLength(2)
+    dropOptimisticUserTurn(st)
+    expect(st.turns).toHaveLength(1)
+    expect(removeTurnById(st, opt.turnId)).toBe(false)
+
+    // pruneEmptyFailedTurnsAfterReplay pada cancel kosong tanpa error tidak memunculkan banner merah.
+    const stCancel = createInitialDesktopStore()
+    applyDomainEventToStore(stCancel, 1, "REPLAY", { type: "user.message", turnId: 0, text: "batal" })
+    applyDomainEventToStore(stCancel, 2, "REPLAY", { type: "turn.started", turnId: 0 })
+    applyDomainEventToStore(stCancel, 3, "REPLAY", { type: "turn.cancelled", turnId: 0, reason: "user" })
+    pruneEmptyFailedTurnsAfterReplay(stCancel)
+    expect(stCancel.turns).toHaveLength(0)
+    expect(stCancel.failureBanner).toBeNull()
   })
 
   test("Devicon resolver, aset SVG lokal, dan ikon aplikasi terpasang lengkap", () => {
@@ -606,8 +773,43 @@ describe("Webview store reducer", () => {
     }
     expect(existsSync(resolve(import.meta.dir, "..", "src", "mainview", "icons", "app-icon.svg"))).toBe(true)
     expect(existsSync(resolve(import.meta.dir, "..", "assets", "icon.png"))).toBe(true)
+    expect(existsSync(resolve(import.meta.dir, "..", "assets", "icon.ico"))).toBe(true)
     const appSvg = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "icons", "app-icon.svg"), "utf8")
     expect(appSvg.match(/<rect\b/g)?.length).toBe(62)
+
+    // Verifikasi ikon Windows: ICO multi-resolusi 7 ukuran & PNG 512x512 frameless transparan.
+    const icoBuf = readFileSync(resolve(import.meta.dir, "..", "assets", "icon.ico"))
+    expect(icoBuf.readUInt16LE(0)).toBe(0)
+    expect(icoBuf.readUInt16LE(2)).toBe(1)
+    const icoCount = icoBuf.readUInt16LE(4)
+    expect(icoCount).toBe(7)
+    const icoSizes: number[] = []
+    for (let i = 0; i < icoCount; i++) {
+      const w = icoBuf[6 + i * 16]!
+      icoSizes.push(w === 0 ? 256 : w)
+    }
+    expect(icoSizes).toEqual([16, 24, 32, 48, 64, 128, 256])
+
+    const pngBuf = readFileSync(resolve(import.meta.dir, "..", "assets", "icon.png"))
+    expect(pngBuf.readUInt32BE(16)).toBe(512)
+    expect(pngBuf.readUInt32BE(20)).toBe(512)
+    expect(pngBuf[25]).toBe(6) // RGBA
+    let off = 8
+    const idat: Buffer[] = []
+    while (off < pngBuf.length) {
+      const len = pngBuf.readUInt32BE(off)
+      const type = pngBuf.subarray(off + 4, off + 8).toString("ascii")
+      if (type === "IDAT") idat.push(pngBuf.subarray(off + 8, off + 8 + len))
+      off += 12 + len
+    }
+    const rawPng = inflateSync(Buffer.concat(idat))
+    // Sudut kiri-atas (0,0) dan kanan-bawah (511,511) wajib 100% transparan (tanpa bingkai gelap).
+    expect(rawPng[1 + 3]).toBe(0)
+    const lastRowOff = 511 * (512 * 4 + 1)
+    expect(rawPng[lastRowOff + 1 + 511 * 4 + 3]).toBe(0)
+
+    const electrobunCfg = readFileSync(resolve(import.meta.dir, "..", "electrobun.config.ts"), "utf8")
+    expect(electrobunCfg).toContain('icon: "assets/icon.ico"')
   })
 
   test("formatProviderDisplayName mengambil nama web ringkas dan footer bersembunyi bertahap tanpa wrap", () => {
@@ -696,13 +898,14 @@ describe("Webview store reducer", () => {
   })
 
   test("custom top bar, window controls, dan sidebar resizable mematuhi batas ukuran serta flat style", () => {
-    expect(SIDEBAR_DEFAULT_WIDTH).toBe(280)
+    expect(SIDEBAR_DEFAULT_WIDTH).toBe(312)
     expect(SIDEBAR_NARROW_BREAKPOINT).toBe(780)
     for (const width of [960, 781, 780]) expect(isSidebarNarrowViewport(width)).toBe(false)
     for (const width of [779, 680, 560, 420, 360]) expect(isSidebarNarrowViewport(width)).toBe(true)
     expect(clampSidebarWidth(100, 1280)).toBe(SIDEBAR_MIN_WIDTH)
     expect(clampSidebarWidth(600, 1280)).toBe(SIDEBAR_MAX_WIDTH)
     expect(clampSidebarWidth(420, 800)).toBe(384)
+    expect(clampSidebarWidth(340, 0)).toBe(340)
     expect(clampSidebarWidth(Number.NaN, 1280)).toBe(SIDEBAR_DEFAULT_WIDTH)
 
     expect(computeDraggedSidebarWidth(110, 1280, 290)).toEqual({
@@ -740,7 +943,7 @@ describe("Webview store reducer", () => {
     expect(html).toContain('role="separator"')
     expect(html).toContain('aria-valuemin="180"')
     expect(html).toContain('aria-valuemax="440"')
-    expect(html).toContain('aria-valuenow="280"')
+    expect(html).toContain('aria-valuenow="312"')
     expect(html).toContain('tabindex="0"')
     expect(mainTs).toContain('addEventListener("keydown"')
     expect(mainTs).toContain('setAttribute("aria-valuenow"')
@@ -760,11 +963,13 @@ describe("Webview store reducer", () => {
 
     expect(mainTs).toContain("STORAGE_SIDEBAR_WIDTH")
     expect(mainTs).toContain("STORAGE_SIDEBAR_OPEN")
+    expect(mainTs).toContain("saveUiPrefs")
     expect(mainTs).toContain("windowAction")
     expect(mainTs).toContain("windowState")
 
     expect(bunTs).toContain('titleBarStyle: "hiddenInset"')
     expect(bunTs).toContain("windowAction")
+    expect(bunTs).toContain("saveUiPrefs")
   })
 
   test("Inter Variable lokal, palet anti-halation, micro-physics, dan container elasticity terpasang", () => {
@@ -786,6 +991,8 @@ describe("Webview store reducer", () => {
     }
 
     expect(css).toContain('"Inter Variable"')
+    expect(css).toContain('format("woff2")')
+    expect(css).not.toContain("woff2-variations")
     expect(css).toContain("font-optical-sizing: auto;")
     expect(css).toContain('"cv02" 1, "cv03" 1, "cv04" 1, "cv11" 1')
     expect(css).toContain("text-wrap: pretty;")
@@ -1118,29 +1325,83 @@ describe("Webview store reducer", () => {
     )
     expect(englishGroup.map((g) => g.label)).toEqual(["english"])
 
+    // knownWorkspaces memastikan proyek baru/aktif yang belum bersesi tetap muncul di sidebar.
+    const withEmptyProjects = groupSidebarSessions(list, "", now, {
+      currentCwd: "C:/work/baru",
+      knownWorkspaces: ["C:/work/baru", "C:/work/project", "C:/work/kosong-lain"],
+    })
+    expect(withEmptyProjects.map((g) => [g.label, g.current, g.items.length])).toEqual([
+      ["baru", true, 0],
+      ["project", false, 2],
+      ["kosong-lain", false, 0],
+    ])
+    // Saat ada query pencarian, proyek kosong tidak ikut mengotori hasil cari.
+    const searchWithKnown = groupSidebarSessions(list, "baru", now, {
+      currentCwd: "C:/work/baru",
+      knownWorkspaces: ["C:/work/baru", "C:/work/kosong-lain"],
+    })
+    expect(searchWithKnown.map((g) => g.label)).toEqual(["project"])
+
+    // Sesi arsip dipisahkan tersendiri dengan nama proyeknya.
+    const archivedOnly = listArchivedSidebarSessions(list, { lang: "id" })
+    expect(archivedOnly.map((s) => [s.sid, s.projectLabel])).toEqual([["a", "project"]])
+
+    // Proyek non-aktif yang semua sesinya diarsipkan tidak tampil sebagai proyek kosong "0" di atas.
+    const archivedOnlyProject = groupSidebarSessions(
+      [{ sid: "arch-1", updatedAt: now, cwd: "C:/work/arsip-saja", archived: true, preview: "lama" }],
+      "",
+      now,
+      { currentCwd: "C:/work/aktif", knownWorkspaces: ["C:/work/aktif", "C:/work/arsip-saja"] },
+    )
+    expect(archivedOnlyProject.map((g) => g.label)).toEqual(["aktif"])
+
+    // Durasi sub-detik tidak tampil `0s`.
+    expect(formatToolDuration(42)).toBe("42ms")
+    expect(formatToolDuration(2_500)).toBe("2s")
+    expect(formatTurnDuration(450)).toBe("<1s")
+    expect(formatTurnDuration(12_000)).toBe("12s")
+
     const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
     const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
     const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
     expect(html).toContain('id="sb-add-project"')
+    expect(html).toContain("bi-folder-plus")
     expect(html).toContain('id="sb-search-toggle"')
     expect(mainTs).toContain('"chevron-down"')
     expect(html).not.toContain('class="sb-menu repo-menu')
     expect(html).not.toContain('id="tb-repo"')
-    expect(mainTs).toContain('data-sb-act="${pinAction}"')
-    expect(mainTs).toContain('data-sb-act="${archiveAction}"')
-    expect(mainTs).toContain('data-sb-act="delete"')
+    expect(mainTs).not.toContain("sb-sess-actions")
+    expect(mainTs).toContain('biIcon("pin-angle-fill", "sb-sess-pin")')
+    expect(mainTs).toContain("sb-archived-section")
+    expect(mainTs).toContain("sb-archived-list")
+    expect(mainTs).toContain("removeRecentWorkspace")
+    expect(mainTs).toContain("minicode.desktop.collapsedProjects")
+    expect(mainTs).toContain("openConfirmModal")
+    expect(mainTs).not.toContain("window.confirm(")
+    expect(mainTs).toContain("rpc.request.openWorkspace({ cwd: sessionCwd, resumeId: sid })")
+    expect(mainTs).toContain('label: isEn ? "Open this project" : "Buka proyek ini"')
+    expect(mainTs).toContain("applyReplayBatchToStore")
+    expect(mainTs).toContain("activeSwitchEpoch")
+    expect(mainTs).toContain("setSidebarLoadingTarget")
+    expect(mainTs).toContain("schedulePostSnapshotTranscriptRender")
+    expect(html).toContain('id="confirm-backdrop"')
+    expect(css).toContain("-webkit-text-fill-color: transparent;")
+    expect(css).toContain(".sb-sess-item.loading")
     expect(mainTs).toContain('data-project-toggle="${escapeHtml(g.key)}"')
     expect(mainTs).toContain('data-project-add="${escapeHtml(g.path)}"')
     expect(mainTs).toContain("if (sessions) sessions.hidden = collapsed")
     expect(mainTs).toContain('projectBtn.setAttribute("aria-expanded", String(!collapsed))')
     expect(mainTs).toContain("const currentHasPrompt =")
-    expect(mainTs).toContain("if (!hasPrompt && !(s.sid === curSid && currentHasPrompt)) continue")
+    expect(mainTs).toContain("if (!hasPrompt && !cliAlive && !(s.sid === curSid && currentHasPrompt)) continue")
     expect(mainTs).not.toContain("Proses berjalan")
     expect(mainTs).not.toContain("Berjalan di latar")
-    expect(mainTs).toContain("sb-sess-action")
     expect(css).toMatch(/\.sb-settings-btn\s*\{[^}]*background:\s*transparent;/s)
     expect(css).toMatch(/\.sb-settings-btn:hover \.bi-icon\s*\{[^}]*color:\s*var\(--text-strong\);/s)
-    expect(css).toMatch(/\.sb-sess-item\.active\s*\{[^}]*background:\s*transparent;[^}]*color:\s*var\(--text-strong\);/s)
+    expect(css).toMatch(/\.sb-sess-item\.active\s*\{[^}]*background:\s*var\(--surface\);[^}]*color:\s*var\(--text-strong\);/s)
+    expect(css).toMatch(/\.sb-project-sessions\s*\{[^}]*padding-left:\s*16px;/s)
+    expect(css).toContain(".sb-sess-item.running .sb-sess-title")
+    expect(css).not.toContain("#sb-add-project {")
+    expect(css).not.toContain(".sb-sess-actions")
     expect(mainTs).toContain('s.running ? "running" : ""')
     expect(mainTs).toContain('biIcon("stars", "act-chip-status subagent-sparkle"')
     expect(mainTs).toContain('"act-chip-status subagent-sparkle"')
@@ -1153,7 +1414,24 @@ describe("Webview store reducer", () => {
     expect(css).toMatch(/\.f-workmode\.build:hover[\s\S]*?color:\s*var\(--text-strong\);/)
     expect(css).toMatch(/\.act-chip:not\(:disabled\):hover,[\s\S]*?\{[^}]*color:\s*var\(--text-strong\);/s)
     expect(css).toMatch(/\.turn-footer\s*\{[^}]*justify-content:\s*flex-start;[^}]*flex-wrap:\s*nowrap;/s)
-    expect(css).toMatch(/\.turn-act-block\s*\+\s*\.assistant-md\s*,\s*\.narrative-footer\s*\+\s*\.assistant-md\s*\{[^}]*margin-top:\s*calc\(var\(--space-6\)\s*\+\s*var\(--space-2\)\);/s)
+    expect(css).toMatch(/\.turn-act-block\s*\+\s*\.assistant-md\s*\{[^}]*margin-top:\s*var\(--space-3\);/s)
+    expect(css).not.toContain(".narrative-footer")
+    expect(css).not.toContain(".act-strip-dur")
+    expect(mainTs).not.toContain("renderNarrativeDurationHtml")
+    expect(mainTs).toContain("summarizeToolGroup(cluster.rootTools)")
+    expect(mainTs).toContain("expandedClusterFilters.clear()")
+    expect(mainTs).toContain("expandedActivityDetails.clear()")
+    expect(mainTs).toContain('biIcon(wm === "BUILD" ? "code" : "chat-right")')
+    expect(html).toContain("bi-chat-right")
+    expect(mainTs).toContain("renderRunningBanner")
+    expect(mainTs).not.toContain("act-chip-live-dot")
+    expect(mainTs).not.toContain("turn-live-dot")
+    expect(html).toContain('id="running-banner" class="running-banner hidden"')
+    expect(css).toContain(".running-banner-text")
+    expect(css).toContain("running-shimmer-sweep")
+    expect(css).not.toContain("live-dot-pulse")
+    expect(css).toMatch(/prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.running-banner-text\s*\{[^}]*animation:\s*none;/)
+    expect(mainTs).toContain('isEn ? "Copy" : "Salin"')
     expect(css).toMatch(/\.md-p,\s*\.md-list,\s*\.md-quote\s*\{[^}]*text-align:\s*left;[^}]*text-wrap:\s*pretty;/s)
     expect(html).toContain('class="bi bi-play-fill bi-icon"')
     expect(mainTs).toContain('turn.status !== "running" && turn.assistantText.trim().length > 0')
@@ -1161,7 +1439,7 @@ describe("Webview store reducer", () => {
     expect(mainTs).not.toContain("s-pick-cwd")
     expect(mainTs).toContain("Sematkan sesi")
     expect(mainTs).toContain("Arsipkan sesi")
-    expect(mainTs).toContain("Konfirmasi hapus")
+    expect(mainTs).toContain("Hapus sesi")
     // Status dan kontrol layanan latar tetap mudah dikenali.
     expect(mainTs).toContain("data-daemon-action")
     expect(mainTs).toContain("Background service")
@@ -1169,8 +1447,8 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain("Hentikan daemon latar?")
     expect(mainTs).toContain("Stop the background daemon?")
     expect(mainTs).not.toContain("side-daemon")
-    expect(css).toContain(".sb-sess-actions")
-    expect(css).toMatch(/\.sb-sess-item:hover \.sb-sess-actions,[\s\S]*?\.sb-sess-item:focus-within \.sb-sess-actions/)
+    expect(css).toContain(".sb-archived-section")
+    expect(css).toContain(".sb-archived-list")
     expect(css).toMatch(/\.sb-project-head:hover \.sb-project-add,[\s\S]*?\.sb-project-head:focus-within \.sb-project-add/)
     expect(css).toContain(".sb-sessions-head")
     expect(css).toContain(".sb-head-icon-btn")
@@ -1393,5 +1671,515 @@ describe("Webview store reducer", () => {
     expect(stPhase1.live?.contextWindow).toBe(200_000)
     expect(stPhase1.live?.usage.cost).toBe(0.045)
     expect(stPhase1.live?.usage.cacheReadTokens).toBe(80)
+  })
+})
+
+
+describe("Rekap tool & footer turn tunggal", () => {
+  const mkItem = (
+    id: string,
+    name: string,
+    status: DesktopActivityItem["status"],
+    tsStart: number,
+    extra: Partial<DesktopActivityItem> = {},
+  ): DesktopActivityItem => ({
+    toolCallId: id,
+    name,
+    qualified: name,
+    status,
+    tsStart,
+    receiptPaths: [],
+    childCount: 0,
+    ...extra,
+  })
+
+  test("tool.started mengunci waktu narasi sebelumnya", () => {
+    const st = createInitialDesktopStore()
+    resetForReplay(st, "live")
+    applyDomainEventToStore(st, 1, "LIVE", { type: "turn.started", turnId: 1, ts: 1000 })
+    applyLiveDeltaToStore(st, { sid: "x", turnId: 1, textDelta: "langkah satu" })
+    applyDomainEventToStore(st, 2, "LIVE", {
+      type: "tool.started",
+      turnId: 1,
+      ts: 1500,
+      toolCallId: "t1",
+      identity: { origin: "builtin", name: "bash", qualified: "bash" },
+      argsSummary: {},
+    })
+    const seg = st.turns[0]!.segments.find((s) => s.kind === "text")
+    expect(seg && seg.kind === "text" ? seg.completedAt : undefined).toBe(1500)
+  })
+
+  test("label kategori mengikuti bahasa UI", () => {
+    expect(formatCompactCategoryLabel("read", "id")).toBe("baca")
+    expect(formatCompactCategoryLabel("command", "id")).toBe("perintah")
+    expect(formatCompactCategoryLabel("read", "en")).toBe("read")
+    expect(formatCompactCategoryLabel("other", "id")).toBe("lainnya")
+  })
+
+  test("groupSubagentHierarchy menaruh anak di bawah induknya dan yatim di grup akhir", () => {
+    const groups = groupSubagentHierarchy(
+      [mkItem("s2", "delegate_task", "completed", 50), mkItem("s1", "delegate_task", "completed", 10)],
+      [
+        mkItem("c1", "grep", "completed", 20, { parentToolCallId: "s1" }),
+        mkItem("c2", "read_file", "completed", 60, { parentToolCallId: "s2" }),
+        mkItem("c3", "bash", "completed", 70, { parentToolCallId: "hilang" }),
+      ],
+    )
+    expect(groups.map((g) => g.parent?.toolCallId ?? null)).toEqual(["s1", "s2", null])
+    expect(groups[0]!.children.map((c) => c.toolCallId)).toEqual(["c1"])
+    expect(groups[1]!.children.map((c) => c.toolCallId)).toEqual(["c2"])
+    expect(groups[2]!.children.map((c) => c.toolCallId)).toEqual(["c3"])
+  })
+
+  test("summarizeTurnFooter: durasi, berkas unik diubah, dan label live", () => {
+    const st = createInitialDesktopStore()
+    resetForReplay(st, "live")
+    applyDomainEventToStore(st, 1, "LIVE", { type: "turn.started", turnId: 1, ts: 1000 })
+    const turn = st.turns[0]!
+    turn.activities.push(
+      mkItem("e1", "edit", "completed", 1100, { receiptPaths: ["a.ts"] }),
+      mkItem("e2", "write_file", "completed", 1200, { target: "a.ts" }),
+      mkItem("e3", "edit", "failed", 1300, { target: "b.ts" }),
+      mkItem("e4", "todo_write", "completed", 1400, { target: "todo" }),
+      mkItem("r1", "bash", "running", 1500, { target: "bun test" }),
+    )
+    const live = summarizeTurnFooter(turn, "en")
+    expect(live.editedFileCount).toBe(1)
+    expect(live.liveLabel).toBe("Running bash · bun test")
+    expect(summarizeTurnFooter(turn, "id").liveLabel).toBe("Menjalankan bash · bun test")
+
+    turn.activities.pop()
+    turn.segments.push({ kind: "thinking", id: "th", text: "x", expanded: false })
+    expect(summarizeTurnFooter(turn, "id").liveLabel).toBe("Berpikir…")
+    turn.segments.push({ kind: "text", id: "tx", text: "y" })
+    expect(summarizeTurnFooter(turn, "en").liveLabel).toBe("Writing response…")
+
+    turn.status = "completed"
+    turn.endedAt = 4000
+    expect(summarizeTurnFooter(turn, "en").durationMs).toBe(3000)
+  })
+
+  test("applyReplayBatchToStore memproses batch replay identik dengan event individual", () => {
+    const batchStore = createInitialDesktopStore()
+    const singleStore = createInitialDesktopStore()
+    resetForReplay(batchStore, "replay", "sid-b")
+    resetForReplay(singleStore, "replay", "sid-b")
+    const events = [
+      { seq: 1, provenance: "REPLAY", event: { type: "user.message", turnId: 1, ts: 1000, text: "halo" } },
+      { seq: 2, provenance: "REPLAY", event: { type: "turn.started", turnId: 1, ts: 1001 } },
+      { seq: 3, provenance: "REPLAY", event: { type: "model.completed", turnId: 1, ts: 1500, text: "jawaban" } },
+      { seq: 4, provenance: "REPLAY", event: { type: "turn.completed", turnId: 1, ts: 1501, summary: { durationMs: 500 } } },
+    ]
+    applyReplayBatchToStore(batchStore, events)
+    for (const e of events) applyDomainEventToStore(singleStore, e.seq, e.provenance, e.event)
+    setStreamPhase(batchStore, "live")
+    setStreamPhase(singleStore, "live")
+    expect(batchStore.turns).toHaveLength(1)
+    expect(batchStore.turns[0]!.userPrompt).toBe(singleStore.turns[0]!.userPrompt)
+    expect(batchStore.turns[0]!.assistantText).toBe("jawaban")
+    expect(batchStore.lastSeq).toBe(4)
+  })
+
+  test("replay turn.started yatim (CLI tutup paksa) tidak memalsukan RUNNING & rekonsiliasi aman terhadap race hydrate", () => {
+    const makeIdleDto = (sid: string): Parameters<typeof hydrateFromSessionState>[1] => ({
+      daemon: { alive: true, cwd: "/tmp/p", port: 9999, incarnation: "inc", pid: 100, connected: true },
+      live: {
+        sid,
+        cwd: "/tmp/p",
+        workMode: "DISCUSS",
+        permissionMode: "auto",
+        model: "fake::m",
+        contextTokens: 0,
+        contextWindow: 128_000,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        runState: { runId: null, status: null },
+        toolsCount: 0,
+        openApprovals: [],
+        openAsks: [],
+        startupNotices: [],
+      },
+      messages: [],
+      turns: [],
+      usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null },
+      lang: "id",
+    })
+
+    // Jalur 1: hydrate dulu → replay turn.started + tool.started tanpa terminal event → streamPhase("live").
+    const st1 = createInitialDesktopStore()
+    hydrateFromSessionState(st1, makeIdleDto("sid-cli-dead"))
+    resetForReplay(st1, "replay", "sid-cli-dead")
+    applyReplayBatchToStore(st1, [
+      { seq: 1, provenance: "REPLAY", event: { type: "user.message", turnId: 1, ts: 1000, text: "halo" } },
+      { seq: 2, provenance: "REPLAY", event: { type: "turn.started", turnId: 1, ts: 1001 } },
+      {
+        seq: 3,
+        provenance: "REPLAY",
+        event: { type: "tool.started", turnId: 1, ts: 1005, toolCallId: "tc-1", identity: { name: "bash" } },
+      },
+    ])
+    // Replay tidak boleh menimpa runState otoritatif daemon menjadi RUNNING.
+    expect(st1.live?.runState.status).toBeNull()
+    setStreamPhase(st1, "live")
+    expect(st1.live?.runState.status).toBeNull()
+    expect(st1.turns).toHaveLength(1)
+    expect(st1.turns[0]!.status).toBe("interrupted")
+    expect(st1.turns[0]!.activities[0]!.status).toBe("interrupted")
+
+    // Jalur 2 (race condition loopback TCP): replay + streamPhase("live") tiba SEBELUM hydrateFromSessionState!
+    const st2 = createInitialDesktopStore()
+    resetForReplay(st2, "replay", "sid-cli-race")
+    applyReplayBatchToStore(st2, [
+      { seq: 1, provenance: "REPLAY", event: { type: "user.message", turnId: 1, ts: 2000, text: "cek" } },
+      { seq: 2, provenance: "REPLAY", event: { type: "turn.started", turnId: 1, ts: 2001 } },
+    ])
+    setStreamPhase(st2, "live")
+    hydrateFromSessionState(st2, makeIdleDto("sid-cli-race"))
+    expect(st2.live?.runState.status).toBeNull()
+    expect(st2.turns[0]!.status).toBe("interrupted")
+
+    // Jalur 3: bila daemon memang RUNNING sungguhan, replay mempertahankan turn tetap running.
+    const st3 = createInitialDesktopStore()
+    const runningDto = makeIdleDto("sid-live-running")
+    runningDto.live.runState = { runId: "run_1", status: "RUNNING" }
+    hydrateFromSessionState(st3, runningDto)
+    resetForReplay(st3, "replay", "sid-live-running")
+    applyReplayBatchToStore(st3, [
+      { seq: 1, provenance: "REPLAY", event: { type: "user.message", turnId: 1, ts: 3000, text: "jalan" } },
+      { seq: 2, provenance: "REPLAY", event: { type: "turn.started", turnId: 1, ts: 3001 } },
+    ])
+    setStreamPhase(st3, "live")
+    expect(st3.live?.runState.status).toBe("RUNNING")
+    expect(st3.turns[0]!.status).toBe("running")
+    expect(reconcileReplayedRunningTurns(st3)).toBe(false)
+
+    // Jalur 4: reconcileLiveRunState membersihkan state RUNNING hantu setelah refusal RUN_TERMINAL.
+    st3.retryToast = { attempt: 1, quota: 3, expiresAt: Date.now() + 5_000 }
+    expect(reconcileLiveRunState(st3, { runId: null, status: null })).toBe(true)
+    expect(st3.live?.runState.status).toBeNull()
+    expect(st3.retryToast).toBeNull()
+    expect(st3.turns[0]!.status).toBe("interrupted")
+  })
+
+  test("kontrak sinkronisasi CLI-Desktop: watch-banner flat, Stop terpusat, focus auto-sync, dan lintas proyek", () => {
+    const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+
+    expect(html).toContain('id="watch-banner"')
+    expect(css).toContain(".watch-banner")
+    expect(css).toContain(".sb-sess-cli")
+    expect(mainTs).toContain("async function requestStopActiveRun()")
+    expect(mainTs).toContain("reconcileLiveRunState")
+    expect(mainTs).toContain("renderWatchBanner")
+    expect(mainTs).toContain("syncExternalSessionUpdates")
+    expect(mainTs).toContain('window.addEventListener("focus", triggerFocusSync)')
+    expect(mainTs).toContain("rpc.request.terminateExternalCli")
+    // Pagar anti-dialog native JS/OS & penyeragaman konfirmasi + slot tunggal #running-banner.
+    expect(mainTs).not.toMatch(/\bwindow\.(alert|confirm|prompt)\s*\(/)
+    expect(mainTs).not.toMatch(/(?<!\.)\b(alert|confirm|prompt)\(/)
+    expect(mainTs).not.toContain("showMessageBox(")
+    expect(mainTs).not.toContain("confirmActionKey")
+    expect(html).not.toContain('id="toast"')
+    expect(html).toContain('id="running-banner"')
+    expect(css).not.toMatch(/^\.toast\s*\{/m)
+    expect(css).toContain(".running-banner--notice")
+    // Pagar anti-duplikasi: notifikasi sekilas hanya boleh tampil di 1 tempat (#running-banner).
+    expect(css).not.toContain(".modal-status-notice")
+    expect(mainTs).not.toContain("modal-status-notice")
+    expect(mainTs).not.toContain("syncModalStatusNotice")
+  })
+
+  test("slot tunggal #running-banner: notifikasi sekilas menggantikan sementara status running lalu kembali otomatis", () => {
+    const runningInput = {
+      running: true,
+      runningLabel: "Memproses…",
+      startedAt: 1_700_000_000_000,
+    }
+    // 1. Sedang running tanpa notifikasi → tampil status running + timer.
+    expect(resolveRunningBannerView({ notice: null, ...runningInput })).toEqual({
+      kind: "running",
+      label: "Memproses…",
+      startedAt: 1_700_000_000_000,
+    })
+    // 2. Saat running, user ganti model → notifikasi menggantikan sementara slot running.
+    expect(
+      resolveRunningBannerView({
+        notice: { id: 1, msg: "Model aktif: openai · gpt-5", tone: "info" },
+        ...runningInput,
+      }),
+    ).toEqual({
+      kind: "notice",
+      id: 1,
+      msg: "Model aktif: openai · gpt-5",
+      tone: "info",
+    })
+    // 3. Notifikasi baru menimpa notifikasi sebelumnya (mis. error).
+    expect(
+      resolveRunningBannerView({
+        notice: { id: 2, msg: "Gagal menyimpan konfigurasi", tone: "error" },
+        ...runningInput,
+      }),
+    ).toEqual({
+      kind: "notice",
+      id: 2,
+      msg: "Gagal menyimpan konfigurasi",
+      tone: "error",
+    })
+    // 4. TTL notifikasi selesai sementara turn masih running → otomatis kembali ke running + startedAt utuh.
+    expect(resolveRunningBannerView({ notice: null, ...runningInput })).toEqual({
+      kind: "running",
+      label: "Memproses…",
+      startedAt: 1_700_000_000_000,
+    })
+    // 5. Saat idle, notifikasi tampil lalu menghilang setelah selesai.
+    expect(
+      resolveRunningBannerView({
+        notice: { id: 3, msg: "Disalin ke clipboard", tone: "info" },
+        running: false,
+        runningLabel: "Memproses…",
+        startedAt: 0,
+      }),
+    ).toEqual({
+      kind: "notice",
+      id: 3,
+      msg: "Disalin ke clipboard",
+      tone: "info",
+    })
+    expect(
+      resolveRunningBannerView({
+        notice: null,
+        running: false,
+        runningLabel: "Memproses…",
+        startedAt: 0,
+      }),
+    ).toEqual({ kind: "hidden" })
+  })
+
+  test("reconnect saat turn berjalan: orphan running turn lama ditutup & timer mengambil startedAt turn terbaru (bukan umur sesi)", () => {
+    const yesterdayTs = 1_796_700_000_000
+    const todayRunStartedAt = yesterdayTs + 25 * 3_600_000 // +25 jam kemudian
+    const todayTurnTs = todayRunStartedAt + 40
+
+    const st = createInitialDesktopStore()
+    hydrateFromSessionState(st, {
+      daemon: { alive: true, cwd: "/repo", port: 9999, incarnation: "inc-1", pid: 1234, connected: true },
+      live: {
+        sid: "sid-timer-reopen",
+        cwd: "/repo",
+        workMode: "BUILD",
+        permissionMode: "auto",
+        model: "m",
+        contextTokens: 0,
+        contextWindow: 128_000,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        runState: { runId: "run-33", status: "RUNNING", startedAt: todayRunStartedAt },
+        toolsCount: 0,
+        openApprovals: [],
+        openAsks: [],
+        startupNotices: [],
+      },
+      messages: [],
+      turns: [],
+      usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, turnCount: 2, cost: null },
+      lang: "id",
+    })
+
+    resetForReplay(st, "replay", "sid-timer-reopen")
+    applyReplayBatchToStore(st, [
+      // Turn lama kemarin yang tertinggal tanpa turn.completed / turn.cancelled!
+      { seq: 10, provenance: "REPLAY", event: { type: "user.message", turnId: 3, ts: yesterdayTs, text: "turn kemarin" } },
+      { seq: 11, provenance: "REPLAY", event: { type: "turn.started", turnId: 3, ts: yesterdayTs + 2 } },
+      {
+        seq: 12,
+        provenance: "REPLAY",
+        event: { type: "tool.started", turnId: 3, ts: yesterdayTs + 50, toolCallId: "tc_old", identity: { name: "read_file", qualified: "read_file" } },
+      },
+      // Turn terbaru hari ini yang sedang aktif berjalan saat user close X lalu buka ulang Desktop!
+      { seq: 90, provenance: "REPLAY", event: { type: "user.message", turnId: 33, ts: todayTurnTs - 5, text: "turn sekarang" } },
+      { seq: 91, provenance: "REPLAY", event: { type: "turn.started", turnId: 33, ts: todayTurnTs } },
+    ])
+    setStreamPhase(st, "live")
+
+    // Turn yatim lama wajib otomatis ditutup sebagai "interrupted" beserta tool-nya.
+    expect(st.turns).toHaveLength(2)
+    expect(st.turns[0]!.turnId).toBe(3)
+    expect(st.turns[0]!.status).toBe("interrupted")
+    expect(st.turns[0]!.activities[0]!.status).toBe("interrupted")
+    expect(st.turns[1]!.turnId).toBe(33)
+    expect(st.turns[1]!.status).toBe("running")
+
+    // Banner menemukan turn TERBARU & memakai runState.startedAt otoritatif (bukan yesterdayTs!).
+    const latest = findLatestRunningTurn(st)
+    expect(latest?.turnId).toBe(33)
+    expect(resolveActiveRunStartedAt(st, latest)).toBe(todayRunStartedAt)
+
+    // Skenario tambahan: bila orphan lama tidak sempat tersapu oleh turn.started (mis. turn baru baru user.message)
+    // reconcileReplayedRunningTurns tetap menutup semua turn < length - 1 meski authoritativelyRunning === true.
+    st.turns[0]!.status = "running"
+    expect(reconcileReplayedRunningTurns(st)).toBe(true)
+    expect(String(st.turns[0]!.status)).toBe("interrupted")
+    expect(st.turns[1]!.status).toBe("running")
+
+    // Mode watch CLI (tanpa runState.startedAt): tetap fallback ke turn running paling baru (todayTurnTs).
+    st.live!.runState = { runId: null, status: null }
+    st.readOnlyWatch = { mode: "cli-active", pid: 4321, running: true }
+    expect(resolveActiveRunStartedAt(st)).toBe(todayTurnTs)
+  })
+
+  test("turn tanpa user.message dipulihkan dari durableTurns & UI tidak merender prompt kosong + tombol salin menggantung", () => {
+    const st = createInitialDesktopStore()
+    hydrateFromSessionState(st, {
+      daemon: { alive: true, cwd: "/repo", port: 9999, incarnation: "inc-1", pid: 1234, connected: true },
+      live: {
+        sid: "sid-backfill-prompt",
+        cwd: "/repo",
+        workMode: "BUILD",
+        permissionMode: "auto",
+        model: "m",
+        contextTokens: 0,
+        contextWindow: 128_000,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        runState: { runId: "run-5", status: "RUNNING", startedAt: 5_000 },
+        toolsCount: 0,
+        openApprovals: [],
+        openAsks: [],
+        startupNotices: [],
+      },
+      messages: [],
+      turns: [{ ordinal: 6, turnId: 5, prompt: "lanjut perbaiki build", ts: 4_995, eventSeq: 100 }],
+      usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, turnCount: 1, cost: null },
+      lang: "id",
+    })
+    resetForReplay(st, "replay", "sid-backfill-prompt")
+    // Simulasi replay parsial di mana tool.started tiba tanpa user.message sebelumnya.
+    applyReplayBatchToStore(st, [
+      {
+        seq: 120,
+        provenance: "REPLAY",
+        event: { type: "tool.started", turnId: 5, ts: 5_020, toolCallId: "tc_5", identity: { name: "read_file", qualified: "read_file" } },
+      },
+    ])
+    setStreamPhase(st, "live")
+    expect(st.turns).toHaveLength(1)
+    expect(st.turns[0]!.userPrompt).toBe("lanjut perbaiki build")
+
+    // Guard UI: buildTurnInnerHtml tidak merender `.user-row` bila `userPrompt` tetap kosong.
+    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    expect(mainTs).toContain("const hasUserPrompt = turn.userPrompt.trim().length > 0")
+    expect(mainTs).toContain("const userHtml = hasUserPrompt")
+  })
+
+  test("narasi antar-step tetap utuh pada multi-turn, kompaksi, tool paralel acak, dan semua 3 urutan IPC hydrate/replay", () => {
+    const messages = [
+      // Simulasi kompaksi yang menggeser indeks turn hydrated terhadap event 0-based.
+      { role: "user", content: "Previous context (LLM summary)" },
+      { role: "user", content: "audit repo" },
+      {
+        role: "assistant",
+        content: "Langkah 1: cek status git dan baca berkas.",
+        toolCalls: [
+          { id: "tc_1a", name: "todo_write", arguments: {} },
+          { id: "tc_1b", name: "glob", arguments: { pattern: "*.ts" } },
+        ],
+      },
+      { role: "tool", toolCallId: "tc_1a", content: "ok" },
+      { role: "tool", toolCallId: "tc_1b", content: "a.ts" },
+      { role: "assistant", content: "Jawaban akhir turn 1." },
+      { role: "user", content: "lanjut cek bug" },
+      {
+        role: "assistant",
+        content: "Narasi awal turn 2 sebelum grep.",
+        toolCalls: [{ id: "tc_2a", name: "grep", arguments: { pattern: "foo" } }],
+      },
+      { role: "tool", toolCallId: "tc_2a", content: "hit" },
+      {
+        role: "assistant",
+        content: "Narasi tengah turn 2 sebelum read_file.",
+        toolCalls: [{ id: "tc_2b", name: "read_file", arguments: { path: "a.ts" } }],
+      },
+      { role: "tool", toolCallId: "tc_2b", content: "isi" },
+      { role: "assistant", content: "Jawaban akhir turn 2." },
+    ]
+
+    const replayEvents = [
+      { seq: 1, provenance: "REPLAY", event: { type: "user.message", turnId: 0, ts: 1000, text: "audit repo" } },
+      { seq: 2, provenance: "REPLAY", event: { type: "turn.started", turnId: 0, ts: 1001 } },
+      // Tool paralel mulai terbalik: tc_1b lebih dulu daripada tc_1a!
+      { seq: 3, provenance: "REPLAY", event: { type: "tool.started", turnId: 0, ts: 1002, toolCallId: "tc_1b", identity: { name: "glob", qualified: "glob" } } },
+      { seq: 4, provenance: "REPLAY", event: { type: "tool.started", turnId: 0, ts: 1003, toolCallId: "tc_1a", identity: { name: "todo_write", qualified: "todo_write" } } },
+      { seq: 5, provenance: "REPLAY", event: { type: "tool.completed", turnId: 0, ts: 1004, toolCallId: "tc_1b", durationMs: 10 } },
+      { seq: 6, provenance: "REPLAY", event: { type: "tool.completed", turnId: 0, ts: 1005, toolCallId: "tc_1a", durationMs: 12 } },
+      { seq: 7, provenance: "REPLAY", event: { type: "model.completed", turnId: 0, ts: 1006, text: "Jawaban akhir turn 1." } },
+      { seq: 8, provenance: "REPLAY", event: { type: "turn.completed", turnId: 0, ts: 1007 } },
+      { seq: 9, provenance: "REPLAY", event: { type: "user.message", turnId: 1, ts: 2000, text: "lanjut cek bug" } },
+      { seq: 10, provenance: "REPLAY", event: { type: "turn.started", turnId: 1, ts: 2001 } },
+      { seq: 11, provenance: "REPLAY", event: { type: "tool.started", turnId: 1, ts: 2002, toolCallId: "tc_2a", identity: { name: "grep", qualified: "grep" } } },
+      { seq: 12, provenance: "REPLAY", event: { type: "tool.completed", turnId: 1, ts: 2003, toolCallId: "tc_2a", durationMs: 20 } },
+      { seq: 13, provenance: "REPLAY", event: { type: "tool.started", turnId: 1, ts: 2004, toolCallId: "tc_2b", identity: { name: "read_file", qualified: "read_file" } } },
+      { seq: 14, provenance: "REPLAY", event: { type: "tool.completed", turnId: 1, ts: 2005, toolCallId: "tc_2b", durationMs: 15 } },
+      { seq: 15, provenance: "REPLAY", event: { type: "model.completed", turnId: 1, ts: 2006, text: "Jawaban akhir turn 2." } },
+      { seq: 16, provenance: "REPLAY", event: { type: "turn.completed", turnId: 1, ts: 2007 } },
+    ]
+
+    const makeDto = (): Parameters<typeof hydrateFromSessionState>[1] => ({
+      daemon: { alive: true, cwd: "/repo", port: 9999, incarnation: "inc-1", pid: 1234, connected: true },
+      live: {
+        sid: "sid-narasi-multi",
+        cwd: "/repo",
+        workMode: "DISCUSS",
+        permissionMode: "auto",
+        model: "m",
+        contextTokens: 0,
+        contextWindow: 128_000,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        runState: { runId: null, status: null },
+        toolsCount: 0,
+        openApprovals: [],
+        openAsks: [],
+        startupNotices: [],
+      },
+      messages,
+      turns: [],
+      usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, turnCount: 2, cost: null },
+      lang: "id",
+    })
+
+    const assertExpected = (st: ReturnType<typeof createInitialDesktopStore>) => {
+      expect(st.turns).toHaveLength(2)
+      // Turn 0: narasi Step 1 muncul SEBELUM kedua tool paralel (bukan menyelip di tengah).
+      expect(st.turns[0]!.segments.map((s) => s.kind)).toEqual(["text", "tools", "text"])
+      expect((st.turns[0]!.segments[0] as { text: string }).text).toContain("Langkah 1")
+      expect((st.turns[0]!.segments[1] as { items: unknown[] }).items).toHaveLength(2)
+      // Turn 1: KEDUA narasi antar-step tetap utuh meski turnId 0-based vs 1-based & ada kompaksi!
+      expect(st.turns[1]!.segments.map((s) => s.kind)).toEqual(["text", "tools", "text", "tools", "text"])
+      expect((st.turns[1]!.segments[0] as { text: string }).text).toContain("Narasi awal turn 2")
+      expect((st.turns[1]!.segments[2] as { text: string }).text).toContain("Narasi tengah turn 2")
+      expect((st.turns[1]!.segments[4] as { text: string }).text).toContain("Jawaban akhir turn 2")
+    }
+
+    // Urutan 1: hydrate -> streamReset -> replayBatch -> live
+    const s1 = createInitialDesktopStore()
+    hydrateFromSessionState(s1, makeDto())
+    resetForReplay(s1, "replay", "sid-narasi-multi")
+    applyReplayBatchToStore(s1, replayEvents)
+    setStreamPhase(s1, "live")
+    assertExpected(s1)
+
+    // Urutan 2: streamReset -> hydrate -> replayBatch -> live (race mid-replay!)
+    const s2 = createInitialDesktopStore()
+    resetForReplay(s2, "replay", "sid-narasi-multi")
+    hydrateFromSessionState(s2, makeDto())
+    applyReplayBatchToStore(s2, replayEvents)
+    setStreamPhase(s2, "live")
+    assertExpected(s2)
+
+    // Urutan 3: streamReset -> replayBatch -> live -> hydrate (replay selesai lebih dulu)
+    const s3 = createInitialDesktopStore()
+    resetForReplay(s3, "replay", "sid-narasi-multi")
+    applyReplayBatchToStore(s3, replayEvents)
+    setStreamPhase(s3, "live")
+    hydrateFromSessionState(s3, makeDto())
+    assertExpected(s3)
   })
 })

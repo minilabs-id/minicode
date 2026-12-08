@@ -29,6 +29,7 @@ import {
   hasExplicitFileMutationInRange,
   listSessionTurnMetadata,
   listSessionTurns,
+  loadLegacyUserMessageEvents,
   loadPresentationEvents,
   loadSession,
   messageHead,
@@ -93,17 +94,18 @@ export function listUserTurns(
   const ledger = includeMessages
     ? listSessionTurns(sessionId, cwd)
     : listSessionTurnMetadata(sessionId, cwd)
-  const events = loadPresentationEvents(sessionId, cwd)
-  const users = events.filter((event) => event.type === "user.message")
-  const legacy = users
-    .filter((event) => !ledger.length || event.eventSeq < ledger[0]!.beforeEventSeq)
-    .map((event, index) => ({
-      ordinal: index + 1,
-      turnId: event.turnId,
-      prompt: event.text,
-      ts: event.ts,
-      eventSeq: event.eventSeq,
-    }))
+  // Hindari memuat seluruh `presentation_events` bila `turn_ledger` sudah mencakup sejak awal sesi.
+  const legacyCutoff = ledger.length > 0 ? ledger[0]!.beforeEventSeq : Number.MAX_SAFE_INTEGER
+  const legacy =
+    legacyCutoff > 1
+      ? loadLegacyUserMessageEvents(sessionId, legacyCutoff, cwd).map((event, index) => ({
+          ordinal: index + 1,
+          turnId: event.turnId,
+          prompt: event.text,
+          ts: event.ts,
+          eventSeq: event.eventSeq,
+        }))
+      : []
   if (ledger.length)
     return [
       ...legacy,
@@ -128,7 +130,7 @@ export function listUserTurns(
       }),
     ]
   if (legacy.length) return legacy
-  const messages = loadSession(sessionId, cwd)?.messages ?? []
+  const messages = loadSession(sessionId, cwd, { hydrate: false })?.messages ?? []
   const result: UserTurn[] = []
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index] as { role?: string; content?: unknown }

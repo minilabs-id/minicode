@@ -107,6 +107,7 @@ export async function runRunHooks(
         env: { ...baseKillEnv, MINICODE_HOOK_CTX: JSON.stringify(ctx) },
         stdio: "ignore",
         detached: process.platform !== "win32",
+        windowsHide: true,
       })
       let settled = false
       let killTimer: ReturnType<typeof setTimeout> | undefined

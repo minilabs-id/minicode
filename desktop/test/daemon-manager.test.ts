@@ -7,11 +7,14 @@ import { DaemonHost } from "../../src/daemon/host.ts"
 import { readConsumerOffset } from "../../src/daemon/store.ts"
 import { startFakeProvider } from "../../test/helpers/fake-provider.ts"
 import {
+  appendSharedPromptHistory,
   DaemonManager,
   discardStagedClipboardImage,
   formatWindowTitle,
   loadRecentDesktopWorkspaces,
+  loadSharedPromptHistory,
   loadWindowFrame,
+  readWorkspaceSessionsSnapshotReadOnly,
   recordRecentDesktopCwd,
   removeRecentDesktopCwd,
   resolveDaemonCommand,
@@ -445,5 +448,119 @@ describe("DaemonManager — background daemon lifecycle", () => {
       } catch {}
       provider.close()
     }
+  })
+
+  test("replayBatch membundel event replay, pool koneksi menjaga perpindahan lintas proyek, dan rapid switch latest-wins", async () => {
+    const { dir, home } = makeEnv()
+    const repoA = join(dir, "repo-a")
+    const repoB = join(dir, "repo-b")
+    mkdirSync(repoA, { recursive: true })
+    mkdirSync(repoB, { recursive: true })
+    const provider = startFakeProvider([
+      { kind: "text", text: "Halo dari repo A!" },
+      { kind: "text", text: "Halo dari repo B!" },
+    ])
+    writeFileSync(
+      join(home, ".minicode", "config.json"),
+      JSON.stringify({
+        providers: [{ id: "fake", baseUrl: provider.baseUrl, apiKey: "sk-test", models: ["gpt-4o-mini"] }],
+      }),
+      "utf8",
+    )
+
+    const replayBatches: Array<{ sid: string; count: number }> = []
+    let singleEventsDuringReplay = 0
+    let currentPhase: "replay" | "live" = "live"
+    const completedSids = new Set<string>()
+    const mgr = new DaemonManager(
+      {
+        daemonStatus: () => {},
+        streamReset: (p) => {
+          currentPhase = p.phase
+        },
+        domainEvent: (p) => {
+          if (currentPhase === "replay") singleEventsDuringReplay++
+          const ev = p.event as { type?: string }
+          if (ev?.type === "turn.completed") completedSids.add(p.sid)
+        },
+        replayBatch: (p) => {
+          replayBatches.push({ sid: p.sid, count: p.events.length })
+        },
+        streamPhase: (p) => {
+          currentPhase = p.phase
+        },
+        liveDelta: () => {},
+        approvalRequested: () => {},
+        askRequested: () => {},
+      },
+      repoA,
+    )
+
+    try {
+      const sA = await mgr.openWorkspaceAndSession({ cwd: repoA })
+      const sidA = sA.live.sid
+      expect(sidA).toBeTruthy()
+      const subRes = await mgr.submitPrompt({ sid: sidA, prompt: "uji replay batch" })
+      expect(subRes.ok).toBe(true)
+      const deadline = Date.now() + 10_000
+      while (!completedSids.has(sidA) && Date.now() < deadline) {
+        await Bun.sleep(30)
+      }
+      expect(completedSids.has(sidA)).toBe(true)
+
+      // Pindah ke repoB lalu kembali ke repoA: replay event harus masuk lewat replayBatch, bukan satu per satu.
+      const sB = await mgr.openWorkspaceAndSession({ cwd: repoB })
+      expect(sB.superseded).toBeUndefined()
+      expect(sB.live.cwd.toLowerCase()).toContain("repo-b")
+
+      replayBatches.length = 0
+      singleEventsDuringReplay = 0
+      const backA = await mgr.openWorkspaceAndSession({ cwd: repoA })
+      expect(backA.superseded).toBeUndefined()
+      expect(backA.live.sid).toBe(sidA)
+      const replayWait = Date.now() + 5_000
+      while (replayBatches.length === 0 && Date.now() < replayWait) {
+        await Bun.sleep(25)
+      }
+      expect(replayBatches.some((b) => b.sid === sidA && b.count >= 2)).toBe(true)
+      expect(singleEventsDuringReplay).toBe(0)
+
+      // Rapid switch latest-wins: panggilan lebih dulu yang antre dilewati (`superseded: true`).
+      const [first, second] = await Promise.all([
+        mgr.openWorkspaceAndSession({ cwd: repoB }),
+        mgr.openWorkspaceAndSession({ cwd: repoA, resumeId: sidA }),
+      ])
+      expect(first.superseded).toBe(true)
+      expect(second.superseded).toBeUndefined()
+      expect(second.live.sid).toBe(sidA)
+    } finally {
+      try {
+        await mgr.openWorkspaceAndSession({ cwd: repoB })
+        await mgr.stopBackgroundDaemon()
+      } catch {}
+      try {
+        await mgr.openWorkspaceAndSession({ cwd: repoA })
+        await mgr.stopBackgroundDaemon()
+      } catch {}
+      mgr.disconnect()
+      provider.close()
+    }
+  })
+
+  test("readWorkspaceSessionsSnapshotReadOnly tidak membuat .minicode pada folder kosong & shared prompt history sinkron", () => {
+    const { dir } = makeEnv()
+    const emptyProj = join(dir, "empty-proj")
+    mkdirSync(emptyProj, { recursive: true })
+
+    const snap = readWorkspaceSessionsSnapshotReadOnly(emptyProj)
+    expect(snap.stored).toEqual([])
+    expect(snap.hosted).toEqual([])
+    expect(existsSync(join(emptyProj, ".minicode"))).toBe(false)
+
+    appendSharedPromptHistory("prompt pertama dari desktop")
+    appendSharedPromptHistory("prompt kedua\ndengan baris baru")
+    appendSharedPromptHistory("prompt pertama dari desktop")
+    const hist = loadSharedPromptHistory(10)
+    expect(hist).toEqual(["prompt kedua\ndengan baris baru", "prompt pertama dari desktop"])
   })
 })

@@ -79,6 +79,10 @@ export type ServerMessage =
       consumer: string
       /** Aditif (v0.54+): true bila daemon memuat handler RPC interaktif Desktop. */
       interactive?: boolean
+      /** Aditif (v0.71+): versi core daemon dari package.json untuk deteksi drift CLI vs Desktop. */
+      coreVersion?: string
+      /** Aditif (v0.71+): kapabilitas aditif yang tersedia pada daemon ini. */
+      capabilities?: string[]
     }
   | {
       t: "subscribed"
@@ -147,6 +151,15 @@ export type ServerMessage =
       reason: "answered" | "declined" | "expired" | "cancelled"
     }
   | { t: "live_delta"; sid: string; kind: LiveDeltaKind; data: unknown }
+  | {
+      t: "state_changed"
+      kind: DaemonStateChangeKind
+      sid?: string
+      live?: unknown
+      activeSid?: string | null
+      lang?: string
+      providersChanged?: boolean
+    }
   | { t: "control_result"; idem: string; ok: boolean; result?: unknown; refusal?: RefusalBody }
   | { t: "interactive_result"; id: string; ok: boolean; result?: unknown; refusal?: RefusalBody }
   | { t: "halt"; reason: HaltReason }
@@ -266,6 +279,18 @@ export function requiredScope(op: ControlOp): DaemonScope {
 
 export type LiveDeltaKind = "text" | "thinking" | "progress" | "retry" | "metrics" | "notice"
 
+export type DaemonStateChangeKind = "session_state" | "sessions_changed" | "config_changed"
+
+export const DAEMON_CAPABILITIES = [
+  "interactive.v2",
+  "state_broadcast",
+  "session_context",
+  "scheduler_action",
+  "multi_session",
+] as const
+
+export type DaemonCapability = (typeof DAEMON_CAPABILITIES)[number]
+
 export interface AskView {
   askId: string
   sid: string
@@ -277,8 +302,11 @@ export interface AskView {
 
 export const INTERACTIVE_OPS = [
   "session.open",
+  "session.release",
+  "session.forceStop",
   "session.listAll",
   "session.history",
+  "session.context",
   "session.manage",
   "turn.submit",
   "turn.steer",
@@ -286,6 +314,7 @@ export const INTERACTIVE_OPS = [
   "workspace.roots.set",
   "model.set",
   "session.rewind",
+  "scheduler.action",
   "ask.list",
   "ask.answer",
   "approval.allowAlways",
@@ -303,9 +332,12 @@ export function requiredInteractiveScope(op: InteractiveOp): DaemonScope {
   switch (op) {
     case "session.listAll":
     case "session.history":
+    case "session.context":
     case "workspace.meta":
       return "read:session"
     case "session.open":
+    case "session.release":
+    case "session.forceStop":
     case "session.manage":
     case "turn.submit":
     case "turn.steer":
@@ -313,6 +345,7 @@ export function requiredInteractiveScope(op: InteractiveOp): DaemonScope {
     case "workspace.roots.set":
     case "model.set":
     case "session.rewind":
+    case "scheduler.action":
     case "config.save":
       return "control:session"
     case "ask.list":

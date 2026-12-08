@@ -24,6 +24,7 @@ export function dockerAvailable(): boolean {
       {
         stdio: "ignore",
         timeout: 5000,
+        windowsHide: true,
       },
     )
     dockerOk = r.status === 0
@@ -77,6 +78,7 @@ function spawnDocker(args: string[], env: NodeJS.ProcessEnv) {
   return (dockerSpawnForTest ?? spawn)(dockerExecutable(), args, {
     stdio: "ignore",
     env,
+    windowsHide: true,
   })
 }
 
@@ -211,6 +213,7 @@ export function runInDocker(
     const p = (dockerSpawnForTest ?? spawn)(dockerExecutable(), args, {
       stdio: ["ignore", "pipe", "pipe"],
       env,
+      windowsHide: true,
     })
     // Cap buffer saat streaming — output container raksasa tidak menumpuk di RAM.
     const collector = createCappedOutputCollector(LIMITS.DOCKER_OUTPUT_MAX_CHARS)

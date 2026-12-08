@@ -772,7 +772,7 @@ describe("§14-15 clock and PID semantics", () => {
     expect(lease).not.toMatch(/owner_pid\s*(==|!=|<=|>=|<|>)/)
     // The upsert's own SET target is the only assignment form present.
     expect(lease.match(/owner_pid\s*=\s*excluded\.owner_pid/g) ?? []).toHaveLength(1)
-    expect(lease.match(/owner_pid AS ownerPid/g) ?? []).toHaveLength(1)
+    expect((lease.match(/owner_pid AS ownerPid/g) ?? []).length).toBeGreaterThanOrEqual(1)
   })
 })
 

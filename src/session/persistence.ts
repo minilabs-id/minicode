@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite"
 import { createHash, randomUUID } from "node:crypto"
 import { existsSync, rmSync } from "node:fs"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { LIMITS } from "../constants.ts"
 import { isSqliteContention } from "../lib/db-path.ts"
 // [Audit F-04 2026-11-22] Instrumentasi durasi; nonaktif = no-op O(1).
@@ -21,6 +21,7 @@ import {
   readBlobSync,
   writeBlob,
 } from "./blobs.ts"
+import { deleteSessionCheckpointsSync } from "./checkpoint.ts"
 // `local=true` = SELALU `<cwd>/.minicode/sessions.db`, tanpa fallback ke
 // `~/.minicode` global. Fallback global itu benar untuk histori lintas-repo,
 // tetapi salah untuk state per-workspace (offset konsumen & persetujuan
@@ -38,9 +39,11 @@ import {
   getRun,
   interruptRun,
   isRunId,
+  listRunningSessionsReadOnly,
   listSessionRuns,
   RUN_TERMINAL,
   RunCursorError,
+  type RunningSessionInfo,
   RunPendingError,
   type RunRow,
   RunRunningExistsError,
@@ -70,7 +73,7 @@ import {
 import { deleteJournalFile } from "./journal.ts"
 import { normalizeSessionTitle } from "./title.ts"
 
-export type { RunRow, RunStatus }
+export type { RunningSessionInfo, RunRow, RunStatus }
 export {
   advanceRunCursor,
   allocateRunId,
@@ -82,6 +85,7 @@ export {
   getRun,
   interruptRun,
   isRunId,
+  listRunningSessionsReadOnly,
   listSessionRuns,
   openSessionDb,
   openWorkspaceSessionDb,
@@ -415,8 +419,20 @@ function isValidEventShape(value: Record<string, unknown>): boolean {
     case "reasoning.delta":
       return isStr("delta") && validAttemptId
     case "model.completed":
-    case "reasoning.completed":
       return isStr("text")
+    case "reasoning.completed": {
+      // ReasoningCompletedEvent menyimpan `{ truncated, expandRef }` tanpa `text`.
+      // Menyatukannya dengan `model.completed` dulu menolak seluruh baris
+      // `reasoning.completed` saat replay dan memutus paginasi daemon di tengah sesi.
+      const ref = value.expandRef as { toolCallId?: unknown; idx?: unknown } | undefined
+      return (
+        typeof value.truncated === "boolean" &&
+        !!ref &&
+        typeof ref === "object" &&
+        typeof ref.toolCallId === "string" &&
+        typeof ref.idx === "number"
+      )
+    }
     // v7.31: self-title sub-agent (activity.label) adalah durable — tanpa
     // validator ini decodePresentationEvent menolaknya saat replay dan judul
     // manusiawi kembali ke `explore-N` setelah restart.
@@ -528,6 +544,34 @@ export function loadPresentationEvents(id: string, cwd?: string): DomainEvent[] 
   return loadPresentationEventsWithStats(id, cwd).events
 }
 
+/**
+ * Muat hanya event `user.message` sebelum `beforeEventSeq` (untuk sesi legacy pra-turn_ledger)
+ * agar `listUserTurns()` tidak perlu menarik dan mem-parse ribuan event tool/delta.
+ */
+export function loadLegacyUserMessageEvents(
+  sessionId: string,
+  beforeEventSeq: number,
+  cwd?: string,
+): Array<Extract<DomainEvent, { type: "user.message" }>> {
+  if (!Number.isFinite(beforeEventSeq) || beforeEventSeq <= 1) return []
+  const db = open(cwd)
+  try {
+    const rows = db
+      .prepare(
+        "SELECT payload FROM presentation_events WHERE session_id = ? AND type = 'user.message' AND event_seq < ? ORDER BY event_seq",
+      )
+      .all(sessionId, beforeEventSeq) as { payload: string }[]
+    const out: Array<Extract<DomainEvent, { type: "user.message" }>> = []
+    for (const row of rows) {
+      const ev = decodePresentationEvent(row.payload)
+      if (ev && ev.type === "user.message") out.push(ev)
+    }
+    return out
+  } finally {
+    db.close()
+  }
+}
+
 /** Hitung kompaksi durable via kolom `type` (jangan muat+decode seluruh
  * presentation_events — resume dulu tarik semua baris hanya untuk hitung revisi). */
 export function countDurableCompactionEvents(sessionId: string, cwd?: string): number {
@@ -554,6 +598,8 @@ export interface PresentationEventRange {
   rejected: number
   /** Kepala kanonik sesi saat baca (untuk memastikan replay tak meleset). */
   head: number
+  /** `event_seq` tertinggi yang dipindai di halaman ini (termasuk baris yang ditolak). */
+  lastSeq?: number
 }
 
 export function loadPresentationEventsRange(
@@ -573,17 +619,19 @@ export function loadPresentationEventsRange(
     const start = Number.isInteger(fromSeq) && fromSeq > 0 ? fromSeq : 0
     const rows = db
       .prepare(
-        "SELECT payload FROM presentation_events WHERE session_id = ? AND event_seq >= ? ORDER BY event_seq LIMIT ?",
+        "SELECT event_seq, payload FROM presentation_events WHERE session_id = ? AND event_seq >= ? ORDER BY event_seq LIMIT ?",
       )
-      .all(id, start, capped) as { payload: string }[]
+      .all(id, start, capped) as { event_seq: number; payload: string }[]
     const events: DomainEvent[] = []
     let rejected = 0
+    let lastSeq: number | undefined
     for (const row of rows) {
+      lastSeq = row.event_seq
       const event = decodePresentationEvent(row.payload)
       if (event) events.push(event)
       else rejected++
     }
-    return { events, rejected, head }
+    return { events, rejected, head, ...(lastSeq !== undefined ? { lastSeq } : {}) }
   } finally {
     db.close()
   }
@@ -657,6 +705,47 @@ function sameCanonicalPayload(a: string, b: string): boolean {
   }
 }
 
+function appendPresentationEventsInTxn(
+  db: Database,
+  id: string,
+  durable: readonly DomainEvent[],
+  opts: { expectedEpoch?: number } | undefined,
+  stats: PresentationPersistStats,
+): void {
+  // P2.2: pagar generasi di dalam txn yang sama dengan tulis (bukan
+  // check-then-write terpisah). Absennya baris sesi + ekspektasi 0 =
+  // sesi pra-save pertama: diizinkan (baris dibuat oleh saveSession).
+  if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, id, opts.expectedEpoch)
+  const existing = db.prepare(
+    "SELECT payload FROM presentation_events WHERE session_id = ? AND event_seq = ?",
+  )
+  const insert = db.prepare(
+    "INSERT OR IGNORE INTO presentation_events (session_id, event_seq, type, turn_id, ts, payload) VALUES (?, ?, ?, ?, ?, ?)",
+  )
+  for (const event of durable) {
+    const payload = encodePresentationEvent(event)
+    // P2.11: bedakan duplikat vs tabrakan pada identitas yang sama.
+    // Duplikat (payload kanonis identik) = idempoten, lewati diam-diam.
+    // Tabrakan (payload berbeda) = pertahankan baris existing, tolak yang
+    // datang, hitung + diagnostik — jangan pernah menimpa, jangan simpulkan
+    // apa pun tentang runtime dari tabrakan ini.
+    const row = existing.get(id, event.eventSeq) as { payload: string } | undefined
+    if (row) {
+      if (sameCanonicalPayload(row.payload, payload)) {
+        stats.duplicates++
+      } else {
+        stats.collisions++
+        process.stderr.write(
+          `[warn] presentation identity collision (session ${id} seq ${event.eventSeq} type ${event.type}): kept existing row, rejected incoming\n`,
+        )
+      }
+      continue
+    }
+    insert.run(id, event.eventSeq, event.type, event.turnId, event.ts, payload)
+    stats.written++
+  }
+}
+
 export async function appendPresentationEvents(
   id: string,
   cwd: string | undefined,
@@ -669,40 +758,7 @@ export async function appendPresentationEvents(
   const __t = perfEnabled() ? performance.now() : 0
   try {
     await withSessionDbAsync(cwd, async (db) => {
-      const runTxn = () => {
-        // P2.2: pagar generasi di dalam txn yang sama dengan tulis (bukan
-        // check-then-write terpisah). Absennya baris sesi + ekspektasi 0 =
-        // sesi pra-save pertama: diizinkan (baris dibuat oleh saveSession).
-        if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, id, opts.expectedEpoch)
-        const existing = db.prepare(
-          "SELECT payload FROM presentation_events WHERE session_id = ? AND event_seq = ?",
-        )
-        const insert = db.prepare(
-          "INSERT OR IGNORE INTO presentation_events (session_id, event_seq, type, turn_id, ts, payload) VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        for (const event of durable) {
-          const payload = encodePresentationEvent(event)
-          // P2.11: bedakan duplikat vs tabrakan pada identitas yang sama.
-          // Duplikat (payload kanonis identik) = idempoten, lewati diam-diam.
-          // Tabrakan (payload berbeda) = pertahankan baris existing, tolak yang
-          // datang, hitung + diagnostik — jangan pernah menimpa, jangan simpulkan
-          // apa pun tentang runtime dari tabrakan ini.
-          const row = existing.get(id, event.eventSeq) as { payload: string } | undefined
-          if (row) {
-            if (sameCanonicalPayload(row.payload, payload)) {
-              stats.duplicates++
-            } else {
-              stats.collisions++
-              process.stderr.write(
-                `[warn] presentation identity collision (session ${id} seq ${event.eventSeq} type ${event.type}): kept existing row, rejected incoming\n`,
-              )
-            }
-            continue
-          }
-          insert.run(id, event.eventSeq, event.type, event.turnId, event.ts, payload)
-          stats.written++
-        }
-      }
+      const runTxn = () => appendPresentationEventsInTxn(db, id, durable, opts, stats)
       await withBusyRetry(() => withSessionTxn(db, runTxn, true))
     })
     return stats
@@ -713,6 +769,25 @@ export async function appendPresentationEvents(
       durable.length,
     )
   }
+}
+
+/**
+ * Varian sinkron `appendPresentationEvents` untuk jalur sinyal (`SIGTERM`/`SIGHUP`)
+ * agar event terminal (`turn.cancelled`) sempat tersimpan sebelum `process.exit()`.
+ */
+export function appendPresentationEventsSync(
+  id: string,
+  cwd: string | undefined,
+  events: readonly DomainEvent[],
+  opts?: { expectedEpoch?: number },
+): PresentationPersistStats {
+  const stats: PresentationPersistStats = { written: 0, duplicates: 0, collisions: 0 }
+  const durable = events.filter((event) => DURABILITY[event.type]?.durable)
+  if (durable.length === 0) return stats
+  return withSessionRetryTxn(cwd, "appendPresentationEventsSync", (db) => {
+    appendPresentationEventsInTxn(db, id, durable, opts, stats)
+    return stats
+  })
 }
 
 // SQLITE_BUSY / database-is-locked bisa muncul saat Pool(3) sub-agent menulis
@@ -1040,9 +1115,10 @@ export async function saveSession(
           if (runRow.session_id !== id || runRow.thread_id !== tid)
             throw new Error(`run ${opts.runId} does not belong to ${id}/${tid}`)
           // Kursor = posisi histori milik run ini. Baris head yang dicap run lain
-          // (atau NULL warisan) tak boleh jadi klaim kursor. Run terminal beku:
-          // persist pasca-terminal = no-op kursor (histori tetap durable).
-          if (head >= 0) {
+          // (mis. turn gagal dini dengan 0 pesan baru → `changed === false`) tak boleh
+          // diklaim oleh `opts.runId` (menghindari false-alarm `RUN_CURSOR_FOREIGN`).
+          // Run terminal beku: persist pasca-terminal = no-op kursor (histori tetap durable).
+          if (changed && head >= 0) {
             const status = db
               .prepare("SELECT status FROM runs WHERE run_id = ?")
               .get(opts.runId) as {
@@ -1929,6 +2005,9 @@ export function beginSessionTurn(
   })
 }
 
+/** Batas kumulatif payload JSON `before_messages` antar-turn selesai di `turn_ledger` (2 MiB). */
+const MAX_TURN_LEDGER_SNAPSHOT_BYTES = 2 * 1024 * 1024
+
 export function settleSessionTurn(
   id: string,
   ordinal: number,
@@ -1942,6 +2021,23 @@ export function settleSessionTurn(
     db.prepare(
       "UPDATE turn_ledger SET status = ?, checkpoint_id = ?, ended_at = ? WHERE session_id = ? AND ordinal = ?",
     ).run(status, checkpointId, Date.now(), id, ordinal)
+    // Turn gagal/terinterupsi tanpa pesan baru identik dengan state sebelumnya:
+    // kosongkan salinan JSON before_messages agar loop retry 502 tidak menggandakan MB di SQLite.
+    if (status !== "COMPLETED") {
+      const row = db
+        .prepare("SELECT before_seq FROM turn_ledger WHERE session_id = ? AND ordinal = ?")
+        .get(id, ordinal) as { before_seq: number } | undefined
+      if (row) {
+        const added = db
+          .prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ? AND seq >= ?")
+          .get(id, row.before_seq) as { n: number }
+        if (added.n === 0) {
+          db.prepare(
+            "UPDATE turn_ledger SET before_messages = '[]' WHERE session_id = ? AND ordinal = ?",
+          ).run(id, ordinal)
+        }
+      }
+    }
     // Pangkas payload JSON before_messages pada turn lama yang sudah selesai (sisakan 5 terbaru)
     // agar sesi ribuan turn tidak membengkakkan SQLite WAL/DB.
     db.prepare(
@@ -1956,6 +2052,28 @@ export function settleSessionTurn(
            ORDER BY ordinal DESC LIMIT 5
          )`,
     ).run(id, id)
+    // Batas total byte snapshot before_messages yang dipertahankan: rewind.ts sudah punya
+    // fallback SQL lewat before_seq sehingga turn besar tidak perlu menahan banyak salinan MB.
+    const retained = db
+      .prepare(
+        `SELECT ordinal, LENGTH(before_messages) AS bytes
+           FROM turn_ledger
+          WHERE session_id = ?
+            AND status != 'RUNNING'
+            AND before_messages != '[]'
+          ORDER BY ordinal DESC`,
+      )
+      .all(id) as { ordinal: number; bytes: number }[]
+    let totalBytes = 0
+    for (const r of retained) {
+      if (totalBytes + r.bytes > MAX_TURN_LEDGER_SNAPSHOT_BYTES) {
+        db.prepare(
+          "UPDATE turn_ledger SET before_messages = '[]' WHERE session_id = ? AND ordinal = ?",
+        ).run(id, r.ordinal)
+      } else {
+        totalBytes += r.bytes
+      }
+    }
   })
 }
 
@@ -2154,6 +2272,9 @@ export function deleteSessionPermanently(id: string, cwd?: string): boolean {
   try {
     deleteJournalFile(id, cwd)
   } catch {}
+  try {
+    deleteSessionCheckpointsSync(id, cwd)
+  } catch {}
   removeSessionAttachmentsSync(id, cwd)
   return removed
 }
@@ -2213,6 +2334,102 @@ export function listSessionSummaries(
       }),
     "listSessionSummaries",
   )
+}
+
+/**
+ * Baca ringkasan sesi secara read-only tanpa membuat berkas/direktori DB.
+ * Cocok untuk proyek latar di sidebar multi-proyek maupun proyeksi CLI.
+ */
+export function listSessionSummariesReadOnly(
+  cwd?: string,
+  opts?: {
+    includeSubagents?: boolean
+    excludeEmpty?: boolean
+    previewLimit?: number
+    localOnly?: boolean
+  },
+): SessionSummaryRecord[] {
+  const p = opts?.localOnly
+    ? resolve(cwd ?? process.cwd(), ".minicode", "sessions.db")
+    : dbPath(cwd)
+  if (!existsSync(p)) return []
+  try {
+    const res = withBusyRetrySync(() => {
+      const db = new Database(p, { readonly: true })
+      try {
+        try {
+          db.exec(`PRAGMA busy_timeout=${LIMITS.SQLITE_BUSY_TIMEOUT_MS}`)
+        } catch {}
+        const clauses: string[] = []
+        if (!opts?.includeSubagents) clauses.push("sessions.parent_session_id IS NULL")
+        if (opts?.excludeEmpty) {
+          clauses.push("EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id)")
+        }
+        const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""
+        const previewN = Math.max(0, opts?.previewLimit ?? 30)
+        const hasTurnLedger = Boolean(
+          db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turn_ledger'")
+            .get(),
+        )
+        const cols = new Set(
+          (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>).map(
+            (c) => c.name,
+          ),
+        )
+        const titleExpr = cols.has("title") ? "sessions.title" : "NULL"
+        const pinnedExpr = cols.has("pinned") ? "sessions.pinned" : "0"
+        const archivedExpr = cols.has("archived") ? "sessions.archived" : "0"
+        const turnCountExpr = hasTurnLedger
+          ? "(SELECT COUNT(*) FROM turn_ledger tl WHERE tl.session_id = sessions.id)"
+          : "(SELECT COUNT(*) FROM messages m WHERE m.session_id = sessions.id AND m.role = 'user')"
+        const firstPromptExpr = hasTurnLedger
+          ? "(SELECT tl.prompt FROM turn_ledger tl WHERE tl.session_id = sessions.id AND TRIM(tl.prompt) != '' ORDER BY tl.ordinal ASC LIMIT 1)"
+          : "(SELECT m.content FROM messages m WHERE m.session_id = sessions.id AND m.role = 'user' ORDER BY m.seq ASC LIMIT 1)"
+        const rows = db
+          .prepare(
+            `SELECT sessions.id, sessions.created_at, sessions.updated_at, sessions.cwd,
+              ${titleExpr} AS title, ${pinnedExpr} AS pinned, ${archivedExpr} AS archived,
+              ${turnCountExpr} AS turn_count, ${firstPromptExpr} AS first_prompt
+             FROM sessions ${where}
+             ORDER BY COALESCE(${pinnedExpr}, 0) DESC, COALESCE(sessions.updated_at, sessions.created_at) DESC
+             LIMIT 60`,
+          )
+          .all() as Array<{
+          id: string
+          created_at: number
+          updated_at: number | null
+          cwd: string
+          title: string | null
+          pinned: number | null
+          archived: number | null
+          turn_count: number
+          first_prompt: string | null
+        }>
+        return rows.map((r, idx) => {
+          const rawPreview = idx < previewN && r.first_prompt ? r.first_prompt.trim() : ""
+          const preview = rawPreview ? rawPreview.replace(/\s+/g, " ").slice(0, 96) : ""
+          const cleanTitle = r.title ? normalizeSessionTitle(r.title, "") : ""
+          return {
+            id: r.id,
+            created_at: r.created_at,
+            updated_at: r.updated_at ?? r.created_at,
+            cwd: r.cwd,
+            turnCount: Number(r.turn_count ?? 0),
+            preview,
+            ...(cleanTitle ? { title: cleanTitle } : {}),
+            ...(r.pinned ? { pinned: true } : {}),
+            ...(r.archived ? { archived: true } : {}),
+          }
+        })
+      } finally {
+        db.close()
+      }
+    })
+    return res ?? []
+  } catch {
+    return []
+  }
 }
 
 export function listSessions(

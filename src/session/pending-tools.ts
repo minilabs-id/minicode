@@ -28,40 +28,70 @@
 
 import { setRunPendingTools } from "./persistence.ts"
 
-let currentRunId: string | null = null
-let currentCwd: string | undefined
-const inFlight = new Set<string>()
+const DEFAULT_SCOPE = "__default__"
+
+interface PendingRunSlot {
+  runId: string | null
+  cwd: string | undefined
+  inFlight: Set<string>
+}
+
+const slots = new Map<string, PendingRunSlot>()
+
+function getOrCreateSlot(scopeKey = DEFAULT_SCOPE): PendingRunSlot {
+  const key = scopeKey || DEFAULT_SCOPE
+  let slot = slots.get(key)
+  if (!slot) {
+    slot = { runId: null, cwd: undefined, inFlight: new Set<string>() }
+    slots.set(key, slot)
+  }
+  return slot
+}
 
 /** [Fase 1] Ikat pelacakan ke run yang sedang aktif (atau lepaskan dengan null). */
-export function setPendingToolsRun(runId: string | null, cwd?: string): void {
-  currentRunId = runId
-  currentCwd = cwd
+export function setPendingToolsRun(
+  runId: string | null,
+  cwd?: string,
+  scopeKey = DEFAULT_SCOPE,
+): void {
+  const key = scopeKey || DEFAULT_SCOPE
+  if (runId === null) {
+    const existing = slots.get(key)
+    if (existing) {
+      existing.runId = null
+      existing.cwd = cwd
+      if (key !== DEFAULT_SCOPE) slots.delete(key)
+    }
+    return
+  }
+  const slot = getOrCreateSlot(key)
+  slot.runId = runId
+  slot.cwd = cwd
   // Run baru selalu mulai dari himpunan kosong: sisa run sebelumnya bukan
   // miliknya, dan membawanya akan mengarang bukti in-flight.
-  if (runId !== null) inFlight.clear()
+  slot.inFlight.clear()
 }
 
 /** Snapshot ID yang sedang berjalan (urut stabil, untuk asersi/test). */
-export function pendingToolsSnapshot(): readonly string[] {
-  return [...inFlight].sort()
+export function pendingToolsSnapshot(scopeKey = DEFAULT_SCOPE): readonly string[] {
+  const slot = slots.get(scopeKey || DEFAULT_SCOPE)
+  return slot ? [...slot.inFlight].sort() : []
 }
 
 /** Nol-kan state proses (hermetic test). */
 export function resetPendingToolsForTests(): void {
-  currentRunId = null
-  currentCwd = undefined
-  inFlight.clear()
+  slots.clear()
 }
 
-function persist(): void {
-  if (currentRunId === null) return
+function persistSlot(slot: PendingRunSlot): void {
+  if (slot.runId === null) return
   try {
-    setRunPendingTools(currentRunId, [...inFlight].sort(), currentCwd)
+    setRunPendingTools(slot.runId, [...slot.inFlight].sort(), slot.cwd)
   } catch (e) {
     // Degradasi-diam yang terlihat: tool tetap jalan, tapi kehilangan bukti
     // in-flight run ini. Dicatat supaya tidak menjadi kebohongan pasif.
     process.stderr.write(
-      `[warn] pending_tools persist failed (run ${currentRunId}): ${(e as Error).message}\n`,
+      `[warn] pending_tools persist failed (run ${slot.runId}): ${(e as Error).message}\n`,
     )
   }
 }
@@ -70,25 +100,29 @@ function persist(): void {
  * Catat tool sebagai in-flight SEBELUM efeknya. Durable saat kembali karena
  * `setRunPendingTools` sinkron.
  */
-export function beginToolInFlight(toolCallId: string): void {
-  if (currentRunId === null || toolCallId === "") return
-  if (inFlight.has(toolCallId)) return
-  inFlight.add(toolCallId)
-  persist()
+export function beginToolInFlight(toolCallId: string, scopeKey = DEFAULT_SCOPE): void {
+  const slot = slots.get(scopeKey || DEFAULT_SCOPE)
+  if (!slot || slot.runId === null || toolCallId === "") return
+  if (slot.inFlight.has(toolCallId)) return
+  slot.inFlight.add(toolCallId)
+  persistSlot(slot)
 }
 
 /** Lepas tool dari himpunan in-flight setelah selesai (sukses/gagal/cancel). */
-export function endToolInFlight(toolCallId: string): void {
-  if (toolCallId === "") return
-  if (!inFlight.delete(toolCallId)) return
-  persist()
+export function endToolInFlight(toolCallId: string, scopeKey = DEFAULT_SCOPE): void {
+  const slot = slots.get(scopeKey || DEFAULT_SCOPE)
+  if (!slot || toolCallId === "") return
+  if (!slot.inFlight.delete(toolCallId)) return
+  persistSlot(slot)
 }
 
 /**
  * Bersihkan daftar pada run yang berakhir NORMAL. Untuk INTERRUPTED/FAILED
  * sengaja TIDAK dipanggil: daftar yang menggantung adalah bukti.
  */
-export function clearPendingTools(): void {
-  inFlight.clear()
-  persist()
+export function clearPendingTools(scopeKey = DEFAULT_SCOPE): void {
+  const slot = slots.get(scopeKey || DEFAULT_SCOPE)
+  if (!slot) return
+  slot.inFlight.clear()
+  persistSlot(slot)
 }

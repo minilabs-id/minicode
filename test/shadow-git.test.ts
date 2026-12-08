@@ -239,7 +239,9 @@ describe.skipIf(!gitAvailable)("checkpoint: integrasi mode git", () => {
 
     const pre = await beginTurnSnapshot("sess-snapshot-failed", root)
 
-    expect(pre).toEqual({ mode: "unavailable", reason: "git-snapshot-failed" })
+    expect(pre.mode).toBe("unavailable")
+    if (pre.mode !== "unavailable") throw new Error("unreachable")
+    expect(pre.reason).toContain("git-add-failed:")
   })
 
   test("undo lalu redo lintas tree", async () => {

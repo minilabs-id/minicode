@@ -9,11 +9,13 @@
 // output ke array lalu menulis SEKALI — bukan satu tulis per baris —
 // agar jumlah writer tetap kecil dan terinventaris.
 
+import { resolve as resolvePath } from "node:path"
 import { issueCapabilityFromEndpoint } from "../../src/daemon/capability.ts"
 import { DaemonClient, probeDaemon } from "../../src/daemon/client.ts"
 import type { ControlActions, HostedSessionInfo } from "../../src/daemon/control.ts"
 import {
   type DaemonEndpoint,
+  discover,
   isPidAlive,
   readEndpoint,
   terminateStuckDaemonProcess,
@@ -28,7 +30,17 @@ import {
   type RuntimeProductionMode,
   resolveRuntimeMode,
 } from "../../src/runtime/production-execution.ts"
-import { getSessionTitle, setSessionTitle } from "../../src/session/persistence.ts"
+import {
+  getSessionTitle,
+  listRunningSessionsReadOnly,
+  setSessionTitle,
+} from "../../src/session/persistence.ts"
+import { readActiveSessionAuthoritiesReadOnly, TaskStore } from "../../src/task/store.ts"
+import {
+  killBackgroundJobsForSessionAsync,
+  listBackgroundJobs,
+  onBackgroundJobFinished,
+} from "../../src/tools/bash.ts"
 import { t } from "../../src/ui/i18n/locale.ts"
 import {
   allowLocalSubcommand,
@@ -43,6 +55,7 @@ import {
   buildHostedSessionFeed,
   buildHostedSessionInfo,
   createDaemonInteractiveActions,
+  liveSessionSummary,
 } from "./daemon-interactive.ts"
 
 export async function handleDaemon(
@@ -235,10 +248,19 @@ export async function startDaemonHostedRuntime(opts: {
    * menyalakannya.
    */
   readonly autoRunPrompt?: boolean
+  /** Callback opsional saat daemon shutdown otomatis karena idle timeout (untuk `process.exit(0)` di `startDaemon`). */
+  readonly onIdleShutdown?: () => void
+  /** Fallback idle timeout (ms) bila `--idle-timeout-ms` & `MINICODE_DAEMON_IDLE_MS` tidak diisi (0 = nonaktif). */
+  readonly defaultIdleTimeoutMs?: number
 }): Promise<DaemonHostedRuntime> {
   const { sub, getArg, cwd } = opts
   const portRaw = getArg("--port")
   const port = portRaw !== undefined && /^\d+$/.test(portRaw) ? Number(portRaw) : 0
+  const idleRaw = getArg("--idle-timeout-ms") ?? process.env.MINICODE_DAEMON_IDLE_MS
+  const idleTimeoutMs =
+    idleRaw !== undefined && /^\d+$/.test(idleRaw.trim())
+      ? Number(idleRaw.trim())
+      : Math.max(0, opts.defaultIdleTimeoutMs ?? 0)
   const prompt = getArg("--prompt")
   const sessionFlag = getArg("--session") ?? ""
   // [P13.2] Mode runtime memakai FLAG GLOBAL YANG SAMA dengan CLI, default
@@ -262,64 +284,230 @@ export async function startDaemonHostedRuntime(opts: {
   // sebelum inisialisasi. Dengan holder, "host belum siap" = penolakan jujur.
   let hostRef: DaemonHost | null = null
 
-  // [P13.2] Holder sesi: host dibuat lebih dulu, sesi menyusul. Penutupan sesi
-  // harus idempoten (shutdown bisa dipanggil berkali-kali) dan harus MENUNGGU
-  // lifecycle sesi selesai — termasuk pembersihan anak proses yang disupervisi.
-  let sessionRef: CliSession | null = null
-  let sessionClosed = false
-  // P2.3: satu controller untuk run yang sedang berjalan. Interrupt/cancel
-  // meng-abort run ini (bukan hanya mengembalikan status palsu).
-  let activeRunCtl: AbortController | null = null
-  let activeTurnPromise: Promise<void> | null = null
-  let activeTitleCtl: AbortController | null = null
-  const titleAttemptedSids = new Set<string>()
-  let periodicTrigger: { stop(): void } | null = null
-  const closeHostedSession = async (): Promise<void> => {
-    if (sessionClosed && !sessionRef) return
-    sessionClosed = true
+  // [Phase B] Pool multi-session konkuren: satu proses daemon dapat me-mount
+  // hingga MAX_MOUNTED_SESSIONS sesi bersamaan dengan isolasi per-sid.
+  const MAX_MOUNTED_SESSIONS = 6
+  interface MountedSessionEntry {
+    session: CliSession
+    closed: boolean
+    activeRunCtl: AbortController | null
+    activeTurnPromise: Promise<void> | null
+    activeTitleCtl: AbortController | null
+    periodicTrigger: { stop(): void } | null
+    unsubTurnBroadcast: (() => void) | null
+    lastUsedAt: number
+  }
+  const mounted = new Map<string, MountedSessionEntry>()
+  let defaultSid: string | null = null
+  // Hitung percobaan auto-title per sesi: jangan blacklist permanen bila Turn 1 kena 502/timeout.
+  const MAX_AUTO_TITLE_ATTEMPTS = 3
+  const titleAttemptCounts = new Map<string, number>()
+  const titleCompletedSids = new Set<string>()
+  let idleSoftTimer: ReturnType<typeof setTimeout> | null = null
+  let idleHardTimer: ReturnType<typeof setTimeout> | null = null
+  let unsubBgFinished: (() => void) | null = null
+
+  const getMountedEntry = (sid?: string): MountedSessionEntry | null => {
+    if (sid) return mounted.get(sid) ?? null
+    if (defaultSid && mounted.has(defaultSid)) return mounted.get(defaultSid)!
+    const first = mounted.values().next().value
+    return first ?? null
+  }
+
+  const isEntryRunning = (entry: MountedSessionEntry): boolean =>
+    entry.activeRunCtl !== null ||
+    entry.activeTurnPromise !== null ||
+    entry.session.runState().status === "RUNNING"
+
+  const clearIdleTimers = (): void => {
+    if (idleSoftTimer) {
+      clearTimeout(idleSoftTimer)
+      idleSoftTimer = null
+    }
+    if (idleHardTimer) {
+      clearTimeout(idleHardTimer)
+      idleHardTimer = null
+    }
+  }
+
+  const isDaemonIdle = (): boolean => {
+    const h = hostRef
+    if (!h || h.closing) return false
+    if (h.server.readyConnectionCount > 0) return false
+    for (const entry of mounted.values()) {
+      if (isEntryRunning(entry)) return false
+      if (
+        entry.session.productionScheduler.enabled &&
+        entry.session.productionScheduler.isActive()
+      ) {
+        return false
+      }
+    }
+    const liveBg = listBackgroundJobs().some((j) => !j.done)
+    if (liveBg) return false
+    return true
+  }
+
+  const refreshIdleWatchdog = (): void => {
+    if (idleTimeoutMs <= 0) return
+    if (!isDaemonIdle()) {
+      clearIdleTimers()
+      return
+    }
+    if (idleHardTimer) return
+    // Lepas subproses MCP/LSP lebih awal (1/3 waktu idle, maks 5 mnt) untuk hemat RAM
+    // sebelum daemon benar-benar keluar pada `idleTimeoutMs`.
+    const softMs = Math.min(5 * 60_000, Math.max(1_000, Math.floor(idleTimeoutMs / 3)))
+    if (softMs < idleTimeoutMs) {
+      idleSoftTimer = setTimeout(() => {
+        idleSoftTimer = null
+        if (!isDaemonIdle()) return
+        void Promise.all([import("../../src/mcp/client.ts"), import("../../src/lsp/client.ts")])
+          .then(([{ closeAll }, { closeAllLsp }]) =>
+            Promise.allSettled([closeAll(), closeAllLsp()]),
+          )
+          .catch(() => {})
+      }, softMs)
+      idleSoftTimer.unref?.()
+    }
+    idleHardTimer = setTimeout(() => {
+      idleHardTimer = null
+      clearIdleTimers()
+      if (!isDaemonIdle()) return
+      const h = hostRef
+      if (!h || h.closing) return
+      void h
+        .shutdown("idle-timeout")
+        .then(() => {
+          opts.onIdleShutdown?.()
+        })
+        .catch(() => {
+          opts.onIdleShutdown?.()
+        })
+    }, idleTimeoutMs)
+    idleHardTimer.unref?.()
+  }
+
+  unsubBgFinished = onBackgroundJobFinished((id, code, ownerSid) => {
+    const targetEntry = ownerSid ? (mounted.get(ownerSid) ?? null) : getMountedEntry()
+    if (targetEntry && !targetEntry.closed) {
+      const sid = targetEntry.session.sessionId
+      try {
+        targetEntry.session.session.events.emit({
+          type: "provider:extension",
+          kind: "session-notice",
+          data: {
+            sid,
+            bgJobFinished: { id, code: code ?? null },
+            backgroundJobs: listBackgroundJobs(sid).reduce((n, j) => (j.done ? n : n + 1), 0),
+          },
+        })
+      } catch {}
+    }
+    refreshIdleWatchdog()
+  })
+
+  const closeSingleEntry = async (
+    entry: MountedSessionEntry,
+    keepSharedSubprocesses: boolean,
+  ): Promise<void> => {
+    if (entry.closed) return
+    entry.closed = true
+    const sid = entry.session.sessionId
+    mounted.delete(sid)
+    if (defaultSid === sid) {
+      const nextEntry = mounted.values().next().value
+      defaultSid = nextEntry ? nextEntry.session.sessionId : null
+    }
     try {
-      periodicTrigger?.stop()
+      entry.periodicTrigger?.stop()
     } catch {}
-    periodicTrigger = null
+    entry.periodicTrigger = null
     try {
-      activeTitleCtl?.abort(new Error("daemon shutdown"))
+      entry.unsubTurnBroadcast?.()
     } catch {}
-    activeTitleCtl = null
+    entry.unsubTurnBroadcast = null
     try {
-      activeRunCtl?.abort(new Error("daemon shutdown"))
+      entry.activeTitleCtl?.abort(new Error("session closed"))
     } catch {}
-    activeRunCtl = null
-    if (activeTurnPromise) {
-      // Beri jeda singkat agar turn yang baru di-abort sempat menyelesaikan cleanup & persist.
+    entry.activeTitleCtl = null
+    try {
+      entry.activeRunCtl?.abort(new Error("session closed"))
+    } catch {}
+    entry.activeRunCtl = null
+    if (entry.activeTurnPromise) {
       await Promise.race([
-        activeTurnPromise.catch(() => {}),
+        entry.activeTurnPromise.catch(() => {}),
         new Promise<void>((r) => {
           const t = setTimeout(r, 400)
           t.unref?.()
         }),
       ])
     }
-    const s = sessionRef
-    sessionRef = null
-    if (!s) return
     try {
-      hostRef?.approvals.cancelSession(s.sessionId)
+      hostRef?.approvals.cancelSession(sid)
     } catch {}
     try {
-      hostRef?.asks.cancelSession(s.sessionId)
+      hostRef?.asks.cancelSession(sid)
     } catch {}
-    hosted.delete(s.sessionId)
-    feeds.set(s.sessionId, createStoreFeed(s.sessionId, cwd))
-    await s.close()
+    hosted.delete(sid)
+    feeds.set(sid, createStoreFeed(sid, cwd))
+    // Lepaskan live listener dari CliSession lama agar tidak bocor atau menahan rebind.
+    hostRef?.server.refreshLive(sid)
+    await entry.session.close({ keepSharedSubprocesses })
+  }
+
+  const closeHostedSession = async (closeOpts?: {
+    sid?: string
+    keepSharedSubprocesses?: boolean
+  }): Promise<void> => {
+    if (closeOpts?.sid) {
+      const entry = mounted.get(closeOpts.sid)
+      if (entry) {
+        await closeSingleEntry(entry, closeOpts.keepSharedSubprocesses ?? true)
+      }
+      refreshIdleWatchdog()
+      return
+    }
+    const keepShared = closeOpts?.keepSharedSubprocesses === true
+    if (!keepShared) {
+      clearIdleTimers()
+      try {
+        unsubBgFinished?.()
+      } catch {}
+      unsubBgFinished = null
+    }
+    const all = [...mounted.values()]
+    await Promise.allSettled(all.map((entry) => closeSingleEntry(entry, true)))
+    if (!keepShared) {
+      const [
+        { closeAll: mcpCloseAll },
+        { closeAllLsp: lspCloseAll, setLspProcessSupervisor },
+        { installRuntimeStatusProvider },
+      ] = await Promise.all([
+        import("../../src/mcp/client.ts"),
+        import("../../src/lsp/client.ts"),
+        import("../../src/runtime/runtime-status-provider.ts"),
+      ])
+      installRuntimeStatusProvider(null)
+      setLspProcessSupervisor(null)
+      await Promise.allSettled([mcpCloseAll(), lspCloseAll()])
+      try {
+        TaskStore.close(cwd ?? process.cwd())
+      } catch {}
+    }
   }
 
   /** Beri judul otomatis memakai model aktif setelah turn selesai tanpa menghambat input berikutnya. */
   const scheduleSessionAutoTitle = (session: CliSession, turnPrompt: string): void => {
-    if (sessionClosed || sessionRef !== session || !session.suggestSessionTitle) return
     const sid = session.sessionId
-    if (titleAttemptedSids.has(sid)) return
+    const entry = mounted.get(sid)
+    if (!entry || entry.closed || entry.session !== session || !session.suggestSessionTitle) return
+    if (titleCompletedSids.has(sid)) return
+    const priorAttempts = titleAttemptCounts.get(sid) ?? 0
+    if (priorAttempts >= MAX_AUTO_TITLE_ATTEMPTS) return
     if (getSessionTitle(sid, cwd)) {
-      titleAttemptedSids.add(sid)
+      titleCompletedSids.add(sid)
       return
     }
 
@@ -342,12 +530,12 @@ export async function startDaemonHostedRuntime(opts: {
       }
     }
 
-    titleAttemptedSids.add(sid)
+    titleAttemptCounts.set(sid, priorAttempts + 1)
     try {
-      activeTitleCtl?.abort(new Error("superseded"))
+      entry.activeTitleCtl?.abort(new Error("superseded"))
     } catch {}
     const titleCtl = new AbortController()
-    activeTitleCtl = titleCtl
+    entry.activeTitleCtl = titleCtl
 
     void (async () => {
       try {
@@ -356,8 +544,9 @@ export async function startDaemonHostedRuntime(opts: {
           assistantSummary || undefined,
           titleCtl.signal,
         )
-        if (!title || titleCtl.signal.aborted || sessionClosed || sessionRef !== session) return
+        if (!title || titleCtl.signal.aborted || entry.closed || mounted.get(sid) !== entry) return
         if (setSessionTitle(sid, title, cwd)) {
+          titleCompletedSids.add(sid)
           try {
             session.session.events.emit({
               type: "provider:extension",
@@ -365,10 +554,14 @@ export async function startDaemonHostedRuntime(opts: {
               data: { sid, sessionTitle: title },
             })
           } catch {}
+          hostRef?.server.broadcastState({
+            kind: "sessions_changed",
+            activeSid: sid,
+          })
         }
       } catch {
       } finally {
-        if (activeTitleCtl === titleCtl) activeTitleCtl = null
+        if (entry.activeTitleCtl === titleCtl) entry.activeTitleCtl = null
       }
     })()
   }
@@ -380,17 +573,17 @@ export async function startDaemonHostedRuntime(opts: {
     runId: string | null,
     reason: string,
   ): { ok: true } | { ok: false; code: "RUN_TERMINAL" | "SESSION_MISMATCH"; message: string } => {
-    const s = sessionRef
-    if (!s || s.sessionId !== sid)
+    const entry = mounted.get(sid)
+    if (!entry || entry.closed)
       return { ok: false, code: "SESSION_MISMATCH", message: "sesi bukan milik daemon ini" }
-    const state = s.runState()
+    const state = entry.session.runState()
     if (!state.runId || state.status !== "RUNNING")
       return { ok: false, code: "RUN_TERMINAL", message: "tidak ada run aktif untuk dihentikan" }
     if (runId !== null && runId !== state.runId)
       return { ok: false, code: "RUN_TERMINAL", message: `run ${runId} bukan run aktif` }
-    if (!activeRunCtl || activeRunCtl.signal.aborted)
+    if (!entry.activeRunCtl || entry.activeRunCtl.signal.aborted)
       return { ok: false, code: "RUN_TERMINAL", message: "run tidak dapat diinterupsi" }
-    activeRunCtl.abort(new Error(reason))
+    entry.activeRunCtl.abort(new Error(reason))
     return { ok: true }
   }
 
@@ -423,10 +616,15 @@ export async function startDaemonHostedRuntime(opts: {
     modelOverride?: string
     allowLocalConfig?: boolean
     quietStartup?: boolean
+    takeover?: boolean
   }): Promise<CliSession> => {
     const { createCliSession } = await import("../setup.ts")
     const reqPerm = buildOpts.permissionMode?.toLowerCase()
     const askFlag = reqPerm === undefined ? true : reqPerm === "ask"
+    // Ikat sid & runId langsung ke instans sesi ini (bukan global `sessionRef`) agar
+    // approval dan ask_user multi-session selalu tertuju ke sesi yang tepat.
+    let boundSession: CliSession | null = null
+    let boundSid = buildOpts.resumeId || buildOpts.sessionId || ""
     const s = await createCliSession({
       cwd,
       sessionId: buildOpts.sessionId,
@@ -437,16 +635,17 @@ export async function startDaemonHostedRuntime(opts: {
       verbose: false,
       allowAll: false,
       ask: askFlag,
-      ...(buildOpts.quietStartup ? { quietStartup: true } : {}),
+      allowConcurrentSession: true,
+      ...(buildOpts.quietStartup ? { quietStartup: true, skipResumeWorkspaceCheck: true } : {}),
       // [P13.6] Ask-mode pada sesi hosted: prompt TTY selalu deny di proses
       // daemon non-TTY. Satu-satunya jembatan sah adalah broker persetujuan
       // durable (approvals.ts) & broker `ask_user` (ask.ts).
       permissionAsk: host.approvals.asPermissionAsk({
-        sid: () => sessionRef?.sessionId ?? "",
-        runId: () => null,
+        sid: () => boundSession?.sessionId ?? boundSid,
+        runId: () => boundSession?.runState().runId ?? null,
       }),
       askTextFn: host.asks.asAskTextFn({
-        sid: () => sessionRef?.sessionId ?? "",
+        sid: () => boundSession?.sessionId ?? boundSid,
       }),
       allowNonTtyAsk: true,
       allowLocalConfig: buildOpts.allowLocalConfig ?? allowLocalDefault,
@@ -455,7 +654,7 @@ export async function startDaemonHostedRuntime(opts: {
       workMode: buildOpts.workMode ?? workModeResolved.workMode,
       workModeExplicit: buildOpts.workModeExplicit ?? workModeResolved.explicit,
       ...(sub.includes("--autonomous") ? { autonomous: true } : {}),
-      ...(sub.includes("--takeover") ? { takeover: true } : {}),
+      ...(buildOpts.takeover || sub.includes("--takeover") ? { takeover: true } : {}),
       ...(daemonNums.timeoutMs !== undefined ? { timeoutMs: daemonNums.timeoutMs } : {}),
       ...(daemonNums.wallTimeoutMs !== undefined
         ? { wallTimeoutMs: daemonNums.wallTimeoutMs }
@@ -468,39 +667,101 @@ export async function startDaemonHostedRuntime(opts: {
       schedulerEnabled,
       ...(opts.presentationAppend ? { presentationAppend: opts.presentationAppend } : {}),
     })
-    if (reqPerm === "readonly" || reqPerm === "plan" || reqPerm === "auto" || reqPerm === "ask") {
+    boundSession = s
+    boundSid = s.sessionId
+    if (
+      reqPerm === "readonly" ||
+      reqPerm === "plan" ||
+      reqPerm === "auto" ||
+      reqPerm === "ask" ||
+      reqPerm === "unrestricted" ||
+      reqPerm === "allow-all" ||
+      reqPerm === "allowlist"
+    ) {
       s.permissions?.setMode(reqPerm)
     }
     return s
   }
 
+  const broadcastMountedSessionState = (session: CliSession, includeSessionsList = false): void => {
+    const h = hostRef
+    if (!h || h.closing) return
+    try {
+      h.server.broadcastState({
+        kind: "session_state",
+        sid: session.sessionId,
+        live: liveSessionSummary(session, h),
+      })
+      if (includeSessionsList) {
+        h.server.broadcastState({
+          kind: "sessions_changed",
+          activeSid: session.sessionId,
+        })
+      }
+    } catch {}
+  }
+
   const mountSession = (session: CliSession): void => {
-    sessionClosed = false
-    sessionRef = session
+    const sid = session.sessionId
+    const entry: MountedSessionEntry = {
+      session,
+      closed: false,
+      activeRunCtl: null,
+      activeTurnPromise: null,
+      activeTitleCtl: null,
+      periodicTrigger: null,
+      unsubTurnBroadcast: null,
+      lastUsedAt: Date.now(),
+    }
+    mounted.set(sid, entry)
+    defaultSid = sid
     const feed = buildHostedSessionFeed(session, cwd)
-    feeds.set(session.sessionId, feed)
-    hosted.set(session.sessionId, buildHostedSessionInfo(session, feed, cwd))
-    hostRef?.server.refreshLive(session.sessionId)
+    feeds.set(sid, feed)
+    hosted.set(sid, buildHostedSessionInfo(session, feed, cwd))
+    // Siarkan runState terbaru (termasuk runId baru) segera saat turn.started terbit
+    // supaya Desktop & CLI TUI selalu memegang runId aktif untuk interrupt/Stop.
+    entry.unsubTurnBroadcast = session.onDomainEvent((ev) => {
+      if (ev.type === "turn.started" && !entry.closed && mounted.get(sid) === entry) {
+        broadcastMountedSessionState(session, true)
+      }
+    })
+    hostRef?.server.refreshLive(sid)
     if (sub.includes("--autonomous") && schedulerEnabled) {
       const trig = session.productionScheduler.getTrigger()
       if (trig) {
         void import("../../src/task/trigger.ts").then(({ createPeriodicTrigger }) => {
-          if (sessionClosed || sessionRef !== session) return
+          if (entry.closed || mounted.get(sid) !== entry) return
           const pump = createPeriodicTrigger({
             intervalMs: 5_000,
             trigger: trig,
-            isRunning: () => !sessionClosed && session.productionScheduler.isActive(),
+            isRunning: () => !entry.closed && session.productionScheduler.isActive(),
           })
           pump.start()
-          periodicTrigger = pump
+          entry.periodicTrigger = pump
         })
       }
     }
   }
 
-  const startTurn = (session: CliSession, runPrompt: string, autonomousPrompt: boolean): void => {
+  const startTurn = (
+    session: CliSession,
+    runPrompt: string,
+    autonomousPrompt: boolean,
+  ): boolean => {
+    const sid = session.sessionId
+    const entry = mounted.get(sid)
+    if (!entry || entry.closed) return false
+    if (
+      entry.activeRunCtl !== null ||
+      entry.activeTurnPromise !== null ||
+      session.runState().status === "RUNNING"
+    ) {
+      return false
+    }
+    entry.lastUsedAt = Date.now()
+    clearIdleTimers()
     const ctl = new AbortController()
-    activeRunCtl = ctl
+    entry.activeRunCtl = ctl
     const turnTask = (async () => {
       let turnErr: unknown = null
       try {
@@ -554,10 +815,12 @@ export async function startDaemonHostedRuntime(opts: {
         turnErr = e
         throw e
       } finally {
+        // Jangan tulis persist/judul dari promise turn lama bila sesi sudah ditutup/di-rebuild.
+        const stillActiveEntry = !entry.closed && mounted.get(sid) === entry
         try {
-          if (turnErr === null) {
+          if (turnErr === null && stillActiveEntry) {
             await session.persistCurrent(session.usage.get(session.modelRef.current))
-            if (!ctl.signal.aborted) {
+            if (!ctl.signal.aborted && !entry.closed && mounted.get(sid) === entry) {
               scheduleSessionAutoTitle(session, runPrompt)
             }
           }
@@ -571,10 +834,77 @@ export async function startDaemonHostedRuntime(opts: {
         }
       })
       .finally(() => {
-        if (activeRunCtl === ctl) activeRunCtl = null
-        if (activeTurnPromise === turnTask) activeTurnPromise = null
+        if (entry.activeRunCtl === ctl) entry.activeRunCtl = null
+        if (entry.activeTurnPromise === turnTask) entry.activeTurnPromise = null
+        if (!entry.closed && mounted.get(sid) === entry) {
+          broadcastMountedSessionState(session, true)
+        }
+        refreshIdleWatchdog()
       })
-    activeTurnPromise = turnTask
+    entry.activeTurnPromise = turnTask
+    return true
+  }
+
+  /**
+   * Eskalasi paksa-henti untuk run daemon yang macet setelah interrupt normal:
+   * abort signal + batalkan approval/ask terbuka + matikan job bash sesi target +
+   * bila masih menggantung, tutup & muat ulang HANYA sesi target agar sesi lain tak terganggu.
+   */
+  const forceStopHostedRun = async (
+    sid: string,
+  ): Promise<{ forced: boolean; recovered: boolean }> => {
+    const entry = mounted.get(sid)
+    if (!entry || entry.closed) return { forced: false, recovered: false }
+    const s = entry.session
+    const hadRunning = entry.activeRunCtl !== null || s.runState().status === "RUNNING"
+    try {
+      if (entry.activeRunCtl && !entry.activeRunCtl.signal.aborted) {
+        entry.activeRunCtl.abort(new Error("force-stopped by daemon operator"))
+      }
+    } catch {}
+    try {
+      hostRef?.approvals.cancelSession(sid)
+    } catch {}
+    try {
+      hostRef?.asks.cancelSession(sid)
+    } catch {}
+    try {
+      await killBackgroundJobsForSessionAsync(sid)
+    } catch {}
+    if (entry.activeTurnPromise) {
+      await Promise.race([
+        entry.activeTurnPromise.catch(() => {}),
+        new Promise<void>((r) => {
+          const timer = setTimeout(r, 600)
+          timer.unref?.()
+        }),
+      ])
+    }
+    const stillStuck =
+      mounted.get(sid) === entry &&
+      (entry.activeRunCtl !== null || s.runState().status === "RUNNING")
+    if (stillStuck) {
+      const prevWorkMode = s.workMode
+      const prevPerm = s.permissions?.getMode() ?? s.permissionMode
+      const prevModel = s.modelRef.current
+      entry.activeRunCtl = null
+      entry.activeTurnPromise = null
+      await closeHostedSession({ sid, keepSharedSubprocesses: true })
+      const rebuilt = await buildSession({
+        sessionId: sid,
+        resumeId: sid,
+        workMode: prevWorkMode,
+        workModeExplicit: true,
+        permissionMode: prevPerm,
+        ...(prevModel ? { modelOverride: prevModel } : {}),
+        quietStartup: true,
+        takeover: true,
+      })
+      mountSession(rebuilt)
+      broadcastMountedSessionState(rebuilt, true)
+      return { forced: true, recovered: true }
+    }
+    return { forced: hadRunning, recovered: false }
   }
 
   const interactive = createDaemonInteractiveActions({
@@ -594,18 +924,42 @@ export async function startDaemonHostedRuntime(opts: {
     feeds,
     hosted,
     getHost: () => hostRef,
-    getSession: () => sessionRef,
-    isRunning: () => activeRunCtl !== null,
-    waitIfSettling: async () => {
+    getSession: (sid) => getMountedEntry(sid)?.session ?? null,
+    getAllSessions: () => [...mounted.values()].filter((e) => !e.closed).map((e) => e.session),
+    touchSession: (sid) => {
+      const entry = mounted.get(sid)
+      if (entry && !entry.closed) {
+        entry.lastUsedAt = Date.now()
+        defaultSid = sid
+      }
+    },
+    evictIdleSession: async (excludeSid) => {
+      let victim: MountedSessionEntry | null = null
+      for (const entry of mounted.values()) {
+        if (entry.closed || entry.session.sessionId === excludeSid) continue
+        if (isEntryRunning(entry)) continue
+        if (!victim || entry.lastUsedAt < victim.lastUsedAt) victim = entry
+      }
+      if (!victim) return false
+      await closeSingleEntry(victim, true)
+      return true
+    },
+    maxMountedSessions: MAX_MOUNTED_SESSIONS,
+    isRunning: (sid) => {
+      const entry = getMountedEntry(sid)
+      return entry ? entry.activeRunCtl !== null : false
+    },
+    waitIfSettling: async (sid) => {
       // Hanya tunggu bila runState sudah keluar dari RUNNING (turn tuntas dan tinggal checkpoint/persist).
+      const entry = getMountedEntry(sid)
       if (
-        activeRunCtl !== null &&
-        sessionRef &&
-        sessionRef.runState().status !== "RUNNING" &&
-        activeTurnPromise
+        entry &&
+        entry.activeRunCtl !== null &&
+        entry.session.runState().status !== "RUNNING" &&
+        entry.activeTurnPromise
       ) {
         await Promise.race([
-          activeTurnPromise.catch(() => {}),
+          entry.activeTurnPromise.catch(() => {}),
           new Promise<void>((r) => setTimeout(r, 3_000)),
         ])
       }
@@ -619,6 +973,7 @@ export async function startDaemonHostedRuntime(opts: {
     mountSession,
     closeSession: closeHostedSession,
     startTurn,
+    forceStopRun: forceStopHostedRun,
   })
 
   const host: DaemonHost = await DaemonHost.start({
@@ -636,9 +991,13 @@ export async function startDaemonHostedRuntime(opts: {
     closeHostedSession: async () => {
       await closeHostedSession()
     },
-    ...(sessionFlag ? { workspace: sessionFlag } : {}),
+    onConnectionChange: () => {
+      refreshIdleWatchdog()
+    },
+    workspace: resolvePath(cwd ?? process.cwd()),
   })
   hostRef = host
+  refreshIdleWatchdog()
 
   let ctx: CliSession | null = null
   if (prompt !== undefined && prompt.trim().length > 0) {
@@ -655,6 +1014,12 @@ export async function startDaemonHostedRuntime(opts: {
       // bisa dilayani dan tak berguna. Host ditutup lebih dulu, lalu kegagalan
       // ASLI diteruskan (bukan ditelan).
       try {
+        const [{ installRuntimeStatusProvider }, { setLspProcessSupervisor }] = await Promise.all([
+          import("../../src/runtime/runtime-status-provider.ts"),
+          import("../../src/lsp/client.ts"),
+        ])
+        installRuntimeStatusProvider(null)
+        setLspProcessSupervisor(null)
         await host.shutdown("session-setup-failed")
       } catch {
         // Kegagalan shutdown host tak menutupi kegagalan sesi yang sebenarnya.
@@ -704,6 +1069,9 @@ export interface DaemonHostedRuntime {
   readonly workModeWarning?: string
 }
 
+/** Default idle auto-reap untuk `minicode daemon start` manual tanpa flag (30 menit; `--idle-timeout-ms 0` menonaktifkan). */
+export const DEFAULT_MANUAL_DAEMON_IDLE_MS = 30 * 60_000
+
 async function startDaemon(
   sub: string[],
   getArg: (name: string) => string | undefined,
@@ -718,7 +1086,14 @@ async function startDaemon(
   let started: DaemonHostedRuntime
   try {
     ;[started] = await Promise.all([
-      startDaemonHostedRuntime({ sub, getArg, cwd, autoRunPrompt: true }),
+      startDaemonHostedRuntime({
+        sub,
+        getArg,
+        cwd,
+        autoRunPrompt: true,
+        defaultIdleTimeoutMs: DEFAULT_MANUAL_DAEMON_IDLE_MS,
+        onIdleShutdown: () => process.exit(0),
+      }),
       runtimePrep ?? Promise.resolve(),
     ])
   } catch (e) {
@@ -730,7 +1105,12 @@ async function startDaemon(
   const lines = [
     `daemon: listening on ${host.port} (incarnation ${host.incarnation})`,
     `endpoint: ${host.endpointPath ?? "?"}`,
-    `capability: ${host.issueCapability({ scopes: [...DAEMON_SCOPES], who: "operator" })}`,
+    // Jangan pernah menulis token capability admin plaintext ke `.minicode/daemon.log`
+    // saat stdout bukan TTY (proses detached). Operator interaktif dapat tetap melihatnya
+    // di TTY atau menerbitkan token via `minicode daemon issue`.
+    ...(process.stdout.isTTY === true
+      ? [`capability: ${host.issueCapability({ scopes: [...DAEMON_SCOPES], who: "operator" })}`]
+      : []),
   ]
   const payload = {
     ok: true,
@@ -928,11 +1308,54 @@ async function listSessions(cwd: string | undefined, json: boolean): Promise<voi
         1,
       )
     const rows = Array.isArray(res.result) ? (res.result as HostedSessionInfo[]) : []
-    const lines =
-      rows.length === 0
-        ? ["(tidak ada sesi yang di-host)"]
-        : rows.map((r) => `${r.sid} head=${r.presentationHead} run=${r.runStatus ?? "-"}`)
-    emit(lines, json ? JSON.stringify({ ok: true, sessions: rows }) : null, 0)
+    const hostedIds = new Set(rows.map((r) => r.sid))
+    const disc = discover(cwd)
+    const daemonPid = disc.lease?.pid ?? null
+    const runningMap = listRunningSessionsReadOnly(cwd)
+    const externalSessions = readActiveSessionAuthoritiesReadOnly(cwd)
+      .filter((a) => !hostedIds.has(a.sessionId) && isPidAlive(a.ownerPid))
+      .map((a) => {
+        const run = runningMap.get(a.sessionId)
+        const title = getSessionTitle(a.sessionId, cwd)
+        return {
+          sid: a.sessionId,
+          source: daemonPid !== null && a.ownerPid === daemonPid ? "daemon" : "cli",
+          pid: a.ownerPid,
+          running: Boolean(run),
+          runId: run?.runId ?? null,
+          ...(title ? { title } : {}),
+        }
+      })
+    const lines: string[] = []
+    if (rows.length === 0 && externalSessions.length === 0) {
+      lines.push("(tidak ada sesi yang di-host)")
+    } else {
+      for (const r of rows) {
+        const title = getSessionTitle(r.sid, cwd)
+        const titlePart = title ? ` "${sanitizeLabel(title, 48)}"` : ""
+        const modePart = r.workMode ? ` mode=${r.workMode}` : ""
+        lines.push(
+          `${r.sid}${titlePart} [daemon] head=${r.presentationHead} run=${r.runStatus ?? "-"}${modePart}`,
+        )
+      }
+      for (const ext of externalSessions) {
+        const titlePart = ext.title ? ` "${sanitizeLabel(ext.title, 48)}"` : ""
+        lines.push(
+          `${ext.sid}${titlePart} [${ext.source} pid=${ext.pid}] run=${ext.running ? "RUNNING" : "IDLE"}`,
+        )
+      }
+    }
+    emit(
+      lines,
+      json
+        ? JSON.stringify({
+            ok: true,
+            sessions: rows,
+            ...(externalSessions.length > 0 ? { externalSessions } : {}),
+          })
+        : null,
+      0,
+    )
   } catch (e) {
     const msg = `daemon: gagal menghubungi — ${String((e as Error).message ?? e)}`
     fail(json ? { ok: false, error: msg } : null, msg, 1)

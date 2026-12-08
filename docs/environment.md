@@ -47,6 +47,8 @@ Variabel yang paling menentukan perilaku (sisanya referensi di bawah):
 | `MINICODE_BLOB_MAX_BYTES_PER_SESSION` | Kuota byte sidecar gambar per sesi (default 33554432 / 32 MB; `0` = nonaktif). Gambar baru yang melebihi kuota menjadi descriptor; gambar lama tidak dihapus/ditulis ulang |
 | `MINICODE_EARLY_MICROCOMPACT` | Ambang token (>= 64000) untuk memangkas hasil tool lama **sebelum** tekanan jendela. Default nonaktif; hanya memangkas isi tool, bukan kompaksi penuh, dan tanpa notice transkrip |
 | `MINICODE_LOOP_GUARD_OFF` | `1` → lewati pra-cek LOOP_GUARD untuk polling sah yang memang berulang. Guard lain (permission, verifikasi) tetap aktif |
+| `MINICODE_DAEMON_TUI` | `0` → paksa CLI TUI berjalan standalone tanpa terhubung ke daemon ter-host (opt-out sementara arsitektur single-engine) |
+| `MINICODE_DAEMON_IDLE_MS` | Override timeout idle (ms) proses `minicode daemon start` sebelum auto-reap saat 0 klien & 0 turn; `0` menonaktifkan auto-reap (default spawn otomatis: 900000 / 15 menit; manual: 1800000 / 30 menit) |
 
 ## Auto-update (v0.41)
 

@@ -32,7 +32,7 @@ export interface SessionFeed {
   readRange(
     fromSeq: number,
     limit: number,
-  ): { events: DomainEvent[]; rejected: number; head: number }
+  ): { events: DomainEvent[]; rejected: number; head: number; lastSeq?: number }
   /** Pasang listener live; kembalikan fungsi lepas. Tak ada live bila !hosted. */
   liveSubscribe(fn: (event: DomainEvent) => void): () => void
   /** Saluran opsional untuk delta non-durable (ketikan live, thinking, retry). */

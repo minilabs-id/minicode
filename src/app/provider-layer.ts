@@ -10,6 +10,10 @@ import { createRouterProvider } from "../providers/router.ts"
 
 let currentRouter: ReturnType<typeof createRouterProvider> | null = null
 let currentConfig: MinicodeConfig | null = null
+const activeProviderLayers = new Set<{
+  router: ReturnType<typeof createRouterProvider>
+  cfg: MinicodeConfig
+}>()
 
 /** Setup tanpa provider apa pun. Dilempar (bukan exit di sini) agar
  * composition root bisa memilih presentasi: REPL/one-shot mencetak pesan
@@ -25,19 +29,33 @@ export async function reloadProviders(
   cwd?: string,
   opts: { allowLocal?: boolean } = {},
 ): Promise<void> {
-  if (!currentRouter) return
+  if (!currentRouter && activeProviderLayers.size === 0) return
   const cfg = await loadConfig(cwd, { allowLocal: opts.allowLocal })
   if (currentConfig)
     currentConfig.providers.splice(0, currentConfig.providers.length, ...cfg.providers)
   else currentConfig = cfg
   const providers = await buildProviderListAsync(cfg)
-  const r = currentRouter as unknown as {
-    updateProviders: (list: unknown[]) => void
+  const updateOne = (router: ReturnType<typeof createRouterProvider>) => {
+    const r = router as unknown as { updateProviders: (list: unknown[]) => void }
+    if (typeof r.updateProviders === "function") r.updateProviders(providers)
   }
-  if (typeof r.updateProviders === "function") r.updateProviders(providers)
+  if (currentRouter) updateOne(currentRouter)
+  for (const entry of activeProviderLayers) {
+    if (entry.cfg !== currentConfig) {
+      entry.cfg.providers.splice(0, entry.cfg.providers.length, ...cfg.providers)
+    }
+    if (entry.router !== currentRouter) updateOne(entry.router)
+  }
   // Keep the router's live context resolver. The composition root may have
   // wrapped it with a session override and warning policy; replacing it here
   // would make /sync silently reset child sessions to config-only limits.
+}
+
+/** Lepas router sesi dari daftar reload saat sesi ditutup (mencegah kebocoran memori multi-session). */
+export function unregisterProviderLayer(router: ReturnType<typeof createRouterProvider>): void {
+  for (const entry of activeProviderLayers) {
+    if (entry.router === router) activeProviderLayers.delete(entry)
+  }
 }
 
 export async function createProviderLayer(opts: {
@@ -136,5 +154,6 @@ export async function createProviderLayer(opts: {
     ...(opts.rateLimiter ? { limiter: opts.rateLimiter } : {}),
   })
   currentRouter = router
+  activeProviderLayers.add({ router, cfg })
   return { cfg, router }
 }

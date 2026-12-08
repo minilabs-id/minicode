@@ -58,121 +58,146 @@ function emitAskApproval(e: ApprovalHookEvent): void {
   }
 }
 
-export const askUserTool: Tool = {
-  name: "ask_user",
-  // v7.33 (wire contract): tag INTERACT (interaksi manusia, bukan sub-agent).
-  description:
-    "INTERACT: Ask the user a clarifying question mid-run and wait for the answer. Use sparingly — only when blocked on a decision you cannot safely make alone. Fails outside an interactive terminal.",
-  parameters: {
-    type: "object",
-    properties: {
-      question: { type: "string", description: "single, clear question (max 2000 chars)" },
-      options: {
-        type: "array",
-        items: { type: "string" },
-        description: "suggested choices (may be empty); empty answer cancels",
-      },
-    },
-    required: ["question"],
-    additionalProperties: false,
-  },
-  async execute({ question, options }, ctx) {
-    ctx.signal.throwIfAborted()
-    const q = sliceSafeChars(String(question ?? "").trim(), 2000)
-    if (!q) throw new Error("question empty")
-    const opts = Array.isArray(options)
-      ? (options as unknown[]).map((o) => sliceSafeChars(String(o), 200)).slice(0, 8)
-      : undefined
-    // ID unik per pemanggilan, TIDAK bergantung counter modul: counter global
-    // bertabrakan ketika beberapa sesi (atau beberapa turn yang di-replay)
-    // berjalan di satu proses, sehingga approval.requested/settled dari sesi
-    // berbeda bisa saling menimpa di reducer/adaptor. UUID menjamin keunikan
-    // lintas sesi tanpa perlu menyentuh permission layer.
-    const approvalId = `ap_${randomUUID()}`
-    // Tanpa view ter-inject atau di luar TTY: tolak, jangan gantung.
-    // Model harus melanjutkan dengan asumsi paling aman, bukan menunggu.
-    const callInfo = { name: "ask_user", args: { question: q, options: opts } }
-    if (!askTextFn) {
-      emitAskApproval({ kind: "requested", approvalId, call: callInfo, via: "system" })
-      emitAskApproval({
-        kind: "settled",
-        approvalId,
-        call: callInfo,
-        outcome: { decision: "deny", by: "system", reason: "no-view" },
-      })
-      throw new Error("ask_user unavailable: no question view injected (headless run?)")
-    }
-    if (!process.stdin.isTTY && !allowNonTtyAsk) {
-      emitAskApproval({ kind: "requested", approvalId, call: callInfo, via: "system" })
-      emitAskApproval({
-        kind: "settled",
-        approvalId,
-        call: callInfo,
-        outcome: { decision: "deny", by: "system", reason: "headless" },
-      })
-      throw new Error("ask_user unavailable: needs an interactive terminal")
-    }
-    emitAskApproval({ kind: "requested", approvalId, call: callInfo, via: "prompt" })
-    let answer: string | null
-    let outcomeReason: AskTextOutcome["reason"]
-    try {
-      // v7.32: teruskan sinyal turn ke modal — abort memutus penungguan jawaban.
-      const res = await askTextFn(q, opts, ctx.signal)
-      if (res !== null && typeof res === "object") {
-        answer = res.answer
-        outcomeReason = res.reason
-      } else {
-        answer = res
-      }
-    } catch (e) {
-      const aborted = (e instanceof Error && e.name === "AbortError") || ctx.signal.aborted
-      emitAskApproval({
-        kind: "settled",
-        approvalId,
-        call: callInfo,
-        outcome: aborted
-          ? { decision: "cancelled", by: "system", reason: "parent-aborted" }
-          : { decision: "deny", by: "system", reason: "prompt-error" },
-      })
-      throw e
-    }
-    if (outcomeReason === "expired") {
-      emitAskApproval({
-        kind: "settled",
-        approvalId,
-        call: callInfo,
-        outcome: { decision: "deny", by: "system", reason: "idle-timeout" },
-      })
-      throw new Error("ask_user timed out (expired)")
-    }
-    if (outcomeReason === "cancelled") {
-      emitAskApproval({
-        kind: "settled",
-        approvalId,
-        call: callInfo,
-        outcome: {
-          decision: "cancelled",
-          by: "system",
-          reason: ctx.signal.aborted ? "parent-aborted" : "parent-ended",
-        },
-      })
-      throw new Error("ask_user cancelled (session closed)")
-    }
-    if (answer == null || !answer.trim()) {
-      emitAskApproval({
-        kind: "settled",
-        approvalId,
-        call: callInfo,
-        outcome: { decision: "deny", by: "user", reason: "declined" },
-      })
-      throw new Error("ask_user cancelled (empty answer)")
-    }
-    emitAskApproval({
-      kind: "settled",
-      approvalId,
-      call: callInfo,
-      outcome: { decision: "allow", by: "user" },
-    })
-    return sliceSafeChars(answer.trim(), 4000)
-  },
+export interface ScopedAskUserDeps {
+  askTextFn?: AskTextFn
+  allowNonTty?: boolean
+  onApproval?: ApprovalEventHook
 }
+
+function buildAskUserTool(resolveDeps: () => ScopedAskUserDeps): Tool {
+  return {
+    name: "ask_user",
+    // v7.33 (wire contract): tag INTERACT (interaksi manusia, bukan sub-agent).
+    description:
+      "INTERACT: Ask the user a clarifying question mid-run and wait for the answer. Use sparingly — only when blocked on a decision you cannot safely make alone. Fails outside an interactive terminal.",
+    parameters: {
+      type: "object",
+      properties: {
+        question: { type: "string", description: "single, clear question (max 2000 chars)" },
+        options: {
+          type: "array",
+          items: { type: "string" },
+          description: "suggested choices (may be empty); empty answer cancels",
+        },
+      },
+      required: ["question"],
+      additionalProperties: false,
+    },
+    async execute({ question, options }, ctx) {
+      ctx.signal.throwIfAborted()
+      const deps = resolveDeps()
+      const emit = (e: ApprovalHookEvent): void => {
+        try {
+          deps.onApproval?.(e)
+        } catch {}
+      }
+      const q = sliceSafeChars(String(question ?? "").trim(), 2000)
+      if (!q) throw new Error("question empty")
+      const opts = Array.isArray(options)
+        ? (options as unknown[]).map((o) => sliceSafeChars(String(o), 200)).slice(0, 8)
+        : undefined
+      // ID unik per pemanggilan, TIDAK bergantung counter modul: counter global
+      // bertabrakan ketika beberapa sesi (atau beberapa turn yang di-replay)
+      // berjalan di satu proses, sehingga approval.requested/settled dari sesi
+      // berbeda bisa saling menimpa di reducer/adaptor. UUID menjamin keunikan
+      // lintas sesi tanpa perlu menyentuh permission layer.
+      const approvalId = `ap_${randomUUID()}`
+      // Tanpa view ter-inject atau di luar TTY: tolak, jangan gantung.
+      // Model harus melanjutkan dengan asumsi paling aman, bukan menunggu.
+      const callInfo = { name: "ask_user", args: { question: q, options: opts } }
+      if (!deps.askTextFn) {
+        emit({ kind: "requested", approvalId, call: callInfo, via: "system" })
+        emit({
+          kind: "settled",
+          approvalId,
+          call: callInfo,
+          outcome: { decision: "deny", by: "system", reason: "no-view" },
+        })
+        throw new Error("ask_user unavailable: no question view injected (headless run?)")
+      }
+      if (!process.stdin.isTTY && !deps.allowNonTty) {
+        emit({ kind: "requested", approvalId, call: callInfo, via: "system" })
+        emit({
+          kind: "settled",
+          approvalId,
+          call: callInfo,
+          outcome: { decision: "deny", by: "system", reason: "headless" },
+        })
+        throw new Error("ask_user unavailable: needs an interactive terminal")
+      }
+      emit({ kind: "requested", approvalId, call: callInfo, via: "prompt" })
+      let answer: string | null
+      let outcomeReason: AskTextOutcome["reason"]
+      try {
+        // v7.32: teruskan sinyal turn ke modal — abort memutus penungguan jawaban.
+        const res = await deps.askTextFn(q, opts, ctx.signal)
+        if (res !== null && typeof res === "object") {
+          answer = res.answer
+          outcomeReason = res.reason
+        } else {
+          answer = res
+        }
+      } catch (e) {
+        const aborted = (e instanceof Error && e.name === "AbortError") || ctx.signal.aborted
+        emit({
+          kind: "settled",
+          approvalId,
+          call: callInfo,
+          outcome: aborted
+            ? { decision: "cancelled", by: "system", reason: "parent-aborted" }
+            : { decision: "deny", by: "system", reason: "prompt-error" },
+        })
+        throw e
+      }
+      if (outcomeReason === "expired") {
+        emit({
+          kind: "settled",
+          approvalId,
+          call: callInfo,
+          outcome: { decision: "deny", by: "system", reason: "idle-timeout" },
+        })
+        throw new Error("ask_user timed out (expired)")
+      }
+      if (outcomeReason === "cancelled") {
+        emit({
+          kind: "settled",
+          approvalId,
+          call: callInfo,
+          outcome: {
+            decision: "cancelled",
+            by: "system",
+            reason: ctx.signal.aborted ? "parent-aborted" : "parent-ended",
+          },
+        })
+        throw new Error("ask_user cancelled (session closed)")
+      }
+      if (answer == null || !answer.trim()) {
+        emit({
+          kind: "settled",
+          approvalId,
+          call: callInfo,
+          outcome: { decision: "deny", by: "user", reason: "declined" },
+        })
+        throw new Error("ask_user cancelled (empty answer)")
+      }
+      emit({
+        kind: "settled",
+        approvalId,
+        call: callInfo,
+        outcome: { decision: "allow", by: "user" },
+      })
+      return sliceSafeChars(answer.trim(), 4000)
+    },
+  }
+}
+
+/** Instans `ask_user` terikat per sesi (anti-konflik multi-session daemon). */
+export function createAskUserTool(deps: ScopedAskUserDeps): Tool {
+  return buildAskUserTool(() => deps)
+}
+
+export const askUserTool: Tool = buildAskUserTool(() => ({
+  askTextFn,
+  allowNonTty: allowNonTtyAsk,
+  onApproval: emitAskApproval,
+}))

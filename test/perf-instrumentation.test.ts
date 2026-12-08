@@ -88,9 +88,10 @@ test("(c) persistensi: tiap fungsi yang di-instrumentasi tetap satu transaksi & 
   // Timer membungkus fungsi, TIDAK menambah transaksi: satu transaksi SQLite
   // (`db.transaction`, `withSessionTxn`, atau `withSessionRetryTxn`) per fungsi,
   // seperti sebelum instrumentasi.
-  const cases: { name: string; sql: string[] }[] = [
+  const cases: { name: string; sqlFn?: string; sql: string[] }[] = [
     {
       name: "appendPresentationEvents",
+      sqlFn: "appendPresentationEventsInTxn",
       sql: ["INSERT OR IGNORE INTO presentation_events"],
     },
     { name: "saveSession", sql: ["INSERT INTO sessions", "INSERT INTO messages"] },
@@ -99,11 +100,12 @@ test("(c) persistensi: tiap fungsi yang di-instrumentasi tetap satu transaksi & 
       sql: ["DELETE FROM messages", "INSERT INTO messages"],
     },
   ]
-  for (const { name, sql } of cases) {
+  for (const { name, sqlFn, sql } of cases) {
     const body = fn(name)
     expect(
       (body.match(/\b(?:db\.transaction|withSessionTxn|withSessionRetryTxn)\(/g) ?? []).length,
     ).toBe(1)
-    for (const stmt of sql) expect(body).toContain(stmt)
+    const sqlBody = sqlFn ? fn(sqlFn) : body
+    for (const stmt of sql) expect(sqlBody).toContain(stmt)
   }
 })

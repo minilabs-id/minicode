@@ -657,4 +657,12 @@ export const en = {
   "ctx.errNoActiveModel": "no active model — pick one with /model",
   "ctx.errProviderNotFound": "provider {id} not found",
   "ctx.errInvalidWindow": 'cannot read "{raw}" as a window (try 128k, 1m, 1024x1024, auto)',
+  "tui.daemonSwitchFailed": "failed to switch session",
+  "tui.daemonContextFailed": "failed to read context",
+  "tui.daemonSchedulerFailed": "failed to run scheduler",
+  "tui.daemonUndoBranchFailed": "failed to open undo branch",
+  "tui.daemonRedoBranchFailed": "failed to open redo session",
+  "tui.daemonProviderSyncFailed": "failed to sync providers",
+  "tui.detachedRunning":
+    "Detached — turn still running in daemon (minicode --resume {id} or open Desktop to monitor; minicode daemon stop to shut down).",
 } as const

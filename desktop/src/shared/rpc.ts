@@ -12,6 +12,7 @@ export type DesktopLang = "id" | "en"
 
 export interface DesktopUpdateStatusDto {
   state: "checking" | "available" | "updating" | "none"
+  currentVersion?: string
   version?: string
   phase?: "checking" | "downloading" | "installing"
 }
@@ -58,6 +59,7 @@ export interface DesktopLiveSummary {
   runState: {
     runId: string | null
     status: "RUNNING" | "COMPLETED" | "FAILED" | "INTERRUPTED" | null
+    startedAt?: number
   }
   toolsCount: number
   openApprovals: DesktopApprovalDto[]
@@ -85,10 +87,27 @@ export interface DesktopTurnRecord {
   status?: string
 }
 
+export interface DesktopSessionOwnerDto {
+  source: "daemon" | "cli"
+  pid: number
+  alive: boolean
+  running: boolean
+  runId?: string | null
+  staleDeadLease?: boolean
+}
+
+export interface DesktopReadOnlyWatchDto {
+  mode: "cli-active" | "daemon-busy"
+  pid?: number
+  running?: boolean
+  busySid?: string
+}
+
 export interface DesktopSessionListDto {
   hosted: Array<{
     sid: string
     hosted: boolean
+    cwd?: string
     runId: string | null
     runStatus: string | null
     workMode?: string
@@ -104,6 +123,7 @@ export interface DesktopSessionListDto {
     pinned?: boolean
     archived?: boolean
     turnCount?: number
+    activeOwner?: DesktopSessionOwnerDto
   }>
 }
 export interface DesktopWorkspaceMetaDto {
@@ -137,6 +157,11 @@ export interface DesktopWorkspaceMetaDto {
   live: DesktopLiveSummary | null
 }
 
+export interface DesktopUiPrefsDto {
+  sidebarWidth?: number
+  sidebarOpen?: boolean
+}
+
 export interface DesktopRecentWorkspaceDto {
   cwd: string
   name: string
@@ -162,8 +187,18 @@ export interface DesktopSessionStateDto {
   sessions?: DesktopSessionListDto
   meta?: DesktopWorkspaceMetaDto
   recentWorkspaces?: DesktopRecentWorkspaceDto[]
+  /** Versi aplikasi Desktop terpasang untuk ditampilkan di Settings → Umum. */
+  appVersion?: string
   /** True bila daemon sehat tetapi belum ada provider AI terkonfigurasi. */
   noProvider?: boolean
+  /** True bila permintaan pindah sesi/proyek disalip permintaan lebih baru (latest-wins). */
+  superseded?: boolean
+  /** Mode pantau baca-saja bila sesi sedang dipegang CLI hidup atau daemon proyek sibuk menjalankan sesi lain. */
+  readOnlyWatch?: DesktopReadOnlyWatchDto
+  /** Riwayat prompt bersama (`~/.minicode/history`) agar sinkron dengan CLI. */
+  promptHistory?: string[]
+  /** Preferensi tata letak UI Desktop yang tersimpan persisten di `~/.minicode/desktop-state.json`. */
+  uiPrefs?: DesktopUiPrefsDto
 }
 
 export type MinicodeDesktopRPC = {
@@ -214,7 +249,11 @@ export type MinicodeDesktopRPC = {
         response: DesktopSessionStateDto
       }
       manageSession: {
-        params: { sid: string; action: "pin" | "unpin" | "archive" | "unarchive" | "delete" }
+        params: {
+          sid: string
+          cwd?: string
+          action: "pin" | "unpin" | "archive" | "unarchive" | "delete"
+        }
         response: {
           ok: boolean
           error?: string
@@ -239,8 +278,19 @@ export type MinicodeDesktopRPC = {
         response: { steered: boolean }
       }
       interruptRun: {
-        params: { sid: string; runId?: string | null }
-        response: { ok: boolean; message?: string }
+        params: { sid: string; runId?: string | null; force?: boolean }
+        response: {
+          ok: boolean
+          code?: string
+          message?: string
+          runState?: DesktopLiveSummary["runState"]
+          forced?: boolean
+          recovered?: boolean
+        }
+      }
+      terminateExternalCli: {
+        params: { sid: string; cwd?: string; pid: number }
+        response: { ok: boolean; state?: DesktopSessionStateDto; error?: string }
       }
       setMode: {
         params: {
@@ -321,6 +371,10 @@ export type MinicodeDesktopRPC = {
         params: { action: "state" | "minimize" | "toggleMaximize" | "close" }
         response: { maximized: boolean }
       }
+      saveUiPrefs: {
+        params: DesktopUiPrefsDto
+        response: { ok: boolean }
+      }
     }
     messages: {}
   }>
@@ -332,6 +386,11 @@ export type MinicodeDesktopRPC = {
       windowState: { maximized: boolean }
       streamReset: { sid: string; phase: "replay" | "live" }
       domainEvent: { sid: string; seq: number; provenance: string; event: unknown }
+      /** Pengiriman batch event replay agar sesi panjang tidak membanjiri bridge WebView2 satu per satu. */
+      replayBatch: {
+        sid: string
+        events: Array<{ seq: number; provenance: string; event: unknown }>
+      }
       streamPhase: { sid: string; phase: "replay" | "live"; atSeq?: number }
       liveDelta: {
         sid: string
@@ -344,6 +403,7 @@ export type MinicodeDesktopRPC = {
         metrics?: unknown
         notice?: string
         sessionTitle?: string
+        sessionReleased?: { sid: string; reason?: string }
       }
       approvalRequested: DesktopApprovalDto
       approvalSettled: { approvalId: string; sid: string; state: string }
@@ -352,6 +412,14 @@ export type MinicodeDesktopRPC = {
         askId: string
         sid: string
         reason: "answered" | "declined" | "expired" | "cancelled"
+      }
+      stateChanged: {
+        kind: "session_state" | "sessions_changed" | "config_changed"
+        sid?: string
+        live?: DesktopLiveSummary
+        activeSid?: string | null
+        lang?: DesktopLang
+        providersChanged?: boolean
       }
     }
   }>

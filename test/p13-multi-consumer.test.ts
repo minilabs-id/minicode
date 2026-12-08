@@ -82,9 +82,10 @@ class MemoryFeed implements SessionFeed {
   readRange(
     fromSeq: number,
     limit: number,
-  ): { events: DomainEvent[]; rejected: number; head: number } {
+  ): { events: DomainEvent[]; rejected: number; head: number; lastSeq?: number } {
     const events = this.#events.filter((e) => e.eventSeq >= fromSeq).slice(0, limit)
-    return { events, rejected: 0, head: this.head() }
+    const lastSeq = events.length > 0 ? events[events.length - 1]!.eventSeq : undefined
+    return { events, rejected: 0, head: this.head(), ...(lastSeq !== undefined ? { lastSeq } : {}) }
   }
 
   liveSubscribe(fn: (event: DomainEvent) => void): () => void {
@@ -594,6 +595,67 @@ describe("P13.4 — dua konsumen pada runtime yang sama", () => {
     } finally {
       slowbac.destroy()
       fast.close()
+    }
+  })
+
+  test("replay paginasi tidak berhenti prematur saat halaman 200 baris memuat baris rejected", async () => {
+    // Simulasi 225 baris durable di mana seq 150 dan seq 200 (tepat di ujung halaman 1!) ditolak decoder.
+    const rejectedSeqs = new Set([150, 200])
+    const allSeqs = Array.from({ length: 225 }, (_, i) => i + 1)
+    const rejectedFeed: SessionFeed = {
+      sid: SID,
+      hosted: true,
+      head: () => 225,
+      frontiers: () => ({
+        writerEpoch: 0,
+        presentationHead: 225,
+        messageHead: 225,
+        runId: null,
+        runStatus: null,
+      }),
+      readRange(fromSeq, limit) {
+        const slice = allSeqs.filter((s) => s >= fromSeq).slice(0, limit)
+        const events: DomainEvent[] = []
+        let rejected = 0
+        for (const s of slice) {
+          if (rejectedSeqs.has(s)) rejected++
+          else events.push(event(s))
+        }
+        const lastSeq = slice.length > 0 ? slice[slice.length - 1] : undefined
+        return { events, rejected, head: 225, ...(lastSeq !== undefined ? { lastSeq } : {}) }
+      },
+      liveSubscribe: () => () => {},
+    }
+
+    const host = await DaemonHost.start({
+      cwd: dir,
+      port: 0,
+      feeds: {
+        get: (sid) => (sid === SID ? rejectedFeed : undefined),
+        known: () => [SID],
+      },
+      actions: null,
+      leaseIntervalMs: 1_000,
+    })
+    hosts.push(host)
+
+    const client = await connectClient(host, ["subscribe", "read:session"], "replay-reject")
+    const seen = record(client)
+    try {
+      client.subscribe(SID, 0)
+      await waitFor(
+        () => seen.some((m) => m.t === "tail_marker"),
+        "replay tidak mencapai tail_marker setelah melewati baris rejected",
+      )
+      const seqs = eventsOf(seen).map((e) => e.seq)
+      expect(seqs.length).toBe(223)
+      expect(seqs[0]).toBe(1)
+      expect(seqs[seqs.length - 1]).toBe(225)
+      expect(seqs.includes(150)).toBe(false)
+      expect(seqs.includes(200)).toBe(false)
+      expect(seqs.includes(201)).toBe(true)
+    } finally {
+      client.close()
     }
   })
 })

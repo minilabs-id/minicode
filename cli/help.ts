@@ -54,6 +54,7 @@ Options:
   --max-epochs <n>    max autonomous epochs (0 = unlimited)
   --max-cost-hour <n> hourly USD circuit breaker in autonomous mode
   --takeover          allow taking over a session lease left by a dead process
+  --standalone        run interactive TUI in-process without attaching to minicode daemon
   --interactive       interactive TUI (default bila tanpa prompt di TTY)
   --verify            auto-verify + self-heal (typecheck/test/tsconfig)
   --sandbox <mode>    bash sandbox: docker (ephemeral, no network) | os (bwrap/seatbelt)

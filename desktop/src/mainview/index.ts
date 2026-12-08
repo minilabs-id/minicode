@@ -14,6 +14,7 @@ import type {
   DesktopApprovalDto,
   DesktopAttachmentSelectionDto,
   DesktopAskDto,
+  DesktopRecentWorkspaceDto,
   DesktopSessionListDto,
   DesktopSessionStateDto,
   DesktopUpdateStatusDto,
@@ -27,21 +28,33 @@ import {
 } from "./devicons.ts"
 import {
   buildTurnDisplayBlocks,
+  clampContextMenuPosition,
   clampSidebarWidth,
   computeDraggedSidebarWidth,
   computeKeyboardSidebarWidth,
   countArchivedSessions,
-  extractProviderSiteName,
+  deriveProviderIdFromBaseUrl,
   FOOTER_HIDE_ORDER,
+  formatCompactCategoryLabel,
+  formatDesktopAppVersion,
+  formatToolDuration,
   formatTranscriptTurnAnnouncement,
+  formatTurnDuration,
   formatModelDisplay,
   formatProviderDisplayName,
   groupSidebarSessions,
+  groupSubagentHierarchy,
   isSidebarNarrowViewport,
+  listArchivedSidebarSessions,
+  resolveRunningBannerView,
   resolveSidebarSessionTitle,
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  type DesktopStatusNotice,
+  type DesktopStatusNoticeTone,
   type SidebarSessionInput,
+  summarizeTurnFooter,
   type TurnActivityCluster,
 } from "./format.ts"
 import {
@@ -55,15 +68,23 @@ import {
   applyAskSettledToStore,
   applyDomainEventToStore,
   applyLiveDeltaToStore,
+  applyReplayBatchToStore,
   collectPromptHistory,
   createInitialDesktopStore,
+  dropOptimisticUserTurn,
+  findLatestRunningTurn,
   findTurnActivity,
   formatElapsed,
   hydrateFromSessionState,
   markDaemonDisconnectedInStore,
   pushOptimisticUserTurn,
+  reconcileLiveRunState,
+  removeTurnById,
   resetForReplay,
+  resolveActiveRunStartedAt,
   setStreamPhase,
+  summarizeToolGroup,
+  turnHasVisibleWork,
   type DesktopActivityItem,
   type DesktopTurnView,
 } from "./store.ts"
@@ -82,6 +103,8 @@ let historyCursor = -1
 let draftUndoStack: string[] = []
 let lastEscAt = 0
 let toastTimer: ReturnType<typeof setTimeout> | null = null
+let activeStatusNotice: DesktopStatusNotice | null = null
+let statusNoticeSeq = 0
 let outageTickTimer: ReturnType<typeof setInterval> | null = null
 let runtimeTtlTimer: ReturnType<typeof setInterval> | null = null
 let activeModal:
@@ -90,11 +113,15 @@ let activeModal:
   | null = null
 let cachedMeta: DesktopWorkspaceMetaDto | null = null
 let cachedSessions: DesktopSessionListDto | null = null
+let cachedRecentWorkspaces: DesktopRecentWorkspaceDto[] = []
 let daemonActionPending = false
 let workModeBeforeUnrestricted: DesktopWorkMode | null = null
 let projectPickerOpen = false
 let expectedSwitchSid: string | null = null
 let switchingSessionDepth = 0
+let activeSwitchEpoch = 0
+let loadingSidebarTarget: { sid?: string; projectKey?: string } | null = null
+let deferredReplayRenderTimer: ReturnType<typeof setTimeout> | null = null
 let lastBootHadNoProvider = false
 let ddItems: Array<{ kind: "file"; label: string; desc: string; value: string }> = []
 let ddIndex = 0
@@ -103,22 +130,28 @@ let modelFilterQuery = ""
 let modelNavIdx = 0
 let modelSearchOpen = false
 let providerFormOpen = false
-let confirmActionKey: string | null = null
 let editingProviderId: string | null = null
-let providerIdAutoDerived = true
-let confirmUnrestrictedMode = false
+let providerSaving = false
+let providerFormError = ""
 let permissionModeBusy = false
-let pendingWorkspaceGrant: { path: string; selectionId: string } | null = null
 let providerDraft = {
-  id: "",
   baseUrl: "",
   apiKey: "",
-  models: "",
-  auth: "apiKey" as "apiKey" | "oauth",
+}
+
+function resetProviderFormState(): void {
+  providerFormOpen = false
+  editingProviderId = null
+  providerSaving = false
+  providerFormError = ""
+  providerDraft = { baseUrl: "", apiKey: "" }
 }
 type ClusterPanelKind = "thinking" | "tools" | "subagent"
 const expandedClusterPanels = new Map<string, ClusterPanelKind>()
-const expandedActivityDetails = new Map<string, string>()
+// Beberapa detail tool boleh terbuka bersamaan dalam satu cluster.
+const expandedActivityDetails = new Map<string, Set<string>>()
+type ClusterFilterMode = "all" | "failed"
+const expandedClusterFilters = new Map<string, ClusterFilterMode>()
 interface PendingPromptRecovery {
   prompt: string
   attachments: DesktopAttachmentSelectionDto[]
@@ -132,7 +165,14 @@ let footerReflowScheduled = false
 let lastSendStopMode = ""
 let lastSidebarSig = ""
 let lastFooterSig = ""
+let desktopAppVersion = ""
 let desktopUpdateStatus: DesktopUpdateStatusDto = { state: "checking" }
+let lastStopAttemptSid = ""
+let lastStopAttemptAt = 0
+let stopRequestInFlight = false
+let lastFocusSyncAt = 0
+let externalSyncInFlight = false
+let lastWatchedSnapshotSig = ""
 const footerHtmlCache = new Map<string, string>()
 let lastComposerVal = ""
 let lastComposerWidth = -1
@@ -161,12 +201,68 @@ const elTranscriptLiveStatus = $<HTMLElement>("transcript-live-status")
 const elScrollBottom = $<HTMLButtonElement>("btn-scroll-bottom")
 const elDropdown = $<HTMLElement>("dropdown")
 const elOutageBanner = $<HTMLElement>("outage-banner")
-const elToast = $<HTMLElement>("toast")
+const elFailureBanner = $<HTMLElement>("failure-banner")
+const elWatchBanner = $<HTMLElement>("watch-banner")
+const elRunningBanner = $<HTMLElement>("running-banner")
 const elComposer = $<HTMLTextAreaElement>("composer")
 const elAttachments = $<HTMLElement>("attachments")
 const elFooter = $<HTMLElement>("footer")
 const elModalBackdrop = $<HTMLElement>("modal-backdrop")
 const elRuntimeBackdrop = $<HTMLElement>("runtime-backdrop")
+const elConfirmBackdrop = $<HTMLElement>("confirm-backdrop")
+const elContextMenu = $<HTMLElement>("app-context-menu")
+
+let activeConfirmResolve: ((confirmed: boolean) => void) | null = null
+let confirmReturnFocusEl: HTMLElement | null = null
+
+function closeConfirmModal(confirmed: boolean): void {
+  const resolve = activeConfirmResolve
+  const returnFocus = confirmReturnFocusEl
+  activeConfirmResolve = null
+  confirmReturnFocusEl = null
+  elConfirmBackdrop.classList.add("hidden")
+  elConfirmBackdrop.innerHTML = ""
+  if (returnFocus && returnFocus.isConnected) {
+    try {
+      returnFocus.focus()
+    } catch {}
+  }
+  if (resolve) resolve(confirmed)
+}
+
+/** Dialog konfirmasi internal bergaya desktop native (pengganti `window.confirm` browser). */
+function openConfirmModal(opts: {
+  title: string
+  message: string
+  confirmLabel: string
+  cancelLabel?: string
+  danger?: boolean
+}): Promise<boolean> {
+  if (activeConfirmResolve) closeConfirmModal(false)
+  confirmReturnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  const cancelLabel = opts.cancelLabel ?? tr("Batal", "Cancel")
+  const headIcon = opts.danger ? biIcon("exclamation-triangle") : biIcon("info-circle")
+  return new Promise<boolean>((resolve) => {
+    activeConfirmResolve = resolve
+    elConfirmBackdrop.innerHTML =
+      `<div class="modal confirm-modal${opts.danger ? " is-danger" : ""}" role="alertdialog" aria-modal="true" aria-label="${escapeHtml(opts.title)}">` +
+      `<div class="modal-head"><span class="confirm-modal-title">${headIcon}<strong>${escapeHtml(opts.title)}</strong></span></div>` +
+      `<div class="modal-body"><p class="confirm-modal-msg">${escapeHtml(opts.message)}</p></div>` +
+      `<div class="confirm-modal-actions">` +
+      `<button type="button" class="btn" data-confirm-cancel>${escapeHtml(cancelLabel)}</button>` +
+      `<button type="button" class="btn ${opts.danger ? "danger" : "primary"}" data-confirm-ok>${escapeHtml(opts.confirmLabel)}</button>` +
+      `</div></div>`
+    elConfirmBackdrop.classList.remove("hidden")
+    const cancelBtn = elConfirmBackdrop.querySelector<HTMLButtonElement>("[data-confirm-cancel]")
+    const okBtn = elConfirmBackdrop.querySelector<HTMLButtonElement>("[data-confirm-ok]")
+    if (cancelBtn) cancelBtn.onclick = () => closeConfirmModal(false)
+    if (okBtn) okBtn.onclick = () => closeConfirmModal(true)
+    elConfirmBackdrop.onclick = (ev) => {
+      if (ev.target === elConfirmBackdrop) closeConfirmModal(false)
+    }
+    ;(opts.danger ? cancelBtn : okBtn)?.focus()
+  })
+}
 
 const STORAGE_SIDEBAR_WIDTH = "minicode.desktop.sidebarWidth"
 const STORAGE_SIDEBAR_OPEN = "minicode.desktop.sidebarOpen"
@@ -206,11 +302,17 @@ function updateTranscriptLiveAnnouncement(sid: string, event: { type?: string; t
   pendingTranscriptAnnouncementTurnKey = null
 }
 
+let hasLocalSidebarWidth = false
+let hasLocalSidebarOpen = false
+
 function loadSidebarWidth(): number {
   try {
     const raw = Number(localStorage.getItem(STORAGE_SIDEBAR_WIDTH))
     if (Number.isFinite(raw) && raw > 0) {
-      return clampSidebarWidth(raw, window.innerWidth)
+      hasLocalSidebarWidth = true
+      // Simpan preferensi mentah dalam rentang [MIN, MAX] tanpa memerasnya ke
+      // `window.innerWidth` transien saat WebView2 baru boot (yang bisa 0px).
+      return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.round(raw)))
     }
   } catch {
     // Abaikan error penyimpanan privat browser/WebView.
@@ -219,18 +321,29 @@ function loadSidebarWidth(): number {
 }
 
 function saveSidebarWidth(width: number): void {
+  const clean = Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.round(width)))
+  hasLocalSidebarWidth = true
   try {
-    localStorage.setItem(STORAGE_SIDEBAR_WIDTH, String(Math.round(width)))
+    localStorage.setItem(STORAGE_SIDEBAR_WIDTH, String(clean))
   } catch {
     // Abaikan error penyimpanan privat browser/WebView.
   }
+  try {
+    void rpc.request.saveUiPrefs({ sidebarWidth: clean }).catch(() => {})
+  } catch {}
 }
 
 function loadSidebarOpen(): boolean {
   try {
     const raw = localStorage.getItem(STORAGE_SIDEBAR_OPEN)
-    if (raw === "false") return false
-    if (raw === "true") return true
+    if (raw === "false") {
+      hasLocalSidebarOpen = true
+      return false
+    }
+    if (raw === "true") {
+      hasLocalSidebarOpen = true
+      return true
+    }
   } catch {
     // Abaikan error penyimpanan privat browser/WebView.
   }
@@ -238,11 +351,15 @@ function loadSidebarOpen(): boolean {
 }
 
 function saveSidebarOpen(open: boolean): void {
+  hasLocalSidebarOpen = true
   try {
     localStorage.setItem(STORAGE_SIDEBAR_OPEN, open ? "true" : "false")
   } catch {
     // Abaikan error penyimpanan privat browser/WebView.
   }
+  try {
+    void rpc.request.saveUiPrefs({ sidebarOpen: open }).catch(() => {})
+  } catch {}
 }
 
 let sidebarWidth = loadSidebarWidth()
@@ -286,9 +403,36 @@ function syncDesktopUpdateButton(): void {
   }
 }
 
+function buildDesktopVersionMeta(isEn: boolean): string {
+  if (desktopUpdateStatus.state === "available" && desktopUpdateStatus.version) {
+    const nextVersion = formatDesktopAppVersion(desktopUpdateStatus.version)
+    return isEn
+      ? `MiniCode Desktop · Update ${nextVersion} available`
+      : `MiniCode Desktop · Pembaruan ${nextVersion} tersedia`
+  }
+  if (desktopUpdateStatus.state === "updating") {
+    return isEn ? "MiniCode Desktop · Updating…" : "MiniCode Desktop · Memperbarui…"
+  }
+  return "MiniCode Desktop"
+}
+
+function syncSettingsAppVersionUi(): void {
+  if (activeModal?.kind !== "settings" || activeModal.tab !== "workspace") return
+  const versionEl = elModalBackdrop.querySelector<HTMLElement>("#settings-app-version")
+  const metaEl = elModalBackdrop.querySelector<HTMLElement>("#settings-app-version-meta")
+  if (versionEl) {
+    versionEl.textContent = formatDesktopAppVersion(desktopAppVersion || desktopUpdateStatus.currentVersion)
+  }
+  if (metaEl) {
+    metaEl.textContent = buildDesktopVersionMeta(state.lang === "en")
+  }
+}
+
 function applyDesktopUpdateStatus(status: DesktopUpdateStatusDto): void {
+  if (status.currentVersion?.trim()) desktopAppVersion = status.currentVersion.trim()
   desktopUpdateStatus = status
   syncDesktopUpdateButton()
+  syncSettingsAppVersionUi()
 }
 
 function formatContextWindow(tokens: number): string {
@@ -366,6 +510,8 @@ function syncStaticLangUi(): void {
   lastFooterSig = ""
   lastSidebarSig = ""
   syncDesktopUpdateButton()
+  renderOutageBanner()
+  renderFailureBanner()
 }
 
 function scheduleLiveRender(scrollToBottom: boolean): void {
@@ -468,12 +614,16 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
             ev?.type === "turn.cancelled"
           ) {
             renderSidebarSessionsList()
+            renderOutageBanner()
+            renderFailureBanner()
           }
           if (
             ev?.type === "turn.completed" ||
             ev?.type === "turn.failed" ||
             ev?.type === "turn.cancelled"
           ) {
+            lastStopAttemptSid = ""
+            lastStopAttemptAt = 0
             renderRuntimeDialogs()
             void refreshSidebarSessions()
           }
@@ -481,15 +631,27 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
           scheduleLiveRender(isNearBottom())
         }
       },
+      replayBatch: (p) => {
+        const activeSid = state.pendingSid ?? state.live?.sid
+        if (activeSid && p.sid !== activeSid) return
+        applyReplayBatchToStore(state, p.events)
+      },
       streamPhase: (p) => {
         const activeSid = state.pendingSid ?? state.live?.sid
         if (activeSid && p.sid !== activeSid) return
         setStreamPhase(state, p.phase)
         syncTurnTimer()
         if (p.phase === "live") {
+          if (deferredReplayRenderTimer) {
+            clearTimeout(deferredReplayRenderTimer)
+            deferredReplayRenderTimer = null
+          }
           promptHistory = collectPromptHistory(state, promptHistory)
           renderTranscript(true)
           renderFooter()
+          renderOutageBanner()
+          renderFailureBanner()
+          renderWatchBanner()
           renderSidebarSessionsList()
           renderRuntimeDialogs()
         }
@@ -502,6 +664,16 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
             item.title = d.sessionTitle
             renderSidebarSessionsList()
           }
+        }
+        if (d.sessionReleased && (!activeSid || d.sessionReleased.sid === activeSid)) {
+          showToast(
+            tr(
+              "Sesi diambil alih oleh CLI — beralih ke mode pantau",
+              "Session handed off to CLI — switching to watch mode",
+            ),
+            2_500,
+          )
+          void syncExternalSessionUpdates(true)
         }
         if (activeSid && d.sid !== activeSid) return
         applyLiveDeltaToStore(state, d)
@@ -544,6 +716,46 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
         applyAskSettledToStore(state, p.askId)
         renderRuntimeDialogs()
       },
+      stateChanged: (p) => {
+        const activeSid = state.pendingSid ?? state.live?.sid
+        if (p.kind === "session_state" && p.live && (!activeSid || p.sid === activeSid)) {
+          if (state.live) {
+            state.live = {
+              ...state.live,
+              ...p.live,
+              usage: p.live.usage ?? state.live.usage,
+              runState: p.live.runState ?? state.live.runState,
+            }
+            const reconciled = p.live.runState
+              ? reconcileLiveRunState(state, p.live.runState)
+              : false
+            syncTurnTimer()
+            renderFooter()
+            renderSendStopBtn()
+            renderRunningBanner()
+            renderWatchBanner()
+            renderSidebarSessionsList()
+            if (reconciled) renderTranscript(isNearBottom())
+            renderRuntimeDialogs()
+          }
+          return
+        }
+        if (p.kind === "sessions_changed") {
+          void refreshSidebarSessions()
+          return
+        }
+        if (p.kind === "config_changed") {
+          if ((p.lang === "id" || p.lang === "en") && state.lang !== p.lang) {
+            state.lang = p.lang
+            syncStaticLangUi()
+            renderFooter()
+            renderSidebarSessionsList()
+          }
+          if (p.providersChanged) {
+            void refreshWorkspaceMeta(true)
+          }
+        }
+      },
     },
   },
 })
@@ -579,20 +791,35 @@ async function refreshWorkspaceMeta(refresh = false): Promise<void> {
   } catch {}
 }
 
-function showToast(msg: string, ms = 3_500): void {
-  elToast.textContent = msg
-  elToast.classList.remove("hidden")
+function noticeIconForTone(tone: DesktopStatusNoticeTone): string {
+  if (tone === "error") return biIcon("exclamation-circle")
+  if (tone === "warn") return biIcon("exclamation-triangle")
+  return biIcon("info-circle")
+}
+
+/**
+ * Tampilkan notifikasi/peringatan status sekilas di SATU slot tunggal `#running-banner`:
+ * bila turn sedang running, menggantikan sementara teks+timer lalu otomatis kembali
+ * setelah TTL selesai (tidak pernah digandakan ke lokasi kedua).
+ */
+function showToast(msg: string, ms = 3_500, tone: DesktopStatusNoticeTone = "info"): void {
+  const clean = msg.trim()
+  if (!clean) return
+  activeStatusNotice = { id: ++statusNoticeSeq, msg: clean, tone }
   if (toastTimer) clearTimeout(toastTimer)
   toastTimer = setTimeout(() => {
-    elToast.classList.add("hidden")
+    toastTimer = null
+    activeStatusNotice = null
+    renderRunningBanner()
   }, ms)
+  renderRunningBanner()
 }
 
 /** Tampilkan pesan error/kegagalan yang sudah diringkas menjadi bahasa sederhana. */
 function toastError(err: unknown, fallback?: string, ms = 4_500): void {
   const friendly = formatFriendlyError(err, { lang: state.lang, fallback })
   const text = friendly.hint ? `${friendly.summary} — ${friendly.hint}` : friendly.summary
-  showToast(text, ms)
+  showToast(text, ms, "error")
 }
 
 async function installDesktopUpdateFromUi(): Promise<void> {
@@ -641,6 +868,7 @@ async function installDesktopUpdateFromUi(): Promise<void> {
 function renderOutageBanner(): void {
   const rt = state.retryToast
   if (!rt || Date.now() > rt.expiresAt) {
+    const hadBanner = !elOutageBanner.classList.contains("hidden")
     state.retryToast = null
     elOutageBanner.classList.add("hidden")
     elOutageBanner.innerHTML = ""
@@ -648,26 +876,325 @@ function renderOutageBanner(): void {
       clearInterval(outageTickTimer)
       outageTickTimer = null
     }
+    if (hadBanner) renderRunningBanner()
     return
   }
   const { main, hint } = formatRetryBanner(rt, Date.now(), state.lang)
+  const stopLabel = tr("Hentikan", "Stop")
   elOutageBanner.innerHTML =
     `<span class="inline-flex-row">${biIcon("exclamation-triangle")}<span>${escapeHtml(main)}</span></span>` +
-    `<span class="f-meta">${escapeHtml(hint)}</span>`
+    `<span class="outage-banner-actions"><span class="f-meta">${escapeHtml(hint)}</span>` +
+    `<button type="button" class="banner-action-btn" data-outage-stop>${biIcon("stop-circle")}<span>${escapeHtml(stopLabel)}</span></button></span>`
+  const stopBtn = elOutageBanner.querySelector<HTMLButtonElement>("[data-outage-stop]")
+  if (stopBtn) {
+    stopBtn.onclick = () => {
+      void requestStopActiveRun()
+    }
+  }
   elOutageBanner.classList.remove("hidden")
   if (!outageTickTimer) {
     outageTickTimer = setInterval(() => renderOutageBanner(), 1_000)
   }
 }
 
+function renderFailureBanner(): void {
+  const fb = state.failureBanner
+  if (!fb || !fb.message.trim()) {
+    elFailureBanner.classList.add("hidden")
+    elFailureBanner.innerHTML = ""
+    return
+  }
+  const text = fb.hint ? `${fb.message} — ${fb.hint}` : fb.message
+  const canRetryNow = fb.canRetry && (Boolean(fb.prompt?.trim()) || Boolean(elComposer.value.trim()))
+  const retryBtnHtml = canRetryNow
+    ? `<button type="button" class="banner-action-btn" data-failure-retry>${biIcon("arrow-clockwise")}<span>${tr("Coba lagi", "Retry")}</span></button>`
+    : ""
+  elFailureBanner.innerHTML =
+    `<span class="failure-banner-main">${biIcon("exclamation-circle")}<span>${escapeHtml(text)}</span></span>` +
+    `<span class="failure-banner-actions">${retryBtnHtml}` +
+    `<button type="button" class="banner-dismiss-btn" data-failure-dismiss title="${tr("Tutup", "Dismiss")}" aria-label="${tr("Tutup", "Dismiss")}">${biIcon("x-lg")}</button></span>`
+  elFailureBanner.classList.remove("hidden")
+  const retryBtn = elFailureBanner.querySelector<HTMLButtonElement>("[data-failure-retry]")
+  if (retryBtn) {
+    retryBtn.onclick = () => {
+      const prompt = fb.prompt?.trim() ?? ""
+      if (!elComposer.value.trim() && prompt) {
+        restorePromptToComposer(prompt)
+      }
+      state.failureBanner = null
+      renderFailureBanner()
+      void submitComposer()
+    }
+  }
+  const dismissBtn = elFailureBanner.querySelector<HTMLButtonElement>("[data-failure-dismiss]")
+  if (dismissBtn) {
+    dismissBtn.onclick = () => {
+      state.failureBanner = null
+      renderFailureBanner()
+    }
+  }
+}
+
+/**
+ * Hentikan run aktif secara andal:
+ * - Klik pertama mengirim `run.interrupt`; bila daemon menolak `RUN_TERMINAL` (run sebenarnya
+ *   sudah berakhir, mis. sisa replay CLI mati), UI langsung merekondisikan state lokal.
+ * - Klik kedua saat run asli masih menggantung mengeskalasi ke `session.forceStop`.
+ */
+async function requestStopActiveRun(): Promise<void> {
+  const sid = state.live?.sid
+  if (!sid || stopRequestInFlight) return
+  stopRequestInFlight = true
+  try {
+    const now = Date.now()
+    const shouldForce =
+      lastStopAttemptSid === sid &&
+      lastStopAttemptAt > 0 &&
+      now - lastStopAttemptAt >= 800 &&
+      now - lastStopAttemptAt <= 20_000
+    const res = await rpc.request.interruptRun({
+      sid,
+      runId: state.live?.runState.runId ?? null,
+      ...(shouldForce ? { force: true } : {}),
+    })
+    if (res.ok) {
+      if (shouldForce || (res.runState && res.runState.status !== "RUNNING")) {
+        lastStopAttemptSid = ""
+        lastStopAttemptAt = 0
+        if (res.runState && res.runState.status !== "RUNNING") {
+          reconcileLiveRunState(state, res.runState)
+          syncTurnTimer()
+          renderTranscript(false)
+          renderFooter()
+          renderOutageBanner()
+          renderSidebarSessionsList()
+        }
+        showToast(
+          res.forced
+            ? tr("Proses dihentikan paksa", "Run force-stopped")
+            : tr("Permintaan hentikan dikirim", "Stop requested"),
+          2_200,
+        )
+      } else {
+        lastStopAttemptSid = sid
+        lastStopAttemptAt = now
+        showToast(
+          tr("Menghentikan… klik Stop lagi untuk paksa henti", "Stopping… click Stop again to force stop"),
+          2_600,
+        )
+      }
+      return
+    }
+
+    const terminalOrMismatch =
+      (res.code === "RUN_TERMINAL" && res.runState?.status !== "RUNNING") ||
+      res.code === "SESSION_MISMATCH" ||
+      res.code === "LEASE_LOST" ||
+      (res.runState !== undefined && res.runState.status !== "RUNNING")
+    if (res.runState?.status === "RUNNING") {
+      reconcileLiveRunState(state, res.runState)
+      lastStopAttemptSid = sid
+      lastStopAttemptAt = now
+    }
+    if (terminalOrMismatch) {
+      lastStopAttemptSid = ""
+      lastStopAttemptAt = 0
+      reconcileLiveRunState(state, res.runState ?? { runId: null, status: null })
+      syncTurnTimer()
+      renderTranscript(false)
+      renderFooter()
+      renderOutageBanner()
+      renderSidebarSessionsList()
+      void refreshSidebarSessions()
+      showToast(
+        tr("Proses sudah berakhir — status tampilan disinkronkan", "Run already ended — display synced"),
+        2_400,
+      )
+      return
+    }
+    toastError(res.message, tr("Gagal menghentikan proses", "Failed to stop run"))
+  } catch (e) {
+    toastError(e, tr("Gagal menghentikan proses", "Failed to stop run"))
+  } finally {
+    stopRequestInFlight = false
+  }
+}
+
+/**
+ * Strip mode pantau baca-saja saat sesi dibuka di CLI hidup atau saat daemon proyek
+ * sedang menjalankan sesi lain. Mengunci composer agar tidak mengirim prompt ke sesi read-only.
+ */
+function renderWatchBanner(): void {
+  const watch = state.readOnlyWatch
+  const btnAttach = document.getElementById("btn-attach") as HTMLButtonElement | null
+  const btnSendStop = document.getElementById("btn-send-stop") as HTMLButtonElement | null
+  if (!watch) {
+    elWatchBanner.classList.add("hidden")
+    elWatchBanner.innerHTML = ""
+    elComposer.disabled = false
+    if (btnAttach) btnAttach.disabled = false
+    if (btnSendStop) btnSendStop.disabled = false
+    elComposer.placeholder = tr("Ketik pesan atau @file...", "Type a message or @file...")
+    return
+  }
+
+  const isEn = state.lang === "en"
+  elComposer.disabled = true
+  if (btnAttach) btnAttach.disabled = true
+  if (btnSendStop) btnSendStop.disabled = true
+
+  if (watch.mode === "cli-active") {
+    elComposer.placeholder = isEn
+      ? "Read-only watch mode (session active in CLI)..."
+      : "Mode pantau baca-saja (sesi aktif di CLI)..."
+    const pidLabel = typeof watch.pid === "number" ? ` (PID ${watch.pid})` : ""
+    const msg = watch.running
+      ? isEn
+        ? `Running in CLI${pidLabel} · Read-only watch`
+        : `Sedang berjalan di CLI${pidLabel} · Mode pantau`
+      : isEn
+        ? `Open in CLI${pidLabel} · Read-only watch`
+        : `Sedang dibuka di CLI${pidLabel} · Mode pantau`
+    const refreshBtn = `<button type="button" class="banner-action-btn" data-watch-refresh>${biIcon("arrow-clockwise")}<span>${isEn ? "Refresh" : "Segarkan"}</span></button>`
+    const stopBtn =
+      typeof watch.pid === "number"
+        ? `<button type="button" class="banner-action-btn" data-watch-stop-cli>${biIcon("stop-circle")}<span>${isEn ? "Stop CLI & Take Over" : "Hentikan & Ambil Alih"}</span></button>`
+        : ""
+    elWatchBanner.innerHTML =
+      `<span class="watch-banner-main">${biIcon("terminal")}<span>${escapeHtml(msg)}</span></span>` +
+      `<span class="watch-banner-actions">${refreshBtn}${stopBtn}</span>`
+    const elRef = elWatchBanner.querySelector<HTMLButtonElement>("[data-watch-refresh]")
+    if (elRef) {
+      elRef.onclick = () => {
+        if (state.live?.sid) void openSessionFromSidebar(state.live.sid, state.live.cwd, true)
+      }
+    }
+    const elStop = elWatchBanner.querySelector<HTMLButtonElement>("[data-watch-stop-cli]")
+    if (elStop && typeof watch.pid === "number") {
+      const targetPid = watch.pid
+      elStop.onclick = async () => {
+        const sid = state.live?.sid
+        if (!sid) return
+        const confirmed = await openConfirmModal({
+          title: isEn ? "Stop CLI and take over?" : "Hentikan CLI dan ambil alih sesi?",
+          message: isEn
+            ? `This will terminate the CLI process (PID ${targetPid}) and open this session interactively in Desktop.`
+            : `Tindakan ini akan menghentikan proses CLI (PID ${targetPid}) dan membuka sesi ini secara interaktif di Desktop.`,
+          confirmLabel: isEn ? "Stop & Take Over" : "Hentikan & Ambil Alih",
+          danger: true,
+        })
+        if (!confirmed) return
+        try {
+          const res = await rpc.request.terminateExternalCli({
+            sid,
+            cwd: state.live?.cwd,
+            pid: targetPid,
+          })
+          if (!res.ok) {
+            toastError(res.error, tr("Gagal menghentikan proses CLI", "Failed to stop CLI process"))
+            return
+          }
+          if (res.state) {
+            applySessionSnapshot(res.state)
+            schedulePostSnapshotTranscriptRender(res.state.live.sid)
+            renderFooter()
+            renderWatchBanner()
+            renderSidebarSessionsList()
+            renderRuntimeDialogs()
+          }
+          showToast(tr("Sesi berhasil diambil alih dari CLI", "Session taken over from CLI"), 2_400)
+        } catch (err) {
+          toastError(err, tr("Gagal menghentikan proses CLI", "Failed to stop CLI process"))
+        }
+      }
+    }
+  } else {
+    elComposer.placeholder = isEn
+      ? "Read-only preview (another session is running in this project)..."
+      : "Pratinjau baca-saja (sesi lain sedang berjalan di proyek ini)..."
+    const msg = isEn
+      ? "Another session is running in this project · Read-only view"
+      : "Sesi lain sedang berjalan di proyek ini · Mode baca"
+    const jumpBtn = watch.busySid
+      ? `<button type="button" class="banner-action-btn" data-watch-jump-busy>${biIcon("arrow-right-circle")}<span>${isEn ? "Open running session" : "Buka sesi berjalan"}</span></button>`
+      : ""
+    elWatchBanner.innerHTML =
+      `<span class="watch-banner-main">${biIcon("eye")}<span>${escapeHtml(msg)}</span></span>` +
+      `<span class="watch-banner-actions">${jumpBtn}</span>`
+    const elJump = elWatchBanner.querySelector<HTMLButtonElement>("[data-watch-jump-busy]")
+    if (elJump && watch.busySid) {
+      const targetBusySid = watch.busySid
+      elJump.onclick = () => {
+        void openSessionFromSidebar(targetBusySid, state.live?.cwd)
+      }
+    }
+  }
+  elWatchBanner.classList.remove("hidden")
+}
+
+/**
+ * Slot tunggal di atas composer untuk status proses berjalan & notifikasi sekilas.
+ * Notifikasi sekilas menggantikan sementara status running selama TTL-nya, lalu
+ * kembali ke status running + timer akurat tanpa mereset animasi shimmer tiap detik.
+ */
+function renderRunningBanner(): void {
+  const cliWatchingRunning =
+    state.readOnlyWatch?.mode === "cli-active" && state.readOnlyWatch.running === true
+  const running = (state.live?.runState.status === "RUNNING" || cliWatchingRunning) && !state.retryToast
+  const active = running ? findLatestRunningTurn(state) : undefined
+  const label = active
+    ? summarizeTurnFooter(active, state.lang).liveLabel
+    : tr("Memproses…", "Working…")
+  const startedAt = running ? resolveActiveRunStartedAt(state, active) : 0
+  const view = resolveRunningBannerView({
+    notice: activeStatusNotice,
+    running,
+    runningLabel: label,
+    startedAt,
+  })
+  if (view.kind === "hidden") {
+    if (!elRunningBanner.classList.contains("hidden") || elRunningBanner.dataset.sig) {
+      elRunningBanner.classList.add("hidden")
+      elRunningBanner.classList.remove("running-banner--notice")
+      elRunningBanner.innerHTML = ""
+      delete elRunningBanner.dataset.sig
+    }
+    return
+  }
+  if (view.kind === "notice") {
+    const sig = `notice:${view.id}:${view.tone}:${view.msg}`
+    if (elRunningBanner.dataset.sig !== sig) {
+      elRunningBanner.classList.add("running-banner--notice")
+      elRunningBanner.innerHTML =
+        `<span class="running-banner-notice tone-${view.tone}" title="${escapeHtml(view.msg)}">${noticeIconForTone(view.tone)}<span>${escapeHtml(view.msg)}</span></span>`
+      elRunningBanner.dataset.sig = sig
+    }
+    elRunningBanner.classList.remove("hidden")
+    return
+  }
+  const sig = `running:${view.label}:${view.startedAt}`
+  if (elRunningBanner.dataset.sig !== sig) {
+    elRunningBanner.classList.remove("running-banner--notice")
+    const durHtml =
+      view.startedAt > 0
+        ? `<span class="running-banner-dur" data-seg-timer="${view.startedAt}">${formatElapsed(Math.max(0, Date.now() - view.startedAt))}</span>`
+        : ""
+    elRunningBanner.innerHTML = `<span class="running-banner-text">${escapeHtml(view.label)}</span>${durHtml}`
+    elRunningBanner.dataset.sig = sig
+  }
+  elRunningBanner.classList.remove("hidden")
+}
+
 function syncTurnTimer(): void {
-  const running = state.live?.runState.status === "RUNNING"
+  const running =
+    state.live?.runState.status === "RUNNING" ||
+    (state.readOnlyWatch?.mode === "cli-active" && state.readOnlyWatch.running === true)
   if (running && !turnTickTimer) {
     turnTickTimer = setInterval(() => {
       renderFooter()
       // Segarkan timer tool berjalan & rekap segmen di tempat tanpa rebuild DOM transkrip.
       const now = Date.now()
-      for (const span of elTranscript.querySelectorAll<HTMLElement>("[data-running-timer], [data-seg-timer]")) {
+      for (const span of document.querySelectorAll<HTMLElement>("[data-running-timer], [data-seg-timer]")) {
         const started = Number(span.dataset.runningTimer ?? span.dataset.segTimer)
         if (Number.isFinite(started) && started > 0) {
           span.textContent = formatElapsed(now - started)
@@ -678,16 +1205,6 @@ function syncTurnTimer(): void {
     clearInterval(turnTickTimer)
     turnTickTimer = null
   }
-}
-
-function formatTimerClock(): string {
-  const active = state.turns.find((t) => t.status === "running")
-  if (!active) return "00:00:00"
-  const sec = Math.max(0, Math.floor((Date.now() - active.startedAt) / 1000))
-  const h = String(Math.floor(sec / 3600)).padStart(2, "0")
-  const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0")
-  const s = String(sec % 60).padStart(2, "0")
-  return `${h}:${m}:${s}`
 }
 
 function splitWorkspacePath(path: string): { name: string; parentPath: string } {
@@ -753,17 +1270,17 @@ function setCachedInnerHtml(key: string, el: HTMLElement, html: string): boolean
 }
 
 function renderFooter(): void {
-  const fTimer = $("f-timer")
+  renderRunningBanner()
   const running = state.live?.runState.status === "RUNNING"
-  const timerHtml = `<span class="timer-value">${formatTimerClock()}</span>`
-  setCachedInnerHtml("f-timer", fTimer, timerHtml)
-  fTimer.classList.toggle("active", running)
-  fTimer.classList.toggle("hidden", !running)
+  // Timer aktif dipusatkan di #running-banner atas composer agar tidak ada dua timer berjalan bersamaan.
+  const fTimer = $("f-timer")
+  fTimer.classList.remove("active")
+  fTimer.classList.add("hidden")
 
   const wm = state.live?.workMode ?? "DISCUSS"
   const fWm = $("f-workmode")
   const workModeLabel = wm === "BUILD" ? tr("Bangun", "Build") : tr("Diskusi", "Discuss")
-  setCachedInnerHtml("f-workmode", fWm, `${biIcon(wm === "BUILD" ? "hammer" : "chat-dots")}<span>${workModeLabel}</span>`)
+  setCachedInnerHtml("f-workmode", fWm, `${biIcon(wm === "BUILD" ? "code" : "chat-right")}<span>${workModeLabel}</span>`)
   fWm.title = tr("Ganti mode kerja (Tab)", "Switch work mode (Tab)")
   fWm.setAttribute("aria-label", tr(`Mode kerja: ${workModeLabel}`, `Work mode: ${workModeLabel}`))
   fWm.classList.toggle("build", wm === "BUILD")
@@ -920,26 +1437,80 @@ function toggleSidebar(force?: boolean): void {
   syncSidebarLayout()
 }
 
-async function startNewSessionInProject(targetCwd: string): Promise<void> {
+function setSidebarLoadingTarget(target: { sid?: string; projectKey?: string } | null): void {
+  loadingSidebarTarget = target
+  for (const el of elSidebarSessions.querySelectorAll<HTMLElement>(".sb-sess-item.loading, .sb-group.loading")) {
+    el.classList.remove("loading")
+  }
+  if (!target) return
+  if (target.sid) {
+    const btn = elSidebarSessions.querySelector<HTMLElement>(`.sb-sess-open[data-sb-sid="${CSS.escape(target.sid)}"]`)
+    btn?.closest(".sb-sess-item")?.classList.add("loading")
+  } else if (target.projectKey) {
+    for (const grp of elSidebarSessions.querySelectorAll<HTMLElement>(".sb-group[data-project-key]")) {
+      if (grp.dataset.projectKey === target.projectKey) grp.classList.add("loading")
+    }
+  }
+}
+
+/**
+ * Hindari render Markdown penuh 2x berturut-turut saat switch sesi:
+ * jika replay batch sedang masuk, beri jeda singkat 120ms agar `streamPhase("live")`
+ * yang merender sekali saja; bila replay kosong/lambat, fallback tetap tampil segera.
+ */
+function schedulePostSnapshotTranscriptRender(sid: string): void {
+  if (deferredReplayRenderTimer) {
+    clearTimeout(deferredReplayRenderTimer)
+    deferredReplayRenderTimer = null
+  }
+  if (state.streamPhase !== "replay") {
+    renderTranscript(true)
+    return
+  }
+  deferredReplayRenderTimer = setTimeout(() => {
+    deferredReplayRenderTimer = null
+    if ((state.live?.sid ?? state.pendingSid) === sid) {
+      renderTranscript(true)
+    }
+  }, 120)
+}
+
+function ensureProjectExpanded(cwd?: string | null): void {
+  const key = (cwd ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+  if (!key || !collapsedSidebarProjects.has(key)) return
+  collapsedSidebarProjects.delete(key)
+  saveCollapsedProjects()
+}
+
+async function openWorkspaceProject(
+  targetCwd: string,
+  opts?: { createNew?: boolean; resumeId?: string },
+): Promise<void> {
   if (!targetCwd) return
   const curCwd = state.live?.cwd ?? state.daemon?.cwd
-  if (sameWorkspaceCwd(targetCwd, curCwd)) {
+  if (sameWorkspaceCwd(targetCwd, curCwd) && opts?.createNew) {
+    ensureProjectExpanded(targetCwd)
     await startNewSession()
     return
   }
-  const prevMeta = cachedMeta
-  const prevSessions = cachedSessions
-  cachedMeta = null
-  cachedSessions = null
+  const myEpoch = ++activeSwitchEpoch
+  const targetKey = targetCwd.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+  setSidebarLoadingTarget({ projectKey: targetKey })
   switchingSessionDepth++
   try {
-    const dto = await rpc.request.openWorkspace({ cwd: targetCwd, createNew: true })
-    applySessionSnapshot(dto, true)
+    const dto = await rpc.request.openWorkspace({
+      cwd: targetCwd,
+      ...(opts?.createNew ? { createNew: true } : {}),
+      ...(opts?.resumeId ? { resumeId: opts.resumeId } : {}),
+    })
+    if (dto.superseded || myEpoch !== activeSwitchEpoch) return
+    ensureProjectExpanded(dto.live.cwd)
+    applySessionSnapshot(dto, Boolean(opts?.createNew))
     activeModal = null
-    confirmActionKey = null
     renderModal()
-    renderTranscript(true)
+    schedulePostSnapshotTranscriptRender(dto.live.sid)
     renderFooter()
+    renderWatchBanner()
     renderSidebarSessionsList()
     renderRuntimeDialogs()
     if (!dto.meta) void refreshWorkspaceMeta()
@@ -959,37 +1530,63 @@ async function startNewSessionInProject(targetCwd: string): Promise<void> {
       void openSettings("models")
       return
     }
-    showToast(`${tr("Sesi baru di proyek", "New session in project")}: ${splitWorkspacePath(dto.live.cwd).name}`)
+    if (opts?.createNew) {
+      showToast(`${tr("Sesi baru di proyek", "New session in project")}: ${splitWorkspacePath(dto.live.cwd).name}`)
+    } else if (!opts?.resumeId) {
+      showToast(`${tr("Proyek dibuka", "Project opened")}: ${splitWorkspacePath(dto.live.cwd).name}`)
+    }
     elComposer.focus()
   } catch (e) {
-    cachedMeta = prevMeta
-    cachedSessions = prevSessions
-    toastError(e, tr("Gagal membuat sesi proyek", "Failed to create project session"))
+    if (myEpoch !== activeSwitchEpoch) return
+    toastError(
+      e,
+      opts?.createNew
+        ? tr("Gagal membuat sesi proyek", "Failed to create project session")
+        : tr("Gagal membuka proyek", "Failed to open project"),
+    )
   } finally {
     switchingSessionDepth--
+    if (myEpoch === activeSwitchEpoch) setSidebarLoadingTarget(null)
   }
+}
+
+async function startNewSessionInProject(targetCwd: string): Promise<void> {
+  await openWorkspaceProject(targetCwd, { createNew: true })
+}
+
+const COLLAPSED_PROJECTS_KEY = "minicode.desktop.collapsedProjects"
+
+function loadCollapsedProjects(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(COLLAPSED_PROJECTS_KEY)
+    if (!raw) return new Set()
+    const parsed = JSON.parse(raw)
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((item): item is string => typeof item === "string" && item.length > 0))
+    }
+  } catch {}
+  return new Set()
+}
+
+function saveCollapsedProjects(): void {
+  try {
+    window.localStorage.setItem(COLLAPSED_PROJECTS_KEY, JSON.stringify([...collapsedSidebarProjects]))
+  } catch {}
 }
 
 let bgSessionPollTimer: ReturnType<typeof setInterval> | null = null
 let showArchivedSessions = false
-let confirmDeleteSessionSid: string | null = null
 const pendingSidebarActionSids = new Set<string>()
-const collapsedSidebarProjects = new Set<string>()
-
-function clearDeleteConfirmation(): void {
-  if (!confirmDeleteSessionSid) return
-  confirmDeleteSessionSid = null
-  lastSidebarSig = ""
-  renderSidebarSessionsList()
-}
+const collapsedSidebarProjects = loadCollapsedProjects()
 
 async function runSessionManageAction(
   sid: string,
   action: "pin" | "unpin" | "archive" | "unarchive" | "delete",
+  targetCwd?: string,
 ): Promise<void> {
   if (pendingSidebarActionSids.has(sid)) return
-  clearDeleteConfirmation()
   const storedSession = cachedSessions?.stored.find((s) => s.sid === sid)
+  const effectiveCwd = targetCwd?.trim() || storedSession?.cwd?.trim() || undefined
   const wasPinned = Boolean(storedSession?.pinned)
   const isPinAction = action === "pin" || action === "unpin"
   pendingSidebarActionSids.add(sid)
@@ -998,7 +1595,11 @@ async function runSessionManageAction(
   renderSidebarSessionsList()
   switchingSessionDepth++
   try {
-    const res = await rpc.request.manageSession({ sid, action })
+    const res = await rpc.request.manageSession({
+      sid,
+      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+      action,
+    })
     if (!res.ok) {
       if (storedSession && isPinAction) storedSession.pinned = wasPinned
       lastSidebarSig = ""
@@ -1041,14 +1642,75 @@ async function runSessionManageAction(
   }
 }
 
-function syncBackgroundSessionPoll(hasOtherRunning: boolean): void {
-  if (hasOtherRunning && !bgSessionPollTimer) {
+function syncBackgroundSessionPoll(shouldPoll: boolean): void {
+  if (shouldPoll && !bgSessionPollTimer) {
     bgSessionPollTimer = setInterval(() => {
-      void refreshSidebarSessions()
+      if (document.visibilityState !== "visible") return
+      void syncExternalSessionUpdates(false)
     }, 3_000)
-  } else if (!hasOtherRunning && bgSessionPollTimer) {
+  } else if (!shouldPoll && bgSessionPollTimer) {
     clearInterval(bgSessionPollTimer)
     bgSessionPollTimer = null
+  }
+}
+
+/**
+ * Sinkronkan daftar sesi (termasuk multi-proyek & status CLI/daemon), metadata config,
+ * serta status sesi aktif / mode pantau secara otomatis (saat window fokus atau polling ringan).
+ */
+async function syncExternalSessionUpdates(includeMeta = false): Promise<void> {
+  if (externalSyncInFlight || switchingSessionDepth > 0) return
+  externalSyncInFlight = true
+  try {
+    const nextSessions = await rpc.request.listSessions()
+    cachedSessions = nextSessions
+    renderSidebarSessionsList()
+    renderFooter()
+    if (includeMeta) {
+      void refreshWorkspaceMeta()
+    }
+    const curSid = state.live?.sid
+    const curCwd = state.live?.cwd
+    if (!curSid) return
+    const curStored = nextSessions.stored.find((s) => s.sid === curSid)
+    const owner = curStored?.activeOwner
+    const watch = state.readOnlyWatch
+
+    if (watch?.mode === "cli-active") {
+      if (!owner?.alive || owner.source !== "cli") {
+        // CLI sudah menutup sesi: promosikan otomatis ke sesi interaktif Desktop.
+        void openSessionFromSidebar(curSid, curCwd, true)
+        return
+      }
+      const nextWatchSig = `${curStored?.updatedAt ?? 0}:${curStored?.turnCount ?? 0}:${owner.running ? 1 : 0}:${owner.pid}`
+      if (nextWatchSig !== lastWatchedSnapshotSig) {
+        lastWatchedSnapshotSig = nextWatchSig
+        void openSessionFromSidebar(curSid, curCwd, true)
+      }
+      return
+    }
+
+    if (watch?.mode === "daemon-busy") {
+      const busyRunning = nextSessions.hosted.some(
+        (h) => h.sid === watch.busySid && h.runStatus === "RUNNING",
+      )
+      if (!busyRunning) {
+        void openSessionFromSidebar(curSid, curCwd, true)
+      }
+      return
+    }
+
+    // Sesi sedang terbuka interaktif & idle, namun CLI baru saja mengambil alih sesi ini.
+    if (
+      state.live?.runState.status !== "RUNNING" &&
+      owner?.alive &&
+      owner.source === "cli"
+    ) {
+      void openSessionFromSidebar(curSid, curCwd, true)
+    }
+  } catch {
+  } finally {
+    externalSyncInFlight = false
   }
 }
 
@@ -1065,15 +1727,24 @@ function renderSidebarSessionsList(): void {
   }
 
   let hasOtherRunning = false
+  let hasExternalCliActive = false
   const bySid = new Map<string, SidebarSessionInput>()
 
   for (const s of cachedSessions?.stored ?? []) {
     const hasPrompt = (s.turnCount ?? 0) > 0 || Boolean(s.preview?.trim())
-    if (!hasPrompt && !(s.sid === curSid && currentHasPrompt)) continue
+    const cliAlive = Boolean(s.activeOwner?.alive && s.activeOwner.source === "cli")
+    if (!hasPrompt && !cliAlive && !(s.sid === curSid && currentHasPrompt)) continue
     const h = hostedBySid.get(s.sid)
     const isCur = s.sid === curSid
-    const running = isCur ? isCurRunning : Boolean(h && h.runStatus === "RUNNING")
+    const daemonRunning =
+      Boolean(h && h.runStatus === "RUNNING") ||
+      Boolean(s.activeOwner?.alive && s.activeOwner.source === "daemon" && s.activeOwner.running)
+    const cliRunning = Boolean(cliAlive && s.activeOwner?.running)
+    const running = isCur
+      ? isCurRunning || (state.readOnlyWatch?.mode === "cli-active" && state.readOnlyWatch.running === true)
+      : daemonRunning || cliRunning
     if (running && !isCur) hasOtherRunning = true
+    if (cliAlive) hasExternalCliActive = true
     bySid.set(s.sid, {
       sid: s.sid,
       updatedAt: s.updatedAt,
@@ -1084,6 +1755,7 @@ function renderSidebarSessionsList(): void {
       ...(s.archived ? { archived: true } : {}),
       turnCount: s.turnCount,
       running,
+      ...(cliAlive ? { ownerSource: "cli" as const } : {}),
     })
   }
 
@@ -1125,35 +1797,52 @@ function renderSidebarSessionsList(): void {
     }
   }
 
-  syncBackgroundSessionPoll(hasOtherRunning)
+  syncBackgroundSessionPoll(hasOtherRunning || hasExternalCliActive || state.readOnlyWatch !== null)
 
   const allValues = [...bySid.values()]
   const archivedCount = countArchivedSessions(allValues)
   const hasSearch = sidebarSearchQuery.trim().length > 0
-  const includeArchived = showArchivedSessions || hasSearch
   const liveFallback = state.turns[0]?.userPrompt ?? state.durableTurns[0]?.prompt
+  // Proyek aktif dan recent workspace tetap ditampilkan walau belum memiliki sesi.
+  const knownWorkspaces: string[] = []
+  if (state.live?.cwd) knownWorkspaces.push(state.live.cwd)
+  for (const rw of cachedRecentWorkspaces) {
+    if (rw.cwd) knownWorkspaces.push(rw.cwd)
+  }
   const groups = groupSidebarSessions(allValues, sidebarSearchQuery, Date.now(), {
-    includeArchived,
+    includeArchived: hasSearch,
     lang: state.lang,
     currentCwd: state.live?.cwd,
+    ...(hasSearch ? {} : { knownWorkspaces }),
   })
+  const archivedItems = !hasSearch
+    ? listArchivedSidebarSessions(allValues, { lang: state.lang, currentCwd: state.live?.cwd })
+    : []
   const nextSig = groups
     .map(
       (g) =>
-        `${g.key}:${g.label}:${g.path}:${collapsedSidebarProjects.has(g.key) ? "c" : "o"}:${g.items
+        `${g.key}:${g.current ? 1 : 0}:${g.label}:${g.path}:${collapsedSidebarProjects.has(g.key) ? "c" : "o"}:${g.items
           .map(
             (s) =>
-              `${s.sid}|${s.sid === curSid ? 1 : 0}|${s.running ? 1 : 0}|${s.pinned ? 1 : 0}|${s.archived ? 1 : 0}|${s.updatedAt}|${s.cwd ?? ""}|${s.title ?? ""}|${confirmDeleteSessionSid === s.sid ? 1 : 0}`,
+              `${s.sid}|${s.sid === curSid ? 1 : 0}|${s.running ? 1 : 0}|${s.ownerSource ?? ""}|${s.pinned ? 1 : 0}|${s.archived ? 1 : 0}|${s.updatedAt}|${s.cwd ?? ""}|${s.title ?? ""}|${pendingSidebarActionSids.has(s.sid) ? 1 : 0}`,
           )
           .join(",")}`,
     )
     .join(";")
-  const fullSig = `${state.lang}:${hasSearch ? "q" : showArchivedSessions ? "A" : "a"}:${sidebarSearchOpen ? "s" : "h"}:${archivedCount}:${nextSig}`
+  const archivedSig = showArchivedSessions
+    ? archivedItems
+        .map(
+          (s) =>
+            `${s.sid}|${s.sid === curSid ? 1 : 0}|${s.updatedAt}|${s.projectLabel}|${s.title ?? ""}|${pendingSidebarActionSids.has(s.sid) ? 1 : 0}`,
+        )
+        .join(",")
+    : ""
+  const fullSig = `${state.lang}:${hasSearch ? "q" : showArchivedSessions ? "A" : "a"}:${sidebarSearchOpen ? "s" : "h"}:${archivedCount}:${nextSig}#${archivedSig}`
   elSidebarHeadLabel.textContent = tr("Proyek", "Projects")
   if (fullSig === lastSidebarSig) return
   lastSidebarSig = fullSig
 
-  if (groups.length === 0 && (hasSearch || archivedCount === 0 || showArchivedSessions)) {
+  if (groups.length === 0 && (hasSearch || archivedCount === 0)) {
     elSidebarSessions.innerHTML = `<div class="sb-empty">${
       hasSearch
         ? tr("Tidak ada sesi cocok", "No matching sessions")
@@ -1162,56 +1851,47 @@ function renderSidebarSessionsList(): void {
     return
   }
 
+  const renderSessionRow = (s: SidebarSessionInput, projectTag?: string): string => {
+    const active = s.sid === curSid
+    const actionPending = pendingSidebarActionSids.has(s.sid)
+    const title = resolveSidebarSessionTitle({
+      sid: s.sid,
+      title: s.title,
+      preview: s.preview,
+      fallbackPrompt: active ? liveFallback : undefined,
+      lang: state.lang,
+    })
+    const itemClasses = [
+      "sb-sess-item",
+      active ? "active" : "",
+      s.running ? "running" : "",
+      s.archived ? "archived" : "",
+      actionPending ? "busy" : "",
+    ]
+      .filter(Boolean)
+      .join(" ")
+    const pinBadge = s.pinned && !s.archived ? biIcon("pin-angle-fill", "sb-sess-pin") : ""
+    const cliBadge =
+      s.ownerSource === "cli"
+        ? `<span class="sb-sess-cli" title="${isEn ? "Active in CLI" : "Aktif di CLI"}">CLI</span>`
+        : ""
+    const projBadge = projectTag ? `<span class="sb-sess-proj">${escapeHtml(projectTag)}</span>` : ""
+    return (
+      `<div class="${itemClasses}" role="listitem" data-sb-pinned="${s.pinned ? "1" : "0"}"${actionPending ? ' aria-busy="true"' : ""}>` +
+      `<button type="button" class="sb-sess-open" data-sb-sid="${escapeHtml(s.sid)}" data-sb-cwd="${escapeHtml(s.cwd ?? "")}" title="${escapeHtml(title)}"${active ? ' aria-current="page"' : ""}>` +
+      `<span class="sb-sess-title">${escapeHtml(title)}</span>` +
+      `${cliBadge}${projBadge}${pinBadge}` +
+      `</button>` +
+      `</div>`
+    )
+  }
+
   const groupsHtml = groups
     .map((g) => {
-      const rows = g.items
-        .map((s) => {
-          const active = s.sid === curSid
-          const deleteConfirm = s.sid === confirmDeleteSessionSid
-          const actionPending = pendingSidebarActionSids.has(s.sid)
-          const title = resolveSidebarSessionTitle({
-            sid: s.sid,
-            title: s.title,
-            preview: s.preview,
-            fallbackPrompt: active ? liveFallback : undefined,
-            lang: state.lang,
-          })
-          const pinAction = s.pinned ? "unpin" : "pin"
-          const archiveAction = s.archived ? "unarchive" : "archive"
-          const pinLabel = s.pinned
-            ? isEn ? "Unpin session" : "Lepas sematan sesi"
-            : isEn ? "Pin session" : "Sematkan sesi"
-          const archiveLabel = s.archived
-            ? isEn ? "Restore session" : "Pulihkan sesi"
-            : isEn ? "Archive session" : "Arsipkan sesi"
-          const deleteLabel = isEn ? "Delete session" : "Hapus sesi"
-          const deleteButton = deleteConfirm
-            ? `<button type="button" class="sb-sess-action danger confirm" data-sb-act="delete" data-sb-action-sid="${escapeHtml(s.sid)}" title="${isEn ? "Confirm delete" : "Konfirmasi hapus"}" aria-label="${isEn ? "Confirm delete" : "Konfirmasi hapus"}">${biIcon("trash3")}<span>${isEn ? "Delete?" : "Hapus?"}</span></button>`
-            : `<button type="button" class="sb-sess-action danger" data-sb-act="delete" data-sb-action-sid="${escapeHtml(s.sid)}" title="${deleteLabel}" aria-label="${deleteLabel}">${biIcon("trash")}</button>`
-          const itemClasses = [
-            "sb-sess-item",
-            active ? "active" : "",
-            s.running ? "running" : "",
-            s.archived ? "archived" : "",
-            deleteConfirm ? "delete-confirm" : "",
-            actionPending ? "busy" : "",
-          ]
-            .filter(Boolean)
-            .join(" ")
-          return (
-            `<div class="${itemClasses}" role="listitem"${actionPending ? ' aria-busy="true"' : ""}>` +
-            `<button type="button" class="sb-sess-open" data-sb-sid="${escapeHtml(s.sid)}" title="${escapeHtml(title)}"${active ? ' aria-current="page"' : ""}>` +
-            `<span class="sb-sess-title">${escapeHtml(title)}</span>` +
-            `</button>` +
-            `<div class="sb-sess-actions" data-sb-actions="${escapeHtml(s.sid)}">` +
-            `<button type="button" class="sb-sess-action${s.pinned ? " pinned" : ""}" data-sb-act="${pinAction}" data-sb-action-sid="${escapeHtml(s.sid)}" title="${pinLabel}" aria-label="${pinLabel}" aria-pressed="${s.pinned ? "true" : "false"}"${actionPending ? " disabled" : ""}>${biIcon(s.pinned ? "pin-angle-fill" : "pin-angle")}</button>` +
-            `<button type="button" class="sb-sess-action" data-sb-act="${archiveAction}" data-sb-action-sid="${escapeHtml(s.sid)}" title="${archiveLabel}" aria-label="${archiveLabel}"${actionPending ? " disabled" : ""}>${biIcon(s.archived ? "archive-fill" : "archive")}</button>` +
-            (actionPending ? deleteButton.replace('<button type="button"', '<button type="button" disabled') : deleteButton) +
-            `</div>` +
-            `</div>`
-          )
-        })
-        .join("")
+      const rows =
+        g.items.length > 0
+          ? g.items.map((s) => renderSessionRow(s)).join("")
+          : `<div class="sb-project-empty">${isEn ? "No sessions yet" : "Belum ada sesi"}</div>`
       const collapsed = collapsedSidebarProjects.has(g.key)
       const addSessionLabel = isEn ? `New session in ${g.label}` : `Sesi baru di ${g.label}`
       const projectToggleLabel = collapsed
@@ -1222,13 +1902,13 @@ function renderSidebarSessionsList(): void {
           ? `Collapse ${g.label}`
           : `Sembunyikan ${g.label}`
       return (
-        `<div class="sb-group">` +
+        `<div class="sb-group${g.current ? " current" : ""}" data-project-key="${escapeHtml(g.key)}" data-project-path="${escapeHtml(g.path)}" data-project-empty="${g.items.length === 0 ? "1" : "0"}">` +
         `<div class="sb-project-head">` +
-        `<div class="sb-project-info" title="${escapeHtml(g.path || g.label)}">` +
-        `${biIcon(collapsed ? "folder" : "folder2-open")}<span class="sb-project-label">${escapeHtml(g.label)}</span><span class="sb-project-count">${g.items.length}</span>` +
-        `</div>` +
-        `<button type="button" class="sb-project-toggle" data-project-toggle="${escapeHtml(g.key)}" title="${escapeHtml(projectToggleLabel)}" aria-label="${escapeHtml(projectToggleLabel)}" aria-expanded="${collapsed ? "false" : "true"}">` +
+        `<button type="button" class="sb-project-toggle" data-project-toggle="${escapeHtml(g.key)}" data-project-path="${escapeHtml(g.path)}" title="${escapeHtml(g.path || projectToggleLabel)}" aria-label="${escapeHtml(projectToggleLabel)}" aria-expanded="${collapsed ? "false" : "true"}">` +
         `${biIcon(collapsed ? "chevron-right" : "chevron-down", "sb-project-chevron")}` +
+        `${biIcon(collapsed ? "folder" : "folder2-open", "sb-project-folder")}` +
+        `<span class="sb-project-label">${escapeHtml(g.label)}</span>` +
+        `<span class="sb-project-count">${g.items.length}</span>` +
         `</button>` +
         `<button type="button" class="sb-project-add" data-project-add="${escapeHtml(g.path)}" title="${escapeHtml(addSessionLabel)}" aria-label="${escapeHtml(addSessionLabel)}">${biIcon("plus-lg")}</button>` +
         `</div>` +
@@ -1238,15 +1918,20 @@ function renderSidebarSessionsList(): void {
     })
     .join("")
 
-  const archiveToggleHtml =
-    !hasSearch && archivedCount > 0
-      ? `<button type="button" class="sb-archive-toggle" data-toggle-archived="1">` +
+  // Sesi arsip dipisahkan di bagian khusus bawah agar tidak menyusup ke folder proyek aktif.
+  const archiveSectionHtml =
+    !hasSearch && archivedItems.length > 0
+      ? `<div class="sb-archived-section">` +
+        `<button type="button" class="sb-archive-toggle" data-toggle-archived="1" aria-expanded="${showArchivedSessions ? "true" : "false"}">` +
         `${biIcon(showArchivedSessions ? "chevron-down" : "chevron-right")}` +
-        `<span>${isEn ? `Archived (${archivedCount})` : `Diarsipkan (${archivedCount})`}</span>` +
-        `</button>`
+        `<span>${isEn ? `Archived (${archivedItems.length})` : `Diarsipkan (${archivedItems.length})`}</span>` +
+        `</button>` +
+        `${showArchivedSessions ? `<div class="sb-archived-list">${archivedItems.map((s) => renderSessionRow(s, s.projectLabel)).join("")}</div>` : ""}` +
+        `</div>`
       : ""
 
-  elSidebarSessions.innerHTML = groupsHtml + archiveToggleHtml
+  elSidebarSessions.innerHTML = groupsHtml + archiveSectionHtml
+  if (loadingSidebarTarget) setSidebarLoadingTarget(loadingSidebarTarget)
 }
 
 async function refreshSidebarSessions(): Promise<void> {
@@ -1262,35 +1947,100 @@ function applySessionSnapshot(dto: DesktopSessionStateDto, mergePromptHistory = 
   resetTranscriptAnnouncement(dto.live.sid)
   if (prevSid && prevSid !== dto.live.sid) {
     expandedClusterPanels.clear()
+    expandedActivityDetails.clear()
+    expandedClusterFilters.clear()
   }
   lastBootHadNoProvider = Boolean(dto.noProvider)
+  if (dto.appVersion?.trim()) desktopAppVersion = dto.appVersion.trim()
+  if (dto.uiPrefs) {
+    let sidebarPrefChanged = false
+    if (
+      !hasLocalSidebarWidth &&
+      typeof dto.uiPrefs.sidebarWidth === "number" &&
+      Number.isFinite(dto.uiPrefs.sidebarWidth)
+    ) {
+      sidebarWidth = Math.max(
+        SIDEBAR_MIN_WIDTH,
+        Math.min(SIDEBAR_MAX_WIDTH, Math.round(dto.uiPrefs.sidebarWidth)),
+      )
+      hasLocalSidebarWidth = true
+      try {
+        localStorage.setItem(STORAGE_SIDEBAR_WIDTH, String(sidebarWidth))
+      } catch {}
+      sidebarPrefChanged = true
+    }
+    if (!hasLocalSidebarOpen && typeof dto.uiPrefs.sidebarOpen === "boolean") {
+      sidebarOpenDesktop = dto.uiPrefs.sidebarOpen
+      hasLocalSidebarOpen = true
+      try {
+        localStorage.setItem(STORAGE_SIDEBAR_OPEN, sidebarOpenDesktop ? "true" : "false")
+      } catch {}
+      sidebarPrefChanged = true
+    }
+    if (sidebarPrefChanged) {
+      applySidebarWidth(sidebarWidth)
+      syncSidebarLayout()
+    }
+  }
   hydrateFromSessionState(state, dto)
   syncStaticLangUi()
+  syncSettingsAppVersionUi()
   if (dto.meta) cachedMeta = dto.meta
   if (dto.sessions) cachedSessions = dto.sessions
-  promptHistory = collectPromptHistory(state, mergePromptHistory ? promptHistory : [])
+  if (Array.isArray(dto.recentWorkspaces)) cachedRecentWorkspaces = dto.recentWorkspaces
+  lastStopAttemptSid = ""
+  lastStopAttemptAt = 0
+  const basePromptSeed = Array.isArray(dto.promptHistory)
+    ? [...dto.promptHistory, ...(mergePromptHistory ? promptHistory : [])]
+    : mergePromptHistory
+      ? promptHistory
+      : []
+  promptHistory = collectPromptHistory(state, basePromptSeed)
+  if (dto.readOnlyWatch?.mode === "cli-active") {
+    const curStored = dto.sessions?.stored.find((s) => s.sid === dto.live.sid)
+    lastWatchedSnapshotSig = `${curStored?.updatedAt ?? 0}:${curStored?.turnCount ?? 0}:${dto.readOnlyWatch.running ? 1 : 0}:${dto.readOnlyWatch.pid ?? ""}`
+  } else {
+    lastWatchedSnapshotSig = ""
+  }
+  renderWatchBanner()
 }
 
-async function openSessionFromSidebar(sid: string): Promise<void> {
+async function openSessionFromSidebar(sid: string, targetCwd?: string, forceReload = false): Promise<void> {
   if (!sid) return
-  if (sid !== state.live?.sid) {
+  const sessionCwd =
+    targetCwd?.trim() || cachedSessions?.stored.find((s) => s.sid === sid)?.cwd?.trim() || ""
+  const curCwd = state.live?.cwd ?? state.daemon?.cwd
+  const crossWorkspace = Boolean(sessionCwd && !sameWorkspaceCwd(sessionCwd, curCwd))
+  if (forceReload || sid !== state.live?.sid || crossWorkspace) {
+    const myEpoch = ++activeSwitchEpoch
     expectedSwitchSid = sid
+    setSidebarLoadingTarget({ sid })
     switchingSessionDepth++
     try {
-      const dto = await rpc.request.openSession({ resumeId: sid })
+      // Sesi lintas proyek harus membuka workspace daemon tujuan agar cwd & judul jendela ikut berpindah.
+      const dto = crossWorkspace
+        ? await rpc.request.openWorkspace({ cwd: sessionCwd, resumeId: sid })
+        : await rpc.request.openSession({ resumeId: sid })
+      if (dto.superseded || myEpoch !== activeSwitchEpoch) return
+      ensureProjectExpanded(dto.live.cwd)
       applySessionSnapshot(dto)
-      renderTranscript(true)
+      schedulePostSnapshotTranscriptRender(dto.live.sid)
       renderFooter()
+      renderWatchBanner()
       renderSidebarSessionsList()
       renderRuntimeDialogs()
       if (!dto.meta) void refreshWorkspaceMeta()
       if (!dto.sessions) void refreshSidebarSessions()
     } catch (e) {
+      if (myEpoch !== activeSwitchEpoch) return
       toastError(e, tr("Gagal membuka sesi terpilih", "Failed to open selected session"))
       return
     } finally {
-      expectedSwitchSid = null
       switchingSessionDepth--
+      if (myEpoch === activeSwitchEpoch) {
+        expectedSwitchSid = null
+        setSidebarLoadingTarget(null)
+      }
     }
   }
   if (isNarrowSidebarMode()) {
@@ -1304,23 +2054,18 @@ async function pickAndOpenWorkspaceFolder(): Promise<void> {
   if (projectPickerOpen) return
   projectPickerOpen = true
   elSidebarAddProject.disabled = true
-  const prevMeta = cachedMeta
-  const prevSessions = cachedSessions
-  cachedMeta = null
-  cachedSessions = null
+  const myEpoch = ++activeSwitchEpoch
   switchingSessionDepth++
   try {
     const res = await rpc.request.pickWorkspaceFolder()
-    if (res.cancelled || !res.state) {
-      cachedMeta = prevMeta
-      cachedSessions = prevSessions
+    if (res.cancelled || !res.state || res.state.superseded || myEpoch !== activeSwitchEpoch) {
       return
     }
+    ensureProjectExpanded(res.state.live.cwd)
     applySessionSnapshot(res.state)
     activeModal = null
-    confirmActionKey = null
     renderModal()
-    renderTranscript(true)
+    schedulePostSnapshotTranscriptRender(res.state.live.sid)
     renderFooter()
     renderSidebarSessionsList()
     renderRuntimeDialogs()
@@ -1343,8 +2088,7 @@ async function pickAndOpenWorkspaceFolder(): Promise<void> {
     }
     showToast(`${tr("Proyek dibuka", "Project opened")}: ${splitWorkspacePath(res.state.live.cwd).name}`)
   } catch (e) {
-    cachedMeta = prevMeta
-    cachedSessions = prevSessions
+    if (myEpoch !== activeSwitchEpoch) return
     toastError(e, tr("Gagal membuka folder workspace", "Failed to open workspace folder"))
   } finally {
     switchingSessionDepth--
@@ -1441,11 +2185,7 @@ function attachmentIconHtml(name: string): string {
   return biIcon("file-earmark")
 }
 
-function buildActivityClusterHtml(
-  turn: DesktopTurnView,
-  cluster: TurnActivityCluster,
-  interval?: { startAt?: number; endAt?: number; live?: boolean },
-): string {
+function buildActivityClusterHtml(turn: DesktopTurnView, cluster: TurnActivityCluster): string {
   const hasThinking = cluster.thinkingTexts.length > 0
   const hasTools = cluster.rootTools.length > 0
   const hasSubagent = cluster.subagents.length > 0 || cluster.childTools.length > 0
@@ -1459,34 +2199,41 @@ function buildActivityClusterHtml(
   if (openTab === "subagent" && !hasSubagent) openTab = null
 
   const chips: string[] = []
-  let toolChipIndex = -1
 
   if (hasThinking) {
     const isOpen = openTab === "thinking"
     chips.push(
       `<button type="button" class="act-chip act-chip-think${isOpen ? " open" : ""}" data-toggle-cluster="${escapeHtml(clusterKey)}" data-cluster-tab="thinking" aria-expanded="${isOpen ? "true" : "false"}">` +
         biIcon(isOpen ? "chevron-down" : "chevron-right", "act-chip-chev") +
-        `<span class="act-chip-text">thinking</span>` +
+        `<span class="act-chip-text">${isEn ? "Thinking" : "Berpikir"}</span>` +
         `</button>`,
     )
   }
 
   if (hasTools) {
-    toolChipIndex = chips.length
+    // Chip ringkas per kategori (selaras CLI); nama tool mentah hanya di tooltip/aria.
     const nameCounts = new Map<string, number>()
     for (const item of cluster.rootTools) {
       nameCounts.set(item.name, (nameCounts.get(item.name) ?? 0) + 1)
     }
-    const toolParts = [...nameCounts.entries()]
-    const catHtml = toolParts
-      .map(([name, count], index) =>
-        `<span class="tool-recap-part">${index > 0 ? `<span class="tool-recap-sep">·</span>` : ""}<span class="tool-recap-num">${count}</span><span class="tool-recap-cat">${escapeHtml(name)}</span></span>`,
-      )
+    const recapLabel = [...nameCounts.entries()].map(([name, count]) => `${count} ${name}`).join(", ")
+    const toolSummary = summarizeToolGroup(cluster.rootTools)
+    const issueFailCount = toolSummary.failedCount + toolSummary.deniedCount
+    const unconfirmedCount = cluster.rootTools.filter((a) => a.outcome === "timeout_unknown").length
+    const partHtml = (count: number, label: string, index: number, extra = ""): string =>
+      `<span class="tool-recap-part${extra}">${index > 0 ? `<span class="tool-recap-sep">·</span>` : ""}<span class="tool-recap-num">${count}</span><span class="tool-recap-cat">${escapeHtml(label)}</span></span>`
+    let catHtml = toolSummary.categoryParts
+      .map((p, index) => partHtml(p.count, formatCompactCategoryLabel(p.category, state.lang), index))
       .join("")
-    const recapLabel = toolParts.map(([name, count]) => `${count} ${name}`).join(", ")
+    const extraIndex = toolSummary.categoryParts.length
+    if (issueFailCount > 0) {
+      catHtml += partHtml(issueFailCount, isEn ? "failed" : "gagal", extraIndex, " tool-recap-issue")
+    } else if (unconfirmedCount > 0) {
+      catHtml += partHtml(unconfirmedCount, isEn ? "unconfirmed" : "belum pasti", extraIndex, " tool-recap-warn")
+    }
     const isOpen = openTab === "tools"
     chips.push(
-      `<button type="button" class="act-chip act-chip-tools${isOpen ? " open" : ""}" data-toggle-cluster="${escapeHtml(clusterKey)}" data-cluster-tab="tools" aria-expanded="${isOpen ? "true" : "false"}" aria-label="${escapeHtml(recapLabel)}">` +
+      `<button type="button" class="act-chip act-chip-tools${isOpen ? " open" : ""}" data-toggle-cluster="${escapeHtml(clusterKey)}" data-cluster-tab="tools" aria-expanded="${isOpen ? "true" : "false"}" aria-label="${escapeHtml(recapLabel)}" title="${escapeHtml(recapLabel)}">` +
         biIcon(isOpen ? "chevron-down" : "chevron-right", "act-chip-chev") +
         `<span class="act-chip-text"><span class="tool-recap-categories">${catHtml}</span></span>` +
         `</button>`,
@@ -1504,8 +2251,9 @@ function buildActivityClusterHtml(
     const subIconHtml = subRunning
       ? biIcon("stars", "act-chip-status subagent-sparkle")
       : ""
+    const childWord = isEn ? "child tool" : "alat anak"
     const baseSubLabel =
-      childCount > 0 ? `${subCount} subagent · ${childCount} child tool` : `${subCount} subagent`
+      childCount > 0 ? `${subCount} subagent · ${childCount} ${childWord}` : `${subCount} subagent`
     const subLabel =
       subFailedCount > 0 ? `${baseSubLabel} · ${subFailedCount} ${isEn ? "failed" : "gagal"}` : baseSubLabel
     const isOpen = openTab === "subagent"
@@ -1518,16 +2266,6 @@ function buildActivityClusterHtml(
     )
   }
 
-  let durHtml = ""
-  if (interval?.startAt && interval.live) {
-    const label = isEn ? "Response time" : "Waktu respons"
-    durHtml = `<span class="act-strip-dur" data-seg-timer="${interval.startAt}" aria-label="${label}" title="${label}">${formatElapsed(Date.now() - interval.startAt)}</span>`
-  } else if (interval?.startAt && interval.endAt !== undefined) {
-    const label = isEn ? "Response time" : "Waktu respons"
-    durHtml = `<span class="act-strip-dur" aria-label="${label}" title="${label}">${formatElapsed(Math.max(0, interval.endAt - interval.startAt))}</span>`
-  }
-  if (durHtml) chips.splice(toolChipIndex >= 0 ? toolChipIndex + 1 : chips.length, 0, durHtml)
-
   let panelHtml = ""
   if (openTab) {
     const expandKey = `${clusterKey}:${openTab}`
@@ -1537,15 +2275,39 @@ function buildActivityClusterHtml(
         `<div class="turn-expand-think">${escapeHtml(cluster.thinkingTexts.join("\n\n"))}</div>` +
         `</div>`
     } else if (openTab === "tools") {
+      const isBad = (a: DesktopActivityItem): boolean =>
+        a.status === "failed" ||
+        a.status === "denied" ||
+        a.outcome === "failure" ||
+        a.outcome === "timeout_unknown"
+      const badCount = cluster.rootTools.filter(isBad).length
+      let filterMode = expandedClusterFilters.get(clusterKey) ?? "all"
+      if (filterMode === "failed" && badCount === 0) filterMode = "all"
+      const visibleTools = filterMode === "failed" ? cluster.rootTools.filter(isBad) : cluster.rootTools
+      const filterBtn = (mode: ClusterFilterMode, label: string): string =>
+        `<button type="button" class="turn-expand-filter${filterMode === mode ? " active" : ""}" data-cluster-filter="${escapeHtml(clusterKey)}" data-filter-mode="${mode}" aria-pressed="${filterMode === mode ? "true" : "false"}">${label}</button>`
+      const barHtml =
+        badCount > 0
+          ? `<div class="turn-expand-bar">${filterBtn("all", `${isEn ? "All" : "Semua"} (${cluster.rootTools.length})`)}${filterBtn("failed", `${isEn ? "Failed" : "Gagal"} (${badCount})`)}</div>`
+          : ""
       panelHtml =
         `<div class="turn-expand-panel" data-expand-scroll="${escapeHtml(expandKey)}">` +
-        `<div class="turn-expand-list">${cluster.rootTools.map((item) => renderActivityRecapHtml(item, clusterKey)).join("")}</div>` +
+        barHtml +
+        `<div class="turn-expand-list">${visibleTools.map((item) => renderActivityRecapHtml(item, clusterKey)).join("")}</div>` +
         `</div>`
     } else {
-      const subItems = [...cluster.subagents, ...cluster.childTools].sort((a, b) => a.tsStart - b.tsStart)
+      const groups = groupSubagentHierarchy(cluster.subagents, cluster.childTools)
+      const groupsHtml = groups
+        .map((g) => {
+          const kids = g.children.length > 0
+            ? `<div class="subagent-children">${g.children.map((c) => renderActivityRecapHtml(c, clusterKey)).join("")}</div>`
+            : ""
+          return `<div class="subagent-group">${g.parent ? renderActivityRecapHtml(g.parent, clusterKey) : ""}${kids}</div>`
+        })
+        .join("")
       panelHtml =
         `<div class="turn-expand-panel" data-expand-scroll="${escapeHtml(expandKey)}">` +
-        `<div class="turn-expand-list">${subItems.map((item) => renderActivityRecapHtml(item, clusterKey)).join("")}</div>` +
+        `<div class="turn-expand-list">${groupsHtml}</div>` +
         `</div>`
     }
   }
@@ -1575,13 +2337,6 @@ function renderTextSegmentHtml(seg: { id: string; text: string }, isTailStreamin
     html = renderMarkdownHtmlCached(seg.text)
   }
   return `<div class="assistant-md">${html}</div>`
-}
-
-function renderNarrativeDurationHtml(startAt: number, endAt?: number, live = false): string {
-  const label = state.lang === "en" ? "Response time" : "Waktu respons"
-  const duration = live ? Date.now() - startAt : Math.max(0, (endAt ?? startAt) - startAt)
-  const timer = live ? ` data-seg-timer="${startAt}"` : ""
-  return `<div class="narrative-footer"><span class="narrative-duration"${timer} aria-label="${label}" title="${label}">${formatElapsed(duration)}</span></div>`
 }
 
 let streamMdPrefixCacheKey = ""
@@ -1652,7 +2407,7 @@ function activityStatusTone(a: DesktopActivityItem): string {
 
 function renderActivityRecapHtml(a: DesktopActivityItem, clusterKey: string): string {
   const isEn = state.lang === "en"
-  const expanded = expandedActivityDetails.get(clusterKey) === a.toolCallId
+  const expanded = expandedActivityDetails.get(clusterKey)?.has(a.toolCallId) ?? false
   const status = activityStatusLabel(a, isEn)
   const target = safeActivityText(a.target, 220)
   const summary = safeActivityText(a.summary, 240)
@@ -1668,7 +2423,7 @@ function renderActivityRecapHtml(a: DesktopActivityItem, clusterKey: string): st
   if (reason) detailRows.push([isEn ? "Reason" : "Alasan", reason])
   if (a.outcomeCode) detailRows.push([isEn ? "Code" : "Kode", safeActivityText(a.outcomeCode, 64)])
   if (typeof a.durationMs === "number") {
-    detailRows.push([isEn ? "Duration" : "Durasi", formatElapsed(Math.max(0, a.durationMs))])
+    detailRows.push([isEn ? "Duration" : "Durasi", formatToolDuration(a.durationMs)])
   }
   const paths = [...new Set(a.receiptPaths.map((path) => safeActivityText(path, 220)).filter(Boolean))]
   if (paths.length > 0) detailRows.push([isEn ? "Recorded files" : "File tercatat", paths.join("\n")])
@@ -1684,106 +2439,105 @@ function renderActivityRecapHtml(a: DesktopActivityItem, clusterKey: string): st
   const statusTone = activityStatusTone(a)
   const detailHtml = expanded
     ? `<div class="tool-recap-detail" id="${escapeHtml(detailId)}">${detailRows
-        .map(([label, value]) => `<div class="tool-recap-detail-row"><span class="tool-recap-detail-label">${escapeHtml(label)}</span><span class="tool-recap-detail-value">${escapeHtml(value)}</span></div>`)
+        .map(([label, value]) => {
+          const copyable = label === "Target" || label === "File tercatat" || label === "Recorded files"
+          const copyBtn = copyable
+            ? `<button type="button" class="tool-recap-copy-btn" data-copy-text="${escapeHtml(value)}" title="${isEn ? "Copy" : "Salin"}" aria-label="${isEn ? "Copy" : "Salin"}">${biIcon("copy")}</button>`
+            : ""
+          return `<div class="tool-recap-detail-row"><span class="tool-recap-detail-label">${escapeHtml(label)}</span><span class="tool-recap-detail-value">${escapeHtml(value)}${copyBtn}</span></div>`
+        })
         .join("")}</div>`
     : ""
+  const durHtml =
+    typeof a.durationMs === "number" && a.status !== "running"
+      ? `<span class="tool-recap-dur">${formatToolDuration(a.durationMs)}</span>`
+      : ""
   return (
     `<div class="tool-recap-entry">` +
     `<button type="button" class="tool-recap-row" data-toggle-activity-detail="${escapeHtml(clusterKey)}" data-activity-id="${escapeHtml(a.toolCallId)}" aria-expanded="${expanded ? "true" : "false"}"${expanded ? ` aria-controls="${escapeHtml(detailId)}"` : ""} aria-label="${escapeHtml(accessibleLabel)}">` +
-    `<span class="tool-recap-row-main">${biIcon(expanded ? "chevron-down" : "chevron-right", "tool-recap-chevron")}<span class="tool-recap-name">${escapeHtml(safeActivityText(a.name, 100))}</span><span class="tool-recap-status" data-activity-status="${escapeHtml(statusTone)}">${escapeHtml(status)}</span></span>` +
-    `<span class="tool-recap-row-meta">${escapeHtml(visibleTarget)}</span>` +
+    `${biIcon(expanded ? "chevron-down" : "chevron-right", "tool-recap-chevron")}<span class="tool-recap-name">${escapeHtml(safeActivityText(a.name, 100))}</span>` +
+    `<span class="tool-recap-row-meta">${escapeHtml(visibleTarget)}</span>${durHtml}` +
+    `<span class="tool-recap-status" data-activity-status="${escapeHtml(statusTone)}">${escapeHtml(status)}</span>` +
     `</button>${detailHtml}</div>`
   )
 }
 
 function buildTurnInnerHtml(turn: DesktopTurnView): string {
-  const prov = turn.provenance ? `<span class="badge-prov">[${turn.provenance}]</span>` : ""
   const isEn = state.lang === "en"
   const turnOrdinal = state.durableTurns.find((record) => record.turnId === turn.turnId)?.ordinal
   const isRewindable = Boolean(
     state.live?.sid && turn.status !== "running" && !turn.optimistic && turnOrdinal !== undefined,
   )
-  const undoKey = `undo:${turnOrdinal}`
-  const undoConfirm = confirmActionKey === undoKey
-  const userHtml =
-    `<div class="user-row">` +
-    `<div class="user-prompt-block">` +
-    `<div class="user-line"><span class="user-text">${escapeHtml(turn.userPrompt)}${prov}</span></div>` +
-    `<div class="user-prompt-actions">` +
-    `<button type="button" class="user-prompt-action" data-copy-prompt="${turn.turnId}" title="${isEn ? "Copy prompt" : "Salin prompt"}" aria-label="${isEn ? "Copy prompt" : "Salin prompt"}">${biIcon("copy")}</button>` +
-    `${isRewindable ? `<button type="button" class="user-prompt-action ${undoConfirm ? "confirm" : ""}" data-undo-prompt="${turnOrdinal}" title="${undoConfirm ? (isEn ? "Confirm undo" : "Konfirmasi undo") : (isEn ? "Undo from this prompt" : "Undo mulai dari prompt ini")}" aria-label="${undoConfirm ? (isEn ? "Confirm undo" : "Konfirmasi undo") : (isEn ? "Undo from this prompt" : "Undo mulai dari prompt ini")}">${biIcon(undoConfirm ? "check-lg" : "arrow-counterclockwise")}${undoConfirm ? `<span>${isEn ? "Confirm?" : "Yakin?"}</span>` : ""}</button>` : ""}` +
-    `</div></div></div>`
+  const undoTitle = isEn ? "Undo from this prompt" : "Undo mulai dari prompt ini"
+  const hasUserPrompt = turn.userPrompt.trim().length > 0
+  // Jangan pernah merender blok `.user-row` kosong + tombol Salin menggantung bila prompt absen.
+  const userHtml = hasUserPrompt
+    ? `<div class="user-row">` +
+      `<div class="user-prompt-block">` +
+      `<div class="user-line"><span class="user-text">${escapeHtml(turn.userPrompt)}</span></div>` +
+      `<div class="user-prompt-actions">` +
+      `<button type="button" class="user-prompt-action" data-copy-prompt="${turn.turnId}" title="${isEn ? "Copy prompt" : "Salin prompt"}" aria-label="${isEn ? "Copy prompt" : "Salin prompt"}">${biIcon("copy")}</button>` +
+      `${isRewindable ? `<button type="button" class="user-prompt-action" data-undo-prompt="${turnOrdinal}" title="${undoTitle}" aria-label="${undoTitle}">${biIcon("arrow-counterclockwise")}</button>` : ""}` +
+      `</div></div></div>`
+    : ""
 
   // Render blok tampilan kronologis: rangkaian non-narasi tanpa jeda teks dijadikan 1 baris sejajar.
+  // Timer/durasi sengaja TIDAK per-segmen; satu footer turn di bawah jadi sumber tunggal waktu.
   const blocks = buildTurnDisplayBlocks(turn)
   const lastIdx = blocks.length - 1
-  const textIndexBefore = (index: number): number => {
-    for (let i = index - 1; i >= 0; i--) {
-      if (blocks[i]?.kind === "text") return i
-    }
-    return -1
-  }
-  const nextTextIndex = (index: number): number => {
-    for (let i = index + 1; i < blocks.length; i++) {
-      if (blocks[i]?.kind === "text") return i
-    }
-    return -1
-  }
-  const segmentsHtml = blocks.map((b, idx) => {
-    if (b.kind === "cluster") {
-      const nextIdx = nextTextIndex(idx)
-      let interval: { startAt?: number; endAt?: number; live?: boolean } | undefined
-      if (nextIdx >= 0 && !blocks.slice(idx + 1, nextIdx).some((item) => item.kind === "cluster")) {
-        const previousIdx = textIndexBefore(idx)
-        const previousText = previousIdx >= 0 ? blocks[previousIdx] : undefined
-        const nextText = blocks[nextIdx]
-        if (nextText?.kind === "text") {
-          const startAt =
-            previousText?.kind === "text"
-              ? previousText.seg.completedAt ?? previousText.seg.endedAt ?? turn.startedAt
-              : turn.startedAt
-          const endAt = nextText.seg.completedAt
-          const live = turn.status === "running" && endAt === undefined && nextTextIndex(nextIdx) < 0
-          if (endAt !== undefined || live) interval = { startAt, ...(endAt !== undefined ? { endAt } : {}), live }
-        }
-      }
-      return buildActivityClusterHtml(turn, b.cluster, interval)
-    }
-
-    const previousIdx = textIndexBefore(idx)
-    const previousText = previousIdx >= 0 ? blocks[previousIdx] : undefined
-    const startAt =
-      previousText?.kind === "text"
-        ? previousText.seg.completedAt ?? previousText.seg.endedAt ?? turn.startedAt
-        : turn.startedAt
-    const hasInterveningCluster = blocks
-      .slice(previousIdx + 1, idx)
-      .some((item) => item.kind === "cluster")
-    const live = turn.status === "running" && b.seg.completedAt === undefined && nextTextIndex(idx) < 0
-    const durationHtml =
-      !hasInterveningCluster && (b.seg.completedAt !== undefined || live)
-        ? renderNarrativeDurationHtml(startAt, b.seg.completedAt, live)
-        : ""
-    return renderTextSegmentHtml(b.seg, turn.status === "running" && idx === lastIdx) + durationHtml
-  }).join("")
+  const segmentsHtml = blocks
+    .map((b, idx) =>
+      b.kind === "cluster"
+        ? buildActivityClusterHtml(turn, b.cluster)
+        : renderTextSegmentHtml(b.seg, turn.status === "running" && idx === lastIdx),
+    )
+    .join("")
 
   const turnStatusText =
     turn.errorText ||
     (turn.status === "cancelled"
-      ? turn.promptRestored
-        ? tr("Turn dibatalkan · prompt dikembalikan ke kolom chat", "Turn cancelled · prompt returned to composer")
-        : tr("Turn dibatalkan", "Turn cancelled")
+      ? tr("Turn dibatalkan", "Turn cancelled")
       : "")
+  const isLatestTurn = state.turns[state.turns.length - 1]?.turnId === turn.turnId
+  const canContinueTurn =
+    isLatestTurn &&
+    (turn.status === "failed" || turn.status === "cancelled") &&
+    turnHasVisibleWork(turn) &&
+    state.live?.runState.status !== "RUNNING"
   const errHtml = turnStatusText
-    ? `<div class="turn-error">${biIcon("x-lg")}<span>${escapeHtml(turnStatusText)}</span></div>`
+    ? `<div class="turn-error-row">` +
+      `<div class="turn-error">${biIcon("x-lg")}<span>${escapeHtml(turnStatusText)}</span></div>` +
+      `${canContinueTurn ? `<button type="button" class="turn-continue-btn" data-continue-turn="${turn.turnId}">${biIcon("arrow-clockwise")}<span>${isEn ? "Continue" : "Lanjutkan"}</span></button>` : ""}` +
+      `</div>`
     : ""
   const hasCopyable = turn.status !== "running" && turn.assistantText.trim().length > 0
-  const footerHtml =
-    hasCopyable
-      ? `<div class="turn-footer">` +
-        `${hasCopyable ? `<button type="button" class="turn-copy-btn" data-copy-turn="${turn.turnId}" title="${isEn ? "Copy full response for this turn" : "Salin seluruh jawaban turn ini"}">${biIcon("copy")}<span>copy</span></button>` : ""}` +
-        `</div>`
-      : ""
+  const footerSummary = summarizeTurnFooter(turn, state.lang)
+  let footerHtml = ""
+  if (turn.status === "running") {
+    // Status proses berjalan tidak masuk riwayat chat; ditampilkan di #running-banner atas composer.
+    footerHtml = ""
+  } else {
+    const metaParts: string[] = []
+    if (footerSummary.durationMs !== undefined && footerSummary.durationMs > 0) {
+      metaParts.push(formatTurnDuration(footerSummary.durationMs))
+    }
+    const edited = footerSummary.editedFileCount
+    if (edited > 0) {
+      metaParts.push(
+        isEn ? `${edited} ${edited === 1 ? "file" : "files"} edited` : `${edited} berkas diubah`,
+      )
+    }
+    if (hasCopyable || metaParts.length > 0) {
+      const copyBtn = hasCopyable
+        ? `<button type="button" class="turn-copy-btn" data-copy-turn="${turn.turnId}" title="${isEn ? "Copy full response for this turn" : "Salin seluruh jawaban turn ini"}">${biIcon("copy")}<span>${isEn ? "Copy" : "Salin"}</span></button>`
+        : ""
+      const metaHtml =
+        metaParts.length > 0
+          ? `${hasCopyable ? `<span class="turn-footer-meta">·</span>` : ""}<span class="turn-footer-meta">${escapeHtml(metaParts.join(" · "))}</span>`
+          : ""
+      footerHtml = `<div class="turn-footer">${copyBtn}${metaHtml}</div>`
+    }
+  }
 
   return `${userHtml}${segmentsHtml}${errHtml}${footerHtml}`
 }
@@ -1816,6 +2570,7 @@ function buildWelcomeHtml(): string {
 }
 
 function renderTranscript(scrollToBottom: boolean): void {
+  renderRunningBanner()
   const prevScroll = elTranscript.scrollTop
   if (state.turns.length === 0) {
     const welcome = elTranscript.querySelector<HTMLElement>(".welcome-empty")
@@ -1862,9 +2617,19 @@ function renderTranscript(scrollToBottom: boolean): void {
       .join(",")
     const openDetailsSig = [...expandedActivityDetails.entries()]
       .filter(([k]) => k.startsWith(`${tidKey}:`))
+      .map(([k, v]) => `${k}=${[...v].sort().join("+")}`)
+      .join(",")
+    const openFiltersSig = [...expandedClusterFilters.entries()]
+      .filter(([k]) => k.startsWith(`${tidKey}:`))
       .map(([k, v]) => `${k}=${v}`)
       .join(",")
-    const sig = `${turn.revision}:${openPanelsSig}:${openDetailsSig}`
+    const continueSig =
+      i === state.turns.length - 1 &&
+      (turn.status === "failed" || turn.status === "cancelled") &&
+      state.live?.runState.status !== "RUNNING"
+        ? "1"
+        : "0"
+    const sig = `${turn.revision}:${state.lang}:${continueSig}:${openPanelsSig}:${openDetailsSig}:${openFiltersSig}`
     if (article.dataset.rev !== sig) {
       if (hasSel && sel && selectionIntersectsNode(sel, article)) {
         deferredSelectionRender = true
@@ -2032,15 +2797,19 @@ function restorePromptToComposer(
   if (focus) elComposer.focus()
 }
 
-function markOptimisticPromptFailed(turn: DesktopTurnView, error: unknown): void {
-  if (!turn.optimistic) return
-  const endedAt = Date.now()
-  turn.optimistic = false
-  turn.status = "failed"
-  turn.endedAt = endedAt
-  turn.durationMs = Math.max(0, endedAt - turn.startedAt)
-  turn.errorText = formatFriendlyError(error, { lang: state.lang }).summary
-  turn.revision++
+function setFailureBannerFromError(
+  error: unknown,
+  fallback: string,
+  opts?: { prompt?: string; canRetry?: boolean },
+): void {
+  const friendly = formatFriendlyError(error, { lang: state.lang, fallback })
+  state.failureBanner = {
+    message: friendly.summary,
+    ...(friendly.hint ? { hint: friendly.hint } : {}),
+    ...(opts?.prompt ? { prompt: opts.prompt } : {}),
+    canRetry: opts?.canRetry ?? true,
+  }
+  renderFailureBanner()
 }
 
 function recoverPromptAfterTerminalTurn(type: string, turnId: number): void {
@@ -2049,23 +2818,86 @@ function recoverPromptAfterTerminalTurn(type: string, turnId: number): void {
   const recovery = getPromptRecovery(turn)
   if (type === "turn.completed" || recovery.restored) return
 
-  const producedOutput =
-    turn.assistantText.trim().length > 0 || turn.activities.length > 0 || turn.childActivities.length > 0
-  if (producedOutput) return
+  if (turnHasVisibleWork(turn)) return
 
   const prompts = [recovery.prompt, ...recovery.steers.map((item) => item.prompt)].filter(
     (value) => value.trim().length > 0,
   )
-  const prompt = prompts.join("\n\n")
-  if (!prompt && recovery.attachments.length === 0) return
+  const prompt = prompts.join("\n\n") || turn.userPrompt.trim()
+  if (prompt || recovery.attachments.length > 0) {
+    recovery.restored = true
+    restorePromptToComposer(prompt, recovery.attachments)
+    turn.promptRestored = true
+  }
+  // Turn gagal/dibatalkan tanpa output dihapus dari transkrip agar histori tidak menumpuk sampah;
+  // pesan error ditampilkan di satu banner sementara di atas composer.
+  removeTurnById(state, turnId)
+  if (type === "turn.failed" || turn.errorText) {
+    state.failureBanner = {
+      message: turn.errorText || tr("Permintaan gagal diproses.", "Request failed."),
+      ...(prompt ? { prompt } : {}),
+      canRetry: Boolean(prompt || recovery.attachments.length > 0),
+    }
+    renderFailureBanner()
+  }
+}
 
-  recovery.restored = true
-  restorePromptToComposer(prompt, recovery.attachments)
-  turn.promptRestored = true
-  turn.revision++
+async function submitDirectPromptText(text: string): Promise<void> {
+  const raw = text.trim()
+  if (!raw || !state.live?.sid || state.live.runState.status === "RUNNING") return
+  state.failureBanner = null
+  renderFailureBanner()
+  promptHistory.push(raw)
+  historyCursor = -1
+  const optimisticTurn = pushOptimisticUserTurn(state, raw)
+  promptRecoveries.set(optimisticTurn, {
+    prompt: raw,
+    attachments: [],
+    steers: [],
+    restored: false,
+  })
+  renderTranscript(true)
+  renderSidebarSessionsList()
+  renderSendStopBtn()
+  try {
+    const res = await rpc.request.submitPrompt({
+      sid: state.live.sid,
+      prompt: raw,
+    })
+    if (!res.ok) {
+      if (optimisticTurn.optimistic) dropOptimisticUserTurn(state)
+      renderTranscript(false)
+      renderSidebarSessionsList()
+      setFailureBannerFromError(
+        res.error ?? tr("Pengiriman ditolak", "Submission rejected"),
+        tr("Gagal mengirim pesan", "Failed to send message"),
+        { prompt: raw, canRetry: true },
+      )
+    } else if (res.mentionNotes?.length) {
+      showToast(res.mentionNotes.join(" · "))
+    }
+  } catch (e) {
+    if (optimisticTurn.optimistic) dropOptimisticUserTurn(state)
+    renderTranscript(false)
+    renderSidebarSessionsList()
+    setFailureBannerFromError(e, tr("Gagal mengirim pesan", "Failed to send message"), {
+      prompt: raw,
+      canRetry: true,
+    })
+  }
 }
 
 async function submitComposer(): Promise<void> {
+  if (state.readOnlyWatch) {
+    showToast(
+      tr(
+        "Sesi sedang dalam mode pantau baca-saja.",
+        "Session is currently in read-only watch mode.",
+      ),
+      2_000,
+    )
+    return
+  }
   const raw = expandPasteTokens(elComposer.value).trim()
   if (!raw && attachedFiles.length === 0) return
 
@@ -2147,6 +2979,8 @@ async function submitComposer(): Promise<void> {
     return
   }
 
+  state.failureBanner = null
+  renderFailureBanner()
   promptHistory.push(raw)
   historyCursor = -1
   const files = [...attachedFiles]
@@ -2178,12 +3012,16 @@ async function submitComposer(): Promise<void> {
       if (optimisticTurn.optimistic) {
         const recovery = promptRecoveries.get(optimisticTurn)
         if (recovery) recovery.restored = true
+        dropOptimisticUserTurn(state)
         restorePromptToComposer(raw, files)
-        markOptimisticPromptFailed(optimisticTurn, res.error ?? tr("Pengiriman ditolak", "Submission rejected"))
       }
       renderTranscript(false)
       renderSidebarSessionsList()
-      toastError(res.error, tr("Gagal mengirim pesan", "Failed to send message"))
+      setFailureBannerFromError(
+        res.error ?? tr("Pengiriman ditolak", "Submission rejected"),
+        tr("Gagal mengirim pesan", "Failed to send message"),
+        { prompt: raw, canRetry: true },
+      )
     } else {
       if (res.mentionNotes?.length) showToast(res.mentionNotes.join(" · "))
     }
@@ -2191,22 +3029,27 @@ async function submitComposer(): Promise<void> {
     if (optimisticTurn.optimistic) {
       const recovery = promptRecoveries.get(optimisticTurn)
       if (recovery) recovery.restored = true
+      dropOptimisticUserTurn(state)
       restorePromptToComposer(raw, files)
-      markOptimisticPromptFailed(optimisticTurn, e)
     }
     renderTranscript(false)
     renderSidebarSessionsList()
-    toastError(e, tr("Gagal mengirim pesan", "Failed to send message"))
+    setFailureBannerFromError(e, tr("Gagal mengirim pesan", "Failed to send message"), {
+      prompt: raw,
+      canRetry: true,
+    })
   }
 }
 
 async function startNewSession(): Promise<void> {
   if (!state.daemon?.cwd) return
+  const myEpoch = ++activeSwitchEpoch
   switchingSessionDepth++
   try {
     const dto = await rpc.request.openSession({ createNew: true })
+    if (dto.superseded || myEpoch !== activeSwitchEpoch) return
     applySessionSnapshot(dto, true)
-    renderTranscript(true)
+    schedulePostSnapshotTranscriptRender(dto.live.sid)
     renderFooter()
     renderSidebarSessionsList()
     if (!dto.meta) void refreshWorkspaceMeta()
@@ -2218,6 +3061,7 @@ async function startNewSession(): Promise<void> {
     showToast(tr("Sesi baru siap", "New session ready"))
     elComposer.focus()
   } catch (e) {
+    if (myEpoch !== activeSwitchEpoch) return
     toastError(e, tr("Gagal membuat sesi baru", "Failed to create new session"))
   } finally {
     switchingSessionDepth--
@@ -2237,12 +3081,12 @@ async function doRewind(action: "undo" | "redo", turnOrdinal?: number): Promise<
       toastError(res.error, tr(`Gagal menjalankan ${action}`, `Failed to run ${action}`))
       return
     }
+    ensureProjectExpanded(res.state.live.cwd)
     applySessionSnapshot(res.state)
     if (action === "undo" && res.prompt !== undefined) {
       restorePromptToComposer(res.prompt, [], true)
     }
     activeModal = null
-    confirmActionKey = null
     renderModal()
     renderTranscript(true)
     renderFooter()
@@ -2287,6 +3131,11 @@ async function toggleWorkMode(): Promise<void> {
     if (res.ok && res.live) {
       state.live = res.live
       renderFooter()
+      const modeLabel =
+        res.live.workMode === "BUILD"
+          ? tr("Mode kerja: Bangun", "Work mode: Build")
+          : tr("Mode kerja: Diskusi", "Work mode: Discuss")
+      showToast(modeLabel, 2_000)
     } else if (res.error) toastError(res.error)
   } catch (e) {
     toastError(e, tr("Gagal mengubah WorkMode", "Failed to switch WorkMode"))
@@ -2295,12 +3144,27 @@ async function toggleWorkMode(): Promise<void> {
 
 async function togglePermissionMode(): Promise<void> {
   if (!state.live?.sid) return
+  const wasUnrestricted = state.live.permissionMode === "unrestricted"
   const next = state.live.permissionMode === "ask" ? "auto" : "ask"
+  const workMode = wasUnrestricted && workModeBeforeUnrestricted !== null ? workModeBeforeUnrestricted : undefined
   try {
-    const res = await rpc.request.setMode({ sid: state.live.sid, permissionMode: next })
+    const res = await rpc.request.setMode({
+      sid: state.live.sid,
+      permissionMode: next,
+      ...(workMode ? { workMode } : {}),
+    })
     if (res.ok && res.live) {
       state.live = res.live
+      if (state.live.permissionMode !== "unrestricted") workModeBeforeUnrestricted = null
       renderFooter()
+      const permLabel =
+        res.live.permissionMode === "auto"
+          ? tr("Akses alat: Otomatis", "Tool access: Auto")
+          : tr("Akses alat: Tanya dulu", "Tool access: Ask first")
+      showToast(permLabel, 2_000)
+      if (activeModal?.kind === "settings" && activeModal.tab === "workspace") {
+        renderSettingsPane("workspace", true)
+      }
     } else if (res.error) toastError(res.error)
   } catch (e) {
     toastError(e, tr("Gagal mengubah PermissionMode", "Failed to switch PermissionMode"))
@@ -2372,7 +3236,7 @@ function renderRuntimeDialogs(): void {
       `<span class="f-meta" ${pendingApproval.expiresAt ? `data-ttl-expires="${pendingApproval.expiresAt}"` : ""}>${ttlSec !== null ? `${ttlSec}s` : ""}</span></div>` +
       `<div class="modal-body">` +
       `<div class="act-detail">${formatApprovalSummaryHtml(pendingApproval.summary || "")}</div>` +
-      `<div style="display:flex;gap:8px;justify-content:flex-end;">` +
+      `<div class="dialog-actions">` +
       `<button type="button" class="btn danger" id="apr-deny">${biIcon("x-lg")}<span>${isEn ? "Deny (Esc)" : "Tolak (Esc)"}</span></button>` +
       `${pendingApproval.canAlways ? `<button type="button" class="btn" id="apr-always">${biIcon("check-all")}<span>Allow Always (A)</span></button>` : ""}` +
       `<button type="button" class="btn primary" id="apr-allow">${biIcon("check-lg")}<span>Allow Once (Enter)</span></button>` +
@@ -2399,7 +3263,7 @@ function renderRuntimeDialogs(): void {
     elRuntimeBackdrop.classList.remove("hidden")
     const opts = pendingAsk.options ?? []
     const optsHtml = opts.length
-      ? `<div style="display:flex;flex-wrap:wrap;gap:6px;">${opts
+      ? `<div class="dialog-options">${opts
           .map(
             (o, idx) =>
               `<button type="button" class="btn" data-ask-opt="${escapeHtml(o)}"><kbd>${idx + 1}</kbd> ${escapeHtml(o)}</button>`,
@@ -2409,13 +3273,13 @@ function renderRuntimeDialogs(): void {
     elRuntimeBackdrop.innerHTML =
       `<div class="modal" role="dialog" aria-modal="true" aria-label="${isEn ? "Agent Question" : "Pertanyaan Agen"}">` +
       `<div class="modal-head"><span class="inline-flex-row">${biIcon("question-circle")}<span>${isEn ? "Agent Question" : "Pertanyaan Agen"}${escapeHtml(queueLabel)}</span></span>` +
-      `<div style="display:flex;align-items:center;gap:8px;">` +
+      `<div class="dialog-head-meta">` +
       `<span class="f-meta" ${pendingAsk.expiresAt ? `data-ttl-expires="${pendingAsk.expiresAt}"` : ""}>${ttlSec !== null ? `${ttlSec}s` : ""}</span>` +
       `<button type="button" class="btn" id="ask-cancel">${biIcon("x-lg")}<span>${isEn ? "Cancel (Esc)" : "Batal (Esc)"}</span></button></div></div>` +
       `<div class="modal-body">` +
       `<div>${escapeHtml(pendingAsk.question)}</div>${optsHtml}` +
       `<input id="ask-input" class="input-box" placeholder="${opts.length ? (isEn ? `Press 1-${opts.length} or type custom answer...` : `Tekan 1-${opts.length} atau ketik jawaban kustom...`) : isEn ? "Your answer..." : "Jawaban Anda..."}" />` +
-      `<div style="display:flex;justify-content:flex-end;"><button type="button" class="btn primary" id="ask-submit">${biIcon("send")}<span>${isEn ? "Send (Enter)" : "Kirim (Enter)"}</span></button></div>` +
+      `<div class="dialog-actions"><button type="button" class="btn primary" id="ask-submit">${biIcon("send")}<span>${isEn ? "Send (Enter)" : "Kirim (Enter)"}</span></button></div>` +
       `</div></div>`
     const askInput = $<HTMLInputElement>("ask-input")
     askInput.focus()
@@ -2430,12 +3294,14 @@ function renderRuntimeDialogs(): void {
           showToast(
             isEn ? `Choose 1-${opts.length} or type an answer` : `Pilih 1-${opts.length} atau ketik jawaban`,
             2_000,
+            "warn",
           )
           return
         }
         showToast(
           isEn ? "Enter an answer or press Esc to cancel" : "Isi jawaban atau tekan Esc untuk batal",
           2_000,
+          "warn",
         )
         return
       }
@@ -2458,18 +3324,17 @@ function renderRuntimeDialogs(): void {
 }
 
 function isEditingProviderForm(): boolean {
+  if (providerFormOpen || Boolean(editingProviderId)) return true
   const ae = document.activeElement as HTMLElement | null
   if (!ae) return false
-  return ae.id === "p-id" || ae.id === "p-url" || ae.id === "p-key" || ae.id === "p-models" || ae.id === "model-filter"
+  return ae.id === "p-url" || ae.id === "p-key" || ae.id === "model-filter"
 }
 
 async function openSettings(tab: SettingsTab): Promise<void> {
-  confirmActionKey = null
   const previousSettingsTab = activeModal?.kind === "settings" ? activeModal.tab : null
   const wasSameSettings = activeModal?.kind === "settings" && elModalBackdrop.querySelector(".settings-modal") !== null
-  if (previousSettingsTab === "workspace" && tab !== "workspace") {
-    confirmUnrestrictedMode = false
-    pendingWorkspaceGrant = null
+  if (previousSettingsTab === "providers" && tab !== "providers") {
+    resetProviderFormState()
   }
   if (tab === "models" && previousSettingsTab !== "models") {
     modelSearchOpen = false
@@ -2524,28 +3389,14 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
     const wm = state.live?.workMode ?? "DISCUSS"
     const pm = (state.live?.permissionMode ?? "auto").toLowerCase()
     const hasSession = Boolean(state.live?.sid)
-    const permissionStepHtml = permissionModeBusy
-      ? `<div class="settings-inline-confirm" role="status">${isEn ? "Opening folder access…" : "Memproses akses folder…"}</div>`
-      : pendingWorkspaceGrant
-        ? `<div class="settings-inline-confirm" role="group" aria-label="${isEn ? "Confirm folder access" : "Konfirmasi akses folder"}">` +
-          `<div>${isEn ? `Add <strong>${escapeHtml(pendingWorkspaceGrant.path)}</strong> as an explicit path alias for file and search tools? Unrestricted shell access remains host-trusted.` : `Tambahkan <strong>${escapeHtml(pendingWorkspaceGrant.path)}</strong> sebagai alias path eksplisit untuk alat berkas dan pencarian? Akses shell unrestricted tetap dipercaya penuh di host.`}</div>` +
-          `<div class="settings-inline-actions">` +
-          `<button type="button" class="btn primary" data-grant-access>${isEn ? "Allow folder" : "Izinkan folder"}</button>` +
-          `<button type="button" class="btn" data-skip-access>${isEn ? "Continue without folder" : "Lanjut tanpa folder"}</button>` +
-          `<button type="button" class="btn" data-cancel-access>${isEn ? "Cancel" : "Batal"}</button></div></div>`
-        : confirmUnrestrictedMode
-          ? `<div class="settings-inline-confirm" role="group" aria-label="${isEn ? "Confirm unrestricted access" : "Konfirmasi akses bebas"}">` +
-            `<div>${isEn ? "Unrestricted access enables host-trusted shell actions and switches Work mode to Build. Extra folders are optional aliases for file and search tools; they do not restrict the shell. code_run still needs an available sandbox." : "Akses bebas mengizinkan aksi shell tepercaya penuh di host dan mengubah mode kerja ke Bangun. Folder tambahan menjadi alias opsional untuk alat berkas dan pencarian; folder itu tidak membatasi shell. code_run tetap memerlukan sandbox yang tersedia."}</div>` +
-            `<div class="settings-inline-actions"><button type="button" class="btn primary" data-activate-unrestricted>${isEn ? "Enable for this workspace" : "Aktifkan di workspace ini"}</button><button type="button" class="btn" data-continue-unrestricted>${isEn ? "Add a folder" : "Tambah folder"}</button><button type="button" class="btn" data-cancel-access>${isEn ? "Cancel" : "Batal"}</button></div></div>`
-          : ""
     pane.innerHTML =
        `<div class="pane-section-title">${isEn ? "Workspace" : "Ruang kerja"}</div>` +
        `<div class="field-row"><div><strong>${isEn ? "Active repository" : "Repositori aktif"}</strong><div class="f-meta settings-path">${escapeHtml(cwd)}</div>${(state.live?.workspaceRoots?.length ?? 0) > 0 ? `<div class="f-meta settings-path">${isEn ? `Additional roots: ${state.live!.workspaceRoots!.map((r) => escapeHtml(r.path)).join(", ")}` : `Root tambahan: ${state.live!.workspaceRoots!.map((r) => escapeHtml(r.path)).join(", ")}`}</div>` : ""}</div></div>` +
        `<div class="field-row"><div><strong>${isEn ? "Background service" : "Layanan latar"}</strong><div class="f-meta" id="daemon-status-label">${daemonActionPending ? (isEn ? "Working…" : "Sedang diproses…") : state.daemon?.alive ? `${state.daemon.connected ? (isEn ? "Running · connected" : "Aktif · terhubung") : (isEn ? "Running · disconnected" : "Aktif · koneksi terputus")}${state.daemon.pid ? ` · PID ${state.daemon.pid}` : ""}` : (isEn ? "Stopped" : "Berhenti")}</div></div><button type="button" class="btn ${state.daemon?.alive ? "danger" : "primary"}" data-daemon-action="${state.daemon?.alive ? "stop" : "start"}" ${daemonActionPending ? "disabled" : ""}>${daemonActionPending ? (isEn ? "Please wait…" : "Sedang diproses…") : state.daemon?.alive ? (isEn ? "Stop" : "Hentikan") : (isEn ? "Start" : "Mulai")}</button></div>` +
       `<div class="field-row"><div><strong>${isEn ? "Work mode" : "Mode kerja"}</strong><div class="f-meta">${isEn ? "Discuss reads only; Build can edit files and run tools." : "Diskusi hanya membaca; Bangun dapat mengubah berkas dan menjalankan alat."}</div></div>` +
       `<div class="seg-group" role="group" aria-label="${isEn ? "Work mode" : "Mode kerja"}">` +
-      `<button type="button" class="seg-btn ${wm === "DISCUSS" ? "active" : ""}" data-set-wm="DISCUSS" aria-pressed="${wm === "DISCUSS"}" ${!hasSession || permissionModeBusy || confirmUnrestrictedMode || pendingWorkspaceGrant ? "disabled" : ""}>${isEn ? "Discuss" : "Diskusi"}</button>` +
-      `<button type="button" class="seg-btn ${wm === "BUILD" ? "active" : ""}" data-set-wm="BUILD" aria-pressed="${wm === "BUILD"}" ${!hasSession || permissionModeBusy || confirmUnrestrictedMode || pendingWorkspaceGrant ? "disabled" : ""}>${isEn ? "Build" : "Bangun"}</button>` +
+      `<button type="button" class="seg-btn ${wm === "DISCUSS" ? "active" : ""}" data-set-wm="DISCUSS" aria-pressed="${wm === "DISCUSS"}" ${!hasSession || permissionModeBusy ? "disabled" : ""}>${isEn ? "Discuss" : "Diskusi"}</button>` +
+      `<button type="button" class="seg-btn ${wm === "BUILD" ? "active" : ""}" data-set-wm="BUILD" aria-pressed="${wm === "BUILD"}" ${!hasSession || permissionModeBusy ? "disabled" : ""}>${isEn ? "Build" : "Bangun"}</button>` +
       `</div></div>` +
       `<div class="field-row access-row"><div><strong>${isEn ? "Tool access" : "Akses alat"}</strong><div class="f-meta">${isEn ? "Controls what tools may read, change, or run in this workspace." : "Mengatur alat yang boleh membaca, mengubah, atau menjalankan perintah di workspace ini."}</div></div>` +
       `<div class="seg-group" role="group" aria-label="${isEn ? "Tool access mode" : "Mode akses alat"}">` +
@@ -2557,12 +3408,14 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
           return `<button type="button" class="seg-btn ${pm === m ? "active" : ""}" data-set-pm="${m}" aria-pressed="${pm === m}" ${!hasSession || permissionModeBusy ? "disabled" : ""}>${label}</button>`
         })
         .join("")}` +
-      `</div>${permissionStepHtml}</div>` +
+      `</div></div>` +
       `<div class="field-row"><div><strong>${isEn ? "Language" : "Bahasa"}</strong><div class="f-meta">${isEn ? "Interface and assistant response language." : "Bahasa antarmuka dan respons asisten."}</div></div>` +
       `<div class="seg-group" role="group" aria-label="${isEn ? "Interface language" : "Bahasa antarmuka"}">` +
       `<button type="button" class="seg-btn ${state.lang === "id" ? "active" : ""}" data-set-lang="id" aria-pressed="${state.lang === "id"}">Indonesia</button>` +
       `<button type="button" class="seg-btn ${state.lang === "en" ? "active" : ""}" data-set-lang="en" aria-pressed="${state.lang === "en"}">English</button>` +
-      `</div></div>`
+      `</div></div>` +
+      `<div class="field-row"><div><strong>${isEn ? "App version" : "Versi aplikasi"}</strong><div class="f-meta" id="settings-app-version-meta">${escapeHtml(buildDesktopVersionMeta(isEn))}</div></div>` +
+      `<span class="settings-version-value" id="settings-app-version">${escapeHtml(formatDesktopAppVersion(desktopAppVersion || desktopUpdateStatus.currentVersion))}</span></div>`
 
       const daemonButton = pane.querySelector<HTMLButtonElement>("[data-daemon-action]")
       if (daemonButton) {
@@ -2570,11 +3423,14 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
           if (daemonActionPending) return
           const action = daemonButton.dataset.daemonAction as "stop" | "start"
           if (action === "stop") {
-            const confirmed = window.confirm(
-              isEn
-                ? "Stop the background daemon? The current Desktop connection will be interrupted."
-                : "Hentikan daemon latar? Koneksi Desktop saat ini akan terputus.",
-            )
+            const confirmed = await openConfirmModal({
+              title: isEn ? "Stop the background daemon?" : "Hentikan daemon latar?",
+              message: isEn
+                ? "The current Desktop connection will be interrupted."
+                : "Koneksi Desktop saat ini akan terputus.",
+              confirmLabel: isEn ? "Stop" : "Hentikan",
+              danger: true,
+            })
             if (!confirmed) return
           }
 
@@ -2633,17 +3489,14 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
           }
         }
       }
-    const applyUnrestrictedMode = async (
-      root: { path: string; selectionId: string } | null = null,
-    ): Promise<void> => {
+    // Mode bebas langsung aktif 1 klik seperti `/unrestric` di CLI (shell + path luar langsung terbuka di mode BUILD).
+    const applyUnrestrictedMode = async (): Promise<void> => {
       const currentLive = state.live
       const sid = currentLive?.sid
       if (!currentLive || !sid || permissionModeBusy) return
-      const wasAlreadyUnrestricted = currentLive.permissionMode === "unrestricted"
+      if (currentLive.permissionMode === "unrestricted" && currentLive.workMode === "BUILD") return
       const previousWorkMode = currentLive.workMode
       permissionModeBusy = true
-      confirmUnrestrictedMode = false
-      pendingWorkspaceGrant = null
       renderSettingsPane("workspace", true)
       try {
         if (workModeBeforeUnrestricted === null) workModeBeforeUnrestricted = previousWorkMode
@@ -2654,28 +3507,9 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
         })
         if (!changed.ok) throw new Error(changed.error || "Mode change failed")
         if (changed.live) state.live = changed.live
-        if (root) {
-          const grant = await rpc.request.grantAdditionalWorkspaceFolder({
-            sid,
-            selectionId: root.selectionId,
-          })
-          if (!grant.ok) throw new Error(grant.error || "Workspace grant failed")
-          if (grant.roots && state.live) state.live.workspaceRoots = grant.roots
-          showToast(tr("Folder tambahan diizinkan", "Additional folder allowed"))
-        }
         showToast(tr("Akses bebas aktif · mode kerja Bangun", "Unrestricted access enabled · Build mode active"))
       } catch (error) {
-        if (!wasAlreadyUnrestricted && state.live?.permissionMode === "unrestricted") {
-          try {
-            const rollback = await rpc.request.setMode({
-              sid,
-              permissionMode: "auto",
-              workMode: previousWorkMode,
-            })
-            if (rollback.live) state.live = rollback.live
-          } catch {}
-        }
-        if (!wasAlreadyUnrestricted) workModeBeforeUnrestricted = null
+        if (state.live?.permissionMode !== "unrestricted") workModeBeforeUnrestricted = null
         toastError(error, tr("Gagal mengubah akses alat", "Failed to change tool access"))
       } finally {
         permissionModeBusy = false
@@ -2683,54 +3517,15 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
         renderSettingsPane("workspace", true)
       }
     }
-    const beginUnrestrictedModeChange = async (): Promise<void> => {
-      const sid = state.live?.sid
-      if (!sid || permissionModeBusy) return
-      permissionModeBusy = true
-      confirmUnrestrictedMode = false
-      pendingWorkspaceGrant = null
-      renderSettingsPane("workspace", true)
-      let root: { path: string; selectionId: string } | null = null
-      try {
-        const selected = await rpc.request.pickAdditionalWorkspaceFolder({ sid })
-        if (activeModal?.kind !== "settings" || activeModal.tab !== "workspace") return
-        if (!selected.cancelled && selected.path && selected.selectionId) {
-          root = { path: selected.path, selectionId: selected.selectionId }
-        }
-      } catch (error) {
-        toastError(error, tr("Gagal membuka pemilih folder", "Failed to open folder picker"))
-      } finally {
-        permissionModeBusy = false
-        if (activeModal?.kind === "settings" && activeModal.tab === "workspace") {
-          if (root) pendingWorkspaceGrant = root
-          else confirmUnrestrictedMode = true
-        } else {
-          pendingWorkspaceGrant = null
-          confirmUnrestrictedMode = false
-        }
-        renderSettingsPane("workspace", true)
-      }
-      if (root) pane.querySelector<HTMLButtonElement>("[data-grant-access]")?.focus()
-    }
-    const cancelAccessChange = (): void => {
-      confirmUnrestrictedMode = false
-      pendingWorkspaceGrant = null
-      renderSettingsPane("workspace", true)
-    }
     for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-set-pm]")) {
       btn.onclick = async () => {
         if (!state.live?.sid || permissionModeBusy) return
         const permissionMode = btn.dataset.setPm as "auto" | "ask" | "unrestricted"
         if (permissionMode === "unrestricted") {
-          confirmUnrestrictedMode = true
-          pendingWorkspaceGrant = null
-          renderSettingsPane("workspace", true)
-          pane.querySelector<HTMLButtonElement>("[data-continue-unrestricted]")?.focus()
+          await applyUnrestrictedMode()
           return
         }
 
-        confirmUnrestrictedMode = false
-        pendingWorkspaceGrant = null
         permissionModeBusy = true
         renderSettingsPane("workspace", true)
         try {
@@ -2755,22 +3550,6 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
         }
       }
     }
-    pane.querySelector<HTMLButtonElement>("[data-continue-unrestricted]")?.addEventListener("click", () => {
-      void beginUnrestrictedModeChange()
-    })
-    pane.querySelector<HTMLButtonElement>("[data-activate-unrestricted]")?.addEventListener("click", () => {
-      void applyUnrestrictedMode()
-    })
-    pane.querySelector<HTMLButtonElement>("[data-grant-access]")?.addEventListener("click", () => {
-      const root = pendingWorkspaceGrant
-      if (root) void applyUnrestrictedMode(root)
-    })
-    pane.querySelector<HTMLButtonElement>("[data-skip-access]")?.addEventListener("click", () => {
-      void applyUnrestrictedMode()
-    })
-    for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-cancel-access]")) {
-      btn.onclick = cancelAccessChange
-    }
     for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-set-lang]")) {
       btn.onclick = async () => {
         const lang = btn.dataset.setLang === "en" ? "en" : "id"
@@ -2793,21 +3572,20 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
     }
   } else if (tab === "models" || tab === "providers") {
     const providers = cachedMeta?.providers ?? []
+    const isProviderFormVisible = providerFormOpen || Boolean(editingProviderId)
     const provList = providers
       .map((p) => {
-        const rmKey = `rm-prov:${p.id}`
-        const isConfirm = confirmActionKey === rmKey
         const provSite = formatProviderDisplayName(p.id, p.baseUrl)
-        const authLabel = p.auth === "oauth" ? "oauth" : "apiKey"
-        const removeLabel = isConfirm
-          ? isEn ? `Konfirmasi hapus ${provSite}` : `Confirm removal of ${provSite}`
-          : isEn ? `Remove ${provSite}` : `Hapus ${provSite}`
+        const removeLabel = isEn ? `Remove ${provSite}` : `Hapus ${provSite}`
+        const keyStatus = p.hasApiKey
+          ? isEn ? "key ready" : "kunci siap"
+          : isEn ? "no key" : "tanpa kunci"
         return (
           `<div class="provider-row"><div class="provider-info"><strong title="${escapeHtml(p.id)}">${escapeHtml(provSite)}</strong>` +
-          `<span class="provider-meta">${escapeHtml(p.baseUrl)} · ${escapeHtml(authLabel)} · ${p.hasApiKey ? (isEn ? "key ready" : "kunci siap") : isEn ? "no key" : "tanpa kunci"}</span></div>` +
+          `<span class="provider-meta">${escapeHtml(p.baseUrl)} · ${keyStatus}</span></div>` +
           `<div class="provider-actions">` +
           `<button type="button" class="provider-action" data-edit-prov="${escapeHtml(p.id)}" title="${isEn ? `Edit ${escapeHtml(provSite)}` : `Ubah ${escapeHtml(provSite)}`}" aria-label="${isEn ? `Edit ${escapeHtml(provSite)}` : `Ubah ${escapeHtml(provSite)}`}">${biIcon("pencil")}</button>` +
-          `<button type="button" class="provider-action ${isConfirm ? "confirm" : "danger"}" data-rm-prov="${escapeHtml(p.id)}" title="${escapeHtml(removeLabel)}" aria-label="${escapeHtml(removeLabel)}">${biIcon(isConfirm ? "check-lg" : "trash")}</button>` +
+          `<button type="button" class="provider-action danger" data-rm-prov="${escapeHtml(p.id)}" title="${escapeHtml(removeLabel)}" aria-label="${escapeHtml(removeLabel)}">${biIcon("trash")}</button>` +
           `</div></div>`
         )
       })
@@ -2819,6 +3597,29 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
           providers.find((x) => x.id === editingProviderId)?.baseUrl,
         )
       : ""
+    // Saat menambah/mengubah provider, sembunyikan daftar agar pengisian fokus dan tidak menumpuk.
+    const providerPanelBody = isProviderFormVisible
+      ? `<div class="provider-form">` +
+        `<div class="provider-form-heading">` +
+        `<div><div class="pane-section-title">${editingProviderId ? (isEn ? `Edit ${escapeHtml(editingLabel)}` : `Ubah ${escapeHtml(editingLabel)}`) : isEn ? "New provider" : "Provider baru"}</div>` +
+        `<div class="f-meta">${isEn ? "Name and models are detected automatically from the endpoint." : "Nama dan daftar model terdeteksi otomatis dari endpoint."}</div></div>` +
+        `<button type="button" class="btn" id="p-cancel-edit" ${providerSaving ? "disabled" : ""}>${biIcon("arrow-left")}<span>${isEn ? "Back" : "Kembali"}</span></button></div>` +
+        `<div class="provider-field">` +
+        `<label class="provider-field-label" for="p-url">Base URL</label>` +
+        `<input id="p-url" class="input-box mono" type="url" autocomplete="off" spellcheck="false" value="${escapeHtml(providerDraft.baseUrl)}" ${providerSaving ? "disabled" : ""} placeholder="${isEn ? "https://api.provider.com/v1" : "https://api.provider.com/v1"}" />` +
+        `</div>` +
+        `<div class="provider-field">` +
+        `<label class="provider-field-label" for="p-key">API Key</label>` +
+        `<input id="p-key" class="input-box mono" type="password" autocomplete="off" spellcheck="false" value="${escapeHtml(providerDraft.apiKey)}" ${providerSaving ? "disabled" : ""} placeholder="${editingProviderId ? (isEn ? "Leave blank to keep current key" : "Kosongkan untuk tetap memakai kunci lama") : "sk-..."}" />` +
+        `</div>` +
+        `${providerFormError ? `<div class="provider-form-error" role="alert">${escapeHtml(providerFormError)}</div>` : ""}` +
+        `<div class="provider-form-actions">` +
+        `<button type="button" class="btn primary" id="p-save" ${providerSaving ? "disabled" : ""}>${biIcon(providerSaving ? "arrow-repeat spin" : "floppy")}<span>${providerSaving ? (isEn ? "Saving…" : "Menyimpan…") : editingProviderId ? (isEn ? "Save changes" : "Simpan perubahan") : isEn ? "Save provider" : "Simpan provider"}</span></button>` +
+        `</div></div>`
+      : `<div class="providers-heading"><div><div class="pane-section-title">${isEn ? "Providers" : "Provider"}</div><div class="f-meta">${isEn ? "Connect API endpoints with a Base URL and API key." : "Hubungkan endpoint API dengan Base URL dan API key."}</div></div>` +
+        `<div class="settings-inline-actions"><button type="button" class="btn primary" id="p-add">${biIcon("plus-lg")}<span>${isEn ? "Add provider" : "Tambah"}</span></button>` +
+        `${providers.length > 0 ? `<button type="button" class="provider-action" id="p-sync" title="${isEn ? "Sync models" : "Sinkronkan model"}" aria-label="${isEn ? "Sync models" : "Sinkronkan model"}">${biIcon("arrow-repeat")}</button>` : ""}</div></div>` +
+        `<div class="provider-list">${provList || `<span class="f-meta">${isEn ? "No providers added yet." : "Belum ada provider."}</span>`}</div>`
     pane.innerHTML =
       `<section id="model-panel-models" aria-labelledby="settings-tab-models" ${tab === "models" ? "" : "hidden"}>` +
       `<div class="model-picker-heading"><strong class="model-picker-title ${modelSearchOpen ? "hidden" : ""}">${isEn ? "Choose model" : "Pilih Model"}</strong>` +
@@ -2826,23 +3627,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
       `<button type="button" class="model-search-toggle" data-toggle-model-search aria-expanded="${modelSearchOpen}" title="${modelSearchOpen ? (isEn ? "Close model search" : "Tutup pencarian model") : (isEn ? "Search models" : "Cari model")}" aria-label="${modelSearchOpen ? (isEn ? "Close model search" : "Tutup pencarian model") : (isEn ? "Search models" : "Cari model")}">${biIcon(modelSearchOpen ? "x-lg" : "search")}</button></div>` +
       `<div id="model-list" class="model-list"></div></section>` +
       `<section id="model-panel-providers" aria-labelledby="settings-tab-providers" ${tab === "providers" ? "" : "hidden"}>` +
-      `<div class="providers-heading"><div><div class="pane-section-title">${isEn ? "Providers" : "Provider"}</div><div class="f-meta">${isEn ? "Manage model connections and credentials." : "Atur koneksi model dan kredensialnya."}</div></div>` +
-      `<div class="settings-inline-actions">${providerFormOpen || editingProviderId ? "" : `<button type="button" class="btn primary" id="p-add">${biIcon("plus-lg")}<span>${isEn ? "Add provider" : "Tambah provider"}</span></button>`}` +
-      `${providers.length > 0 && !providerFormOpen && !editingProviderId ? `<button type="button" class="provider-action" id="p-sync" title="${isEn ? "Sync providers" : "Sinkronkan provider"}" aria-label="${isEn ? "Sync providers" : "Sinkronkan provider"}">${biIcon("arrow-repeat")}</button>` : ""}</div></div>` +
-      `${providerFormOpen || editingProviderId ? `<div class="settings-card">` +
-      `<div class="provider-form-heading"><strong>${editingProviderId ? (isEn ? `Edit ${escapeHtml(editingLabel)}` : `Ubah ${escapeHtml(editingLabel)}`) : isEn ? "New provider" : "Provider baru"}</strong>` +
-      `<button type="button" class="btn" id="p-cancel-edit">${biIcon("x-lg")}<span>${isEn ? "Cancel" : "Batal"}</span></button></div>` +
-      `<input id="p-url" class="input-box mono" value="${escapeHtml(providerDraft.baseUrl)}" aria-label="${isEn ? "Provider API URL" : "URL API provider"}" placeholder="${isEn ? "API URL (e.g. https://provider.example/v1)" : "URL API (mis. https://provider.example/v1)"}" />` +
-      `<input id="p-id" class="input-box mono" value="${escapeHtml(providerDraft.id)}" ${editingProviderId ? "readonly" : ""} aria-label="${isEn ? "Provider name" : "Nama provider"}" placeholder="${isEn ? "Provider name (detected from URL)" : "Nama provider (dideteksi dari URL)"}" />` +
-      `<div class="provider-auth"><span class="f-meta">${isEn ? "Authentication" : "Autentikasi"}</span><div class="seg-group" role="group" aria-label="${isEn ? "Authentication method" : "Metode autentikasi"}">` +
-      `<button type="button" class="seg-btn ${providerDraft.auth === "apiKey" ? "active" : ""}" data-p-auth="apiKey" aria-pressed="${providerDraft.auth === "apiKey"}">${isEn ? "API key" : "Kunci API"}</button>` +
-      `<button type="button" class="seg-btn ${providerDraft.auth === "oauth" ? "active" : ""}" data-p-auth="oauth" aria-pressed="${providerDraft.auth === "oauth"}">OAuth</button>` +
-      `</div></div>` +
-      `${providerDraft.auth === "apiKey" ? `<input id="p-key" class="input-box mono" type="password" value="${escapeHtml(providerDraft.apiKey)}" aria-label="API key" placeholder="${editingProviderId ? (isEn ? "New API key (blank keeps current key)" : "Kunci API baru (kosongkan untuk memakai yang lama)") : "API key"}" />` : ""}` +
-      `<input id="p-models" class="input-box mono" value="${escapeHtml(providerDraft.models)}" aria-label="${isEn ? "Model names" : "Nama model"}" placeholder="${isEn ? "Model names, comma-separated (blank to detect automatically)" : "Nama model, pisahkan dengan koma (kosongkan untuk deteksi otomatis)"}" />` +
-      `<div><button type="button" class="btn primary" id="p-save">${biIcon("floppy")}<span>${editingProviderId ? (isEn ? "Save changes" : "Simpan perubahan") : isEn ? "Save provider" : "Simpan provider"}</span></button></div>` +
-      `</div>` : ""}` +
-      `<div class="provider-list">${provList || `<span class="f-meta">${isEn ? "No providers added yet." : "Belum ada provider."}</span>`}</div></section>`
+      `${providerPanelBody}</section>`
 
     const filterInp = $<HTMLInputElement>("model-filter")
     const listBox = $<HTMLElement>("model-list")
@@ -3024,61 +3809,55 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
       }
     }
 
-    const pIdEl = document.getElementById("p-id") as HTMLInputElement | null
+    const clearInlineProviderError = (): void => {
+      if (!providerFormError) return
+      providerFormError = ""
+      pane.querySelector(".provider-form-error")?.remove()
+    }
     const pUrlEl = document.getElementById("p-url") as HTMLInputElement | null
     const pKeyEl = document.getElementById("p-key") as HTMLInputElement | null
-    const pModEl = document.getElementById("p-models") as HTMLInputElement | null
-    if (pIdEl) {
-      pIdEl.oninput = () => {
-        providerDraft.id = pIdEl.value
-        providerIdAutoDerived = pIdEl.value.trim() === ""
-      }
-    }
     if (pUrlEl) {
       pUrlEl.oninput = () => {
         providerDraft.baseUrl = pUrlEl.value
-        if (!editingProviderId && (providerIdAutoDerived || providerDraft.id.trim() === "")) {
-          const derived = extractProviderSiteName(pUrlEl.value)
-          if (derived) {
-            providerDraft.id = derived
-            if (pIdEl) pIdEl.value = derived
-            providerIdAutoDerived = true
-          } else if (providerIdAutoDerived) {
-            providerDraft.id = ""
-            if (pIdEl) pIdEl.value = ""
-          }
+        clearInlineProviderError()
+      }
+      pUrlEl.onkeydown = (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault()
+          if (pKeyEl && !pKeyEl.value.trim() && !editingProviderId) pKeyEl.focus()
+          else void submitProviderForm()
         }
       }
     }
-    if (pKeyEl) pKeyEl.oninput = () => { providerDraft.apiKey = pKeyEl.value }
-    if (pModEl) pModEl.oninput = () => { providerDraft.models = pModEl.value }
+    if (pKeyEl) {
+      pKeyEl.oninput = () => {
+        providerDraft.apiKey = pKeyEl.value
+        clearInlineProviderError()
+      }
+      pKeyEl.onkeydown = (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault()
+          void submitProviderForm()
+        }
+      }
+    }
 
     const addProviderBtn = pane.querySelector<HTMLButtonElement>("#p-add")
     if (addProviderBtn) {
       addProviderBtn.onclick = () => {
+        resetProviderFormState()
         providerFormOpen = true
-        editingProviderId = null
-        providerIdAutoDerived = true
-        providerDraft = { id: "", baseUrl: "", apiKey: "", models: "", auth: "apiKey" }
         renderSettingsPane("providers")
         pane.querySelector<HTMLInputElement>("#p-url")?.focus()
       }
     }
 
-    for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-p-auth]")) {
-      btn.onclick = () => {
-        providerDraft.auth = btn.dataset.pAuth === "oauth" ? "oauth" : "apiKey"
-        renderSettingsPane("providers", true)
-      }
-    }
     const cancelBtn = document.getElementById("p-cancel-edit")
     if (cancelBtn) {
       cancelBtn.onclick = () => {
-        editingProviderId = null
-        providerIdAutoDerived = true
-        providerFormOpen = false
-        providerDraft = { id: "", baseUrl: "", apiKey: "", models: "", auth: "apiKey" }
-        renderSettingsPane("providers", true)
+        if (providerSaving) return
+        resetProviderFormState()
+        renderSettingsPane("providers")
       }
     }
     for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-edit-prov]")) {
@@ -3088,15 +3867,13 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
         if (!found) return
         editingProviderId = found.id
         providerFormOpen = true
-        providerIdAutoDerived = false
+        providerSaving = false
+        providerFormError = ""
         providerDraft = {
-          id: found.id,
           baseUrl: found.baseUrl,
           apiKey: "",
-          models: found.models.join(", "),
-          auth: found.auth === "oauth" ? "oauth" : "apiKey",
         }
-        renderSettingsPane("providers", true)
+        renderSettingsPane("providers")
         document.getElementById("p-url")?.focus()
       }
     }
@@ -3136,16 +3913,19 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
     for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-rm-prov]")) {
       btn.onclick = async () => {
         const pid = btn.dataset.rmProv ?? ""
-        const rmKey = `rm-prov:${pid}`
-        if (confirmActionKey !== rmKey) {
-          confirmActionKey = rmKey
-          renderSettingsPane("providers", true)
-          return
-        }
-        confirmActionKey = null
+        const removedEntry = providers.find((x) => x.id === pid)
+        const provLabel = formatProviderDisplayName(pid, removedEntry?.baseUrl)
+        const confirmed = await openConfirmModal({
+          title: isEn ? `Remove provider ${provLabel}?` : `Hapus provider ${provLabel}?`,
+          message: isEn
+            ? "Saved API key and model configuration for this provider will be removed from local settings."
+            : "API key dan konfigurasi model milik provider ini akan dihapus dari pengaturan lokal.",
+          confirmLabel: isEn ? "Remove" : "Hapus",
+          danger: true,
+        })
+        if (!confirmed) return
         try {
           const curModel = state.live?.model ?? ""
-          const removedEntry = providers.find((x) => x.id === pid)
           const activeOwnedByRemoved =
             Boolean(curModel) &&
             (curModel === pid ||
@@ -3160,17 +3940,20 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
             return
           }
           if (editingProviderId === pid) {
-            editingProviderId = null
-            providerIdAutoDerived = true
-            providerFormOpen = false
-            providerDraft = { id: "", baseUrl: "", apiKey: "", models: "", auth: "apiKey" }
+            resetProviderFormState()
           }
           if (activeOwnedByRemoved) {
             showToast(
               isEn
-                ? `Provider ${pid} removed — please select another active model`
-                : `Provider ${pid} dihapus — silakan pilih model aktif lain`,
+                ? `Provider ${provLabel} removed — please select another active model`
+                : `Provider ${provLabel} dihapus — silakan pilih model aktif lain`,
               4_000,
+              "warn",
+            )
+          } else {
+            showToast(
+              isEn ? `Provider ${provLabel} removed` : `Provider ${provLabel} dihapus`,
+              2_500,
             )
           }
           await openSettings("providers")
@@ -3179,16 +3962,27 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
         }
       }
     }
-    const saveProviderBtn = pane.querySelector<HTMLButtonElement>("#p-save")
-    if (saveProviderBtn) saveProviderBtn.onclick = async () => {
+    const submitProviderForm = async (): Promise<void> => {
+      if (providerSaving) return
       const baseUrl = providerDraft.baseUrl.trim()
-      const id = providerDraft.id.trim() || extractProviderSiteName(baseUrl) || ""
+      const id = editingProviderId ?? deriveProviderIdFromBaseUrl(baseUrl)
       const apiKey = providerDraft.apiKey.trim()
-      const models = providerDraft.models
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-      const keepExistingKey = Boolean(editingProviderId && editingProviderId === id && !apiKey)
+      if (!baseUrl || !id) {
+        providerFormError = tr("Masukkan Base URL yang valid.", "Enter a valid Base URL.")
+        renderSettingsPane("providers", true)
+        pane.querySelector<HTMLInputElement>("#p-url")?.focus()
+        return
+      }
+      const keepExistingKey = Boolean(editingProviderId && !apiKey)
+      if (!apiKey && !keepExistingKey) {
+        providerFormError = tr("Masukkan API key.", "Enter an API key.")
+        renderSettingsPane("providers", true)
+        pane.querySelector<HTMLInputElement>("#p-key")?.focus()
+        return
+      }
+      providerFormError = ""
+      providerSaving = true
+      renderSettingsPane("providers", true)
       try {
         const res = await rpc.request.saveConfig({
           action: "provider.save",
@@ -3197,27 +3991,30 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
             id,
             baseUrl,
             ...(apiKey ? { apiKey } : {}),
-            models,
-            auth: providerDraft.auth,
+            models: [],
+            auth: "apikey",
           },
         })
         if (!res.ok) {
-          toastError(res.error, tr("Gagal menyimpan pengaturan provider", "Failed to save provider"))
+          providerSaving = false
+          const friendly = formatFriendlyError(res.error, {
+            lang: state.lang,
+            fallback: tr("Gagal menyimpan pengaturan provider", "Failed to save provider"),
+          })
+          providerFormError = friendly.hint ? `${friendly.summary} — ${friendly.hint}` : friendly.summary
+          renderSettingsPane("providers", true)
           return
         }
-        editingProviderId = null
-        providerIdAutoDerived = true
-        providerFormOpen = false
-        providerDraft = { id: "", baseUrl: "", apiKey: "", models: "", auth: "apiKey" }
+        resetProviderFormState()
         const detectedNote =
-          models.length === 0 && res.models && res.models.length > 0
+          res.models && res.models.length > 0
             ? isEn
               ? ` (${res.models.length} models detected)`
               : ` (${res.models.length} model terdeteksi)`
             : ""
         showToast(
           `${tr("Provider tersimpan", "Provider saved")}: ${formatProviderDisplayName(id, baseUrl)}${detectedNote}`,
-          2_200,
+          2_400,
         )
         if (!state.live?.sid) {
           try {
@@ -3236,9 +4033,17 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
         }
         await openSettings("providers")
       } catch (e) {
-        toastError(e, tr("Gagal menyimpan pengaturan provider", "Failed to save provider"))
+        providerSaving = false
+        const friendly = formatFriendlyError(e, {
+          lang: state.lang,
+          fallback: tr("Gagal menyimpan pengaturan provider", "Failed to save provider"),
+        })
+        providerFormError = friendly.hint ? `${friendly.summary} — ${friendly.hint}` : friendly.summary
+        renderSettingsPane("providers", true)
       }
     }
+    const saveProviderBtn = pane.querySelector<HTMLButtonElement>("#p-save")
+    if (saveProviderBtn) saveProviderBtn.onclick = () => void submitProviderForm()
   } else if (tab === "sessions") {
     const stored = cachedSessions?.stored ?? []
     const turns = state.durableTurns ?? []
@@ -3284,19 +4089,15 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
       `<div style="display:flex;flex-direction:column;gap:6px;">${[...turns]
         .reverse()
         .slice(0, 12)
-        .map((t) => {
-          const uk = `undo:${t.ordinal}`
-          const isConfirm = confirmActionKey === uk
-          return (
+        .map(
+          (t) =>
             `<div class="list-item nested"><span class="hist-preview">#${t.ordinal} ${escapeHtml(t.prompt)}</span>` +
-            `<button type="button" class="btn ${isConfirm ? "confirm" : ""}" style="flex-shrink:0;" data-undo-ord="${t.ordinal}">${biIcon("arrow-counterclockwise")}<span>${isConfirm ? (isEn ? "Confirm Undo?" : "Konfirmasi Undo?") : isEn ? "Undo here" : "Undo ke sini"}</span></button></div>`
-          )
-        })
+            `<button type="button" class="btn" style="flex-shrink:0;" data-undo-ord="${t.ordinal}">${biIcon("arrow-counterclockwise")}<span>${isEn ? "Undo here" : "Undo ke sini"}</span></button></div>`,
+        )
         .join("") || `<span class="f-meta">${isEn ? "No saved turns yet" : "Belum ada turn tersimpan"}</span>`}</div></div>`
 
     $("s-new-sess").onclick = async () => {
       activeModal = null
-      confirmActionKey = null
       renderModal()
       await startNewSession()
     }
@@ -3304,21 +4105,26 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
     for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-open-sid]")) {
       btn.onclick = async () => {
         activeModal = null
-        confirmActionKey = null
         renderModal()
         await openSessionFromSidebar(btn.dataset.openSid ?? "")
       }
     }
     for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-undo-ord]")) {
-      btn.onclick = () => {
+      btn.onclick = async () => {
         const ord = Number(btn.dataset.undoOrd)
-        const uk = `undo:${ord}`
-        if (confirmActionKey !== uk) {
-          confirmActionKey = uk
-          renderSettingsPane("sessions", true)
-          return
-        }
-        confirmActionKey = null
+        const confirmed = await openConfirmModal({
+          title: isEn ? `Undo to turn #${ord}?` : `Undo ke turn #${ord}?`,
+          message: isBuild
+            ? isEn
+              ? "Conversation history and workspace disk files will be rewound to before this turn."
+              : "Riwayat percakapan dan berkas disk workspace akan dikembalikan ke kondisi sebelum turn ini."
+            : isEn
+              ? "Conversation history will be rewound to before this turn."
+              : "Riwayat percakapan akan dikembalikan ke kondisi sebelum turn ini.",
+          confirmLabel: isEn ? "Undo" : "Undo",
+          danger: true,
+        })
+        if (!confirmed) return
         void doRewind("undo", ord)
       }
     }
@@ -3433,9 +4239,6 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
 
 function renderModal(): void {
   if (!activeModal) {
-    confirmActionKey = null
-    confirmUnrestrictedMode = false
-    pendingWorkspaceGrant = null
     elModalBackdrop.classList.add("hidden")
     elModalBackdrop.innerHTML = ""
     return
@@ -3544,7 +4347,7 @@ function renderModal(): void {
 
   $("m-close").onclick = () => {
     activeModal = null
-    confirmActionKey = null
+    resetProviderFormState()
     renderModal()
     elComposer.focus()
   }
@@ -3640,14 +4443,39 @@ elTranscript.addEventListener("click", (e) => {
     const toolCallId = activityDetailBtn.dataset.activityId
     const turnEl = activityDetailBtn.closest<HTMLElement>("[data-turn-id]")
     if (clusterKey && toolCallId && turnEl) {
-      if (expandedActivityDetails.get(clusterKey) === toolCallId) {
-        expandedActivityDetails.delete(clusterKey)
-      } else {
-        expandedActivityDetails.set(clusterKey, toolCallId)
-      }
+      const open = expandedActivityDetails.get(clusterKey) ?? new Set<string>()
+      if (open.has(toolCallId)) open.delete(toolCallId)
+      else open.add(toolCallId)
+      if (open.size === 0) expandedActivityDetails.delete(clusterKey)
+      else expandedActivityDetails.set(clusterKey, open)
       const turnId = Number(turnEl.dataset.turnId)
       const turn = state.turns.find((item) => item.turnId === turnId)
       if (turn) turn.revision++
+      renderTranscript(false)
+    }
+    return
+  }
+  const copyTextBtn = target.closest<HTMLElement>("[data-copy-text]")
+  if (copyTextBtn) {
+    const text = copyTextBtn.dataset.copyText ?? ""
+    if (text) {
+      void navigator.clipboard
+        .writeText(text)
+        .then(() => showToast(tr("Disalin", "Copied")))
+        .catch((err) => toastError(err, tr("Gagal menyalin", "Failed to copy")))
+    }
+    return
+  }
+  const filterBtn = target.closest<HTMLElement>("[data-cluster-filter]")
+  if (filterBtn) {
+    const key = filterBtn.dataset.clusterFilter
+    const mode = filterBtn.dataset.filterMode === "failed" ? "failed" : "all"
+    const turnEl = filterBtn.closest<HTMLElement>("[data-turn-id]")
+    if (key) {
+      expandedClusterFilters.set(key, mode)
+      const tid = turnEl ? Number(turnEl.dataset.turnId) : NaN
+      const t = state.turns.find((x) => x.turnId === tid)
+      if (t) t.revision++
       renderTranscript(false)
     }
     return
@@ -3688,15 +4516,33 @@ elTranscript.addEventListener("click", (e) => {
     const turn = state.durableTurns.find((record) => record.ordinal === ordinal)
     const view = turn && state.turns.find((item) => item.turnId === turn.turnId)
     if (!turn || !view || view.status === "running" || !state.live?.sid || view.optimistic) return
-    const undoKey = `undo:${ordinal}`
-    if (confirmActionKey !== undoKey) {
-      confirmActionKey = undoKey
-      view.revision++
-      renderTranscript(false)
-      return
-    }
-    confirmActionKey = null
-    void doRewind("undo", ordinal)
+    const isBuild = state.live.workMode === "BUILD"
+    void openConfirmModal({
+      title: tr(`Undo mulai dari prompt #${ordinal}?`, `Undo from prompt #${ordinal}?`),
+      message: isBuild
+        ? tr(
+            "Riwayat percakapan setelah prompt ini dan perubahan berkas disk akan dikembalikan, lalu teks prompt dipulihkan ke composer.",
+            "Conversation history from this prompt onward and disk file changes will be rewound, and the prompt text will be restored to the composer.",
+          )
+        : tr(
+            "Riwayat percakapan mulai dari prompt ini akan dikembalikan, lalu teks prompt dipulihkan ke composer.",
+            "Conversation history from this prompt onward will be rewound, and the prompt text will be restored to the composer.",
+          ),
+      confirmLabel: tr("Undo", "Undo"),
+      danger: true,
+    }).then((confirmed) => {
+      if (confirmed) void doRewind("undo", ordinal)
+    })
+    return
+  }
+  const continueBtn = target.closest<HTMLElement>("[data-continue-turn]")
+  if (continueBtn) {
+    void submitDirectPromptText(
+      tr(
+        "Lanjutkan dari progres terakhir yang sudah selesai.",
+        "Continue from the last completed progress.",
+      ),
+    )
     return
   }
   const copyTurnBtn = target.closest<HTMLElement>("[data-copy-turn]")
@@ -3765,15 +4611,11 @@ $("btn-attach").onclick = async () => {
 }
 
 $("btn-send-stop").onclick = () => {
+  if (state.readOnlyWatch) return
   const running = state.live?.runState.status === "RUNNING"
   const hasDraft = elComposer.value.trim().length > 0 || attachedFiles.length > 0
   if (running && !hasDraft && state.live?.sid) {
-    void rpc.request
-      .interruptRun({
-        sid: state.live.sid,
-        runId: state.live.runState.runId,
-      })
-      .catch((e) => toastError(e, tr("Gagal menghentikan proses", "Failed to stop run")))
+    void requestStopActiveRun()
     return
   }
   void submitComposer()
@@ -3787,7 +4629,7 @@ $("f-bg").onclick = () => {
   const bg = (cachedSessions?.hosted ?? []).find(
     (h) => h.hosted && h.runStatus === "RUNNING" && h.sid !== curSid,
   )
-  if (bg?.sid) void openSessionFromSidebar(bg.sid)
+  if (bg?.sid) void openSessionFromSidebar(bg.sid, bg.cwd)
 }
 
 elSidebarToggle.onclick = () => toggleSidebar()
@@ -3874,52 +4716,42 @@ elSidebarSessions.addEventListener("click", (e) => {
   const projectAddBtn = tgt.closest<HTMLElement>("[data-project-add]")
   if (projectAddBtn?.dataset.projectAdd) {
     e.stopPropagation()
-    confirmDeleteSessionSid = null
     void startNewSessionInProject(projectAddBtn.dataset.projectAdd)
-    return
-  }
-  const actionBtn = tgt.closest<HTMLElement>("[data-sb-act][data-sb-action-sid]")
-  if (actionBtn?.dataset.sbAct && actionBtn.dataset.sbActionSid) {
-    e.stopPropagation()
-    const sid = actionBtn.dataset.sbActionSid
-    const action = actionBtn.dataset.sbAct as "pin" | "unpin" | "archive" | "unarchive" | "delete"
-    if (action === "delete" && confirmDeleteSessionSid !== sid) {
-      confirmDeleteSessionSid = sid
-      lastSidebarSig = ""
-      renderSidebarSessionsList()
-      return
-    }
-    void runSessionManageAction(sid, action)
     return
   }
   const projectBtn = tgt.closest<HTMLElement>("[data-project-toggle]")
   if (projectBtn?.dataset.projectToggle) {
     e.stopPropagation()
     const key = projectBtn.dataset.projectToggle
+    const group = projectBtn.closest<HTMLElement>(".sb-group")
+    const path = projectBtn.dataset.projectPath ?? group?.dataset.projectPath ?? ""
+    // Proyek kosong yang bukan workspace aktif langsung berpindah saat diklik agar tak perlu 2 langkah.
+    if (group?.dataset.projectEmpty === "1" && !group.classList.contains("current") && path) {
+      void startNewSessionInProject(path)
+      return
+    }
     const collapsed = !collapsedSidebarProjects.has(key)
     if (collapsed) collapsedSidebarProjects.add(key)
     else collapsedSidebarProjects.delete(key)
-    const group = projectBtn.closest<HTMLElement>(".sb-group")
+    saveCollapsedProjects()
     const sessions = group?.querySelector<HTMLElement>(".sb-project-sessions")
     if (sessions) sessions.hidden = collapsed
     projectBtn.setAttribute("aria-expanded", String(!collapsed))
     const chevron = projectBtn.querySelector<HTMLElement>(".sb-project-chevron")
     chevron?.classList.toggle("bi-chevron-right", collapsed)
     chevron?.classList.toggle("bi-chevron-down", !collapsed)
-    const folderIcon = group?.querySelector<HTMLElement>(".sb-project-info > .bi-icon")
+    const folderIcon = projectBtn.querySelector<HTMLElement>(".sb-project-folder")
     folderIcon?.classList.toggle("bi-folder", collapsed)
     folderIcon?.classList.toggle("bi-folder2-open", !collapsed)
-    const label = group?.querySelector<HTMLElement>(".sb-project-label")?.textContent?.trim() ?? ""
+    const label = projectBtn.querySelector<HTMLElement>(".sb-project-label")?.textContent?.trim() ?? ""
     const toggleLabel = collapsed
       ? (state.lang === "en" ? "Expand " : "Tampilkan ") + label
       : (state.lang === "en" ? "Collapse " : "Sembunyikan ") + label
-    projectBtn.title = toggleLabel
     projectBtn.setAttribute("aria-label", toggleLabel)
     return
   }
   const archBtn = tgt.closest<HTMLElement>("[data-toggle-archived]")
   if (archBtn) {
-    confirmDeleteSessionSid = null
     showArchivedSessions = !showArchivedSessions
     lastSidebarSig = ""
     renderSidebarSessionsList()
@@ -3927,18 +4759,7 @@ elSidebarSessions.addEventListener("click", (e) => {
   }
   const btn = tgt.closest<HTMLElement>("[data-sb-sid]")
   if (btn?.dataset.sbSid) {
-    confirmDeleteSessionSid = null
-    void openSessionFromSidebar(btn.dataset.sbSid)
-  }
-})
-elSidebarSessions.addEventListener("scroll", () => {
-  if (confirmDeleteSessionSid) clearDeleteConfirmation()
-})
-document.addEventListener("click", (e) => {
-  if (confirmDeleteSessionSid) {
-    const target = e.target as HTMLElement
-    const actionGroup = target.closest<HTMLElement>("[data-sb-actions]")
-    if (actionGroup?.dataset.sbActions !== confirmDeleteSessionSid) clearDeleteConfirmation()
+    void openSessionFromSidebar(btn.dataset.sbSid, btn.dataset.sbCwd)
   }
 })
 
@@ -4054,7 +4875,7 @@ elScrollBottom.onclick = () => {
 elModalBackdrop.addEventListener("click", (e) => {
   if (e.target === elModalBackdrop && activeModal) {
     activeModal = null
-    confirmActionKey = null
+    resetProviderFormState()
     renderModal()
     elComposer.focus()
   }
@@ -4068,6 +4889,56 @@ elComposer.addEventListener("input", () => {
   renderSendStopBtn()
 })
 
+function attachClipboardImageBlob(blob: Blob, mimeType: string, name = "screenshot"): void {
+  const sid = state.live?.sid
+  if (!sid) {
+    showToast(tr("Sesi workspace belum siap", "Workspace session is not ready yet"))
+    return
+  }
+  const reader = new FileReader()
+  reader.onload = async () => {
+    const base64 = typeof reader.result === "string" ? reader.result : ""
+    if (!base64) return
+    try {
+      const res = await rpc.request.stageClipboardImage({
+        sid,
+        mimeType,
+        base64,
+        name,
+      })
+      if (res.ok && res.selection) {
+        if (!appendAttachmentSelections([res.selection], sid)) return
+        showToast(tr("Gambar dari clipboard dilampirkan", "Image attached from clipboard"), 1_800)
+      } else if (res.error) {
+        toastError(res.error)
+      }
+    } catch (err) {
+      toastError(err, tr("Gagal menempel gambar clipboard", "Failed to paste clipboard image"))
+    }
+  }
+  reader.readAsDataURL(blob)
+}
+
+function insertComposerPastedText(text: string, start: number, end: number): boolean {
+  const lineCount = text.split(/\r?\n/).length
+  if (lineCount < 2 && text.length < 160) return false
+  const baseToken = `{paste text ${lineCount} line${lineCount === 1 ? "" : "s"}}`
+  let token = baseToken
+  let suffix = 2
+  while (pasteBlocks.some((b) => b.token === token) || elComposer.value.includes(token)) {
+    token = `{paste text ${lineCount} line${lineCount === 1 ? "" : "s"} #${suffix}}`
+    suffix++
+  }
+  pasteBlocks.push({ token, raw: text })
+  elComposer.setRangeText(token, start, end, "end")
+  draftUndoStack.push(elComposer.value)
+  if (draftUndoStack.length > 50) draftUndoStack.shift()
+  autoResizeComposer()
+  updateDropdown()
+  renderSendStopBtn()
+  return true
+}
+
 elComposer.addEventListener("paste", (e) => {
   const items = e.clipboardData?.items
   if (items) {
@@ -4076,33 +4947,7 @@ elComposer.addEventListener("paste", (e) => {
         const blob = item.getAsFile()
         if (!blob) continue
         e.preventDefault()
-        const sid = state.live?.sid
-        if (!sid) {
-          showToast(tr("Sesi workspace belum siap", "Workspace session is not ready yet"))
-          return
-        }
-        const reader = new FileReader()
-        reader.onload = async () => {
-          const base64 = typeof reader.result === "string" ? reader.result : ""
-          if (!base64) return
-          try {
-            const res = await rpc.request.stageClipboardImage({
-              sid,
-              mimeType: item.type,
-              base64,
-              name: blob.name || "screenshot",
-            })
-            if (res.ok && res.selection) {
-              if (!appendAttachmentSelections([res.selection], sid)) return
-              showToast(tr("Gambar dari clipboard dilampirkan", "Image attached from clipboard"), 1_800)
-            } else if (res.error) {
-              toastError(res.error)
-            }
-          } catch (err) {
-            toastError(err, tr("Gagal menempel gambar clipboard", "Failed to paste clipboard image"))
-          }
-        }
-        reader.readAsDataURL(blob)
+        attachClipboardImageBlob(blob, item.type, blob.name || "screenshot")
         return
       }
     }
@@ -4110,23 +4955,10 @@ elComposer.addEventListener("paste", (e) => {
 
   const text = e.clipboardData?.getData("text/plain")
   if (!text) return
-  const lineCount = text.split(/\r?\n/).length
-  if (lineCount >= 2 || text.length >= 160) {
+  const start = elComposer.selectionStart ?? elComposer.value.length
+  const end = elComposer.selectionEnd ?? elComposer.value.length
+  if (insertComposerPastedText(text, start, end)) {
     e.preventDefault()
-    const baseToken = `{paste text ${lineCount} line${lineCount === 1 ? "" : "s"}}`
-    let token = baseToken
-    let suffix = 2
-    while (pasteBlocks.some((b) => b.token === token) || elComposer.value.includes(token)) {
-      token = `{paste text ${lineCount} line${lineCount === 1 ? "" : "s"} #${suffix}}`
-      suffix++
-    }
-    pasteBlocks.push({ token, raw: text })
-    const start = elComposer.selectionStart ?? elComposer.value.length
-    const end = elComposer.selectionEnd ?? elComposer.value.length
-    elComposer.setRangeText(token, start, end, "end")
-    autoResizeComposer()
-    updateDropdown()
-    renderSendStopBtn()
   }
 })
 
@@ -4240,12 +5072,15 @@ elComposer.addEventListener("keydown", (e) => {
 })
 
 window.addEventListener("keydown", (e) => {
+  const hasConfirmDialog = activeConfirmResolve !== null
   const hasRuntimeDialog = state.pendingApprovals.length > 0 || state.pendingAsks.length > 0
-  const focusContainer = hasRuntimeDialog
-    ? elRuntimeBackdrop
-    : activeModal
-      ? elModalBackdrop
-      : null
+  const focusContainer = hasConfirmDialog
+    ? elConfirmBackdrop
+    : hasRuntimeDialog
+      ? elRuntimeBackdrop
+      : activeModal
+        ? elModalBackdrop
+        : null
 
   if (focusContainer && e.key === "Tab") {
     const focusables = [
@@ -4260,6 +5095,17 @@ window.addEventListener("keydown", (e) => {
         : (idx < 0 || idx >= focusables.length - 1 ? 0 : idx + 1)
       e.preventDefault()
       focusables[next]!.focus()
+    }
+    return
+  }
+
+  // Modal konfirmasi (z-index tertinggi) memblokir seluruh shortcut & dialog di belakangnya.
+  if (hasConfirmDialog) {
+    if (e.key === "Escape") {
+      e.preventDefault()
+      closeConfirmModal(false)
+    } else if ((e.ctrlKey && e.key.toLowerCase() === "r") || e.key === "F5") {
+      e.preventDefault()
     }
     return
   }
@@ -4313,7 +5159,7 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault()
     if (activeModal?.kind === "settings") {
       activeModal = null
-      confirmActionKey = null
+      resetProviderFormState()
       renderModal()
       elComposer.focus()
     } else {
@@ -4347,15 +5193,26 @@ window.addEventListener("keydown", (e) => {
     return
   }
   if (e.key === "Escape") {
-    if (confirmDeleteSessionSid) {
+    if (!elContextMenu.classList.contains("hidden")) {
       e.preventDefault()
-      clearDeleteConfirmation()
+      closeContextMenu()
       return
     }
     if (activeModal) {
       e.preventDefault()
+      if (
+        activeModal.kind === "settings" &&
+        activeModal.tab === "providers" &&
+        (providerFormOpen || editingProviderId)
+      ) {
+        if (!providerSaving) {
+          resetProviderFormState()
+          renderSettingsPane("providers")
+        }
+        return
+      }
       activeModal = null
-      confirmActionKey = null
+      resetProviderFormState()
       renderModal()
       elComposer.focus()
       return
@@ -4375,12 +5232,7 @@ window.addEventListener("keydown", (e) => {
     }
     if (state.live?.runState.status === "RUNNING") {
       e.preventDefault()
-      void rpc.request
-        .interruptRun({
-          sid: state.live.sid,
-          runId: state.live.runState.runId,
-        })
-        .catch((err) => toastError(err, tr("Gagal menghentikan proses", "Failed to stop run")))
+      void requestStopActiveRun()
       return
     }
     if (elComposer.value.length > 0) {
@@ -4468,12 +5320,443 @@ window.addEventListener("drop", (e) => {
   e.preventDefault()
 })
 
+interface DesktopContextMenuItem {
+  id: string
+  label: string
+  icon: string
+  danger?: boolean
+  disabled?: boolean
+  separatorBefore?: boolean
+  action: () => void | Promise<void>
+}
+
+let contextMenuActions: Array<() => void | Promise<void>> = []
+
+function closeContextMenu(): void {
+  if (elContextMenu.classList.contains("hidden")) return
+  elContextMenu.classList.add("hidden")
+  elContextMenu.innerHTML = ""
+  contextMenuActions = []
+}
+
+function isEditableTextControl(el: Element | null): el is HTMLInputElement | HTMLTextAreaElement {
+  if (!el) return false
+  if (el instanceof HTMLTextAreaElement) return true
+  if (el instanceof HTMLInputElement) {
+    const nonText = new Set(["button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit"])
+    return !nonText.has(el.type.toLowerCase())
+  }
+  return false
+}
+
+async function copyTextSafe(text: string): Promise<boolean> {
+  if (!text) return false
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    try {
+      return document.execCommand("copy")
+    } catch {
+      return false
+    }
+  }
+}
+
+async function pasteIntoTextControl(
+  el: HTMLInputElement | HTMLTextAreaElement,
+  start: number,
+  end: number,
+): Promise<void> {
+  if (el.disabled || el.readOnly) return
+  el.focus()
+  // Pada composer, dukung tempel gambar clipboard seperti Ctrl+V sebelum jatuh ke teks.
+  if (el === elComposer && typeof navigator.clipboard?.read === "function") {
+    try {
+      const clipItems = await navigator.clipboard.read()
+      for (const item of clipItems) {
+        const imgType = item.types.find((t) => t.startsWith("image/"))
+        if (!imgType) continue
+        const blob = await item.getType(imgType)
+        attachClipboardImageBlob(blob, imgType, "screenshot")
+        return
+      }
+    } catch {
+      // Lanjut ke readText bila izin clipboard.read() tidak tersedia.
+    }
+  }
+  try {
+    const text = await navigator.clipboard.readText()
+    if (el === elComposer && insertComposerPastedText(text, start, end)) return
+    el.setRangeText(text, start, end, "end")
+    el.dispatchEvent(new Event("input", { bubbles: true }))
+  } catch {
+    try {
+      el.setSelectionRange(start, end)
+      document.execCommand("paste")
+    } catch {
+      showToast(tr("Gunakan Ctrl+V untuk menempel", "Use Ctrl+V to paste"), 2_000)
+    }
+  }
+}
+
+function buildContextMenuItems(target: HTMLElement | null): DesktopContextMenuItem[] {
+  const isEn = state.lang === "en"
+  const editable = target?.closest("input, textarea") ?? null
+  if (isEditableTextControl(editable)) {
+    const start = editable.selectionStart ?? 0
+    const end = editable.selectionEnd ?? 0
+    const hasSelection = end > start
+    const selectedText = hasSelection ? editable.value.slice(start, end) : ""
+    const readOnlyOrDisabled = editable.disabled || editable.readOnly
+    return [
+      {
+        id: "cut",
+        label: isEn ? "Cut" : "Potong",
+        icon: "scissors",
+        disabled: !hasSelection || readOnlyOrDisabled,
+        action: async () => {
+          if (!selectedText || readOnlyOrDisabled) return
+          const copied = await copyTextSafe(selectedText)
+          if (!copied) return
+          editable.focus()
+          editable.setRangeText("", start, end, "end")
+          editable.dispatchEvent(new Event("input", { bubbles: true }))
+        },
+      },
+      {
+        id: "copy",
+        label: isEn ? "Copy" : "Salin",
+        icon: "clipboard",
+        disabled: !hasSelection,
+        action: async () => {
+          if (await copyTextSafe(selectedText)) {
+            showToast(tr("Disalin ke clipboard", "Copied to clipboard"), 1_600)
+          }
+        },
+      },
+      {
+        id: "paste",
+        label: isEn ? "Paste" : "Tempel",
+        icon: "clipboard-plus",
+        disabled: readOnlyOrDisabled,
+        action: () => pasteIntoTextControl(editable, start, end),
+      },
+      {
+        id: "select-all",
+        label: isEn ? "Select all" : "Pilih semua",
+        icon: "check2-square",
+        disabled: editable.value.length === 0,
+        separatorBefore: true,
+        action: () => {
+          editable.focus()
+          editable.select()
+        },
+      },
+    ]
+  }
+
+  const sidebarItem = target?.closest<HTMLElement>(".sb-sess-item") ?? null
+  if (sidebarItem) {
+    const openBtn = sidebarItem.querySelector<HTMLButtonElement>(".sb-sess-open[data-sb-sid]")
+    const sid = openBtn?.dataset.sbSid ?? ""
+    const sbCwd = openBtn?.dataset.sbCwd ?? ""
+    if (sid) {
+      const stored = cachedSessions?.stored.find((s) => s.sid === sid)
+      const pinned = Boolean(stored?.pinned ?? (sidebarItem.dataset.sbPinned === "1"))
+      const archived = Boolean(stored?.archived ?? sidebarItem.classList.contains("archived"))
+      const busy = pendingSidebarActionSids.has(sid)
+      return [
+        {
+          id: pinned ? "unpin" : "pin",
+          label: pinned
+            ? isEn ? "Unpin session" : "Lepas sematan"
+            : isEn ? "Pin session" : "Sematkan sesi",
+          icon: pinned ? "pin-angle-fill" : "pin-angle",
+          disabled: busy,
+          action: () => runSessionManageAction(sid, pinned ? "unpin" : "pin", sbCwd),
+        },
+        {
+          id: archived ? "unarchive" : "archive",
+          label: archived
+            ? isEn ? "Restore session" : "Pulihkan sesi"
+            : isEn ? "Archive session" : "Arsipkan sesi",
+          icon: archived ? "archive-fill" : "archive",
+          disabled: busy,
+          action: () => runSessionManageAction(sid, archived ? "unarchive" : "archive", sbCwd),
+        },
+        {
+          id: "delete",
+          label: isEn ? "Delete session" : "Hapus sesi",
+          icon: "trash",
+          danger: true,
+          disabled: busy,
+          separatorBefore: true,
+          action: async () => {
+            const confirmed = await openConfirmModal({
+              title: isEn ? "Delete session?" : "Hapus sesi?",
+              message: isEn
+                ? "This session and its history will be permanently removed."
+                : "Sesi ini beserta riwayatnya akan dihapus secara permanen.",
+              confirmLabel: isEn ? "Delete" : "Hapus",
+              danger: true,
+            })
+            if (confirmed) await runSessionManageAction(sid, "delete", sbCwd)
+          },
+        },
+      ]
+    }
+  }
+
+  const sidebarProject = target?.closest<HTMLElement>(".sb-group[data-project-path]") ?? null
+  if (sidebarProject) {
+    const path = sidebarProject.dataset.projectPath ?? ""
+    if (path) {
+      const isEmpty = sidebarProject.dataset.projectEmpty === "1"
+      const isCurrent = sidebarProject.classList.contains("current")
+      const projItems: DesktopContextMenuItem[] = []
+      if (!isCurrent && !isEmpty) {
+        projItems.push({
+          id: "project-open",
+          label: isEn ? "Open this project" : "Buka proyek ini",
+          icon: "folder2-open",
+          action: () => openWorkspaceProject(path),
+        })
+      }
+      projItems.push(
+        {
+          id: "project-new-session",
+          label: isEn ? "New session in this project" : "Sesi baru di proyek ini",
+          icon: "plus-lg",
+          action: () => startNewSessionInProject(path),
+        },
+        {
+          id: "project-copy-path",
+          label: isEn ? "Copy folder path" : "Salin path folder",
+          icon: "clipboard",
+          action: async () => {
+            if (await copyTextSafe(path)) {
+              showToast(tr("Path folder disalin", "Folder path copied"), 1_600)
+            }
+          },
+        },
+      )
+      if (isEmpty && !isCurrent) {
+        projItems.push({
+          id: "project-remove",
+          label: isEn ? "Remove from list" : "Hapus dari daftar",
+          icon: "x-lg",
+          separatorBefore: true,
+          action: async () => {
+            try {
+              const res = await rpc.request.removeRecentWorkspace({ cwd: path })
+              cachedRecentWorkspaces = res.recentWorkspaces
+              lastSidebarSig = ""
+              renderSidebarSessionsList()
+            } catch (err) {
+              toastError(err, tr("Gagal menghapus proyek dari daftar", "Failed to remove project"))
+            }
+          },
+        })
+      }
+      return projItems
+    }
+  }
+
+  const items: DesktopContextMenuItem[] = []
+  const selText = window.getSelection()?.toString() ?? ""
+  const linkEl = target?.closest<HTMLElement>("[data-external-url]") ?? null
+  const externalUrl = linkEl?.dataset.externalUrl ?? ""
+  if (externalUrl) {
+    items.push(
+      {
+        id: "open-link",
+        label: isEn ? "Open link" : "Buka tautan",
+        icon: "box-arrow-up-right",
+        action: () => {
+          void rpc.request.openExternalUrl({ url: externalUrl })
+        },
+      },
+      {
+        id: "copy-link",
+        label: isEn ? "Copy link" : "Salin tautan",
+        icon: "link-45deg",
+        action: async () => {
+          if (await copyTextSafe(externalUrl)) {
+            showToast(tr("Tautan disalin", "Link copied"), 1_600)
+          }
+        },
+      },
+    )
+  }
+
+  if (selText.length > 0) {
+    items.push({
+      id: "copy-selection",
+      label: isEn ? "Copy" : "Salin",
+      icon: "clipboard",
+      separatorBefore: items.length > 0,
+      action: async () => {
+        if (await copyTextSafe(selText)) {
+          showToast(tr("Disalin ke clipboard", "Copied to clipboard"), 1_600)
+        }
+      },
+    })
+  }
+
+  const codeBlock = target?.closest<HTMLElement>(".md-code-block") ?? null
+  if (codeBlock) {
+    const codeText = codeBlock.querySelector("pre code")?.textContent ?? ""
+    if (codeText) {
+      items.push({
+        id: "copy-code",
+        label: isEn ? "Copy code" : "Salin kode",
+        icon: "code-slash",
+        separatorBefore: items.length > 0 && selText.length === 0,
+        action: async () => {
+          if (await copyTextSafe(codeText)) {
+            showToast(tr("Kode disalin", "Code copied"), 1_600)
+          }
+        },
+      })
+    }
+  }
+
+  const inTranscript = Boolean(target?.closest("#transcript"))
+  if (inTranscript && elTranscript.textContent?.trim()) {
+    items.push({
+      id: "select-transcript",
+      label: isEn ? "Select all" : "Pilih semua",
+      icon: "check2-square",
+      separatorBefore: items.length > 0,
+      action: () => {
+        const selection = window.getSelection()
+        if (!selection) return
+        const range = document.createRange()
+        range.selectNodeContents(elTranscript)
+        selection.removeAllRanges()
+        selection.addRange(range)
+      },
+    })
+  }
+
+  return items
+}
+
+function openContextMenu(clientX: number, clientY: number, items: DesktopContextMenuItem[]): void {
+  if (items.length === 0) {
+    closeContextMenu()
+    return
+  }
+  contextMenuActions = items.map((item) => item.action)
+  elContextMenu.innerHTML = items
+    .map(
+      (item, idx) =>
+        `${item.separatorBefore ? '<div class="ctx-menu-sep" role="separator"></div>' : ""}` +
+        `<button type="button" class="ctx-menu-item${item.danger ? " danger" : ""}" role="menuitem" data-ctx-idx="${idx}" data-ctx-id="${escapeHtml(item.id)}"${item.disabled ? " disabled" : ""}>` +
+        `${biIcon(item.icon)}<span>${escapeHtml(item.label)}</span></button>`,
+    )
+    .join("")
+  elContextMenu.style.left = "0px"
+  elContextMenu.style.top = "0px"
+  elContextMenu.classList.remove("hidden")
+  const rect = elContextMenu.getBoundingClientRect()
+  const pos = clampContextMenuPosition(
+    clientX,
+    clientY,
+    rect.width,
+    rect.height,
+    window.innerWidth,
+    window.innerHeight,
+  )
+  elContextMenu.style.left = `${pos.left}px`
+  elContextMenu.style.top = `${pos.top}px`
+}
+
+// Intercept klik kanan di seluruh WebView agar menu browser bawaan tidak muncul seperti situs web.
+document.addEventListener("contextmenu", (e) => {
+  e.preventDefault()
+  const target = e.target instanceof HTMLElement ? e.target : null
+  const items = buildContextMenuItems(target)
+  openContextMenu(e.clientX, e.clientY, items)
+})
+
+// Tahan mousedown agar klik mouse pada menu tidak menghapus seleksi teks/fokus sebelum aksi jalan.
+elContextMenu.addEventListener("mousedown", (e) => {
+  e.preventDefault()
+})
+
+elContextMenu.addEventListener("click", (e) => {
+  const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-ctx-idx]")
+  if (!btn || btn.disabled) return
+  const idx = Number(btn.dataset.ctxIdx)
+  const action = contextMenuActions[idx]
+  closeContextMenu()
+  if (action) void action()
+})
+
+// Tangani navigasi keyboard menu di tingkat dokumen agar bekerja langsung setelah klik kanan
+// tanpa perlu mencuri fokus dan menghapus highlight seleksi pada input/transkrip.
+document.addEventListener("keydown", (e) => {
+  if (elContextMenu.classList.contains("hidden")) return
+  const enabled = [...elContextMenu.querySelectorAll<HTMLButtonElement>(".ctx-menu-item:not(:disabled)")]
+  if (enabled.length === 0) return
+  const curIdx = enabled.indexOf(document.activeElement as HTMLButtonElement)
+  if (e.key === "ArrowDown") {
+    e.preventDefault()
+    e.stopPropagation()
+    enabled[curIdx < 0 ? 0 : (curIdx + 1) % enabled.length]?.focus()
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault()
+    e.stopPropagation()
+    enabled[curIdx < 0 ? enabled.length - 1 : (curIdx - 1 + enabled.length) % enabled.length]?.focus()
+  } else if (e.key === "Home") {
+    e.preventDefault()
+    e.stopPropagation()
+    enabled[0]?.focus()
+  } else if (e.key === "End") {
+    e.preventDefault()
+    e.stopPropagation()
+    enabled[enabled.length - 1]?.focus()
+  }
+}, true)
+
+document.addEventListener("pointerdown", (e) => {
+  if (elContextMenu.classList.contains("hidden")) return
+  const target = e.target as Node | null
+  if (target && elContextMenu.contains(target)) return
+  closeContextMenu()
+})
+
+document.addEventListener(
+  "scroll",
+  (e) => {
+    if (elContextMenu.classList.contains("hidden")) return
+    if (e.target instanceof Node && elContextMenu.contains(e.target)) return
+    closeContextMenu()
+  },
+  true,
+)
+
+window.addEventListener("blur", closeContextMenu)
+
+const triggerFocusSync = () => {
+  const now = Date.now()
+  if (now - lastFocusSyncAt < 1_500) return
+  lastFocusSyncAt = now
+  void syncExternalSessionUpdates(true)
+}
+window.addEventListener("focus", triggerFocusSync)
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") triggerFocusSync()
+})
+
 if (typeof ResizeObserver !== "undefined") {
   const ro = new ResizeObserver(() => scheduleFooterReflow())
   ro.observe(elFooter)
 }
 window.addEventListener("resize", () => {
-  if (confirmDeleteSessionSid) clearDeleteConfirmation()
+  closeContextMenu()
   const settingsNav = elModalBackdrop.querySelector<HTMLElement>(".side-nav")
   if (settingsNav) {
     settingsNav.setAttribute(
@@ -4503,6 +5786,8 @@ async function boot(): Promise<void> {
     renderFooter()
     renderSidebarSessionsList()
     renderOutageBanner()
+    renderFailureBanner()
+    renderWatchBanner()
     renderModal()
     renderRuntimeDialogs()
     if (!dto.sessions) void refreshSidebarSessions()

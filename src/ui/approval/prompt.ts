@@ -626,6 +626,7 @@ export async function promptAskText(
   question: string,
   options?: string[],
   signal?: AbortSignal,
+  opts?: { onCancelReason?: (reason: "user" | "idle" | "abort") => void },
 ): Promise<string | null> {
   if (!process.stdin.isTTY) return null
   return withModalLock(async () => {
@@ -688,7 +689,10 @@ export async function promptAskText(
               },
             )
           },
-          options?.length ? { options } : {},
+          {
+            ...(options?.length ? { options } : {}),
+            ...(opts?.onCancelReason ? { onCancelReason: opts.onCancelReason } : {}),
+          },
           signal,
         )
       } finally {

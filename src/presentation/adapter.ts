@@ -43,6 +43,36 @@ import type {
 import { EVENT_SCHEMA_VERSION } from "./events.ts"
 import { type ContentStore, MAX_SECTION_CHARS } from "./store.ts"
 
+/**
+ * Ringkas pesan error provider sebelum disimpan ke `diagnostic.raised` durable:
+ * halaman HTML penuh (mis. Cloudflare 502) diekstrak menjadi 1 baris status + judul
+ * agar tidak membengkakkan `sessions.db` dan payload replay.
+ */
+export function compactDiagnosticMessage(raw: string, maxLen = 240): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return "provider extension error"
+  if (/<!doctype\s+html|<html\b|<head\b|<title>/i.test(trimmed)) {
+    const tagStart = trimmed.indexOf("<")
+    const prefix = tagStart > 0 ? trimmed.slice(0, tagStart).replace(/\s+/g, " ").trim() : ""
+    const title = /<title>([^<]{1,160})<\/title>/i.exec(trimmed)?.[1]?.replace(/\s+/g, " ").trim()
+    const h1 = /<h1[^>]*>([^<]{1,120})<\/h1>/i.exec(trimmed)?.[1]?.replace(/\s+/g, " ").trim()
+    const summary = title || h1 || ""
+    const combined =
+      prefix && summary
+        ? `${prefix.replace(/[:\s-]+$/, "")}: ${summary}`
+        : summary ||
+          prefix ||
+          trimmed
+            .replace(/<!--[\s\S]*?-->/g, " ")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+    return (combined || "provider HTML error").slice(0, maxLen)
+  }
+  const single = trimmed.replace(/\s+/g, " ")
+  return single.length > maxLen ? `${single.slice(0, maxLen - 1)}…` : single
+}
+
 export interface AdapterDiagnostics {
   eventsIn: number
   emitted: number
@@ -90,6 +120,12 @@ export interface PresentationAdapter {
   /** Dipanggil permission/ask_user via hook DI (bukan event bus). */
   publishApproval(e: ApprovalHookEvent): void
   noteUserMessage(info: { text: string; promptRef?: string; turnId?: number }): void
+  /**
+   * Pertahankan `turnId` aktif pada `turn:started` berikutnya ketika driver
+   * mengulang eksekusi transien dalam 1 logical turn yang sama, agar auto-retry
+   * tidak membelah satu prompt menjadi beberapa turn duplikat di jurnal/UI.
+   */
+  continueCurrentTurn(): void
   /** Dipanggil driver (runOnce) saat session.run reject — kernel diam di sini. */
   noteRunSettled(error: unknown, info: RunSettleInfo): void
   noteFileChanged(info: {
@@ -797,7 +833,7 @@ export function createPresentationAdapter(
       // Kernel memancarkan event ini sinkron SEBELUM tool.execute. Menimpa
       // penunjuk aktif di sini menjamin setiap delegasi (termasuk paralel)
       // menangkap id induknya sendiri di awal execute — bukan id terakhir.
-      setActiveDelegateCallId(callId)
+      setActiveDelegateCallId(callId, sessionId)
     }
   }
 
@@ -979,6 +1015,8 @@ export function createPresentationAdapter(
     }
   }
 
+  let reuseCurrentTurnOnNextStart = false
+
   sub("turn:started", (e: { turn?: unknown }) => {
     // Turn baru dengan tool yatim = anomali (kernel men-settle semua sebelum
     // selesai, kecuali abort yang lewat noteRunSettled): tutup paksa + hitung.
@@ -986,6 +1024,15 @@ export function createPresentationAdapter(
       diag.anomalies++
       cascadeOpenTools("parent-ended")
     }
+    if (reuseCurrentTurnOnNextStart && hasStartedTurn) {
+      reuseCurrentTurnOnNextStart = false
+      currentStep = 0
+      reasoningText = ""
+      reasoningTruncated = false
+      activeProviderAttempt = null
+      return
+    }
+    reuseCurrentTurnOnNextStart = false
     // Sesi yang baru saja gagal me-rollback `state.turnCount` di kernel sehingga turn
     // berikutnya tetap memancarkan `e.turn` lama. Jaga `turnId` tetap monoton naik.
     const reported = typeof e?.turn === "number" ? e.turn : undefined
@@ -1010,6 +1057,7 @@ export function createPresentationAdapter(
   })
 
   sub("turn:completed", (e: { result?: unknown }) => {
+    reuseCurrentTurnOnNextStart = false
     const r = (e?.result ?? {}) as { finalText?: unknown }
     const text = typeof r.finalText === "string" ? r.finalText : ""
     finishReasoning()
@@ -1501,7 +1549,7 @@ export function createPresentationAdapter(
     }
     if (e?.kind === "error") {
       const data = e.data as { message?: unknown; error?: unknown } | null
-      const message =
+      const rawMessage =
         typeof data?.message === "string"
           ? data.message
           : typeof data?.error === "string"
@@ -1513,7 +1561,7 @@ export function createPresentationAdapter(
         turnId: currentTurn,
         category: "PROVIDER_ERROR",
         severity: "error",
-        message: message.slice(0, 500),
+        message: compactDiagnosticMessage(rawMessage),
       })
       return
     }
@@ -1729,6 +1777,7 @@ export function createPresentationAdapter(
   }
 
   const noteRunSettled: PresentationAdapter["noteRunSettled"] = (error, info) => {
+    reuseCurrentTurnOnNextStart = false
     try {
       diag.turnsSettled++
       const kind = (error as { kind?: unknown } | null)?.kind
@@ -1790,7 +1839,7 @@ export function createPresentationAdapter(
         turnId: currentTurn,
         error: {
           cause: kind === "provider" ? "provider" : "agent",
-          message: message.slice(0, 500),
+          message: message.trim() ? compactDiagnosticMessage(message, 500) : "",
         },
       })
     } catch {
@@ -1806,6 +1855,9 @@ export function createPresentationAdapter(
       }
     },
     noteUserMessage,
+    continueCurrentTurn() {
+      reuseCurrentTurnOnNextStart = true
+    },
     publishApproval,
     noteRunSettled,
     noteFileChanged,

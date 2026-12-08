@@ -17,8 +17,10 @@
 import { execFileSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -28,13 +30,14 @@ import {
 } from "node:fs"
 import { userInfo } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
-import { resolveLocalDbPath } from "../lib/db-path.ts"
 import { killWindowsPidTreeAsync } from "../lib/process-tree.ts"
 import { resolveTrustedExecutable } from "../lib/trusted-exec.ts"
 import { sanitizeSpawnEnv } from "../policy/scrub.ts"
 
 const ENDPOINT_FILE = "daemon-endpoint.json"
 const LEASE_FILE = "daemon-lease.json"
+const START_LOCK_FILE = "daemon-start.lock"
+const DEFAULT_START_LOCK_STALE_MS = 20_000
 
 /** Lease dianggap basi bila lebih tua dari ini (heartbeat jauh lebih sering). */
 const LEASE_STALE_MS = 15_000
@@ -62,6 +65,10 @@ export interface DaemonEndpoint {
    * waktu, dan restart memutar inkarnasi sehingga capability lama mati.
    */
   bootstrap: string
+  /** Aditif: versi core daemon saat mulai (untuk deteksi drift CLI vs Desktop). */
+  coreVersion?: string
+  /** Aditif: daftar kapabilitas aditif daemon. */
+  capabilities?: string[]
 }
 
 export interface DaemonLease {
@@ -85,11 +92,105 @@ export interface DiscoveryResult {
 }
 
 function endpointPath(cwd?: string): string {
-  return resolveLocalDbPath(ENDPOINT_FILE, cwd)
+  // Baca/penemuan TIDAK boleh membuat direktori `.minicode/` sebagai efek samping;
+  // pembuatan direktori hanya dilakukan di jalur tulis (`writeEndpoint`/`writeLease`).
+  return join(resolve(cwd ?? process.cwd(), ".minicode"), ENDPOINT_FILE)
 }
 
 function leasePath(cwd?: string): string {
-  return resolveLocalDbPath(LEASE_FILE, cwd)
+  return join(resolve(cwd ?? process.cwd(), ".minicode"), LEASE_FILE)
+}
+
+function startLockPath(cwd?: string, lockFile = START_LOCK_FILE): string {
+  return join(resolve(cwd ?? process.cwd(), ".minicode"), lockFile)
+}
+
+let cachedCoreVersion: string | null = null
+
+/** Baca versi paket core MiniCode sekali saja dari package.json (tanpa impor cli/). */
+export function readDaemonCoreVersion(): string {
+  if (cachedCoreVersion !== null) return cachedCoreVersion
+  try {
+    const pkgUrl = new URL("../../package.json", import.meta.url)
+    const parsed = JSON.parse(readFileSync(pkgUrl, "utf8")) as { version?: unknown }
+    cachedCoreVersion = typeof parsed.version === "string" ? parsed.version : "0.0.0"
+  } catch {
+    cachedCoreVersion = "0.0.0"
+  }
+  return cachedCoreVersion
+}
+
+export interface DaemonStartLock {
+  readonly path: string
+  release(): void
+}
+
+/**
+ * Kunci atomik lintas proses (`O_CREAT | O_EXCL`) untuk mencegah double-spawn
+ * ketika CLI dan Desktop menyalakan daemon pada workspace yang sama secara serentak.
+ */
+export function tryAcquireDaemonStartLock(
+  cwd?: string,
+  opts?: { staleMs?: number; lockFile?: string },
+): DaemonStartLock | null {
+  const path = startLockPath(cwd, opts?.lockFile)
+  const dir = resolve(path, "..")
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const staleMs = Math.max(2_000, opts?.staleMs ?? DEFAULT_START_LOCK_STALE_MS)
+  const token = randomBytes(8).toString("hex")
+  const payload = JSON.stringify({ pid: process.pid, token, createdAt: Date.now() })
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(path, "wx", 0o600)
+      try {
+        writeFileSync(fd, `${payload}\n`, "utf8")
+      } finally {
+        try {
+          closeSync(fd)
+        } catch {}
+      }
+      let released = false
+      return {
+        path,
+        release: () => {
+          if (released) return
+          released = true
+          try {
+            const raw = JSON.parse(readFileSync(path, "utf8")) as { token?: unknown }
+            if (raw.token !== token) return
+            unlinkSync(path)
+          } catch {}
+        },
+      }
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException | null)?.code
+      if (code !== "EEXIST") return null
+      // Cek apakah pemegang lock sudah mati atau terlalu lama (stale).
+      let stale = false
+      try {
+        const raw = JSON.parse(readFileSync(path, "utf8")) as {
+          pid?: unknown
+          createdAt?: unknown
+        }
+        const pid = typeof raw.pid === "number" ? raw.pid : -1
+        const createdAt = typeof raw.createdAt === "number" ? raw.createdAt : 0
+        if (isPidDead(pid) || Date.now() - createdAt >= staleMs) stale = true
+      } catch {
+        try {
+          const st = statSync(path)
+          if (Date.now() - st.mtimeMs >= staleMs) stale = true
+        } catch {
+          stale = true
+        }
+      }
+      if (!stale) return null
+      try {
+        unlinkSync(path)
+      } catch {}
+    }
+  }
+  return null
 }
 
 /**
@@ -388,6 +489,7 @@ function readProcessCommandLine(pid: number): string | null {
       encoding: "utf8",
       timeout: 1_000,
       env: sanitizeSpawnEnv(process.env),
+      windowsHide: true,
     })
     return out?.trim() || null
   } catch {
@@ -434,4 +536,47 @@ export async function terminateStuckDaemonProcess(opts: {
   const inc = opts.incarnation?.trim()
   const discoveryCleared = inc ? clearDiscovery(inc, opts.cwd) : false
   return { terminated, discoveryCleared }
+}
+
+/**
+ * Hentikan proses CLI `minicode` eksternal secara aman (anti PID-reuse):
+ * verifikasi command line OS harus milik CLI `minicode` dan BUKAN proses daemon.
+ */
+export async function terminateVerifiedCliProcess(
+  pid: number,
+): Promise<{ terminated: boolean; reason?: string }> {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+    return { terminated: false, reason: "invalid-pid" }
+  }
+  if (isPidDead(pid)) {
+    return { terminated: true, reason: "already-dead" }
+  }
+  const cmd = (readProcessCommandLine(pid) ?? "").toLowerCase()
+  const looksLikeMinicodeCli =
+    !cmd.includes("daemon") &&
+    (cmd.includes("minicode") || cmd.includes("cli/index") || cmd.includes("cli\\index"))
+  if (!looksLikeMinicodeCli) {
+    return { terminated: false, reason: "pid-not-verified-cli" }
+  }
+  if (process.platform === "win32") {
+    const killed = await killWindowsPidTreeAsync(pid, {
+      env: sanitizeSpawnEnv(process.env),
+      timeoutMs: 2_500,
+    })
+    return { terminated: killed || isPidDead(pid) }
+  }
+  try {
+    process.kill(pid, "SIGTERM")
+  } catch {
+    return { terminated: isPidDead(pid) }
+  }
+  const deadline = Date.now() + 1_500
+  while (Date.now() < deadline) {
+    if (isPidDead(pid)) return { terminated: true }
+    await new Promise((r) => setTimeout(r, 80))
+  }
+  try {
+    process.kill(pid, "SIGKILL")
+  } catch {}
+  return { terminated: isPidDead(pid) }
 }

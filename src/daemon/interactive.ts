@@ -26,8 +26,11 @@ export type InteractiveHandlerResult =
 /** Implementasi host untuk aksi sesi interaktif (di-inject composition root). */
 export interface InteractiveActions {
   openSession(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
+  releaseSession?(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
+  forceStopSession?(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   listAllSessions(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   sessionHistory(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
+  sessionContext?(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   manageSession?(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   submitTurn(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   steerTurn(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
@@ -35,6 +38,7 @@ export interface InteractiveActions {
   setWorkspaceRoots?(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   setModel(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   rewindSession(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
+  schedulerAction?(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   allowAlwaysApproval(
     args: Record<string, unknown>,
     approvals: ApprovalBroker,
@@ -75,6 +79,8 @@ function toOutcome(r: InteractiveHandlerResult): InteractiveOutcome {
 
 const MUTATING_OPS = new Set<InteractiveOp>([
   "session.open",
+  "session.release",
+  "session.forceStop",
   "session.manage",
   "turn.submit",
   "turn.steer",
@@ -82,6 +88,7 @@ const MUTATING_OPS = new Set<InteractiveOp>([
   "workspace.roots.set",
   "model.set",
   "session.rewind",
+  "scheduler.action",
   "approval.allowAlways",
   "config.save",
 ])
@@ -139,11 +146,26 @@ export async function dispatchInteractive(
     case "session.open":
       outcome = toOutcome(await deps.actions.openSession(args))
       break
+    case "session.release":
+      outcome = deps.actions.releaseSession
+        ? toOutcome(await deps.actions.releaseSession(args))
+        : refuse("PROTOCOL_ERROR", "host belum mendukung session.release")
+      break
+    case "session.forceStop":
+      outcome = deps.actions.forceStopSession
+        ? toOutcome(await deps.actions.forceStopSession(args))
+        : refuse("PROTOCOL_ERROR", "host belum mendukung session.forceStop")
+      break
     case "session.listAll":
       outcome = toOutcome(await deps.actions.listAllSessions(args))
       break
     case "session.history":
       outcome = toOutcome(await deps.actions.sessionHistory(args))
+      break
+    case "session.context":
+      outcome = deps.actions.sessionContext
+        ? toOutcome(await deps.actions.sessionContext(args))
+        : refuse("PROTOCOL_ERROR", "host belum mendukung session.context")
       break
     case "session.manage":
       outcome = deps.actions.manageSession
@@ -169,6 +191,11 @@ export async function dispatchInteractive(
       break
     case "session.rewind":
       outcome = toOutcome(await deps.actions.rewindSession(args))
+      break
+    case "scheduler.action":
+      outcome = deps.actions.schedulerAction
+        ? toOutcome(await deps.actions.schedulerAction(args))
+        : refuse("PROTOCOL_ERROR", "host belum mendukung scheduler.action")
       break
     case "approval.allowAlways":
       outcome = toOutcome(await deps.actions.allowAlwaysApproval(args, deps.approvals))

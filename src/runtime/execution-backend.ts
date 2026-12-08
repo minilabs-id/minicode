@@ -286,6 +286,7 @@ function killTree(proc: { pid?: number; kill(signal: number | NodeJS.Signals): b
         {
           stdio: "ignore",
           env: sanitizeSpawnEnv(process.env),
+          windowsHide: true,
         },
       )
       if (r.status === 0) return
@@ -370,6 +371,7 @@ export function createHostBackend(): ExecutionBackend {
             stdio: ["ignore", "pipe", "pipe"],
             // detached agar group-leader → killTree grup (cermin bash.ts:297-299).
             detached: process.platform !== "win32",
+            windowsHide: true,
           })
         } catch (e) {
           resolveStart({

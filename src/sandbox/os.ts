@@ -23,6 +23,7 @@ function detectOsSandbox(): { available: boolean; type: "seatbelt" | "bwrap" | "
       const r = spawnSync(resolveTrustedExecutable("sandbox-exec"), ["-h"], {
         stdio: "ignore",
         timeout: 2000,
+        windowsHide: true,
       })
       // sandbox-exec returns 0 or 64 with usage, consider available if binary exists
       const ok = r.error === undefined
@@ -40,6 +41,7 @@ function detectOsSandbox(): { available: boolean; type: "seatbelt" | "bwrap" | "
       const r = spawnSync(resolveTrustedExecutable("bwrap"), ["--version"], {
         stdio: "ignore",
         timeout: 2000,
+        windowsHide: true,
       })
       const ok = r.status === 0
       osSandboxOk = ok
@@ -262,6 +264,7 @@ function runSpawn(
       env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
+      windowsHide: true,
     })
     const collector = createCappedOutputCollector(LIMITS.DOCKER_OUTPUT_MAX_CHARS)
     let lastBeatAt = 0

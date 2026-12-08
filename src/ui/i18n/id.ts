@@ -669,4 +669,12 @@ export const id: Record<MsgKey, string> = {
   "ctx.errProviderNotFound": "penyedia {id} tidak ditemukan",
   "ctx.errInvalidWindow":
     'tidak bisa membaca "{raw}" sebagai window (coba 128k, 1m, 1024x1024, auto)',
+  "tui.daemonSwitchFailed": "gagal pindah sesi",
+  "tui.daemonContextFailed": "gagal membaca konteks",
+  "tui.daemonSchedulerFailed": "gagal menjalankan scheduler",
+  "tui.daemonUndoBranchFailed": "gagal membuka branch undo",
+  "tui.daemonRedoBranchFailed": "gagal membuka sesi redo",
+  "tui.daemonProviderSyncFailed": "gagal sinkronisasi provider",
+  "tui.detachedRunning":
+    "Terlepas — turn masih berjalan di daemon (minicode --resume {id} atau buka Desktop untuk memantau; minicode daemon stop untuk mematikan).",
 }

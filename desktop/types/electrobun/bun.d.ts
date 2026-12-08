@@ -46,6 +46,35 @@ export const Utils: {
   openExternal(url: string): boolean
 }
 
+export interface UpdateInfo {
+  version: string
+  hash: string
+  updateAvailable: boolean
+  updateReady: boolean
+  error: string
+}
+
+export interface UpdateStatusEntry {
+  status: string
+  message: string
+  timestamp: number
+  details?: Record<string, unknown>
+}
+
+export const Updater: {
+  updateInfo(): UpdateInfo
+  onStatusChange(listener: ((entry: UpdateStatusEntry) => void) | null): void
+  checkForUpdate(): Promise<UpdateInfo>
+  downloadUpdate(): Promise<void>
+  applyUpdate(): Promise<void>
+  localInfo: {
+    version(): Promise<string>
+    hash(): Promise<string>
+    channel(): Promise<string>
+    baseUrl(): Promise<string>
+  }
+}
+
 export const Electrobun: {
   events: { on(name: string, handler: (event: unknown) => void): void }
 }
