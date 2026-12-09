@@ -11,6 +11,7 @@ import {
   DaemonManager,
   discardStagedClipboardImage,
   formatWindowTitle,
+  loadLastReportedUpdateTxId,
   loadRecentDesktopWorkspaces,
   loadSharedPromptHistory,
   loadWindowFrame,
@@ -20,10 +21,18 @@ import {
   resolveDaemonCommand,
   resolveDefaultDesktopCwd,
   sanitizeWindowFrame,
+  saveLastReportedUpdateTxId,
   saveWindowFrame,
   stageClipboardImage,
   stagePromptAttachments,
 } from "../src/bun/daemon-manager.ts"
+import {
+  isPathInsideWindowsDir,
+  listExternalProcessesInAppDir,
+  readPendingDesktopUpdateFailure,
+  resolveWindowsAppInstallRoot,
+  stopAppInstallLockProcesses,
+} from "../src/bun/win-update-locks.ts"
 
 setDefaultTimeout(35_000)
 
@@ -562,5 +571,117 @@ describe("DaemonManager — background daemon lifecycle", () => {
     appendSharedPromptHistory("prompt pertama dari desktop")
     const hist = loadSharedPromptHistory(10)
     expect(hist).toEqual(["prompt kedua\ndengan baris baru", "prompt pertama dari desktop"])
+  })
+
+  test("prepareForAppUpdate menghentikan daemon aktif dan helper win-update-locks mendeteksi AccessDenied/lock folder app", async () => {
+    const appRoot = resolveWindowsAppInstallRoot({
+      platform: "win32",
+      execPath: "C:\\Users\\demo\\AppData\\Local\\id.minilabs.minicode\\stable\\app\\bin\\bun.exe",
+      existsFn: (p) => p.replace(/\\/g, "/").endsWith("/stable/app/Resources"),
+    })
+    expect(appRoot?.replace(/\\/g, "/")).toBe(
+      "C:/Users/demo/AppData/Local/id.minilabs.minicode/stable/app",
+    )
+    expect(
+      isPathInsideWindowsDir(
+        "c:\\users\\demo\\appdata\\local\\id.minilabs.minicode\\stable\\app\\bin\\bun.exe",
+        "C:\\Users\\demo\\AppData\\Local\\id.minilabs.minicode\\stable\\app",
+      ),
+    ).toBe(true)
+    expect(
+      isPathInsideWindowsDir(
+        "C:\\Users\\demo\\AppData\\Local\\id.minilabs.minicode\\stable\\app.previous\\bin\\bun.exe",
+        "C:\\Users\\demo\\AppData\\Local\\id.minilabs.minicode\\stable\\app",
+      ),
+    ).toBe(false)
+
+    // Simulasikan penghentian proses pengunci via killFn injeksi.
+    let activeLocks = [
+      { pid: 41001, imagePath: "C:\\app\\bin\\bun.exe" },
+      { pid: 41002, imagePath: "C:\\app\\bin\\bun.exe" },
+    ]
+    const killed: number[] = []
+    const lockStop = await stopAppInstallLockProcesses({
+      appRoot: "C:\\app",
+      waitMs: 500,
+      listFn: async () => activeLocks,
+      killFn: (pid) => {
+        killed.push(pid)
+        activeLocks = activeLocks.filter((p) => p.pid !== pid)
+      },
+      sleepFn: async () => {},
+    })
+    expect(killed).toEqual([41001, 41002])
+    expect(lockStop).toEqual({ stoppedPids: [41001, 41002], remainingPids: [] })
+
+    if (process.platform === "win32") {
+      // Pastikan enumerasi FFI kernel32 tidak melempar dan selalu mengecualikan proses saat ini.
+      const selfDirList = await listExternalProcessesInAppDir(dirname(process.execPath))
+      expect(selfDirList.some((p) => p.pid === process.pid)).toBe(false)
+    }
+
+    const fakeFiles = new Map<string, string>([
+      [
+        "C:\\stable\\.electrobun-observed-update-result.json".replace(/\\/g, "/"),
+        JSON.stringify({ schema_version: 1, transaction_id: "tx-abc-123" }),
+      ],
+      [
+        "C:\\stable\\.electrobun-update-tx-abc-123.result.json".replace(/\\/g, "/"),
+        JSON.stringify({
+          success: false,
+          phase: "swapping",
+          message: "AccessDenied",
+          version: "0.80.0",
+        }),
+      ],
+    ])
+    const failure = readPendingDesktopUpdateFailure({
+      appRoot: "C:\\stable\\app",
+      readFileFn: (p) => {
+        const key = p.replace(/\\/g, "/")
+        const val = fakeFiles.get(key)
+        if (!val) throw new Error("ENOENT")
+        return val
+      },
+    })
+    expect(failure).toEqual({
+      transactionId: "tx-abc-123",
+      version: "0.80.0",
+      phase: "swapping",
+      message: "AccessDenied",
+    })
+
+    // Uji integrasi nyata DaemonManager.prepareForAppUpdate() menghentikan daemon hidup.
+    const { dir } = makeEnv()
+    expect(loadLastReportedUpdateTxId()).toBeUndefined()
+    saveLastReportedUpdateTxId("tx-abc-123")
+    expect(loadLastReportedUpdateTxId()).toBe("tx-abc-123")
+
+    const mgr = new DaemonManager(
+      {
+        daemonStatus: () => {},
+        streamReset: () => {},
+        domainEvent: () => {},
+        streamPhase: () => {},
+        liveDelta: () => {},
+        approvalRequested: () => {},
+        askRequested: () => {},
+      },
+      dir,
+    )
+    try {
+      const boot = await mgr.openWorkspaceAndSession({ cwd: dir })
+      expect(boot.daemon.alive).toBe(true)
+      await mgr.prepareForAppUpdate()
+      const afterProbe = await probeDaemon(dir, 300)
+      expect(afterProbe.alive).toBe(false)
+      await expect(mgr.openWorkspaceAndSession({ cwd: dir })).rejects.toThrow(/pembaruan/i)
+      mgr.cancelAppUpdatePreparation()
+    } finally {
+      try {
+        await mgr.stopBackgroundDaemon()
+      } catch {}
+      mgr.disconnect()
+    }
   })
 })

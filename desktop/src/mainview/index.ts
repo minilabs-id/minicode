@@ -488,11 +488,27 @@ function syncSettingsAppVersionUi(): void {
   }
 }
 
+const reportedUpdateFailureTxIds = new Set<string>()
+
 function applyDesktopUpdateStatus(status: DesktopUpdateStatusDto): void {
   if (status.currentVersion?.trim()) desktopAppVersion = status.currentVersion.trim()
   desktopUpdateStatus = status
   syncDesktopUpdateButton()
   syncSettingsAppVersionUi()
+  const failure = status.lastFailure
+  if (failure && !reportedUpdateFailureTxIds.has(failure.transactionId)) {
+    reportedUpdateFailureTxIds.add(failure.transactionId)
+    const verLabel = failure.version ? ` v${failure.version}` : ""
+    const reason = [failure.phase, failure.message].filter(Boolean).join(": ")
+    showToast(
+      tr(
+        `Pembaruan sebelumnya ke${verLabel} gagal dipasang${reason ? ` (${reason})` : ""}. Pastikan tidak ada proses latar yang mengunci aplikasi.`,
+        `Previous update to${verLabel} failed to install${reason ? ` (${reason})` : ""}. Ensure no background process is locking the app folder.`,
+      ),
+      8_000,
+      "error",
+    )
+  }
 }
 
 function formatContextWindow(tokens: number): string {

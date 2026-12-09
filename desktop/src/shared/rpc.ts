@@ -15,6 +15,12 @@ export interface DesktopUpdateStatusDto {
   currentVersion?: string
   version?: string
   phase?: "checking" | "downloading" | "installing"
+  lastFailure?: {
+    transactionId: string
+    version?: string
+    phase?: string
+    message?: string
+  }
 }
 
 export interface DesktopApprovalDto {

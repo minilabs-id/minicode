@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.80.1] - 2026-12-09
+
+### Fixed — Desktop Windows auto-update swap lock & failure reporting
+- Stop active/recent workspace background daemons and any external process running inside the installed Windows `app/` directory via zero-subprocess Toolhelp32 `kernel32.dll` scan (`desktop/src/bun/win-update-locks.ts`, `DaemonManager.prepareForAppUpdate()`) before `Updater.applyUpdate()` swaps the folder, preventing `AccessDenied` swap failures.
+- Prevent daemon auto-respawn while an update swap is in progress (`#updatingForRestart` guard).
+- Read failed Electrobun update transaction results (`.electrobun-observed-update-result.json` + `.electrobun-update-<txId>.result.json`) at startup and surface a clear one-time error notice when a previous swap failed (`DesktopUpdateStatusDto.lastFailure`).
+
 ## [0.80.0] - 2026-12-09
 
 ### Added — Desktop Win32 identity, floating boot splash, & fluid UI motion

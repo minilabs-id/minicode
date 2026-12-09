@@ -45,6 +45,7 @@ import {
 } from "../../../src/session/persistence.ts"
 import { readActiveSessionAuthoritiesReadOnly } from "../../../src/task/store.ts"
 import { formatFriendlyError } from "../shared/errors.ts"
+import { stopAppInstallLockProcesses } from "./win-update-locks.ts"
 import {
   MAX_ATTACHMENT_COUNT,
   MAX_ATTACHMENT_FILE_BYTES,
@@ -151,6 +152,7 @@ interface DesktopPersistedState {
   windowFrame?: DesktopWindowFrame
   sidebarWidth?: number
   sidebarOpen?: boolean
+  lastReportedUpdateTxId?: string
 }
 
 const MAX_RECENT_WORKSPACES = 8
@@ -445,6 +447,17 @@ export function saveDesktopUiPrefs(patch: {
     next.sidebarOpen = patch.sidebarOpen
   }
   if (Object.keys(next).length > 0) writeDesktopState(next)
+}
+
+export function loadLastReportedUpdateTxId(): string | undefined {
+  const raw = readDesktopState().lastReportedUpdateTxId
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined
+}
+
+export function saveLastReportedUpdateTxId(txId: string): void {
+  const clean = txId.trim()
+  if (!clean) return
+  writeDesktopState({ lastReportedUpdateTxId: clean })
 }
 
 export function formatWindowTitle(_cwd?: string): string {
@@ -833,6 +846,7 @@ export class DaemonManager {
   readonly #attachmentSelections = new AttachmentSelections()
   /** Pool LRU koneksi TCP daemon lintas proyek (maks 4) agar bolak-balik proyek instan tanpa handshake ulang. */
   readonly #clientPool = new Map<string, PooledClient>()
+  readonly #touchedCwds = new Set<string>()
   #cwd: string
   #client: DaemonClient | null = null
   #unsubClient: (() => void) | null = null
@@ -841,6 +855,7 @@ export class DaemonManager {
   #openSeq = 0
   #clientIssuedAt = 0
   #intentionalDisconnect = false
+  #updatingForRestart = false
   #haltedReason: string | null = null
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null
   #reconnectAttempts = 0
@@ -1080,6 +1095,9 @@ export class DaemonManager {
   }
 
   async #spawnDetachedDaemon(cwd: string): Promise<DaemonEndpoint> {
+    if (this.#updatingForRestart) {
+      throw new Error("Aplikasi sedang memasang pembaruan")
+    }
     const res = await ensureDaemonRunning({
       cwd,
       spawnCommand: resolveDaemonCommand(cwd),
@@ -1091,7 +1109,11 @@ export class DaemonManager {
   }
 
   async #ensureClient(cwd: string): Promise<DaemonClient> {
+    if (this.#updatingForRestart) {
+      throw new Error("Aplikasi sedang memasang pembaruan")
+    }
     const targetCwd = resolve(cwd)
+    this.#touchedCwds.add(targetCwd)
     const capFresh = Date.now() - this.#clientIssuedAt < CAPABILITY_TTL_MS - 10 * 60_000
     if (sameWorkspacePath(targetCwd, this.#cwd) && this.#client && !this.#client.closed && capFresh) {
       return this.#client
@@ -2497,5 +2519,72 @@ export class DaemonManager {
         error: formatFriendlyError(e, { fallback: "Aksi daemon gagal" }).summary,
       }
     }
+  }
+
+  cancelAppUpdatePreparation(): void {
+    this.#updatingForRestart = false
+    this.#intentionalDisconnect = false
+  }
+
+  /**
+   * Hentikan koneksi dan seluruh daemon latar yang berjalan dari direktori aplikasi
+   * sebelum `Updater.applyUpdate()` menukar folder `app/` di Windows (`AccessDenied` fix).
+   */
+  async prepareForAppUpdate(): Promise<void> {
+    this.#updatingForRestart = true
+    const candidates: string[] = []
+    const addCandidate = (raw: string | undefined) => {
+      if (!raw?.trim()) return
+      let abs: string
+      try {
+        abs = resolve(raw)
+      } catch {
+        return
+      }
+      if (!candidates.some((p) => sameWorkspacePath(p, abs))) candidates.push(abs)
+    }
+    addCandidate(this.#cwd)
+    for (const cwd of this.#touchedCwds) addCandidate(cwd)
+    for (const ws of loadRecentDesktopWorkspaces()) addCandidate(ws.cwd)
+
+    this.disconnect()
+
+    await Promise.all(
+      candidates.map(async (ws) => {
+        const pre = discover(ws)
+        const pid = pre.lease?.pid
+        const inc = pre.endpoint?.incarnation ?? pre.lease?.incarnation
+        const probe = await probeDaemon(ws, 250).catch(() => ({ alive: false as const, discovery: pre }))
+        const ep = probe.alive ? (probe.discovery.endpoint ?? readEndpoint(ws)) : null
+        if (probe.alive && ep) {
+          try {
+            const cap = issueCapabilityFromEndpoint(ep, { scopes: ["admin"], who: "desktop" })
+            const c = await DaemonClient.connect({
+              target: { host: ep.host, port: ep.port },
+              capability: cap,
+              consumer: "desktop",
+            })
+            try {
+              await c.control("daemon.shutdown", { reason: "desktop-app-update" }, `upd-${Date.now()}`, 1_200)
+            } finally {
+              c.close()
+            }
+          } catch {}
+        }
+        const deadline = Date.now() + 1_200
+        while (Date.now() < deadline) {
+          const p = await probeDaemon(ws, 120).catch(() => ({ alive: false as const }))
+          if (!p.alive && (typeof pid !== "number" || !isPidAlive(pid))) return
+          await sleep(50)
+        }
+        if (typeof pid === "number" && isPidAlive(pid)) {
+          await terminateStuckDaemonProcess({ pid, incarnation: inc ?? null, cwd: ws }).catch(() => {})
+        }
+      }),
+    )
+
+    // Lapisan pengaman OS Windows: bersihkan proses eksternal tersisa dari folder instalasi `app/`
+    // (mis. daemon workspace lama yang tidak ada lagi di recentWorkspaces).
+    await stopAppInstallLockProcesses({ waitMs: 1_500 }).catch(() => {})
   }
 }

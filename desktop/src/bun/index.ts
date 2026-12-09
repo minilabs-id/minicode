@@ -13,26 +13,39 @@ import {
   DaemonManager,
   formatWindowTitle,
   isAllowedExternalUrl,
+  loadLastReportedUpdateTxId,
   loadWindowFrame,
   removeRecentDesktopCwd,
   resolveDefaultDesktopCwd,
   saveDesktopUiPrefs,
   saveLastDesktopCwd,
+  saveLastReportedUpdateTxId,
   saveWindowFrame,
 } from "./daemon-manager.ts"
 import { applyWindowsAppIdentity, applyWindowsWindowIcon } from "./win-icon.ts"
+import { readPendingDesktopUpdateFailure } from "./win-update-locks.ts"
 import { WorkspaceGrantSelections } from "./workspace-grants.ts"
 
 const RPC_MAX_TIME_MS = 120_000
 const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1_000
 const pendingWorkspaceSelections = new WorkspaceGrantSelections()
 
+function loadUnreportedDesktopUpdateFailure(): DesktopUpdateStatusDto["lastFailure"] | undefined {
+  const failure = readPendingDesktopUpdateFailure()
+  if (!failure) return undefined
+  if (loadLastReportedUpdateTxId() === failure.transactionId) return undefined
+  saveLastReportedUpdateTxId(failure.transactionId)
+  return failure
+}
+
 let rpcRef: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> | null = null
 // Fallback dari package.json agar versi selalu tersedia baik di dev maupun bundle terpasang.
 let desktopAppVersion = typeof desktopPkg.version === "string" ? desktopPkg.version.trim() : ""
+const pendingUpdateFailure = loadUnreportedDesktopUpdateFailure()
 let desktopUpdateStatus: DesktopUpdateStatusDto = {
   state: "checking",
   ...(desktopAppVersion ? { currentVersion: desktopAppVersion } : {}),
+  ...(pendingUpdateFailure ? { lastFailure: pendingUpdateFailure } : {}),
 }
 let updateCheckPromise: Promise<DesktopUpdateStatusDto> | null = null
 let updateInstallPromise: Promise<{ ok: boolean; reason?: "unavailable" | "failed" }> | null = null
@@ -42,6 +55,7 @@ function publishDesktopUpdateStatus(next: DesktopUpdateStatusDto): DesktopUpdate
   const normalized: DesktopUpdateStatusDto = {
     ...next,
     ...(currentVersion ? { currentVersion } : {}),
+    ...(pendingUpdateFailure ? { lastFailure: pendingUpdateFailure } : {}),
   }
   desktopUpdateStatus = normalized
   rpcRef?.send.updateStatus(normalized)
@@ -112,9 +126,12 @@ async function installDesktopUpdate(): Promise<{ ok: boolean; reason?: "unavaila
       if (!prepared.updateReady) throw new Error("Update package was not prepared")
 
       publishDesktopUpdateStatus({ state: "updating", phase: "installing", version: update.version })
+      // Hentikan daemon latar yang berjalan dari folder instalasi `app/` agar swap tidak terkena AccessDenied di Windows.
+      await daemon.prepareForAppUpdate()
       await Updater.applyUpdate()
       return { ok: true }
     } catch (error) {
+      daemon.cancelAppUpdatePreparation()
       console.error("[MiniCode Desktop] Update installation failed:", error)
       let latest: ReturnType<typeof Updater.updateInfo> | null = null
       try {
