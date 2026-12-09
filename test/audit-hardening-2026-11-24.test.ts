@@ -4,9 +4,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { loadConfig } from "../src/config.ts"
 import { discover, readEndpoint, writeEndpoint, writeLease } from "../src/daemon/discovery.ts"
+import { resolveGlobalCliSpawn, resolveWindowsGlobalShim } from "../src/daemon/launcher.ts"
 import { sanitizeIncoming } from "../src/daemon/sanitize.ts"
 import { DaemonServer } from "../src/daemon/server.ts"
-import { GIT_SAFE_BASE } from "../src/lib/git-hardening.ts"
+import { GIT_SAFE_BASE, sanitizeGitInternalEnv } from "../src/lib/git-hardening.ts"
 import { isPrivateHost } from "../src/lib/net.ts"
 import { trashFile } from "../src/lib/trash.ts"
 import { quoteWinCmdArg } from "../src/lib/trusted-exec.ts"
@@ -385,5 +386,53 @@ describe("hardening audit 2026-11-24 — net/SSRF, sandbox, daemon, MCP, config,
       providers: cfg.providers.filter((p) => p.id.startsWith("evil-")),
     })
     expect(providers.length).toBe(0)
+  })
+
+  test("sanitizeGitInternalEnv menonaktifkan prompt interaktif & resolveWindowsGlobalShim menghindari cmd.exe", () => {
+    const env = sanitizeGitInternalEnv({
+      PATH: process.env.PATH,
+      OPENAI_API_KEY: "sk-12345678901234567890",
+    })
+    expect(env.OPENAI_API_KEY).toBeUndefined()
+    expect(env.GIT_TERMINAL_PROMPT).toBe("0")
+    expect(env.GCM_INTERACTIVE).toBe("never")
+    expect(env.GIT_ASKPASS).toBe("")
+    expect(env.SSH_ASKPASS_REQUIRE).toBe("never")
+
+    const root = makeTmp("mc-shim-")
+    const npmTarget = join(root, "node_modules", "minicode", "cli", "index.ts")
+    mkdirSync(join(root, "node_modules", "minicode", "cli"), { recursive: true })
+    writeFileSync(npmTarget, "// cli", "utf8")
+    const shimCmd = join(root, "minicode.cmd")
+    writeFileSync(
+      shimCmd,
+      '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\minicode\\cli\\index.ts" %*\r\n',
+      "utf8",
+    )
+
+    const parsed = resolveWindowsGlobalShim(shimCmd, {
+      bunBin: "C:\\bun\\bun.exe",
+      nodeBin: "C:\\node\\node.exe",
+    })
+    expect(parsed).toEqual({
+      cmd: "C:\\bun\\bun.exe",
+      argsPrefix: [npmTarget],
+    })
+
+    const resolved = resolveGlobalCliSpawn(shimCmd, {
+      platform: "win32",
+      bunBin: "C:\\bun\\bun.exe",
+    })
+    expect(resolved.cmd).toBe("C:\\bun\\bun.exe")
+    expect(resolved.argsPrefix).toEqual([npmTarget])
+
+    const customCmd = join(root, "custom.cmd")
+    writeFileSync(customCmd, "@echo off\r\necho hello\r\n", "utf8")
+    const fallback = resolveGlobalCliSpawn(customCmd, {
+      platform: "win32",
+      bunBin: "C:\\bun\\bun.exe",
+    })
+    expect(fallback.cmd.toLowerCase()).toContain("cmd.exe")
+    expect(fallback.argsPrefix).toEqual(["/d", "/c", customCmd])
   })
 })

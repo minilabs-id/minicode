@@ -2,9 +2,10 @@ import { spawn } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { extname, resolve } from "node:path"
 import { LIMITS } from "../constants.ts"
+import { sanitizeGitInternalEnv } from "../lib/git-hardening.ts"
 import { killProcessTree } from "../lib/process-tree.ts"
 import { getConfiguredExts, lspDiagnostics } from "../lsp/client.ts"
-import { sanitizeSpawnEnv, scrubSecrets } from "./scrub.ts"
+import { scrubSecrets } from "./scrub.ts"
 
 const VERIFY_MAX_CAPTURE_BYTES = 256 * 1024
 
@@ -78,7 +79,7 @@ export async function runVerify(
   onActivity?: () => void,
 ): Promise<VerifyResult> {
   signal?.throwIfAborted()
-  const env = sanitizeSpawnEnv(process.env)
+  const env = sanitizeGitInternalEnv(process.env)
   return new Promise<VerifyResult>((resolveOut, rejectOut) => {
     let settled = false
     let timedOut = false

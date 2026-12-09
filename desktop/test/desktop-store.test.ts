@@ -748,7 +748,7 @@ describe("Webview store reducer", () => {
     expect(stCancel.failureBanner).toBeNull()
   })
 
-  test("Devicon resolver, aset SVG lokal, dan ikon aplikasi terpasang lengkap", () => {
+  test("Devicon resolver, aset SVG lokal, dan ikon aplikasi terpasang lengkap", async () => {
     expect(resolveDeviconForLang("ts")?.key).toBe("typescript")
     expect(resolveDeviconForLang("tsx")?.key).toBe("react")
     expect(resolveDeviconForLang("py")?.key).toBe("python")
@@ -776,8 +776,11 @@ describe("Webview store reducer", () => {
     expect(existsSync(resolve(import.meta.dir, "..", "assets", "icon.ico"))).toBe(true)
     const appSvg = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "icons", "app-icon.svg"), "utf8")
     expect(appSvg.match(/<rect\b/g)?.length).toBe(62)
+    expect(appSvg).toContain('viewBox="0 0 14 14"')
+    expect(appSvg).toContain("#52c8ff")
+    expect(appSvg).toContain("#ff6eb8")
 
-    // Verifikasi ikon Windows: ICO multi-resolusi 7 ukuran & PNG 512x512 frameless transparan.
+    // Verifikasi ikon Windows: ICO multi-resolusi 7 ukuran & PNG 512x512 frameless transparan maksimal.
     const icoBuf = readFileSync(resolve(import.meta.dir, "..", "assets", "icon.ico"))
     expect(icoBuf.readUInt16LE(0)).toBe(0)
     expect(icoBuf.readUInt16LE(2)).toBe(1)
@@ -807,9 +810,56 @@ describe("Webview store reducer", () => {
     expect(rawPng[1 + 3]).toBe(0)
     const lastRowOff = 511 * (512 * 4 + 1)
     expect(rawPng[lastRowOff + 1 + 511 * 4 + 3]).toBe(0)
+    // Lebar glif PNG 512x512 wajib maksimal (>= 95% lebar kanvas).
+    let minPngX = 512
+    let maxPngX = -1
+    for (let y = 0; y < 512; y++) {
+      const rowStart = y * (512 * 4 + 1) + 1
+      for (let x = 0; x < 512; x++) {
+        if ((rawPng[rowStart + x * 4 + 3] ?? 0) > 128) {
+          if (x < minPngX) minPngX = x
+          if (x > maxPngX) maxPngX = x
+        }
+      }
+    }
+    expect(maxPngX - minPngX + 1).toBeGreaterThanOrEqual(490)
 
     const electrobunCfg = readFileSync(resolve(import.meta.dir, "..", "electrobun.config.ts"), "utf8")
     expect(electrobunCfg).toContain('icon: "assets/icon.ico"')
+
+    // Verifikasi boot splash floating logo 62 kotak grid tertata & live HWND icon wiring.
+    const indexHtml = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
+    expect(indexHtml).toContain('id="boot-splash"')
+    expect(indexHtml.match(/class="boot-cell"/g)?.length).toBe(62)
+    expect(indexHtml).toContain('href="./icons/app-icon.svg"')
+    expect(indexHtml).toContain('stop-color="#52c8ff"')
+    expect(indexHtml).toContain('stop-color="#ff6eb8"')
+    expect(indexHtml).toContain('class="boot-splash-wordmark"')
+    const cssText = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+    expect(cssText).toContain("@keyframes boot-logo-levitate")
+    expect(cssText).toContain("@keyframes boot-cell-wave")
+    expect(cssText).toContain(".boot-splash-copy")
+    expect(cssText).toContain("@keyframes scroll-bottom-pop")
+    expect(cssText).toContain(".modal-backdrop.closing")
+    expect(cssText).toContain(".ctx-menu.closing")
+    expect(cssText).toContain(".dropdown.closing")
+    expect(cssText).toContain(".sidebar-backdrop.closing")
+    expect(cssText).toContain(".sb-project-sessions.just-expanded")
+    const mainTsText = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    expect(mainTsText).toContain("dismissBootSplash()")
+    expect(mainTsText).toContain("Menyiapkan workspace…")
+    expect(mainTsText).toContain("function setSmoothVisible(")
+    expect(mainTsText).toContain("function scrollTranscriptTo(")
+    const bunIndexText = readFileSync(resolve(import.meta.dir, "..", "src", "bun", "index.ts"), "utf8")
+    expect(bunIndexText).toContain("applyWindowsAppIdentity")
+    expect(bunIndexText).toContain("applyWindowsWindowIcon")
+    const { resolveWindowsAppIconPath } = await import("../src/bun/win-icon.ts")
+    const bundledPick = resolveWindowsAppIconPath({
+      execPath: "C:/app/bin/bun.exe",
+      moduleDir: "C:/app/Resources/app/bun",
+      existsFn: (p) => p.replace(/\\/g, "/").endsWith("/app/Resources/app.ico"),
+    })
+    expect(bundledPick?.replace(/\\/g, "/")).toContain("/app/Resources/app.ico")
   })
 
   test("formatProviderDisplayName mengambil nama web ringkas dan footer bersembunyi bertahap tanpa wrap", () => {

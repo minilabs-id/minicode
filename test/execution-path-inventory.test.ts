@@ -296,6 +296,12 @@ export const EXECUTION_PATHS: Readonly<Record<string, RegisteredPath>> = {
     proof: "execFileSync",
     note: "ACL endpoint daemon (v0.17.0 R4): mode 0600 diabaikan Win32, jadi izin warisan dicabut agar bootstrap secret tak terbaca user lain. Best-effort, tanpa efek ke workspace.",
   },
+  "src/daemon/launcher.ts": {
+    cls: "external-integration",
+    entry: "ensureDaemonRunning (spawn detached daemon start)",
+    proof: "resolveDaemonSpawnCommand",
+    note: "Launcher daemon latar per workspace (dipakai CLI TUI & Desktop); memakai resolveWindowsGlobalShim agar tak lewat cmd.exe detached. Bukan eksekusi tool model.",
+  },
   // ── Re-exec proses CLI (ditemukan audit P1 F1a; pola glob lama melewatkannya)
   "cli/commands.ts": {
     cls: "external-integration",

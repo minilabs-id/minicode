@@ -20,6 +20,7 @@ import {
   saveLastDesktopCwd,
   saveWindowFrame,
 } from "./daemon-manager.ts"
+import { applyWindowsAppIdentity, applyWindowsWindowIcon } from "./win-icon.ts"
 import { WorkspaceGrantSelections } from "./workspace-grants.ts"
 
 const RPC_MAX_TIME_MS = 120_000
@@ -329,6 +330,7 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
 rpcRef = rpc
 
 const initialFrame = loadWindowFrame()
+await applyWindowsAppIdentity()
 
 const mainWindow = new BrowserWindow({
   title: formatWindowTitle(daemon.cwd),
@@ -346,6 +348,13 @@ const mainWindow = new BrowserWindow({
   sandbox: false,
   rpc,
 })
+
+const refreshWindowIcon = () => {
+  void applyWindowsWindowIcon({ windowPtr: mainWindow.ptr })
+}
+refreshWindowIcon()
+setTimeout(refreshWindowIcon, 250)
+setTimeout(refreshWindowIcon, 1_000)
 
 if (initialFrame.maximized) {
   try {

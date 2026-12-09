@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.80.0] - 2026-12-09
+
+### Added — Desktop Win32 identity, floating boot splash, & fluid UI motion
+- Bind MiniCode Desktop's Windows taskbar identity (`SetCurrentProcessExplicitAppUserModelID("id.minilabs.minicode")`) and live HWND icons (`WM_SETICON`, `GCLP_HICON`, `GCLP_HICONSM`, `libNativeWrapper.setWindowIcon`) in `desktop/src/bun/win-icon.ts` so taskbar buttons, Alt+Tab, and window previews show the frameless MiniCode icon instead of the generic Windows icon.
+- Regenerate `desktop/assets/icon.ico`, `desktop/assets/icon.png`, and `desktop/src/mainview/icons/app-icon.svg` with maximized canvas coverage and a smooth 2-stop sky-blue (`#52c8ff`) to pink (`#ff6eb8`) gradient.
+- Add a floating 62-cell grid boot splash (`#boot-splash`) with phased startup status (`Memulai MiniCode…` → `Menyiapkan workspace…` → `Menghubungkan sesi…`) and smooth dismissal.
+- Make all Desktop overlays, buttons, sidebar drawer backdrop, project expansion, banners, dropdowns, context menus, and keyboard transcript scrolling smooth via guarded `.closing` transitions (`setSmoothVisible`) and `scroll-bottom-pop` centering fix, while keeping the flat borderless design and `prefers-reduced-motion` support intact.
+
+### Fixed — Windows transient CMD/console flash prevention
+- Resolve Windows global `.cmd`/`.bat` shims directly to `bun`/`node` + script targets (`resolveWindowsGlobalShim`, `resolveGlobalCliSpawn` in `src/daemon/launcher.ts` and `desktop/src/bun/daemon-manager.ts`) to avoid spawning `cmd.exe` with `detached: true`.
+- Suppress interactive terminal/credential prompts (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `GIT_ASKPASS=""`, `SSH_ASKPASS_REQUIRE=never`) via `sanitizeGitInternalEnv` across internal git, shadow-git, checkpoint, repomap, verification, verifier, and restricted `bash` executions, and add non-TTY `windowsHide: true` respawn guards in `cli/commands.ts`, `cli/auto-update.ts`, and `cli/tui.ts`.
+
 ## [0.70.5] - 2026-12-09
 
 ### Added & aligned — Single-Engine CLI–Desktop sync & Desktop polish

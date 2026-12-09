@@ -49,6 +49,7 @@ Variabel yang paling menentukan perilaku (sisanya referensi di bawah):
 | `MINICODE_LOOP_GUARD_OFF` | `1` → lewati pra-cek LOOP_GUARD untuk polling sah yang memang berulang. Guard lain (permission, verifikasi) tetap aktif |
 | `MINICODE_DAEMON_TUI` | `0` → paksa CLI TUI berjalan standalone tanpa terhubung ke daemon ter-host (opt-out sementara arsitektur single-engine) |
 | `MINICODE_DAEMON_IDLE_MS` | Override timeout idle (ms) proses `minicode daemon start` sebelum auto-reap saat 0 klien & 0 turn; `0` menonaktifkan auto-reap (default spawn otomatis: 900000 / 15 menit; manual: 1800000 / 30 menit) |
+| `MINICODE_CLI_ENTRY` | Path eksplisit entrypoint CLI (`cli/index.ts`) untuk spawn proses `minicode daemon start` oleh launcher CLI maupun Desktop (diutamakan di atas resolusi repositori/bundle/`PATH`) |
 
 ## Auto-update (v0.41)
 

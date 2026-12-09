@@ -12,7 +12,6 @@ import {
   isRealPathOutsideRoot,
   isSensitive,
 } from "../policy/jail.ts"
-import { sanitizeSpawnEnv } from "../policy/scrub.ts"
 import { appendUndoMarker, loadJournal } from "./journal.ts"
 import {
   diffTrees,
@@ -386,6 +385,7 @@ export async function snapshotWorkspace(
   // di-resolve absolut agar `git.bat` repo tak dieksekusi dari cwd (Windows).
   try {
     const { spawnSync } = await import("node:child_process")
+    const { sanitizeGitInternalEnv } = await import("../lib/git-hardening.ts")
     const { resolveTrustedExecutable } = await import("../lib/trusted-exec.ts")
     const neutral = await gitFilterNeutralizers(cwd)
     const r = spawnSync(
@@ -395,7 +395,7 @@ export async function snapshotWorkspace(
         cwd,
         timeout: 2000,
         encoding: "utf8",
-        env: sanitizeSpawnEnv(process.env),
+        env: sanitizeGitInternalEnv(process.env),
         windowsHide: true,
       },
     )

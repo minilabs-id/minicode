@@ -514,7 +514,11 @@ async function resumeById(
       budget: ctx.budget,
       ...(needsDeadPidTakeover ? { takeover: true } : {}),
     }),
-    { stdio: "inherit", env: { ...childEnv, ...opts?.env } },
+    {
+      stdio: "inherit",
+      env: { ...childEnv, ...opts?.env },
+      ...(process.platform === "win32" && !process.stdout.isTTY ? { windowsHide: true } : {}),
+    },
   )
   process.stdin.pause()
   const code = await waitChildExit(child)

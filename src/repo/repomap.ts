@@ -15,7 +15,7 @@ import { join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { LIMITS, LSP_SYMBOL_KINDS } from "../constants.ts"
 import { homeDir } from "../lib/db-path.ts"
-import { GIT_SAFE_BASE } from "../lib/git-hardening.ts"
+import { GIT_SAFE_BASE, sanitizeGitInternalEnv } from "../lib/git-hardening.ts"
 // [Audit F-03 2026-11-22] Instrumentasi durasi; nonaktif = no-op O(1).
 import { perfCount, perfEnabled } from "../lib/perf-debug.ts"
 import { createSafeScanReader } from "../lib/safe-open.ts"
@@ -382,6 +382,7 @@ async function gitListFiles(cwd: string, limit: number): Promise<string[] | null
         const args = [...GIT_SAFE_BASE, "ls-files", "--cached", "--others", "--exclude-standard"]
         const child = spawn(resolveTrustedExecutable("git"), args, {
           cwd,
+          env: sanitizeGitInternalEnv(process.env),
           windowsHide: true,
           stdio: ["ignore", "pipe", "ignore"],
         })

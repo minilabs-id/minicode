@@ -30,7 +30,11 @@ import {
   terminateStuckDaemonProcess,
   terminateVerifiedCliProcess,
 } from "../../../src/daemon/discovery.ts"
-import { DEFAULT_AUTO_DAEMON_IDLE_MS, ensureDaemonRunning } from "../../../src/daemon/launcher.ts"
+import {
+  DEFAULT_AUTO_DAEMON_IDLE_MS,
+  ensureDaemonRunning,
+  resolveGlobalCliSpawn,
+} from "../../../src/daemon/launcher.ts"
 import type { DaemonScope, ServerMessage } from "../../../src/daemon/protocol.ts"
 import { isProcessAlive } from "../../../src/session/authority.ts"
 import {
@@ -584,12 +588,8 @@ export function resolveDaemonCommand(
 
   const globalBin = Bun.which("minicode")
   if (globalBin) {
-    // Di Windows, shim npm/bun berakhiran .cmd/.bat perlu dieksekusi lewat cmd.exe saat detached spawn.
-    if (process.platform === "win32" && /\.(cmd|bat)$/i.test(globalBin)) {
-      const comspec = process.env.ComSpec?.trim() || "cmd.exe"
-      return { cmd: comspec, argsPrefix: ["/d", "/c", globalBin] }
-    }
-    return { cmd: globalBin, argsPrefix: [] }
+    // Di Windows, coba ekstrak target JS/TS langsung dari shim `.cmd`/`.bat` sebelum fallback cmd.exe.
+    return resolveGlobalCliSpawn(globalBin, { bunBin })
   }
 
   throw new Error(

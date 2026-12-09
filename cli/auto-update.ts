@@ -166,6 +166,7 @@ export async function maybeAutoUpdate(
   const child = spawn(process.execPath, [entry, ...process.argv.slice(2)], {
     stdio: "inherit",
     env: { ...process.env, [UPDATE_GUARD_ENV]: "1" },
+    ...(process.platform === "win32" && !process.stdout.isTTY ? { windowsHide: true } : {}),
   })
   const code = await waitChildExit(child)
   process.exit(code ?? 0)

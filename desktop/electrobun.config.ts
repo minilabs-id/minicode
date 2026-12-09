@@ -47,7 +47,7 @@ export default {
   app: {
     name: "MiniCode",
     identifier: "id.minilabs.minicode",
-    version: "0.70.5",
+    version: "0.80.0",
     description: "Minimalist terminal-grade desktop coding agent powered by MiniCode daemon",
   },
   build: {

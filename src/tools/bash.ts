@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import { resolve as resolvePath } from "node:path"
 import type { Tool, ToolContext } from "#minicore"
 import { LIMITS } from "../constants.ts"
+import { sanitizeGitInternalEnv } from "../lib/git-hardening.ts"
 import {
   killProcessTree,
   killProcessTreeAsync,
@@ -323,7 +324,9 @@ function startBackground(
   const proc = spawn(cmd, {
     shell: true,
     cwd,
-    env: sanitizeSpawnEnv(process.env, undefined, relaxed),
+    env: relaxed
+      ? sanitizeSpawnEnv(process.env, undefined, true)
+      : sanitizeGitInternalEnv(process.env),
     stdio: ["ignore", "pipe", "pipe"],
     // detached agar shell jadi group leader → killTree bisa menutup SELURUH
     // grup (POSIX kill(-pid)). Tanpa ini yang bisa dibunuh cuma wrapper shell
@@ -562,7 +565,9 @@ function makeBashTool(ownerSid: string | null): Tool {
           // undefined (= inherit process.cwd()). Jail/permission dievaluasi
           // terhadap sessionRoot — eksekusi harus di direktori yang sama.
           cwd: effectiveCwd,
-          env: sanitizeSpawnEnv(process.env, undefined, relaxed),
+          env: relaxed
+            ? sanitizeSpawnEnv(process.env, undefined, true)
+            : sanitizeGitInternalEnv(process.env),
           // Tutup stdin agar perintah pembaca stdin menerima EOF seketika dan
           // tidak menggantung hingga batas timeout (kasus live `awk` tanpa input).
           stdio: ["ignore", "pipe", "pipe"],

@@ -8,7 +8,7 @@
       content="default-src 'self' data: blob:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self';"
     />
     <title>Minicode</title>
-    <link rel="icon" type="image/svg+xml" href="./icons/minilabs.svg" />
+    <link rel="icon" type="image/svg+xml" href="./icons/app-icon.svg" />
     <link rel="stylesheet" href="./bootstrap-icons.min.css" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
@@ -63,7 +63,7 @@
         <aside id="sidebar" class="app-sidebar" aria-label="Sidebar Minicode">
 
         <div class="sidebar-brand" aria-label="MiniLabs">
-          <img class="sidebar-brand-logo" src="./icons/minilabs.svg" width="28" height="28" alt="MiniLabs" />
+          <img class="sidebar-brand-logo" src="./icons/app-icon.svg" width="28" height="28" alt="MiniCode" />
         </div>
 
         <div id="sb-history" class="sb-history">
@@ -199,6 +199,89 @@
           </footer>
         </section>
       </div>
+      </div>
+    </div>
+
+    <div id="boot-splash" class="boot-splash" role="status" aria-live="polite" aria-label="Memuat MiniCode Desktop">
+      <div class="boot-splash-inner">
+        <div class="boot-logo-float" aria-hidden="true">
+          <svg class="boot-logo-svg" viewBox="0 0 14 9" width="84" height="54" shape-rendering="geometricPrecision">
+            <defs>
+              <linearGradient id="boot-mc-grad" x1="0" y1="0" x2="14" y2="9" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#52c8ff" />
+                <stop offset="100%" stop-color="#ff6eb8" />
+              </linearGradient>
+            </defs>
+            <g fill="url(#boot-mc-grad)">
+              <rect class="boot-cell" style="--s:10" x="10.06" y="0.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:11" x="11.06" y="0.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:12" x="12.06" y="0.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:2" x="1.06" y="1.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:3" x="2.06" y="1.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:4" x="3.06" y="1.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:10" x="9.06" y="1.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:11" x="10.06" y="1.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:13" x="12.06" y="1.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:14" x="13.06" y="1.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:2" x="0.06" y="2.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:3" x="1.06" y="2.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:4" x="2.06" y="2.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:5" x="3.06" y="2.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:6" x="4.06" y="2.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:10" x="8.06" y="2.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:11" x="9.06" y="2.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:14" x="12.06" y="2.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:15" x="13.06" y="2.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:3" x="0.06" y="3.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:4" x="1.06" y="3.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:7" x="4.06" y="3.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:8" x="5.06" y="3.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:10" x="7.06" y="3.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:11" x="8.06" y="3.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:15" x="12.06" y="3.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:16" x="13.06" y="3.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:4" x="0.06" y="4.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:5" x="1.06" y="4.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:10" x="6.06" y="4.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:11" x="7.06" y="4.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:16" x="12.06" y="4.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:17" x="13.06" y="4.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:5" x="0.06" y="5.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:6" x="1.06" y="5.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:10" x="5.06" y="5.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:11" x="6.06" y="5.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:17" x="12.06" y="5.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:18" x="13.06" y="5.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:6" x="0.06" y="6.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:7" x="1.06" y="6.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:10" x="4.06" y="6.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:11" x="5.06" y="6.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:14" x="8.06" y="6.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:15" x="9.06" y="6.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:18" x="12.06" y="6.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:19" x="13.06" y="6.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:7" x="0.06" y="7.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:8" x="1.06" y="7.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:10" x="3.06" y="7.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:11" x="4.06" y="7.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:16" x="9.06" y="7.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:17" x="10.06" y="7.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:18" x="11.06" y="7.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:19" x="12.06" y="7.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:20" x="13.06" y="7.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:9" x="1.06" y="8.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:10" x="2.06" y="8.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:11" x="3.06" y="8.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:18" x="10.06" y="8.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:19" x="11.06" y="8.06" width="0.88" height="0.88" rx="0.14" />
+              <rect class="boot-cell" style="--s:20" x="12.06" y="8.06" width="0.88" height="0.88" rx="0.14" />
+            </g>
+          </svg>
+        </div>
+        <div class="boot-splash-copy">
+          <div class="boot-splash-wordmark">minicode</div>
+          <div id="boot-splash-status" class="boot-splash-status">Memulai MiniCode…</div>
+        </div>
       </div>
     </div>
 

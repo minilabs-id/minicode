@@ -11,7 +11,16 @@
 //      dan 0 writer `console.*`/`stdout`/`stderr`.
 
 import { spawn } from "node:child_process"
-import { closeSync, existsSync, mkdirSync, openSync, renameSync, rmSync, statSync } from "node:fs"
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "node:fs"
 import { homedir } from "node:os"
 import { basename, delimiter, dirname, join, resolve } from "node:path"
 import { issueCapabilityFromEndpoint } from "./capability.ts"
@@ -63,6 +72,71 @@ function sleep(ms: number): Promise<void> {
 export interface ResolvedDaemonSpawnCommand {
   cmd: string
   argsPrefix: string[]
+}
+
+const WIN_SHIM_TARGET_RE = /(?:%~dp0%?|%dp0%)[\\/]?([^\s"'|&<>]+\.(?:[cm]?js|ts))/gi
+
+/**
+ * Ekstrak target JS/TS langsung dari shim `.cmd`/`.bat` Windows (npm/pnpm/bun)
+ * agar daemon dapat di-spawn via `bun`/`node` tanpa membungkus `cmd.exe`
+ * (menghindari alokasi jendela `conhost.exe` saat `detached: true`).
+ */
+export function resolveWindowsGlobalShim(
+  shimPath: string,
+  opts?: {
+    bunBin?: string | null
+    nodeBin?: string | null
+    readFileFn?: (path: string) => string
+    existsFn?: (path: string) => boolean
+  },
+): ResolvedDaemonSpawnCommand | null {
+  if (!/\.(?:cmd|bat)$/i.test(shimPath)) return null
+  const existsFn = opts?.existsFn ?? existsSync
+  let raw = ""
+  try {
+    raw = (opts?.readFileFn ?? ((p: string) => readFileSync(p, "utf8")))(shimPath).slice(0, 4096)
+  } catch {
+    return null
+  }
+  const shimDir = dirname(shimPath)
+  const matches = [...raw.matchAll(WIN_SHIM_TARGET_RE)]
+  for (const m of matches) {
+    const rel = m[1]?.replace(/[\\/]+/g, "/")
+    if (!rel) continue
+    const absTarget = resolve(shimDir, rel)
+    if (!existsFn(absTarget)) continue
+    const wantsBun = /\.(?:ts|mts|cts)$/i.test(absTarget) || /\bbun(?:\.exe)?\b/i.test(raw)
+    const bunBin = opts?.bunBin !== undefined ? opts.bunBin : (Bun.which("bun") ?? null)
+    const nodeBin = opts?.nodeBin !== undefined ? opts.nodeBin : (Bun.which("node") ?? null)
+    const runtime = wantsBun ? (bunBin ?? nodeBin) : (nodeBin ?? bunBin)
+    if (!runtime) continue
+    return { cmd: runtime, argsPrefix: [absTarget] }
+  }
+  return null
+}
+
+/**
+ * Selesaikan perintah binary global (`minicode` / `minicode.cmd`) menjadi
+ * target langsung bila memungkinkan sebelum fallback ke `cmd.exe /d /c`.
+ */
+export function resolveGlobalCliSpawn(
+  globalBin: string,
+  opts?: {
+    platform?: NodeJS.Platform
+    bunBin?: string | null
+    nodeBin?: string | null
+    readFileFn?: (path: string) => string
+    existsFn?: (path: string) => boolean
+  },
+): ResolvedDaemonSpawnCommand {
+  const platform = opts?.platform ?? process.platform
+  if (platform === "win32" && /\.(?:cmd|bat)$/i.test(globalBin)) {
+    const resolvedShim = resolveWindowsGlobalShim(globalBin, opts)
+    if (resolvedShim) return resolvedShim
+    const comspec = process.env.ComSpec?.trim() || "cmd.exe"
+    return { cmd: comspec, argsPrefix: ["/d", "/c", globalBin] }
+  }
+  return { cmd: globalBin, argsPrefix: [] }
 }
 
 /**
@@ -143,11 +217,7 @@ export function resolveDaemonSpawnCommand(
 
   const globalBin = Bun.which("minicode")
   if (globalBin) {
-    if (process.platform === "win32" && /\.(cmd|bat)$/i.test(globalBin)) {
-      const comspec = process.env.ComSpec?.trim() || "cmd.exe"
-      return { cmd: comspec, argsPrefix: ["/d", "/c", globalBin] }
-    }
-    return { cmd: globalBin, argsPrefix: [] }
+    return resolveGlobalCliSpawn(globalBin, { bunBin })
   }
 
   throw new Error(

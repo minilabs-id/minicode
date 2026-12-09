@@ -12,7 +12,7 @@ import {
 export { estimateImageTokens, estimateVisionTokens }
 
 import { LIMITS } from "../constants.ts"
-import { GIT_SAFE_BASE } from "../lib/git-hardening.ts"
+import { GIT_SAFE_BASE, sanitizeGitInternalEnv } from "../lib/git-hardening.ts"
 // Instrumentasi durasi; nonaktif = no-op O(1).
 import { perfCount, perfEnabled } from "../lib/perf-debug.ts"
 import { safeReadFileCapped } from "../lib/safe-open.ts"
@@ -436,7 +436,13 @@ export async function buildSystemPrompt(
           const { stdout } = await execFileAsync(
             resolveTrustedExecutable("git"),
             [...GIT_SAFE_BASE, "ls-files"],
-            { cwd, timeout: 2000, encoding: "utf8", windowsHide: true },
+            {
+              cwd,
+              timeout: 2000,
+              encoding: "utf8",
+              env: sanitizeGitInternalEnv(process.env),
+              windowsHide: true,
+            },
           )
           const files = stdout.trim().split("\n").filter(Boolean).slice(0, 60).join("\n")
           return files ? { heading: "\n# Repo files (sample)\n", body: files } : null

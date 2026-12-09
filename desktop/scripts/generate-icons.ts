@@ -3,9 +3,9 @@
  *
  * Menghasilkan:
  * - `desktop/assets/icon.ico` : Multi-resolusi Windows (16, 24, 32, 48, 64, 128, 256)
- *   murni flat, 100% transparan tanpa bingkai gelap, pixel-grid snapped agar tajam di taskbar/shortcut.
- * - `desktop/assets/icon.png` : 512x512 RGBA transparan tanpa bingkai (fallback Linux/web/referensi).
- * - `desktop/src/mainview/icons/app-icon.svg` : SVG vektor 62 sel kanonik 14x9 tanpa bingkai.
+ *   murni flat, 100% transparan tanpa bingkai, ukuran glif dimaksimalkan ke tepi kanvas.
+ * - `desktop/assets/icon.png` : 512x512 RGBA transparan tanpa bingkai.
+ * - `desktop/src/mainview/icons/app-icon.svg` : SVG vektor 62 sel kanonik 14x9 penuh tanpa margin buangan.
  *
  * Jalankan: `bun desktop/scripts/generate-icons.ts`
  */
@@ -30,11 +30,10 @@ const GRID_ROWS = [
 const GRID_W = 14
 const GRID_H = 9
 
-// Gradien diagonal murni flat sesuai warna merek MiniCode (#75beff -> #4a90e2 -> #c8a2ff).
+// Gradien diagonal halus murni flat: biru langit -> pink umum (interpolasi 2-stop tanpa loncatan ungu).
 const GRADIENT_STOPS: ReadonlyArray<{ at: number; rgb: readonly [number, number, number] }> = [
-  { at: 0.0, rgb: [0x75, 0xbe, 0xff] },
-  { at: 0.55, rgb: [0x4a, 0x90, 0xe2] },
-  { at: 1.0, rgb: [0xc8, 0xa2, 0xff] },
+  { at: 0.0, rgb: [0x52, 0xc8, 0xff] },
+  { at: 1.0, rgb: [0xff, 0x6e, 0xb8] },
 ]
 
 function sampleGradient(tRaw: number): readonly [number, number, number] {
@@ -283,19 +282,18 @@ function buildAppIconSvg(): string {
   for (let r = 0; r < GRID_H; r++) {
     for (let c = 0; c < GRID_W; c++) {
       if (!isFilledCell(c, r)) continue
-      // Bleed tipis 0.02 mencegah garis rambut antar-sel pada scaling pecahan browser.
-      const x = 1 + c
-      const y = 3.5 + r
+      // ViewBox 14x14 memaksimalkan lebar glif 100% penuh dan tetap simetris vertikal.
+      const x = c
+      const y = 2.5 + r
       rects.push(`    <rect x="${x}" y="${y}" width="1.02" height="1.02" />`)
     }
   }
   return [
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14" shape-rendering="crispEdges">`,
     `  <defs>`,
-    `    <linearGradient id="mc-grad" x1="0%" y1="0%" x2="100%" y2="100%">`,
-    `      <stop offset="0%" stop-color="#75beff" />`,
-    `      <stop offset="55%" stop-color="#4a90e2" />`,
-    `      <stop offset="100%" stop-color="#c8a2ff" />`,
+    `    <linearGradient id="mc-grad" x1="0" y1="2.5" x2="14" y2="11.5" gradientUnits="userSpaceOnUse">`,
+    `      <stop offset="0%" stop-color="#52c8ff" />`,
+    `      <stop offset="100%" stop-color="#ff6eb8" />`,
     `    </linearGradient>`,
     `  </defs>`,
     `  <g fill="url(#mc-grad)">`,
@@ -329,13 +327,14 @@ function main(): void {
     glyphWidthPx?: number
     pngInIco?: boolean
   }> = [
+    // 16px tetap snap 1px per sel agar garis 1px tetap tajam; 24..64 memakai lebar maksimal ~98%.
     { size: 16, integerCellPx: 1 },
-    { size: 24, glyphWidthPx: 22 },
-    { size: 32, integerCellPx: 2 },
-    { size: 48, integerCellPx: 3 },
-    { size: 64, integerCellPx: 4 },
-    { size: 128, integerCellPx: 8 },
-    { size: 256, integerCellPx: 17, pngInIco: true },
+    { size: 24, glyphWidthPx: 23.5 },
+    { size: 32, glyphWidthPx: 31.5 },
+    { size: 48, glyphWidthPx: 47 },
+    { size: 64, glyphWidthPx: 63 },
+    { size: 128, integerCellPx: 9 },
+    { size: 256, integerCellPx: 18, pngInIco: true },
   ]
 
   const frames = icoSpecs.map((spec) => {
@@ -347,7 +346,7 @@ function main(): void {
   })
 
   const icoBuf = encodeMultiSizeIco(frames)
-  const png512Buf = encodePngRgba(512, 512, renderIconRgba(512, { integerCellPx: 34 }))
+  const png512Buf = encodePngRgba(512, 512, renderIconRgba(512, { integerCellPx: 36 }))
   const svgText = buildAppIconSvg()
 
   mkdirSync(dirname(icoPath), { recursive: true })

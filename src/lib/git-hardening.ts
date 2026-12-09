@@ -50,6 +50,25 @@ export const GIT_SAFE_BASE: readonly string[] = [
 /** Netralisasi driver konten untuk diff/log (tanpa eksekusi repo). */
 export const GIT_NO_DIFF_DRIVERS: readonly string[] = ["--no-ext-diff", "--no-textconv"]
 
+/**
+ * Env aman untuk operasi git internal/otomatis (shadow-git, checkpoint, context,
+ * repomap, verification, verifier): menyaring rahasia env sekaligus menekan
+ * prompt terminal & Git Credential Manager UI agar tidak memicu jendela console
+ * saat turn berjalan di Windows.
+ */
+export function sanitizeGitInternalEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  extraEnv?: Record<string, string>,
+): NodeJS.ProcessEnv {
+  return {
+    ...sanitizeSpawnEnv(baseEnv, extraEnv),
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "never",
+    GIT_ASKPASS: "",
+    SSH_ASKPASS_REQUIRE: "never",
+  }
+}
+
 const DRIVER_RE = /^filter\.([A-Za-z0-9_.-]+)\.(clean|smudge|process)$/i
 
 export interface FilterDriver {
@@ -78,7 +97,7 @@ export interface FilterDriver {
  */
 function discoverFilterDriversSync(cwd: string): FilterDriver[] {
   const gitBin = resolveTrustedExecutable("git")
-  const env = sanitizeSpawnEnv(process.env)
+  const env = sanitizeGitInternalEnv(process.env)
   // `--local` = baca HANYA `.git/config` repo. Tanpa ini, `git config` ikut
   // mengembalikan filter global/sistem (LFS) yang memicu penolakan palsu.
   // `--includes` WAJIB: `--local` saja TIDAK mengikuti `[include] path=...`

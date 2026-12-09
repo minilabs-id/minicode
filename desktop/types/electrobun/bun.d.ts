@@ -24,6 +24,7 @@ export interface BrowserWindowOptions {
 }
 
 export class BrowserWindow {
+  readonly ptr?: unknown
   constructor(options: BrowserWindowOptions)
   setTitle(title: string): void | Promise<void>
   isMaximized(): boolean

@@ -126,28 +126,58 @@ button:focus-visible,
 .sb-sess-open,
 .sb-archive-toggle,
 .sb-settings-btn,
+.sb-update-btn,
+.sb-project-toggle,
+.sb-project-add,
 .btn,
 .icon-btn,
 .send-btn,
 .f-btn,
 .side-btn,
 .seg-btn,
+.settings-close,
+.settings-link,
+.model-search-toggle,
+.model-option,
+.provider-action,
 .md-copy-btn,
 .turn-copy-btn,
+.turn-continue-btn,
+.turn-expand-filter,
+.tool-recap-copy-btn,
+.user-prompt-action,
+.banner-action-btn,
+.banner-dismiss-btn,
+.attach-rm,
+.ctx-menu-item,
 .dd-item,
 .scroll-bottom-btn {
   transition:
     background var(--dur-fast) var(--ease-out),
     color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out),
     transform var(--dur-instant) var(--ease-out);
 }
 
 .sb-head-icon-btn:active:not(:disabled),
 .sb-sess-open:active:not(:disabled),
+.sb-archive-toggle:active:not(:disabled),
 .sb-settings-btn:active:not(:disabled),
+.sb-update-btn:active:not(:disabled),
+.sb-project-toggle:active:not(:disabled),
+.sb-project-add:active:not(:disabled),
 .btn:active:not(:disabled),
 .side-btn:active:not(:disabled),
 .seg-btn:active:not(:disabled),
+.settings-close:active:not(:disabled),
+.settings-link:active:not(:disabled),
+.model-search-toggle:active:not(:disabled),
+.provider-action:active:not(:disabled),
+.banner-action-btn:active:not(:disabled),
+.banner-dismiss-btn:active:not(:disabled),
+.turn-continue-btn:active:not(:disabled),
+.turn-expand-filter:active:not(:disabled),
+.ctx-menu-item:active:not(:disabled),
 .f-btn:active:not(:disabled) {
   transform: scale(0.98);
 }
@@ -156,8 +186,11 @@ button:focus-visible,
 .send-btn:active:not(:disabled),
 .tb-win-btn:active:not(:disabled),
 .md-copy-btn:active:not(:disabled),
-.turn-copy-btn:active:not(:disabled) {
-  transform: scale(0.98);
+.turn-copy-btn:active:not(:disabled),
+.tool-recap-copy-btn:active:not(:disabled),
+.user-prompt-action:active:not(:disabled),
+.attach-rm:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 /* Semua scrollbar memakai garis tipis yang menempel langsung di tepi pinggir.
@@ -316,6 +349,10 @@ body {
   border-radius: 6px;
 }
 
+#tb-new-session:not(.hidden) {
+  animation: soft-fade-in var(--dur-fast) var(--ease-out);
+}
+
 .tb-btn .bi-icon {
   font-size: 16px;
 }
@@ -436,6 +473,13 @@ body {
   inset: 36px 0 0 0;
   background: rgba(12, 10, 7, 0.65);
   z-index: 42;
+  animation: backdrop-fade-in var(--dur-smooth) var(--ease-out);
+  transition: opacity var(--dur-smooth) var(--ease-out);
+}
+
+.sidebar-backdrop.closing {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .sidebar-resizer {
@@ -572,6 +616,11 @@ body {
   padding: 0 2px 0 0;
 }
 
+.sb-search-wrap:not(.hidden),
+.sb-head-label:not(.hidden) {
+  animation: soft-fade-in var(--dur-fast) var(--ease-out);
+}
+
 .sb-search-wrap > .bi-icon {
   font-size: 15px;
   color: var(--faint);
@@ -633,6 +682,10 @@ body {
 
 .sb-project-sessions[hidden] {
   display: none;
+}
+
+.sb-project-sessions.just-expanded {
+  animation: settings-pane-rise var(--dur-fast) var(--ease-out);
 }
 
 .sb-project-empty {
@@ -1756,7 +1809,18 @@ body {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  animation: soft-pop var(--dur-fast) var(--ease-out);
+  animation: scroll-bottom-pop var(--dur-fast) var(--ease-out);
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.scroll-bottom-btn.closing {
+  opacity: 0;
+  transform: translateX(-50%) translateY(4px);
+  pointer-events: none;
 }
 
 .scroll-bottom-btn:hover {
@@ -1764,7 +1828,7 @@ body {
 }
 
 .scroll-bottom-btn:active {
-  transform: translateX(-50%) scale(0.98);
+  transform: translateX(-50%) scale(0.96);
 }
 
 .scroll-bottom-btn.running {
@@ -1793,6 +1857,15 @@ body {
   z-index: 20;
   padding: 6px;
   animation: soft-pop var(--dur-fast) var(--ease-out);
+  transition:
+    opacity var(--dur-instant) var(--ease-out),
+    transform var(--dur-instant) var(--ease-out);
+}
+
+.dropdown.closing {
+  opacity: 0;
+  transform: translateY(4px);
+  pointer-events: none;
 }
 
 .dd-item {
@@ -1860,7 +1933,16 @@ body {
   flex-direction: column;
   gap: 2px;
   animation: soft-pop var(--dur-fast) var(--ease-out);
+  transition:
+    opacity var(--dur-instant) var(--ease-out),
+    transform var(--dur-instant) var(--ease-out);
   user-select: none;
+}
+
+.ctx-menu.closing {
+  opacity: 0;
+  transform: translateY(3px) scale(0.985);
+  pointer-events: none;
 }
 
 .ctx-menu-item {
@@ -2007,6 +2089,10 @@ body {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+  animation: soft-pop var(--dur-fast) var(--ease-out);
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .outage-banner .bi-icon {
@@ -2034,6 +2120,10 @@ body {
   justify-content: space-between;
   align-items: center;
   gap: 10px;
+  animation: soft-pop var(--dur-fast) var(--ease-out);
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .watch-banner-main {
@@ -2062,6 +2152,18 @@ body {
   justify-content: space-between;
   align-items: center;
   gap: 10px;
+  animation: soft-pop var(--dur-fast) var(--ease-out);
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.outage-banner.closing,
+.watch-banner.closing,
+.failure-banner.closing {
+  opacity: 0;
+  transform: translateY(3px);
+  pointer-events: none;
 }
 
 .failure-banner-main {
@@ -2171,6 +2273,7 @@ body {
   font-family: var(--sans);
   font-size: 11.5px;
   color: var(--info);
+  animation: soft-pop var(--dur-fast) var(--ease-out);
 }
 
 .attach-chip .bi-icon {
@@ -2415,6 +2518,21 @@ body {
   justify-content: center;
   z-index: 50;
   padding: clamp(8px, 2.5vw, 20px);
+  animation: backdrop-fade-in var(--dur-fast) var(--ease-out);
+  transition: opacity 160ms var(--ease-out);
+}
+
+.modal-backdrop.closing {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.modal-backdrop.closing .modal {
+  opacity: 0;
+  transform: scale(0.985) translateY(4px);
+  transition:
+    opacity 150ms var(--ease-out),
+    transform 150ms var(--ease-out);
 }
 
 .modal-backdrop.runtime {
@@ -3240,6 +3358,7 @@ body {
 .ctx-bar-fill {
   height: 100%;
   background: var(--info);
+  transition: width var(--dur-smooth) var(--ease-out);
 }
 
 .diff-line { display: block; white-space: pre-wrap; word-break: break-word; }
@@ -3363,6 +3482,35 @@ kbd {
   }
 }
 
+@keyframes scroll-bottom-pop {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+
+@keyframes soft-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes backdrop-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 @keyframes soft-modal-pop {
   from {
     opacity: 0;
@@ -3385,7 +3533,122 @@ kbd {
   }
 }
 
+.boot-splash {
+  position: fixed;
+  top: 36px;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-bottom: 24px;
+  background: var(--bg);
+  opacity: 1;
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1), transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.boot-splash.closing {
+  opacity: 0;
+  transform: scale(0.985);
+  pointer-events: none;
+}
+
+.boot-splash-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.boot-logo-float {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: boot-logo-levitate 3.2s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  will-change: transform;
+}
+
+.boot-logo-svg {
+  display: block;
+  overflow: visible;
+}
+
+.boot-cell {
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: 0;
+  animation:
+    boot-cell-assemble 320ms cubic-bezier(0.22, 1, 0.36, 1) calc(var(--s, 0) * 16ms) forwards,
+    boot-cell-wave 2s ease-in-out calc(360ms + var(--s, 0) * 20ms) infinite;
+}
+
+.boot-splash-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.boot-splash-wordmark {
+  font-family: var(--sans);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-strong);
+}
+
+.boot-splash-status {
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-dim);
+}
+
+@keyframes boot-logo-levitate {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-5px);
+  }
+}
+
+@keyframes boot-cell-assemble {
+  from {
+    opacity: 0;
+    transform: translateY(2px) scale(0.76);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes boot-cell-wave {
+  0%,
+  72%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  36% {
+    opacity: 0.45;
+    transform: scale(0.84);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .boot-logo-float {
+    animation: none;
+  }
+  .boot-cell {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
   *,
   *::before,
   *::after {

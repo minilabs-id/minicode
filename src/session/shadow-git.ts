@@ -5,12 +5,16 @@ import { rm } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import { LIMITS } from "../constants.ts"
-import { GIT_NO_DIFF_DRIVERS, GIT_SAFE_BASE, gitFilterNeutralizers } from "../lib/git-hardening.ts"
+import {
+  GIT_NO_DIFF_DRIVERS,
+  GIT_SAFE_BASE,
+  gitFilterNeutralizers,
+  sanitizeGitInternalEnv,
+} from "../lib/git-hardening.ts"
 import { killProcessTree } from "../lib/process-tree.ts"
 import { sanitizeSessionPart } from "../lib/session-id.ts"
 import { resolveTrustedExecutable } from "../lib/trusted-exec.ts"
 import { isOwnedState, isRealPathOutsideRoot, isSensitive } from "../policy/jail.ts"
-import { sanitizeSpawnEnv } from "../policy/scrub.ts"
 
 // Checkpoint berbasis objek git ("shadow git").
 //
@@ -151,9 +155,8 @@ function git(
       // lock pada repo user hanya untuk membaca. Kredensial di-strip (audit
       // #10): filter/hook yang lolos hardening tak boleh memanen secret env.
       env: {
-        ...sanitizeSpawnEnv(process.env),
+        ...sanitizeGitInternalEnv(process.env, opts.env),
         GIT_OPTIONAL_LOCKS: "0",
-        ...(opts.env ?? {}),
       },
       stdio: ["ignore", "pipe", "pipe"],
     })
@@ -182,7 +185,7 @@ function git(
       if (stderr.length < 100_000) stderr += piece
     })
     const timer = setTimeout(() => {
-      killProcessTree(p, { env: sanitizeSpawnEnv(process.env) })
+      killProcessTree(p, { env: sanitizeGitInternalEnv(process.env) })
       try {
         p.stdout?.destroy()
         p.stderr?.destroy()

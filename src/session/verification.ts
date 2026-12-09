@@ -21,11 +21,15 @@ import { createHash, randomUUID } from "node:crypto"
 import { lstat } from "node:fs/promises"
 import { isAbsolute, relative, resolve } from "node:path"
 import type { Tool, ToolContext } from "#minicore"
-import { GIT_SAFE_BASE, gitFilterNeutralizersSync } from "../lib/git-hardening.ts"
+import {
+  GIT_SAFE_BASE,
+  gitFilterNeutralizersSync,
+  sanitizeGitInternalEnv,
+} from "../lib/git-hardening.ts"
 import { safeReadFile, safeStat } from "../lib/safe-open.ts"
 import { sanitizeSessionPart } from "../lib/session-id.ts"
 import { resolveTrustedExecutable } from "../lib/trusted-exec.ts"
-import { sanitizeSpawnEnv, scrubSecrets } from "../policy/scrub.ts"
+import { scrubSecrets } from "../policy/scrub.ts"
 import { WRITE_TOOLS } from "../policy/tool-contract.ts"
 import type { VerifyResult } from "../policy/verifier.ts"
 import {
@@ -1198,6 +1202,7 @@ export async function observeGitCommit(
         cwd: root,
         encoding: "utf8",
         timeout: GIT_OBSERVE_TIMEOUT_MS,
+        env: sanitizeGitInternalEnv(process.env),
         windowsHide: true,
       },
     )
@@ -1805,7 +1810,7 @@ function spawnGitStdoutAsync(
       child = spawn(resolveTrustedExecutable("git"), [...gitArgs], {
         cwd: root,
         stdio: ["ignore", "pipe", "ignore"],
-        env: sanitizeSpawnEnv(process.env),
+        env: sanitizeGitInternalEnv(process.env),
         windowsHide: true,
       })
     } catch {
@@ -2004,7 +2009,7 @@ function gitBaselineContent(root: string, rel: string): string | null {
         encoding: "utf8",
         timeout: GIT_OBSERVE_TIMEOUT_MS,
         maxBuffer: INTEGRITY_MAX_BYTES,
-        env: sanitizeSpawnEnv(process.env),
+        env: sanitizeGitInternalEnv(process.env),
         windowsHide: true,
       },
     )

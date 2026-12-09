@@ -212,6 +212,64 @@ const elRuntimeBackdrop = $<HTMLElement>("runtime-backdrop")
 const elConfirmBackdrop = $<HTMLElement>("confirm-backdrop")
 const elContextMenu = $<HTMLElement>("app-context-menu")
 
+const smoothVisibilityState = new WeakMap<
+  HTMLElement,
+  { seq: number; timer: ReturnType<typeof setTimeout> | null }
+>()
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  )
+}
+
+/**
+ * Kelola tampil/sembunyi elemen dengan fade/scale keluar (.closing) tanpa
+ * bentrok saat elemen dibuka-tutup cepat berulang kali.
+ */
+function setSmoothVisible(
+  el: HTMLElement,
+  visible: boolean,
+  closeMs = 150,
+  onAfterHide?: () => void,
+): void {
+  const prev = smoothVisibilityState.get(el) ?? { seq: 0, timer: null }
+  const nextSeq = prev.seq + 1
+  if (prev.timer) clearTimeout(prev.timer)
+  smoothVisibilityState.set(el, { seq: nextSeq, timer: null })
+
+  if (visible) {
+    el.classList.remove("closing", "hidden")
+    return
+  }
+
+  if (el.classList.contains("hidden")) {
+    el.classList.remove("closing")
+    onAfterHide?.()
+    return
+  }
+
+  if (closeMs <= 0 || prefersReducedMotion()) {
+    el.classList.remove("closing")
+    el.classList.add("hidden")
+    onAfterHide?.()
+    return
+  }
+
+  el.classList.add("closing")
+  const timer = setTimeout(() => {
+    const cur = smoothVisibilityState.get(el)
+    if (!cur || cur.seq !== nextSeq) return
+    cur.timer = null
+    el.classList.remove("closing")
+    el.classList.add("hidden")
+    onAfterHide?.()
+  }, closeMs)
+  smoothVisibilityState.set(el, { seq: nextSeq, timer })
+}
+
 let activeConfirmResolve: ((confirmed: boolean) => void) | null = null
 let confirmReturnFocusEl: HTMLElement | null = null
 
@@ -220,8 +278,10 @@ function closeConfirmModal(confirmed: boolean): void {
   const returnFocus = confirmReturnFocusEl
   activeConfirmResolve = null
   confirmReturnFocusEl = null
-  elConfirmBackdrop.classList.add("hidden")
-  elConfirmBackdrop.innerHTML = ""
+  elConfirmBackdrop.onclick = null
+  setSmoothVisible(elConfirmBackdrop, false, 160, () => {
+    elConfirmBackdrop.innerHTML = ""
+  })
   if (returnFocus && returnFocus.isConnected) {
     try {
       returnFocus.focus()
@@ -252,7 +312,7 @@ function openConfirmModal(opts: {
       `<button type="button" class="btn" data-confirm-cancel>${escapeHtml(cancelLabel)}</button>` +
       `<button type="button" class="btn ${opts.danger ? "danger" : "primary"}" data-confirm-ok>${escapeHtml(opts.confirmLabel)}</button>` +
       `</div></div>`
-    elConfirmBackdrop.classList.remove("hidden")
+    setSmoothVisible(elConfirmBackdrop, true, 160)
     const cancelBtn = elConfirmBackdrop.querySelector<HTMLButtonElement>("[data-confirm-cancel]")
     const okBtn = elConfirmBackdrop.querySelector<HTMLButtonElement>("[data-confirm-ok]")
     if (cancelBtn) cancelBtn.onclick = () => closeConfirmModal(false)
@@ -768,9 +828,10 @@ function isNearBottom(): boolean {
 
 function updateScrollBottomBtn(): void {
   const dist = elTranscript.scrollHeight - elTranscript.scrollTop - elTranscript.clientHeight
-  const canShow =
-    state.turns.length > 0 && dist > 120 && elDropdown.classList.contains("hidden")
-  elScrollBottom.classList.toggle("hidden", !canShow)
+  const dropdownHidden =
+    elDropdown.classList.contains("hidden") || elDropdown.classList.contains("closing")
+  const canShow = state.turns.length > 0 && dist > 120 && dropdownHidden
+  setSmoothVisible(elScrollBottom, canShow, 140)
   elScrollBottom.classList.toggle("running", canShow && state.live?.runState.status === "RUNNING")
 }
 
@@ -868,10 +929,12 @@ async function installDesktopUpdateFromUi(): Promise<void> {
 function renderOutageBanner(): void {
   const rt = state.retryToast
   if (!rt || Date.now() > rt.expiresAt) {
-    const hadBanner = !elOutageBanner.classList.contains("hidden")
+    const hadBanner =
+      !elOutageBanner.classList.contains("hidden") && !elOutageBanner.classList.contains("closing")
     state.retryToast = null
-    elOutageBanner.classList.add("hidden")
-    elOutageBanner.innerHTML = ""
+    setSmoothVisible(elOutageBanner, false, 140, () => {
+      elOutageBanner.innerHTML = ""
+    })
     if (outageTickTimer) {
       clearInterval(outageTickTimer)
       outageTickTimer = null
@@ -891,7 +954,7 @@ function renderOutageBanner(): void {
       void requestStopActiveRun()
     }
   }
-  elOutageBanner.classList.remove("hidden")
+  setSmoothVisible(elOutageBanner, true, 140)
   if (!outageTickTimer) {
     outageTickTimer = setInterval(() => renderOutageBanner(), 1_000)
   }
@@ -900,8 +963,9 @@ function renderOutageBanner(): void {
 function renderFailureBanner(): void {
   const fb = state.failureBanner
   if (!fb || !fb.message.trim()) {
-    elFailureBanner.classList.add("hidden")
-    elFailureBanner.innerHTML = ""
+    setSmoothVisible(elFailureBanner, false, 140, () => {
+      elFailureBanner.innerHTML = ""
+    })
     return
   }
   const text = fb.hint ? `${fb.message} — ${fb.hint}` : fb.message
@@ -913,7 +977,7 @@ function renderFailureBanner(): void {
     `<span class="failure-banner-main">${biIcon("exclamation-circle")}<span>${escapeHtml(text)}</span></span>` +
     `<span class="failure-banner-actions">${retryBtnHtml}` +
     `<button type="button" class="banner-dismiss-btn" data-failure-dismiss title="${tr("Tutup", "Dismiss")}" aria-label="${tr("Tutup", "Dismiss")}">${biIcon("x-lg")}</button></span>`
-  elFailureBanner.classList.remove("hidden")
+  setSmoothVisible(elFailureBanner, true, 140)
   const retryBtn = elFailureBanner.querySelector<HTMLButtonElement>("[data-failure-retry]")
   if (retryBtn) {
     retryBtn.onclick = () => {
@@ -1029,8 +1093,9 @@ function renderWatchBanner(): void {
   const btnAttach = document.getElementById("btn-attach") as HTMLButtonElement | null
   const btnSendStop = document.getElementById("btn-send-stop") as HTMLButtonElement | null
   if (!watch) {
-    elWatchBanner.classList.add("hidden")
-    elWatchBanner.innerHTML = ""
+    setSmoothVisible(elWatchBanner, false, 140, () => {
+      elWatchBanner.innerHTML = ""
+    })
     elComposer.disabled = false
     if (btnAttach) btnAttach.disabled = false
     if (btnSendStop) btnSendStop.disabled = false
@@ -1129,7 +1194,7 @@ function renderWatchBanner(): void {
       }
     }
   }
-  elWatchBanner.classList.remove("hidden")
+  setSmoothVisible(elWatchBanner, true, 140)
 }
 
 /**
@@ -1398,7 +1463,7 @@ function syncSidebarLayout(): void {
   const expanded = narrow ? sidebarDrawerOpen : sidebarOpenDesktop
   const isEn = state.lang === "en"
   elSidebar.classList.toggle("collapsed", !expanded)
-  elSidebarBackdrop.classList.toggle("hidden", !(narrow && expanded))
+  setSmoothVisible(elSidebarBackdrop, narrow && expanded, 200)
   elSidebarToggle.title = expanded
     ? isEn
       ? "Hide sidebar (Ctrl+B)"
@@ -2558,7 +2623,7 @@ function buildWelcomeHtml(): string {
   return (
     `<section class="welcome-empty" data-lang="${state.lang}" aria-label="MiniCode Desktop">` +
     `<div class="welcome-head">` +
-    `<img class="welcome-logo" src="./icons/minilabs.svg" width="38" height="38" alt="MiniLabs" />` +
+    `<img class="welcome-logo" src="./icons/app-icon.svg" width="38" height="38" alt="MiniCode" />` +
     `<div><div class="welcome-title">minicode</div>` +
     `<div class="welcome-sub">${isEn ? "Open a project folder to get started." : "Buka folder proyek untuk mulai."}</div></div>` +
     `</div>` +
@@ -2717,14 +2782,16 @@ function updateDropdown(): void {
   }
 
   if (ddItems.length === 0) {
-    elDropdown.classList.add("hidden")
-    elDropdown.innerHTML = ""
+    setSmoothVisible(elDropdown, false, 100, () => {
+      elDropdown.innerHTML = ""
+      updateScrollBottomBtn()
+    })
     ddIndex = 0
     updateScrollBottomBtn()
     return
   }
   if (ddIndex >= ddItems.length) ddIndex = 0
-  elDropdown.classList.remove("hidden")
+  setSmoothVisible(elDropdown, true, 100)
   updateScrollBottomBtn()
   elDropdown.innerHTML = ddItems
     .map((item, idx) => {
@@ -3229,7 +3296,7 @@ function renderRuntimeDialogs(): void {
     const ttlSec = pendingApproval.expiresAt
       ? Math.max(0, Math.ceil((pendingApproval.expiresAt - Date.now()) / 1000))
       : null
-    elRuntimeBackdrop.classList.remove("hidden")
+    setSmoothVisible(elRuntimeBackdrop, true, 160)
     elRuntimeBackdrop.innerHTML =
       `<div class="modal" role="dialog" aria-modal="true" aria-label="${isEn ? "Tool Approval" : "Persetujuan Tool"}">` +
       `<div class="modal-head"><span class="inline-flex-row">${biIcon("shield-check")}<span>${isEn ? "Tool Approval" : "Persetujuan Tool"}: ${escapeHtml(pendingApproval.tool)}${escapeHtml(queueLabel)}</span></span>` +
@@ -3260,7 +3327,7 @@ function renderRuntimeDialogs(): void {
     const ttlSec = pendingAsk.expiresAt
       ? Math.max(0, Math.ceil((pendingAsk.expiresAt - Date.now()) / 1000))
       : null
-    elRuntimeBackdrop.classList.remove("hidden")
+    setSmoothVisible(elRuntimeBackdrop, true, 160)
     const opts = pendingAsk.options ?? []
     const optsHtml = opts.length
       ? `<div class="dialog-options">${opts
@@ -3318,8 +3385,9 @@ function renderRuntimeDialogs(): void {
     return
   }
 
-  elRuntimeBackdrop.classList.add("hidden")
-  elRuntimeBackdrop.innerHTML = ""
+  setSmoothVisible(elRuntimeBackdrop, false, 160, () => {
+    elRuntimeBackdrop.innerHTML = ""
+  })
   syncRuntimeTtlTimer()
 }
 
@@ -4239,13 +4307,14 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
 
 function renderModal(): void {
   if (!activeModal) {
-    elModalBackdrop.classList.add("hidden")
-    elModalBackdrop.innerHTML = ""
+    setSmoothVisible(elModalBackdrop, false, 160, () => {
+      elModalBackdrop.innerHTML = ""
+    })
     return
   }
 
   const isEn = state.lang === "en"
-  elModalBackdrop.classList.remove("hidden")
+  setSmoothVisible(elModalBackdrop, true, 160)
 
   if (activeModal.kind === "histSearch") {
     promptHistory = collectPromptHistory(state, promptHistory)
@@ -4736,6 +4805,20 @@ elSidebarSessions.addEventListener("click", (e) => {
     saveCollapsedProjects()
     const sessions = group?.querySelector<HTMLElement>(".sb-project-sessions")
     if (sessions) sessions.hidden = collapsed
+    if (sessions) {
+      if (!collapsed) {
+        sessions.classList.remove("just-expanded")
+        void sessions.offsetWidth
+        sessions.classList.add("just-expanded")
+        sessions.addEventListener(
+          "animationend",
+          () => sessions.classList.remove("just-expanded"),
+          { once: true },
+        )
+      } else {
+        sessions.classList.remove("just-expanded")
+      }
+    }
     projectBtn.setAttribute("aria-expanded", String(!collapsed))
     const chevron = projectBtn.querySelector<HTMLElement>(".sb-project-chevron")
     chevron?.classList.toggle("bi-chevron-right", collapsed)
@@ -4866,9 +4949,23 @@ function setupSidebarResizer(): void {
 
 setupSidebarResizer()
 
+function scrollTranscriptTo(top: number): void {
+  elTranscript.scrollTo({
+    top,
+    behavior: prefersReducedMotion() ? "auto" : "smooth",
+  })
+}
+
+function scrollTranscriptBy(delta: number): void {
+  elTranscript.scrollBy({
+    top: delta,
+    behavior: prefersReducedMotion() ? "auto" : "smooth",
+  })
+}
+
 elTranscript.addEventListener("scroll", updateScrollBottomBtn, { passive: true })
 elScrollBottom.onclick = () => {
-  elTranscript.scrollTo({ top: elTranscript.scrollHeight, behavior: "smooth" })
+  scrollTranscriptTo(elTranscript.scrollHeight)
   elComposer.focus()
 }
 
@@ -4984,7 +5081,10 @@ elComposer.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       e.preventDefault()
       ddItems = []
-      elDropdown.classList.add("hidden")
+      setSmoothVisible(elDropdown, false, 100, () => {
+        elDropdown.innerHTML = ""
+        updateScrollBottomBtn()
+      })
       return
     }
   }
@@ -5048,12 +5148,12 @@ elComposer.addEventListener("keydown", (e) => {
   }
   if (e.key === "PageUp") {
     e.preventDefault()
-    elTranscript.scrollTop -= elTranscript.clientHeight * 0.75
+    scrollTranscriptBy(-elTranscript.clientHeight * 0.75)
     return
   }
   if (e.key === "PageDown") {
     e.preventDefault()
-    elTranscript.scrollTop += elTranscript.clientHeight * 0.75
+    scrollTranscriptBy(elTranscript.clientHeight * 0.75)
     return
   }
   if (e.ctrlKey && e.key.toLowerCase() === "a" && elComposer.value === "" && !activeModal) {
@@ -5067,7 +5167,7 @@ elComposer.addEventListener("keydown", (e) => {
   }
   if ((e.key === "Home" || e.key === "End") && elComposer.value === "") {
     e.preventDefault()
-    elTranscript.scrollTop = e.key === "Home" ? 0 : elTranscript.scrollHeight
+    scrollTranscriptTo(e.key === "Home" ? 0 : elTranscript.scrollHeight)
   }
 })
 
@@ -5193,7 +5293,7 @@ window.addEventListener("keydown", (e) => {
     return
   }
   if (e.key === "Escape") {
-    if (!elContextMenu.classList.contains("hidden")) {
+    if (!elContextMenu.classList.contains("hidden") && !elContextMenu.classList.contains("closing")) {
       e.preventDefault()
       closeContextMenu()
       return
@@ -5333,10 +5433,13 @@ interface DesktopContextMenuItem {
 let contextMenuActions: Array<() => void | Promise<void>> = []
 
 function closeContextMenu(): void {
-  if (elContextMenu.classList.contains("hidden")) return
-  elContextMenu.classList.add("hidden")
-  elContextMenu.innerHTML = ""
+  if (elContextMenu.classList.contains("hidden") || elContextMenu.classList.contains("closing")) {
+    return
+  }
   contextMenuActions = []
+  setSmoothVisible(elContextMenu, false, 110, () => {
+    elContextMenu.innerHTML = ""
+  })
 }
 
 function isEditableTextControl(el: Element | null): el is HTMLInputElement | HTMLTextAreaElement {
@@ -5659,7 +5762,7 @@ function openContextMenu(clientX: number, clientY: number, items: DesktopContext
     .join("")
   elContextMenu.style.left = "0px"
   elContextMenu.style.top = "0px"
-  elContextMenu.classList.remove("hidden")
+  setSmoothVisible(elContextMenu, true, 110)
   const rect = elContextMenu.getBoundingClientRect()
   const pos = clampContextMenuPosition(
     clientX,
@@ -5687,6 +5790,7 @@ elContextMenu.addEventListener("mousedown", (e) => {
 })
 
 elContextMenu.addEventListener("click", (e) => {
+  if (elContextMenu.classList.contains("closing")) return
   const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-ctx-idx]")
   if (!btn || btn.disabled) return
   const idx = Number(btn.dataset.ctxIdx)
@@ -5698,7 +5802,7 @@ elContextMenu.addEventListener("click", (e) => {
 // Tangani navigasi keyboard menu di tingkat dokumen agar bekerja langsung setelah klik kanan
 // tanpa perlu mencuri fokus dan menghapus highlight seleksi pada input/transkrip.
 document.addEventListener("keydown", (e) => {
-  if (elContextMenu.classList.contains("hidden")) return
+  if (elContextMenu.classList.contains("hidden") || elContextMenu.classList.contains("closing")) return
   const enabled = [...elContextMenu.querySelectorAll<HTMLButtonElement>(".ctx-menu-item:not(:disabled)")]
   if (enabled.length === 0) return
   const curIdx = enabled.indexOf(document.activeElement as HTMLButtonElement)
@@ -5722,7 +5826,7 @@ document.addEventListener("keydown", (e) => {
 }, true)
 
 document.addEventListener("pointerdown", (e) => {
-  if (elContextMenu.classList.contains("hidden")) return
+  if (elContextMenu.classList.contains("hidden") || elContextMenu.classList.contains("closing")) return
   const target = e.target as Node | null
   if (target && elContextMenu.contains(target)) return
   closeContextMenu()
@@ -5731,7 +5835,7 @@ document.addEventListener("pointerdown", (e) => {
 document.addEventListener(
   "scroll",
   (e) => {
-    if (elContextMenu.classList.contains("hidden")) return
+    if (elContextMenu.classList.contains("hidden") || elContextMenu.classList.contains("closing")) return
     if (e.target instanceof Node && elContextMenu.contains(e.target)) return
     closeContextMenu()
   },
@@ -5770,12 +5874,31 @@ window.addEventListener("resize", () => {
   updateScrollBottomBtn()
 })
 
+let bootSplashDismissed = false
+
+function setBootSplashStatus(text: string): void {
+  const el = document.getElementById("boot-splash-status")
+  if (el) el.textContent = text
+}
+
+function dismissBootSplash(): void {
+  if (bootSplashDismissed) return
+  bootSplashDismissed = true
+  const splash = document.getElementById("boot-splash")
+  if (!splash) return
+  setSmoothVisible(splash, false, 230, () => {
+    splash.setAttribute("aria-hidden", "true")
+  })
+}
+
 async function boot(): Promise<void> {
   applySidebarWidth(sidebarWidth)
   syncSidebarLayout()
+  setBootSplashStatus(tr("Menyiapkan workspace…", "Preparing workspace…"))
   void invokeWindowAction("state")
   switchingSessionDepth++
   try {
+    setBootSplashStatus(tr("Menghubungkan sesi…", "Connecting session…"))
     const dto = await rpc.request.bootstrap(undefined)
     void rpc.request
       .getUpdateStatus(undefined)
@@ -5790,6 +5913,7 @@ async function boot(): Promise<void> {
     renderWatchBanner()
     renderModal()
     renderRuntimeDialogs()
+    dismissBootSplash()
     if (!dto.sessions) void refreshSidebarSessions()
     if (!dto.meta) await refreshWorkspaceMeta()
     if (dto.noProvider) {
@@ -5805,6 +5929,7 @@ async function boot(): Promise<void> {
     }
     elComposer.focus()
   } catch (e) {
+    dismissBootSplash()
     toastError(e, tr("Sesi gagal dimuat. Coba muat ulang aplikasi.", "Failed to load session. Try restarting."), 10_000)
   } finally {
     switchingSessionDepth--

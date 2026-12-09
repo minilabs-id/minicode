@@ -1462,6 +1462,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
           const child = spawn(process.execPath, [entry, ...process.argv.slice(2)], {
             stdio: "inherit",
             env: { ...process.env, MINICODE_AUTO_UPDATE_DONE: "1" },
+            ...(process.platform === "win32" && !process.stdout.isTTY ? { windowsHide: true } : {}),
           })
           return waitChildExit(child)
         },
