@@ -34,8 +34,8 @@ import {
 } from "./discovery.ts"
 import type { DaemonScope } from "./protocol.ts"
 
-/** Default idle auto-reap untuk daemon yang di-spawn otomatis oleh CLI/Desktop (15 menit). */
-export const DEFAULT_AUTO_DAEMON_IDLE_MS = 15 * 60_000
+/** Default idle auto-reap untuk daemon yang di-spawn otomatis oleh CLI/Desktop (20 detik). */
+export const DEFAULT_AUTO_DAEMON_IDLE_MS = 20_000
 
 /** Batas ukuran `.minicode/daemon.log` sebelum dirotasi ke `daemon.log.prev` saat spawn (2 MiB). */
 export const MAX_DAEMON_LOG_BYTES = 2 * 1024 * 1024

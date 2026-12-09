@@ -83,6 +83,7 @@ const DAEMON_SPAWN_WAIT_MS = 15_000
 const DELTA_FLUSH_MS = 20
 const ACK_COALESCE_MS = 180
 const MAX_POOLED_CLIENTS = 4
+const POOLED_IDLE_REAP_MS = 3_000
 const REPLAY_BATCH_CHUNK = 400
 
 interface PooledClient {
@@ -846,7 +847,12 @@ export class DaemonManager {
   readonly #attachmentSelections = new AttachmentSelections()
   /** Pool LRU koneksi TCP daemon lintas proyek (maks 4) agar bolak-balik proyek instan tanpa handshake ulang. */
   readonly #clientPool = new Map<string, PooledClient>()
+  readonly #idleReapTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  readonly #crossProjectCache = new Map<string, { stamp: string; snap: DesktopSessionListDto }>()
+  readonly #workspaceMetaCache = new Map<string, { at: number; meta: DesktopWorkspaceMetaDto }>()
+  readonly #workspaceSessionsCache = new Map<string, { at: number; list: DesktopSessionListDto }>()
   readonly #touchedCwds = new Set<string>()
+  readonly #pooledIdleReapMs: number
   #cwd: string
   #client: DaemonClient | null = null
   #unsubClient: (() => void) | null = null
@@ -879,9 +885,10 @@ export class DaemonManager {
   #pendingAckSeq = -1
   #ackTimer: ReturnType<typeof setTimeout> | null = null
 
-  constructor(sink: DaemonEmitSink, initialCwd: string) {
+  constructor(sink: DaemonEmitSink, initialCwd: string, opts?: { pooledIdleReapMs?: number }) {
     this.#sink = sink
     this.#cwd = resolve(initialCwd)
+    this.#pooledIdleReapMs = Math.max(0, opts?.pooledIdleReapMs ?? POOLED_IDLE_REAP_MS)
   }
 
   get cwd(): string {
@@ -931,7 +938,95 @@ export class DaemonManager {
     }
   }
 
+  #clearIdleReapTimer(key: string): void {
+    const t = this.#idleReapTimers.get(key)
+    if (t) {
+      clearTimeout(t)
+      this.#idleReapTimers.delete(key)
+    }
+  }
+
+  #clearAllIdleReapTimers(): void {
+    for (const t of this.#idleReapTimers.values()) clearTimeout(t)
+    this.#idleReapTimers.clear()
+  }
+
+  #schedulePooledIdleReap(key: string, delayMs = this.#pooledIdleReapMs): void {
+    this.#clearIdleReapTimer(key)
+    if (
+      delayMs <= 0 ||
+      this.#intentionalDisconnect ||
+      this.#updatingForRestart ||
+      key === poolKeyForCwd(this.#cwd)
+    ) {
+      return
+    }
+    const timer = setTimeout(() => {
+      this.#idleReapTimers.delete(key)
+      void this.#reapPooledDaemonIfIdle(key)
+    }, delayMs)
+    timer.unref?.()
+    this.#idleReapTimers.set(key, timer)
+  }
+
+  async #reapPooledDaemonIfIdle(key: string): Promise<void> {
+    if (
+      this.#intentionalDisconnect ||
+      this.#updatingForRestart ||
+      key === poolKeyForCwd(this.#cwd)
+    ) {
+      return
+    }
+    const entry = this.#clientPool.get(key)
+    if (!entry || entry.client.closed) return
+    try {
+      const listRes = await entry.client.control("session.list", {}, `reap-${Date.now()}`, 1_500)
+      if (
+        this.#intentionalDisconnect ||
+        this.#updatingForRestart ||
+        key === poolKeyForCwd(this.#cwd) ||
+        this.#clientPool.get(key) !== entry ||
+        entry.client.closed
+      ) {
+        return
+      }
+      if (!listRes.ok || !Array.isArray(listRes.result)) {
+        this.#schedulePooledIdleReap(key, 10_000)
+        return
+      }
+      const hosted = listRes.result as Array<{
+        runStatus?: string | null
+        backgroundJobs?: number
+        schedulerActive?: boolean
+      }>
+      const hasActiveWork = hosted.some(
+        (s) =>
+          s.runStatus === "RUNNING" ||
+          (typeof s.backgroundJobs === "number" && s.backgroundJobs > 0) ||
+          s.schedulerActive === true,
+      )
+      if (hasActiveWork) {
+        // Turn atau skrip latar masih berjalan: biarkan hidup dan cek ulang berkala.
+        this.#schedulePooledIdleReap(key, 15_000)
+        return
+      }
+      if (key === poolKeyForCwd(this.#cwd)) return
+      try {
+        await entry.client.control(
+          "daemon.shutdown",
+          { reason: "desktop-idle-switch" },
+          `reap-stop-${Date.now()}`,
+          1_500,
+        )
+      } catch {}
+      this.#closePooledEntry(entry, "desktop-idle-reap")
+    } catch {
+      this.#schedulePooledIdleReap(key, 10_000)
+    }
+  }
+
   #closePooledEntry(entry: PooledClient, reason = "desktop-disconnect"): void {
+    this.#clearIdleReapTimer(entry.key)
     try {
       entry.unsub()
     } catch {}
@@ -1044,6 +1139,7 @@ export class DaemonManager {
   /** Putus koneksi client SAJA — membiarkan `minicode daemon` tetap jalan di background. */
   disconnect(): void {
     this.#intentionalDisconnect = true
+    this.#clearAllIdleReapTimers()
     if (this.#reconnectTimer) {
       clearTimeout(this.#reconnectTimer)
       this.#reconnectTimer = null
@@ -1104,6 +1200,7 @@ export class DaemonManager {
       waitMs: DAEMON_SPAWN_WAIT_MS,
       idleTimeoutMs: DEFAULT_AUTO_DAEMON_IDLE_MS,
       consumer: "desktop",
+      restartOutdatedIfIdle: true,
     })
     return res.endpoint
   }
@@ -1130,9 +1227,12 @@ export class DaemonManager {
           await prevFlight
         } catch {}
       }
+      let prevProjectKey: string | null = null
       if (!sameWorkspacePath(targetCwd, this.#cwd)) {
+        prevProjectKey = poolKeyForCwd(this.#cwd)
         // Pindah proyek: hentikan langganan sesi lama, biarkan koneksi TCP proyek lama
-        // tetap hangat di `#clientPool` agar pindah bolak-balik tidak perlu handshake ulang.
+        // tetap hangat singkat di `#clientPool`; bila proyek lama idle tanpa turn/skrip,
+        // `#schedulePooledIdleReap` langsung mematikannya setelah grace 3 dtk.
         this.#flushAck()
         this.#clearDeltaBuffer()
         this.#clearAckBuffer()
@@ -1164,6 +1264,10 @@ export class DaemonManager {
 
       // Cek pool koneksi hangat untuk proyek sasaran terlebih dahulu (0ms switch).
       const targetKey = poolKeyForCwd(this.#cwd)
+      this.#clearIdleReapTimer(targetKey)
+      if (prevProjectKey && prevProjectKey !== targetKey) {
+        this.#schedulePooledIdleReap(prevProjectKey)
+      }
       const pooled = this.#clientPool.get(targetKey)
       if (pooled) {
         const pooledFresh = Date.now() - pooled.issuedAt < CAPABILITY_TTL_MS - 10 * 60_000
@@ -1278,8 +1382,25 @@ export class DaemonManager {
           }
           return
         }
-        // Koneksi dari pool proyek lain tidak boleh membocorkan pesan ke tampilan proyek aktif.
-        if (this.#client !== client) return
+        // Koneksi dari pool proyek lain tidak boleh membocorkan pesan ke tampilan proyek aktif,
+        // namun penyelesaian turn/background job proyek latar memicu evaluasi auto-reap cepat.
+        if (this.#client !== client) {
+          if (ev.kind === "message") {
+            const m = ev.msg
+            const isBgDone =
+              m.t === "live_delta" &&
+              m.kind === "notice" &&
+              Boolean((m.data as { bgJobFinished?: unknown } | undefined)?.bgJobFinished)
+            const isTerminalState =
+              m.t === "state_changed" &&
+              m.kind === "session_state" &&
+              (m.live as { runState?: { status?: unknown } } | undefined)?.runState?.status !== "RUNNING"
+            if (isBgDone || isTerminalState) {
+              this.#schedulePooledIdleReap(boundKey, 500)
+            }
+          }
+          return
+        }
         if (ev.kind !== "message") return
         this.#handleServerMessage(ev.msg)
       })
@@ -1426,6 +1547,11 @@ export class DaemonManager {
         break
       }
       case "state_changed": {
+        if (msg.kind === "sessions_changed") {
+          this.#workspaceSessionsCache.delete(poolKeyForCwd(this.#cwd))
+        } else if (msg.kind === "config_changed") {
+          this.#workspaceMetaCache.delete(poolKeyForCwd(this.#cwd))
+        }
         this.#sink.stateChanged?.({
           kind: msg.kind,
           ...(msg.sid !== undefined ? { sid: msg.sid } : {}),
@@ -1481,6 +1607,20 @@ export class DaemonManager {
     }
   }
 
+  #workspaceFilesStamp(cwd: string): string {
+    const mini = join(cwd, ".minicode")
+    const parts: string[] = []
+    for (const file of ["sessions.db", "sessions.db-wal", "daemon-lease.json"]) {
+      try {
+        const st = statSync(join(mini, file))
+        parts.push(`${st.mtimeMs}:${st.size}`)
+      } catch {
+        parts.push("0")
+      }
+    }
+    return parts.join("|")
+  }
+
   #mergeCrossProjectSessions(activeList: DesktopSessionListDto): DesktopSessionListDto {
     const activeCwd = this.#cwd
     const hostedBySid = new Map<string, DesktopSessionListDto["hosted"][number]>()
@@ -1494,7 +1634,17 @@ export class DaemonManager {
     for (const rw of loadRecentDesktopWorkspaces()) {
       if (sameWorkspacePath(rw.cwd, activeCwd)) continue
       try {
-        const snap = readWorkspaceSessionsSnapshotReadOnly(rw.cwd)
+        const cacheKey = poolKeyForCwd(rw.cwd)
+        const stamp = this.#workspaceFilesStamp(rw.cwd)
+        const cached = this.#crossProjectCache.get(cacheKey)
+        const snap =
+          cached && cached.stamp === stamp
+            ? cached.snap
+            : (() => {
+                const fresh = readWorkspaceSessionsSnapshotReadOnly(rw.cwd)
+                this.#crossProjectCache.set(cacheKey, { stamp, snap: fresh })
+                return fresh
+              })()
         for (const h of snap.hosted) {
           if (!hostedBySid.has(h.sid)) hostedBySid.set(h.sid, h)
         }
@@ -1758,14 +1908,38 @@ export class DaemonManager {
     }
     this.#activeSid = live.sid
 
-    // Jalankan history + meta cepat (+ refresh daftar hanya bila sesi belum ada di `listDto`).
+    // Jalankan history + meta cepat (pakai cache segar lintas-klik sesi di proyek yang sama
+    // agar klik sidebar tidak mengulang scan file workspace / buka SQLite proyek lain setiap kali).
+    const cwdCacheKey = poolKeyForCwd(targetCwd)
+    const now = Date.now()
+    if (!listDto) {
+      const cachedList = this.#workspaceSessionsCache.get(cwdCacheKey)
+      if (
+        cachedList &&
+        !opts.createNew &&
+        now - cachedList.at < 15_000 &&
+        (cachedList.list.hosted.some((h) => h.sid === live.sid) ||
+          cachedList.list.stored.some((s) => s.sid === live.sid))
+      ) {
+        listDto = cachedList.list
+      }
+    } else {
+      this.#workspaceSessionsCache.set(cwdCacheKey, { at: now, list: listDto })
+    }
+    const cachedMetaEntry = this.#workspaceMetaCache.get(cwdCacheKey)
+    const metaCacheValid =
+      Boolean(cachedMetaEntry) &&
+      !opts.createNew &&
+      now - cachedMetaEntry!.at < 15_000
     const needListRefresh =
       !listDto ||
       (!listDto.hosted.some((h) => h.sid === live.sid) &&
         !listDto.stored.some((s) => s.sid === live.sid))
     const [histRes, metaRes, postListRes] = await Promise.all([
       client.interactive("session.history", { sid: live.sid }),
-      client.interactive("workspace.meta", { fast: true }),
+      metaCacheValid
+        ? Promise.resolve(null)
+        : client.interactive("workspace.meta", { fast: true }),
       needListRefresh ? client.interactive("session.listAll", {}) : Promise.resolve(null),
     ])
     if (isStale()) return this.#supersededState(targetCwd)
@@ -1782,10 +1956,17 @@ export class DaemonManager {
           usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null },
         }
 
-    const metaDto = metaRes.ok ? (metaRes.result as DesktopWorkspaceMetaDto) : undefined
+    let metaDto: DesktopWorkspaceMetaDto | undefined
+    if (metaRes?.ok) {
+      metaDto = metaRes.result as DesktopWorkspaceMetaDto
+      this.#workspaceMetaCache.set(cwdCacheKey, { at: Date.now(), meta: metaDto })
+    } else if (metaCacheValid) {
+      metaDto = cachedMetaEntry!.meta
+    }
     const lang: DesktopLang = metaDto?.lang === "en" ? "en" : "id"
     if (postListRes?.ok) {
       listDto = postListRes.result as DesktopSessionListDto
+      this.#workspaceSessionsCache.set(cwdCacheKey, { at: Date.now(), list: listDto })
     }
     const mergedSessions = listDto ? this.#mergeCrossProjectSessions(listDto) : undefined
 
@@ -1815,7 +1996,9 @@ export class DaemonManager {
     const client = await this.#ensureClient(this.#cwd)
     const res = await client.interactive("session.listAll", {})
     if (!res.ok) throw new Error(res.refusal?.message ?? "gagal memuat daftar sesi")
-    return this.#mergeCrossProjectSessions(res.result as DesktopSessionListDto)
+    const listDto = res.result as DesktopSessionListDto
+    this.#workspaceSessionsCache.set(poolKeyForCwd(this.#cwd), { at: Date.now(), list: listDto })
+    return this.#mergeCrossProjectSessions(listDto)
   }
 
   async manageSession(params: {

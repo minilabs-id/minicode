@@ -222,6 +222,8 @@ export interface ModelDeltaEvent extends Base {
 }
 export interface ModelCompletedEvent extends Base {
   type: "model.completed"
+  /** Indeks step saat narasi per-step diflush sebelum tool; absen untuk finalText akhir turn. */
+  stepId?: number
   text: string
   truncated: boolean
   expandRef?: ContentRef

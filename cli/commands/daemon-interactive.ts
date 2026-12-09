@@ -15,7 +15,6 @@ import {
   isLocalConfigProvider,
   loadConfig,
   loadLang,
-  loadLastModel,
   type ProviderEntry,
   saveLang,
   updateConfigAtomic,
@@ -54,6 +53,7 @@ import {
   loadSessionUsageSummary,
   resolveUserTurnBoundary,
   resolveUserTurnBoundaryByOrdinal,
+  saveSessionModel,
   setSessionFlags,
 } from "../../src/session/persistence.ts"
 import {
@@ -498,6 +498,12 @@ export function buildHostedSessionInfo(
     get workMode() {
       return displayWorkMode(session.workMode)
     },
+    get backgroundJobs() {
+      return listBackgroundJobs(session.sessionId).reduce((n, j) => (j.done ? n : n + 1), 0)
+    },
+    get schedulerActive() {
+      return session.productionScheduler.enabled && session.productionScheduler.isActive()
+    },
     get recoveryStatus() {
       try {
         const runs = listSessionRuns(session.sessionId, cwd)
@@ -635,7 +641,6 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
   // lewat stempel mtime murah agar daemon selalu sinkron tanpa restart.
   let lastConfigStamp = ""
   let lastStateStamp = ""
-  let lastSyncedModel: string | undefined
   const syncExternalConfigIfChanged = async (): Promise<void> => {
     const homeMinicode = joinPath(homeDir(), ".minicode")
     const globalCfg = joinPath(homeMinicode, "config.json")
@@ -656,25 +661,14 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
     lastConfigStamp = nextCfgStamp
 
     let syncedLang: string | undefined
-    let modelChanged = false
     if (lastStateStamp && nextStateStamp !== lastStateStamp) {
-      const [lang, lastModel] = await Promise.all([
-        loadLang().catch(() => undefined),
-        loadLastModel().catch(() => undefined),
-      ])
+      const lang = await loadLang().catch(() => undefined)
       if (lang) {
         setConfigLocale(lang)
         syncedLang = lang
       }
-      if (lastModel && lastModel !== lastSyncedModel) {
-        for (const s of allMountedSessions()) {
-          s.modelRef.current = lastModel
-          modelChanged = true
-        }
-      }
-      lastSyncedModel = lastModel
-    } else if (!lastStateStamp) {
-      lastSyncedModel = await loadLastModel().catch(() => undefined)
+      // Jangan timpa `modelRef.current` sesi yang sudah ter-mount dari `lastModel` global:
+      // setiap sesi harus mempertahankan model pilihannya masing-masing agar tidak kebawa saat switch.
     }
     lastStateStamp = nextStateStamp
 
@@ -683,9 +677,6 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         ...(syncedLang ? { lang: syncedLang } : {}),
         ...(cfgChanged ? { providersChanged: true } : {}),
       })
-    }
-    if (modelChanged) {
-      for (const s of allMountedSessions()) broadcastSessionState(s)
     }
   }
 
@@ -782,6 +773,11 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
           const reqModel = typeof args.model === "string" ? args.model.trim() : ""
           if (reqModel && existing.modelRef.current !== reqModel) {
             persistModelChoice(reqModel, existing.modelRef)
+            try {
+              saveSessionModel(existing.sessionId, reqModel, existing.cwd ?? dctx.cwd, {
+                expectedEpoch: existing.writerEpoch,
+              })
+            } catch {}
             changed = true
           }
           if (changed) broadcastSessionState(existing)
@@ -1269,6 +1265,11 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         }
       }
       persistModelChoice(model, current.modelRef)
+      try {
+        saveSessionModel(current.sessionId, model, current.cwd ?? dctx.cwd, {
+          expectedEpoch: current.writerEpoch,
+        })
+      } catch {}
       const summary = liveSessionSummary(current, dctx.getHost())
       broadcastSessionState(current)
       return ok(summary)

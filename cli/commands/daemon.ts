@@ -33,6 +33,7 @@ import {
 import {
   getSessionTitle,
   listRunningSessionsReadOnly,
+  loadSessionPermissionMode,
   setSessionTitle,
 } from "../../src/session/persistence.ts"
 import { readActiveSessionAuthoritiesReadOnly, TaskStore } from "../../src/task/store.ts"
@@ -619,7 +620,10 @@ export async function startDaemonHostedRuntime(opts: {
     takeover?: boolean
   }): Promise<CliSession> => {
     const { createCliSession } = await import("../setup.ts")
-    const reqPerm = buildOpts.permissionMode?.toLowerCase()
+    const reqPerm = (
+      buildOpts.permissionMode ??
+      (buildOpts.resumeId ? loadSessionPermissionMode(buildOpts.resumeId, cwd) : undefined)
+    )?.toLowerCase()
     const askFlag = reqPerm === undefined ? true : reqPerm === "ask"
     // Ikat sid & runId langsung ke instans sesi ini (bukan global `sessionRef`) agar
     // approval dan ask_user multi-session selalu tertuju ke sesi yang tepat.
@@ -964,12 +968,16 @@ export async function startDaemonHostedRuntime(opts: {
         ])
       }
     },
-    buildSession: (bOpts) =>
-      buildSession({
+    buildSession: (bOpts) => {
+      const restoredPerm =
+        bOpts.permissionMode ??
+        (bOpts.resumeId ? loadSessionPermissionMode(bOpts.resumeId, cwd) : undefined)
+      return buildSession({
         ...bOpts,
-        permissionMode: bOpts.permissionMode ?? "auto",
+        permissionMode: restoredPerm ?? "auto",
         quietStartup: true,
-      }),
+      })
+    },
     mountSession,
     closeSession: closeHostedSession,
     startTurn,

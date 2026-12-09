@@ -170,6 +170,14 @@ let desktopUpdateStatus: DesktopUpdateStatusDto = { state: "checking" }
 let lastStopAttemptSid = ""
 let lastStopAttemptAt = 0
 let stopRequestInFlight = false
+let submitInFlightSid = ""
+let pendingStopAfterSubmitSid = ""
+const TRANSCRIPT_INITIAL_WINDOW = 14
+const TRANSCRIPT_LOAD_STEP = 14
+let visibleTurnsLimit = TRANSCRIPT_INITIAL_WINDOW
+let pinBottomUntilUserScroll = false
+let pinBottomFrameSeq = 0
+let lastProgrammaticScrollAt = 0
 let lastFocusSyncAt = 0
 let externalSyncInFlight = false
 let lastWatchedSnapshotSig = ""
@@ -723,7 +731,9 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
             deferredReplayRenderTimer = null
           }
           promptHistory = collectPromptHistory(state, promptHistory)
+          pinBottomUntilUserScroll = true
           renderTranscript(true)
+          beginTranscriptBottomPin()
           renderFooter()
           renderOutageBanner()
           renderFailureBanner()
@@ -1024,6 +1034,11 @@ function renderFailureBanner(): void {
 async function requestStopActiveRun(): Promise<void> {
   const sid = state.live?.sid
   if (!sid || stopRequestInFlight) return
+  if (submitInFlightSid === sid && !state.live?.runState.runId) {
+    pendingStopAfterSubmitSid = sid
+    showToast(tr("Menghentikan…", "Stopping…"), 1_800)
+    return
+  }
   stopRequestInFlight = true
   try {
     const now = Date.now()
@@ -2026,6 +2041,10 @@ async function refreshSidebarSessions(): Promise<void> {
 function applySessionSnapshot(dto: DesktopSessionStateDto, mergePromptHistory = false): void {
   const prevSid = state.live?.sid
   resetTranscriptAnnouncement(dto.live.sid)
+  if (prevSid !== dto.live.sid) {
+    visibleTurnsLimit = TRANSCRIPT_INITIAL_WINDOW
+  }
+  pinBottomUntilUserScroll = true
   if (prevSid && prevSid !== dto.live.sid) {
     expandedClusterPanels.clear()
     expandedActivityDetails.clear()
@@ -2650,10 +2669,37 @@ function buildWelcomeHtml(): string {
   )
 }
 
+function snapTranscriptToBottomNow(): void {
+  lastProgrammaticScrollAt = Date.now()
+  elTranscript.scrollTop = elTranscript.scrollHeight
+  updateScrollBottomBtn()
+}
+
+function beginTranscriptBottomPin(): void {
+  pinBottomUntilUserScroll = true
+  const seq = ++pinBottomFrameSeq
+  snapTranscriptToBottomNow()
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => {
+      if (seq !== pinBottomFrameSeq || !pinBottomUntilUserScroll) return
+      snapTranscriptToBottomNow()
+      requestAnimationFrame(() => {
+        if (seq !== pinBottomFrameSeq || !pinBottomUntilUserScroll) return
+        snapTranscriptToBottomNow()
+      })
+    })
+  }
+  setTimeout(() => {
+    if (seq !== pinBottomFrameSeq || !pinBottomUntilUserScroll) return
+    snapTranscriptToBottomNow()
+  }, 90)
+}
+
 function renderTranscript(scrollToBottom: boolean): void {
   renderRunningBanner()
   const prevScroll = elTranscript.scrollTop
   if (state.turns.length === 0) {
+    for (const m of elTranscript.querySelectorAll(".transcript-history-more")) m.remove()
     const welcome = elTranscript.querySelector<HTMLElement>(".welcome-empty")
     if (!welcome || welcome.dataset.lang !== state.lang) {
       elTranscript.innerHTML = buildWelcomeHtml()
@@ -2667,6 +2713,27 @@ function renderTranscript(scrollToBottom: boolean): void {
   const sel = window.getSelection()
   const hasSel = Boolean(sel && !sel.isCollapsed)
 
+  const startIdx = Math.max(0, state.turns.length - visibleTurnsLimit)
+  let moreBox = elTranscript.querySelector<HTMLElement>(".transcript-history-more")
+  if (startIdx > 0) {
+    if (!moreBox) {
+      moreBox = document.createElement("div")
+      moreBox.className = "transcript-history-more"
+    }
+    const stepCount = Math.min(TRANSCRIPT_LOAD_STEP, startIdx)
+    const label = tr(
+      `Tampilkan ${stepCount} dari ${startIdx} pesan sebelumnya`,
+      `Show ${stepCount} of ${startIdx} earlier turns`,
+    )
+    const btnHtml = `<button type="button" class="transcript-load-more-btn" data-load-earlier-turns>${biIcon("chevron-up")}<span>${label}</span></button>`
+    if (moreBox.innerHTML !== btnHtml) moreBox.innerHTML = btnHtml
+    if (elTranscript.firstElementChild !== moreBox) {
+      elTranscript.insertBefore(moreBox, elTranscript.firstChild)
+    }
+  } else if (moreBox) {
+    moreBox.remove()
+  }
+
   const existingById = new Map<string, HTMLElement>()
   for (const child of elTranscript.children) {
     const el = child as HTMLElement
@@ -2674,8 +2741,9 @@ function renderTranscript(scrollToBottom: boolean): void {
     if (tid) existingById.set(tid, el)
   }
 
+  const offset = startIdx > 0 ? 1 : 0
   const keepIds = new Set<string>()
-  for (let i = 0; i < state.turns.length; i++) {
+  for (let i = startIdx; i < state.turns.length; i++) {
     const turn = state.turns[i]!
     const tidKey = String(turn.turnId)
     keepIds.add(tidKey)
@@ -2687,7 +2755,8 @@ function renderTranscript(scrollToBottom: boolean): void {
       article.dataset.rev = ""
     }
 
-    const refNode = elTranscript.children[i] ?? null
+    const domIdx = i - startIdx + offset
+    const refNode = elTranscript.children[domIdx] ?? null
     if (article.parentElement !== elTranscript || article !== refNode) {
       elTranscript.insertBefore(article, refNode)
     }
@@ -2745,12 +2814,21 @@ function renderTranscript(scrollToBottom: boolean): void {
     if (!keepIds.has(tid)) el.remove()
   }
 
-  if (scrollToBottom) {
-    elTranscript.scrollTop = elTranscript.scrollHeight
+  if (scrollToBottom || pinBottomUntilUserScroll) {
+    snapTranscriptToBottomNow()
+    if (scrollToBottom && pinBottomUntilUserScroll) {
+      const seq = ++pinBottomFrameSeq
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (seq === pinBottomFrameSeq && pinBottomUntilUserScroll) snapTranscriptToBottomNow()
+        })
+      }
+    }
   } else {
+    lastProgrammaticScrollAt = Date.now()
     elTranscript.scrollTop = prevScroll
+    updateScrollBottomBtn()
   }
-  updateScrollBottomBtn()
 }
 
 function autoResizeComposer(): void {
@@ -3074,6 +3152,7 @@ async function submitComposer(): Promise<void> {
   autoResizeComposer()
   updateDropdown()
 
+  const submitSid = state.live.sid
   const optimisticTurn = pushOptimisticUserTurn(state, raw)
   promptRecoveries.set(optimisticTurn, {
     prompt: raw,
@@ -3081,25 +3160,33 @@ async function submitComposer(): Promise<void> {
     steers: [],
     restored: false,
   })
+  syncTurnTimer()
   renderTranscript(true)
+  renderFooter()
   renderSidebarSessionsList()
   renderSendStopBtn()
 
+  submitInFlightSid = submitSid
   try {
     const res = await rpc.request.submitPrompt({
-      sid: state.live.sid,
+      sid: submitSid,
       prompt: raw,
       ...(files.length > 0 ? { attachmentSelectionIds: files.map((file) => file.selectionId) } : {}),
     })
+    if (submitInFlightSid === submitSid) submitInFlightSid = ""
     if (!res.ok) {
+      if (pendingStopAfterSubmitSid === submitSid) pendingStopAfterSubmitSid = ""
       if (optimisticTurn.optimistic) {
         const recovery = promptRecoveries.get(optimisticTurn)
         if (recovery) recovery.restored = true
         dropOptimisticUserTurn(state)
         restorePromptToComposer(raw, files)
       }
+      syncTurnTimer()
       renderTranscript(false)
+      renderFooter()
       renderSidebarSessionsList()
+      renderSendStopBtn()
       setFailureBannerFromError(
         res.error ?? tr("Pengiriman ditolak", "Submission rejected"),
         tr("Gagal mengirim pesan", "Failed to send message"),
@@ -3107,16 +3194,28 @@ async function submitComposer(): Promise<void> {
       )
     } else {
       if (res.mentionNotes?.length) showToast(res.mentionNotes.join(" · "))
+      if (pendingStopAfterSubmitSid === submitSid) {
+        pendingStopAfterSubmitSid = ""
+        const liveStatus: string | null | undefined = state.live?.runState.status
+        if (state.live?.sid === submitSid && liveStatus === "RUNNING") {
+          void requestStopActiveRun()
+        }
+      }
     }
   } catch (e) {
+    if (submitInFlightSid === submitSid) submitInFlightSid = ""
+    if (pendingStopAfterSubmitSid === submitSid) pendingStopAfterSubmitSid = ""
     if (optimisticTurn.optimistic) {
       const recovery = promptRecoveries.get(optimisticTurn)
       if (recovery) recovery.restored = true
       dropOptimisticUserTurn(state)
       restorePromptToComposer(raw, files)
     }
+    syncTurnTimer()
     renderTranscript(false)
+    renderFooter()
     renderSidebarSessionsList()
+    renderSendStopBtn()
     setFailureBannerFromError(e, tr("Gagal mengirim pesan", "Failed to send message"), {
       prompt: raw,
       canRetry: true,
@@ -3709,11 +3808,13 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
       `<div class="model-picker-heading"><strong class="model-picker-title ${modelSearchOpen ? "hidden" : ""}">${isEn ? "Choose model" : "Pilih Model"}</strong>` +
       `<div class="model-search-control ${modelSearchOpen ? "" : "hidden"}">${biIcon("search")}<input id="model-filter" class="sb-search-input model-search-input" value="${escapeHtml(modelFilterQuery)}" aria-label="${isEn ? "Search models" : "Cari model"}" placeholder="${isEn ? "Search models or providers..." : "Cari model atau provider..."}" /></div>` +
       `<button type="button" class="model-search-toggle" data-toggle-model-search aria-expanded="${modelSearchOpen}" title="${modelSearchOpen ? (isEn ? "Close model search" : "Tutup pencarian model") : (isEn ? "Search models" : "Cari model")}" aria-label="${modelSearchOpen ? (isEn ? "Close model search" : "Tutup pencarian model") : (isEn ? "Search models" : "Cari model")}">${biIcon(modelSearchOpen ? "x-lg" : "search")}</button></div>` +
+      `<div id="model-active-pinned" class="model-active-pinned"></div>` +
       `<div id="model-list" class="model-list"></div></section>` +
       `<section id="model-panel-providers" aria-labelledby="settings-tab-providers" ${tab === "providers" ? "" : "hidden"}>` +
       `${providerPanelBody}</section>`
 
     const filterInp = $<HTMLInputElement>("model-filter")
+    const pinnedBox = $<HTMLElement>("model-active-pinned")
     const listBox = $<HTMLElement>("model-list")
     const searchToggle = pane.querySelector<HTMLButtonElement>("[data-toggle-model-search]")
     if (searchToggle) {
@@ -3740,8 +3841,11 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
         if (res.ok && res.live) {
           state.live = res.live
           renderFooter()
-          modelNavIdx = 0
-          paintModels()
+          const { flat } = getFiltered()
+          const clickedIdx = flat.indexOf(res.live.model)
+          if (clickedIdx >= 0) modelNavIdx = clickedIdx
+          // Pertahankan posisi scroll daftar agar model yang baru diklik tidak melompat/jitter ke atas.
+          paintModels(false)
           const label = formatModelDisplay(res.live.model, cachedMeta?.providers).displayText
           showToast(`${tr("Model aktif", "Active model")}: ${label}`, 2_200)
         } else if (res.error) {
@@ -3775,76 +3879,98 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
         toastError(e, tr("Gagal menyimpan mode reasoning", "Failed to save reasoning mode"))
       }
     }
+    type ModelOptionItem = {
+      provider: string
+      providerId: string
+      model: string
+      qualified: string
+      active: boolean
+      detail?: NonNullable<(typeof providers)[number]["modelDetails"]>[string]
+    }
     const getFiltered = () => {
       const q = modelFilterQuery.trim().toLowerCase()
       const current = state.live?.model ?? ""
       const unqualifiedActiveProvider = providers.find((provider) => provider.models.includes(current))?.id
-      const items: Array<{
-        provider: string
-        providerId: string
-        model: string
-        qualified: string
-        active: boolean
-        detail?: NonNullable<(typeof providers)[number]["modelDetails"]>[string]
-      }> = []
+      const allItems: ModelOptionItem[] = []
+      const items: ModelOptionItem[] = []
       for (const p of providers) {
         const label = formatProviderDisplayName(p.id, p.baseUrl)
         for (const model of p.models) {
           const qualified = `${p.id}::${model}`
+          const entry: ModelOptionItem = {
+            provider: label,
+            providerId: p.id,
+            model,
+            qualified,
+            active: current === qualified || (current === model && p.id === unqualifiedActiveProvider),
+            detail: p.modelDetails?.[model],
+          }
+          allItems.push(entry)
           const searchable = `${p.id} ${label} ${model} ${qualified}`.toLowerCase()
           if (searchable.includes(q)) {
-            items.push({
-              provider: label,
-              providerId: p.id,
-              model,
-              qualified,
-              active: current === qualified || (current === model && p.id === unqualifiedActiveProvider),
-              detail: p.modelDetails?.[model],
-            })
+            items.push(entry)
           }
         }
       }
+      // Pertahankan urutan stabil (provider + model) tanpa memindahkan item aktif ke atas agar tidak jitter saat klik.
       items.sort(
         (a, b) =>
-          Number(b.active) - Number(a.active) ||
           a.provider.localeCompare(b.provider) ||
           a.model.localeCompare(b.model),
       )
-      return { items, flat: items.map((item) => item.qualified) }
+      const activeItem = allItems.find((item) => item.active)
+      return { items, flat: items.map((item) => item.qualified), activeItem }
     }
-    const paintModels = () => {
-      const { flat, items } = getFiltered()
+    const renderModelEntryHtml = (item: ModelOptionItem, idx: number, isPinnedCard: boolean): string => {
+      const focused = !isPinnedCard && idx === modelNavIdx
+      const detail = item.detail
+      const hasContextWindow =
+        typeof detail?.contextWindowTokens === "number" && detail.contextWindowTokens > 0
+      const contextFallback = detail?.contextWindowSource?.startsWith("safe-default") === true
+      const contextText = hasContextWindow
+        ? `${formatContextWindow(detail!.contextWindowTokens!)}${contextFallback ? " · fallback" : ""}`
+        : `${isEn ? "Context unknown" : "Konteks tidak diketahui"}`
+      const contextTitle = contextFallback
+        ? `${isEn ? "Fallback context window; model metadata unavailable" : "Jendela konteks fallback; metadata model tidak tersedia"}: ${formatContextWindow(detail!.contextWindowTokens!)}`
+        : detail?.contextWindowSource
+          ? `${isEn ? "Context window" : "Jendela konteks"}: ${formatContextWindow(detail!.contextWindowTokens!)} · ${isEn ? "source" : "sumber"} ${detail.contextWindowSource}`
+          : (isEn ? "Exact context window is not known" : "Jendela konteks pasti belum diketahui")
+      const reasoningOptions = detail?.reasoningOptions ?? ["default"]
+      const canSetReasoning = reasoningOptions.length > 1
+      const selectedEffort = detail?.reasoningEffort ?? "default"
+      const reasoningLabel = isEn ? "Reasoning" : "Mode reasoning"
+      const inheritedTitle = detail?.providerReasoningEffort
+        ? `${isEn ? "Default inherits provider setting" : "Default mengikuti pengaturan provider"}: ${detail.providerReasoningEffort}`
+        : (isEn ? "Use the model or provider default" : "Gunakan default model atau provider")
+      const reasoningControl = canSetReasoning
+        ? `<label class="model-reasoning" title="${escapeHtml(inheritedTitle)}"><span>${reasoningLabel}</span><select data-model-reasoning="${escapeHtml(item.qualified)}" aria-label="${escapeHtml(`${reasoningLabel}: ${item.model}`)}">${reasoningOptions.map((effort) => `<option value="${effort}" ${effort === selectedEffort ? "selected" : ""}>${effort === "default" ? (isEn ? "Default" : "Default") : effort[0]!.toUpperCase() + effort.slice(1)}</option>`).join("")}</select></label>`
+        : ""
+      const reasoningMeta = canSetReasoning ? `<div class="model-option-meta">${reasoningControl}</div>` : ""
+      if (isPinnedCard) {
+        return `<div class="model-pinned-card"><div class="model-pinned-head"><span class="model-pinned-badge">${biIcon("pin-angle-fill")}<span>${isEn ? "Active model" : "Model aktif"}</span></span></div><div class="model-option active"><span class="model-option-text"><strong>${escapeHtml(item.model)}</strong><span class="model-provider-row"><span class="model-provider-name">${escapeHtml(item.provider)}</span><span class="model-context${contextFallback ? " fallback" : ""}" title="${escapeHtml(contextTitle)}" aria-label="${escapeHtml(contextTitle)}">${escapeHtml(contextText)}</span></span></span>${biIcon("check-lg")}</div>${reasoningMeta}</div>`
+      }
+      return `<div class="model-entry${item.active ? " active" : ""}"><button type="button" class="model-option ${item.active ? "active" : ""} ${focused ? "focused" : ""}" data-focus="${focused ? "1" : "0"}" data-pick-model="${escapeHtml(item.qualified)}" aria-pressed="${item.active}"><span class="model-option-text"><strong>${escapeHtml(item.model)}</strong><span class="model-provider-row"><span class="model-provider-name">${escapeHtml(item.provider)}</span><span class="model-context${contextFallback ? " fallback" : ""}" title="${escapeHtml(contextTitle)}" aria-label="${escapeHtml(contextTitle)}">${escapeHtml(contextText)}</span></span></span>${item.active ? biIcon("check-lg") : ""}</button>${reasoningMeta}</div>`
+    }
+    const wireReasoningControls = (rootEl: HTMLElement) => {
+      for (const select of rootEl.querySelectorAll<HTMLSelectElement>("[data-model-reasoning]")) {
+        select.onchange = () => {
+          const qualified = select.dataset.modelReasoning ?? ""
+          const sep = qualified.indexOf("::")
+          if (sep > 0) {
+            void saveModelReasoning(qualified.slice(0, sep), qualified.slice(sep + 2), select.value)
+          }
+        }
+      }
+    }
+    const paintModels = (scrollFocused = false) => {
+      const prevPaneScroll = pane.scrollTop
+      const prevPinnedHeight = pinnedBox.offsetHeight
+      const { flat, items, activeItem } = getFiltered()
       if (flat.length === 0) modelNavIdx = 0
       else modelNavIdx = Math.max(0, Math.min(flat.length - 1, modelNavIdx))
-      const html = items
-        .map((item, idx) => {
-          const focused = idx === modelNavIdx
-          const detail = item.detail
-          const hasContextWindow =
-            typeof detail?.contextWindowTokens === "number" && detail.contextWindowTokens > 0
-          const contextFallback = detail?.contextWindowSource?.startsWith("safe-default") === true
-          const contextText = hasContextWindow
-            ? `${formatContextWindow(detail!.contextWindowTokens!)}${contextFallback ? " · fallback" : ""}`
-            : `${isEn ? "Context unknown" : "Konteks tidak diketahui"}`
-          const contextTitle = contextFallback
-            ? `${isEn ? "Fallback context window; model metadata unavailable" : "Jendela konteks fallback; metadata model tidak tersedia"}: ${formatContextWindow(detail!.contextWindowTokens!)}`
-            : detail?.contextWindowSource
-              ? `${isEn ? "Context window" : "Jendela konteks"}: ${formatContextWindow(detail!.contextWindowTokens!)} · ${isEn ? "source" : "sumber"} ${detail.contextWindowSource}`
-              : (isEn ? "Exact context window is not known" : "Jendela konteks pasti belum diketahui")
-          const reasoningOptions = detail?.reasoningOptions ?? ["default"]
-          const canSetReasoning = reasoningOptions.length > 1
-          const selectedEffort = detail?.reasoningEffort ?? "default"
-          const reasoningLabel = isEn ? "Reasoning" : "Mode reasoning"
-          const inheritedTitle = detail?.providerReasoningEffort
-            ? `${isEn ? "Default inherits provider setting" : "Default mengikuti pengaturan provider"}: ${detail.providerReasoningEffort}`
-            : (isEn ? "Use the model or provider default" : "Gunakan default model atau provider")
-          const reasoningControl = canSetReasoning
-            ? `<label class="model-reasoning" title="${escapeHtml(inheritedTitle)}"><span>${reasoningLabel}</span><select data-model-reasoning="${escapeHtml(item.qualified)}" aria-label="${escapeHtml(`${reasoningLabel}: ${item.model}`)}">${reasoningOptions.map((effort) => `<option value="${effort}" ${effort === selectedEffort ? "selected" : ""}>${effort === "default" ? (isEn ? "Default" : "Default") : effort[0]!.toUpperCase() + effort.slice(1)}</option>`).join("")}</select></label>`
-            : ""
-          const reasoningMeta = canSetReasoning ? `<div class="model-option-meta">${reasoningControl}</div>` : ""
-          return `<div class="model-entry"><button type="button" class="model-option ${item.active ? "active" : ""} ${focused ? "focused" : ""}" data-focus="${focused ? "1" : "0"}" data-pick-model="${escapeHtml(item.qualified)}" aria-pressed="${item.active}"><span class="model-option-text"><strong>${escapeHtml(item.model)}</strong><span class="model-provider-row"><span class="model-provider-name">${escapeHtml(item.provider)}</span><span class="model-context${contextFallback ? " fallback" : ""}" title="${escapeHtml(contextTitle)}" aria-label="${escapeHtml(contextTitle)}">${escapeHtml(contextText)}</span></span></span>${item.active ? biIcon("check-lg") : ""}</button>${reasoningMeta}</div>`
-        })
-        .join("")
+      pinnedBox.innerHTML = activeItem ? renderModelEntryHtml(activeItem, 0, true) : ""
+      pinnedBox.classList.toggle("hidden", !activeItem)
+      const html = items.map((item, idx) => renderModelEntryHtml(item, idx, false)).join("")
       listBox.innerHTML =
         html || (
           providers.length === 0
@@ -3854,18 +3980,16 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
       for (const btn of listBox.querySelectorAll<HTMLButtonElement>("[data-pick-model]")) {
         btn.onclick = () => void applyModelChoice(btn.dataset.pickModel ?? "")
       }
-      for (const select of listBox.querySelectorAll<HTMLSelectElement>("[data-model-reasoning]")) {
-        select.onchange = () => {
-          const qualified = select.dataset.modelReasoning ?? ""
-          const sep = qualified.indexOf("::")
-          if (sep > 0) {
-            void saveModelReasoning(qualified.slice(0, sep), qualified.slice(sep + 2), select.value)
-          }
-        }
+      wireReasoningControls(pinnedBox)
+      wireReasoningControls(listBox)
+      if (scrollFocused) {
+        listBox.querySelector<HTMLElement>("[data-focus=\"1\"]")?.scrollIntoView({ block: "nearest" })
+      } else {
+        const pinnedDelta = pinnedBox.offsetHeight - prevPinnedHeight
+        pane.scrollTop = Math.max(0, prevPaneScroll + pinnedDelta)
       }
-      listBox.querySelector<HTMLElement>("[data-focus=\"1\"]")?.scrollIntoView({ block: "nearest" })
     }
-    paintModels()
+    paintModels(false)
     if (!preservePaneScroll && tab === "models" && modelSearchOpen) {
       filterInp.focus()
       filterInp.setSelectionRange(filterInp.value.length, filterInp.value.length)
@@ -3874,7 +3998,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
     filterInp.oninput = () => {
       modelFilterQuery = filterInp.value
       modelNavIdx = 0
-      paintModels()
+      paintModels(false)
     }
     filterInp.onkeydown = (e) => {
       const { flat } = getFiltered()
@@ -3882,11 +4006,11 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
       if (e.key === "ArrowDown") {
         e.preventDefault()
         modelNavIdx = (modelNavIdx + 1) % flat.length
-        paintModels()
+        paintModels(true)
       } else if (e.key === "ArrowUp") {
         e.preventDefault()
         modelNavIdx = (modelNavIdx - 1 + flat.length) % flat.length
-        paintModels()
+        paintModels(true)
       } else if (e.key === "Enter") {
         e.preventDefault()
         void applyModelChoice(flat[modelNavIdx] ?? flat[0]!)
@@ -4506,6 +4630,18 @@ async function sendAskAnswer(a: DesktopAskDto, answer: string | null): Promise<v
 
 elTranscript.addEventListener("click", (e) => {
   const target = e.target as HTMLElement
+  const loadMoreBtn = target.closest<HTMLElement>("[data-load-earlier-turns]")
+  if (loadMoreBtn) {
+    pinBottomUntilUserScroll = false
+    const prevHeight = elTranscript.scrollHeight
+    const prevTop = elTranscript.scrollTop
+    visibleTurnsLimit += TRANSCRIPT_LOAD_STEP
+    renderTranscript(false)
+    lastProgrammaticScrollAt = Date.now()
+    elTranscript.scrollTop = prevTop + (elTranscript.scrollHeight - prevHeight)
+    updateScrollBottomBtn()
+    return
+  }
   const quickBtn = target.closest<HTMLElement>("[data-quick-cmd]")
   if (quickBtn) {
     const act = quickBtn.dataset.quickCmd
@@ -4979,9 +5115,32 @@ function scrollTranscriptBy(delta: number): void {
   })
 }
 
-elTranscript.addEventListener("scroll", updateScrollBottomBtn, { passive: true })
+elTranscript.addEventListener(
+  "wheel",
+  (e) => {
+    if (e.deltaY < 0) pinBottomUntilUserScroll = false
+  },
+  { passive: true },
+)
+elTranscript.addEventListener(
+  "pointerdown",
+  () => {
+    pinBottomUntilUserScroll = false
+  },
+  { passive: true },
+)
+elTranscript.addEventListener(
+  "scroll",
+  () => {
+    if (Date.now() - lastProgrammaticScrollAt > 80 && !isNearBottom()) {
+      pinBottomUntilUserScroll = false
+    }
+    updateScrollBottomBtn()
+  },
+  { passive: true },
+)
 elScrollBottom.onclick = () => {
-  scrollTranscriptTo(elTranscript.scrollHeight)
+  beginTranscriptBottomPin()
   elComposer.focus()
 }
 
@@ -5183,7 +5342,12 @@ elComposer.addEventListener("keydown", (e) => {
   }
   if ((e.key === "Home" || e.key === "End") && elComposer.value === "") {
     e.preventDefault()
-    scrollTranscriptTo(e.key === "Home" ? 0 : elTranscript.scrollHeight)
+    if (e.key === "Home") {
+      pinBottomUntilUserScroll = false
+      scrollTranscriptTo(0)
+    } else {
+      scrollTranscriptTo(elTranscript.scrollHeight)
+    }
   }
 })
 

@@ -19,8 +19,8 @@ import type { LiveDeltaKind, SessionFrontiers, SessionSnapshot } from "./protoco
 /** Batas event dalam satu snapshot — memori daemon tak boleh ikut ukuran sesi. */
 const SNAPSHOT_EVENT_LIMIT = 400
 
-/** Batas per halaman replay — konsumen minta lanjut bila masih kurang. */
-export const REPLAY_PAGE_LIMIT = 200
+/** Batas per halaman replay — kurangi round-trip kueri SQLite pada sesi panjang. */
+export const REPLAY_PAGE_LIMIT = 800
 
 export interface SessionFeed {
   readonly sid: string

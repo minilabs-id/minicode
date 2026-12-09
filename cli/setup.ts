@@ -191,6 +191,7 @@ import {
   loadPresentationEvents,
   loadSession,
   loadSessionMeta,
+  loadSessionModel,
   loadSessionUsageSummary,
   loadSessionWorkMode,
   loadThreadHistoryWithSeq,
@@ -202,6 +203,7 @@ import {
   type SessionTurnRecord,
   saveHistorySummary,
   saveSession,
+  saveSessionPermissionMode,
   saveSessionWorkMode,
   settleSessionTurn,
   shrinkThreadHistory,
@@ -1367,12 +1369,23 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     if (notice) startupWrite(`${c.dim(notice)}\n`)
   } catch {}
   if (sandboxNotice) startupWrite(`${sandboxNotice}\n`)
-  // Default model = terakhir dipakai (global), bila tanpa --model dan masih
-  // ada di config. Flag selalu menang; tak ada simpanan = provider pertama.
+  // Default model: pulihkan model tersimpan milik sesi ini bila ada; jika belum ada
+  // (sesi baru / legacy), fallback ke lastModel global, lalu provider pertama.
   if (!modelRef.current) {
-    const saved = await loadLastModel().catch(() => undefined)
-    if (saved && cfg.providers.some((p) => p.models.some((m) => `${p.id}::${m}` === saved))) {
-      modelRef.current = saved
+    const hasModelInCfg = (cand: string | undefined): cand is string =>
+      Boolean(
+        cand &&
+          cfg.providers.some((p) => p.models.some((m) => `${p.id}::${m}` === cand || m === cand)),
+      )
+    const persistedModel =
+      identity.resumed || identity.hasStoredSession ? loadSessionModel(sessionId, cwd) : undefined
+    if (hasModelInCfg(persistedModel)) {
+      modelRef.current = persistedModel
+    } else {
+      const saved = await loadLastModel().catch(() => undefined)
+      if (hasModelInCfg(saved)) {
+        modelRef.current = saved
+      }
     }
   }
   const effectiveDefaultModel = () => modelRef.current ?? cfg.providers[0]?.models[0]
@@ -2332,6 +2345,9 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
           setMode: (m) => {
             ctl.setMode(m)
             setToolPermissionMode?.(m)
+            try {
+              saveSessionPermissionMode(sessionId, m, cwd, { expectedEpoch })
+            } catch {}
           },
           getMode: () => ctl.getMode(),
           setWorkspaceRoots: (roots) => ctl.setWorkspaceRoots?.(roots) ?? Promise.resolve(),
@@ -3431,7 +3447,10 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       activeTurnOrdinal = session.state.turnCount + 1
       attachUI()
       try {
-        await captureBeforeTurn()
+        // Mulai snapshot pra-turn secara asinkron di latar belakang agar
+        // `turn:started` dan panggilan LLM tidak tertahan git snapshot;
+        // `finalizeTurnCheckpoint` tetap men-await `preTurnPromise` sebelum difinalisasi.
+        void captureBeforeTurn().catch(() => {})
         logicalTurn = beginSessionTurn(
           sessionId,
           {
@@ -4179,6 +4198,8 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         await saveSession(sessionId, cwd, undefined, durableHistory, usageData, {
           expectedEpoch,
           workMode: workModeControl?.getWorkMode() ?? effectiveWorkMode,
+          ...(modelRef.current ? { model: modelRef.current } : {}),
+          permissionMode: permissions?.getMode() ?? permissionMode,
           ...(currentRunId ? { runId: currentRunId } : {}),
           ...(lastTurnOrdinal !== null ? { turnOrdinal: lastTurnOrdinal } : {}),
         })

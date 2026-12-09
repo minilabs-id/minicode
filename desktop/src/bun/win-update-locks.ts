@@ -5,7 +5,7 @@
 //   - Membaca hasil transaksi update Electrobun terakhir bila tahap `swapping` pernah gagal.
 
 import { existsSync, readFileSync } from "node:fs"
-import { basename, dirname, join, resolve } from "node:path"
+import { win32 as winPath } from "node:path"
 
 export interface WindowsAppLockProcess {
   pid: number
@@ -21,8 +21,8 @@ export interface ElectrobunUpdateFailureInfo {
 
 /** Normalisasi path Windows untuk perbandingan prefiks direktori secara case-insensitive. */
 export function isPathInsideWindowsDir(targetPath: string, rootDir: string): boolean {
-  const cleanTarget = resolve(targetPath).replace(/[\\/]+$/, "").toLowerCase()
-  const cleanRoot = resolve(rootDir).replace(/[\\/]+$/, "").toLowerCase()
+  const cleanTarget = winPath.resolve(targetPath).replace(/[\\/]+$/, "").toLowerCase()
+  const cleanRoot = winPath.resolve(rootDir).replace(/[\\/]+$/, "").toLowerCase()
   if (!cleanTarget || !cleanRoot) return false
   return cleanTarget === cleanRoot || cleanTarget.startsWith(`${cleanRoot}\\`)
 }
@@ -39,11 +39,11 @@ export function resolveWindowsAppInstallRoot(opts?: {
   const platform = opts?.platform ?? process.platform
   if (platform !== "win32") return null
   const execPath = opts?.execPath ?? process.execPath
-  const binDir = dirname(resolve(execPath))
-  if (basename(binDir).toLowerCase() !== "bin") return null
-  const appRoot = dirname(binDir)
+  const binDir = winPath.dirname(winPath.resolve(execPath))
+  if (winPath.basename(binDir).toLowerCase() !== "bin") return null
+  const appRoot = winPath.dirname(binDir)
   const existsFn = opts?.existsFn ?? existsSync
-  if (!existsFn(join(appRoot, "Resources"))) return null
+  if (!existsFn(winPath.join(appRoot, "Resources"))) return null
   return appRoot
 }
 
@@ -187,15 +187,15 @@ export function readPendingDesktopUpdateFailure(opts?: {
 }): ElectrobunUpdateFailureInfo | null {
   const appRoot = opts?.appRoot === undefined ? resolveWindowsAppInstallRoot() : opts.appRoot
   if (!appRoot) return null
-  const channelDir = dirname(appRoot)
+  const channelDir = winPath.dirname(appRoot)
   const readFn = opts?.readFileFn ?? ((p: string) => readFileSync(p, "utf8"))
   try {
-    const obsRaw = readFn(join(channelDir, ".electrobun-observed-update-result.json"))
+    const obsRaw = readFn(winPath.join(channelDir, ".electrobun-observed-update-result.json"))
     const obs = JSON.parse(obsRaw) as { transaction_id?: unknown }
     const txId = typeof obs.transaction_id === "string" ? obs.transaction_id.trim() : ""
     if (!txId || !/^[A-Za-z0-9._-]+$/.test(txId)) return null
 
-    const resRaw = readFn(join(channelDir, `.electrobun-update-${txId}.result.json`))
+    const resRaw = readFn(winPath.join(channelDir, `.electrobun-update-${txId}.result.json`))
     const res = JSON.parse(resRaw) as {
       success?: unknown
       version?: unknown

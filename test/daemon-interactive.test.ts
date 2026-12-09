@@ -1194,4 +1194,114 @@ describe("Fase 0 — daemon interaktif untuk Desktop", () => {
       provider.close()
     }
   })
+
+  test("pengaturan model, workMode, dan permissionMode melekat per sesi dan tidak bocor saat pindah atau restart daemon", async () => {
+    const { dir, home } = workspace()
+    isolateHome(home)
+    const provider = startFakeProvider([
+      { kind: "text", text: "Balasan sesi A" },
+      { kind: "text", text: "Balasan sesi B" },
+    ])
+    writeProvider(home, provider.baseUrl)
+
+    const connectTo = async (ep: {
+      host: string
+      port: number
+      bootstrap: string
+      incarnation: string
+    }) => {
+      const cap = issueCapabilityFromEndpoint(ep, {
+        scopes: ["subscribe", "read:session", "control:session", "approve", "admin"],
+        who: "desktop",
+      })
+      return DaemonClient.connect({
+        target: { host: ep.host, port: ep.port },
+        capability: cap,
+        consumer: "desktop",
+      })
+    }
+
+    const started = await startDaemonHostedRuntime({ sub: [], getArg: noArg, cwd: dir })
+    const ep = readEndpoint(dir)!
+    let client = await connectTo(ep)
+    let sidA = ""
+    let sidB = ""
+
+    try {
+      // 1. Sesi A: set model gpt-4o, mode BUILD, permission ask, lalu jalankan 1 turn agar tersimpan ke SQLite.
+      const openA = await client.interactive("session.open", { createNew: true })
+      expect(openA.ok).toBe(true)
+      sidA = (openA.result as { sid: string }).sid
+      await client.interactive("model.set", { sid: sidA, model: "fake::gpt-4o" })
+      await client.interactive("mode.set", { sid: sidA, workMode: "BUILD", permissionMode: "ask" })
+      const turnA = await client.interactive("turn.submit", { sid: sidA, prompt: "pesan A" })
+      expect(turnA.ok).toBe(true)
+      await waitUntil(() => {
+        const s = started.host.telemetry
+        void s
+        return true
+      })
+      // Tunggu sampai turn A selesai.
+      for (let i = 0; i < 80; i++) {
+        const st = await client.control("session.status", { sid: sidA }, `st-a-${i}`)
+        if (st.ok && (st.result as { runStatus?: string | null })?.runStatus !== "RUNNING") {
+          break
+        }
+        await Bun.sleep(40)
+      }
+
+      // 2. Sesi B: ganti ke gpt-4o-mini, DISCUSS, unrestricted.
+      const openB = await client.interactive("session.open", { createNew: true })
+      expect(openB.ok).toBe(true)
+      sidB = (openB.result as { sid: string }).sid
+      expect(sidB).not.toBe(sidA)
+      await client.interactive("model.set", { sid: sidB, model: "fake::gpt-4o-mini" })
+      await client.interactive("mode.set", {
+        sid: sidB,
+        workMode: "DISCUSS",
+        permissionMode: "unrestricted",
+      })
+
+      // 3. Pindah balik ke Sesi A: tidak boleh ketimpa pilihan Sesi B!
+      const backA = await client.interactive("session.open", { sid: sidA })
+      expect(backA.ok).toBe(true)
+      expect(backA.result).toMatchObject({
+        sid: sidA,
+        model: "fake::gpt-4o",
+        workMode: "BUILD",
+        permissionMode: "ask",
+      })
+
+      // 4. Pindah ke Sesi B: tetap mempertahankan setelan Sesi B!
+      const backB = await client.interactive("session.open", { sid: sidB })
+      expect(backB.ok).toBe(true)
+      expect(backB.result).toMatchObject({
+        sid: sidB,
+        model: "fake::gpt-4o-mini",
+        workMode: "DISCUSS",
+        permissionMode: "unrestricted",
+      })
+    } finally {
+      client.close()
+      await started.host.shutdown("test-per-session-1")
+    }
+
+    // 5. Restart daemon penuh & resume Sesi A dari SQLite: model + workMode + permissionMode pulih utuh.
+    const restarted = await startDaemonHostedRuntime({ sub: [], getArg: noArg, cwd: dir })
+    client = await connectTo(readEndpoint(dir)!)
+    try {
+      const resumedA = await client.interactive("session.open", { resumeId: sidA })
+      expect(resumedA.ok).toBe(true)
+      expect(resumedA.result).toMatchObject({
+        sid: sidA,
+        model: "fake::gpt-4o",
+        workMode: "BUILD",
+        permissionMode: "ask",
+      })
+    } finally {
+      client.close()
+      await restarted.host.shutdown("test-per-session-2")
+      provider.close()
+    }
+  })
 })

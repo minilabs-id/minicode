@@ -1057,4 +1057,62 @@ describe("DURABILITY — tabel kontrak fase lanjut", () => {
     expect(DURABILITY["approval.settled"]).toEqual({ durable: true, replayable: true })
     expect(DURABILITY["context.compacted"]).toEqual({ durable: true, replayable: true })
   })
+
+  test("narasi antar-step sebelum step:started & saat gagal/batal disimpan ke model.completed durable tanpa membocorkan attempt invalidated", () => {
+    const bus = fakeBus()
+    const a = createPresentationAdapter(bus, { sessionId: "s-mid" })
+    const events = collect(a)
+    bus.emit("turn:started", { turn: 1 })
+    bus.emit("provider:extension", {
+      kind: "minicode:attempt",
+      data: { phase: "started", attemptId: 1 },
+    })
+    bus.emit("provider:text", { text: "SALAH" })
+    bus.emit("provider:extension", {
+      kind: "minicode:attempt",
+      data: { phase: "invalidated", attemptId: 1, hadVisibleOutput: true },
+    })
+    bus.emit("provider:extension", {
+      kind: "minicode:attempt",
+      data: { phase: "started", attemptId: 2 },
+    })
+    bus.emit("provider:text", { text: "Langkah 1: cek konfigurasi." })
+    bus.emit("provider:extension", {
+      kind: "minicode:attempt",
+      data: { phase: "completed", attemptId: 2 },
+    })
+    bus.emit("step:started", { step: { index: 0 } })
+    bus.emit("execution:started", {
+      execution: { call: { id: "c1", name: "read_file", args: { path: "a.ts" } } },
+    })
+    bus.emit("execution:completed", {
+      execution: {
+        call: { id: "c1", name: "read_file", args: { path: "a.ts" } },
+        result: { isError: false, content: "ok" },
+      },
+    })
+    bus.emit("provider:text", { text: "Jawaban akhir." })
+    bus.emit("turn:completed", { result: { finalText: "Jawaban akhir." } })
+
+    const completedTexts = events
+      .filter(
+        (e): e is Extract<typeof e, { type: "model.completed" }> => e.type === "model.completed",
+      )
+      .map((e) => ({ stepId: e.stepId, text: e.text }))
+    expect(completedTexts).toEqual([
+      { stepId: 0, text: "Langkah 1: cek konfigurasi." },
+      { stepId: undefined, text: "Jawaban akhir." },
+    ])
+
+    // Saat turn gagal/dibatalkan di tengah step, narasi yang sempat mengalir juga ikut diselamatkan.
+    bus.emit("turn:started", { turn: 2 })
+    bus.emit("provider:text", { text: "Narasi sebelum batal." })
+    a.noteRunSettled(new Error("aborted"), { aborted: true, parentAborted: true })
+    const turn2Completed = events.filter(
+      (e): e is Extract<typeof e, { type: "model.completed" }> =>
+        e.type === "model.completed" && e.turnId === 2,
+    )
+    expect(turn2Completed.map((e) => e.text)).toEqual(["Narasi sebelum batal."])
+    a.dispose()
+  })
 })

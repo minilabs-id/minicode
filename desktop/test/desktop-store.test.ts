@@ -562,7 +562,8 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain("modelSearchOpen = !modelSearchOpen")
     expect(mainTs).toContain("modelFilterQuery = \"\"")
     expect(mainTs).toContain('renderSettingsPane("models", true)')
-    expect(mainTs).toContain("Number(b.active) - Number(a.active)")
+    expect(mainTs).toContain('id="model-active-pinned"')
+    expect(mainTs).toContain("a.provider.localeCompare(b.provider)")
     expect(mainTs).toContain("contextWindowTokens")
     expect(mainTs).toContain("reasoningOptions")
     expect(mainTs).toContain('action: "model.reasoning"')
@@ -2231,5 +2232,64 @@ describe("Rekap tool & footer turn tunggal", () => {
     setStreamPhase(s3, "live")
     hydrateFromSessionState(s3, makeDto())
     assertExpected(s3)
+  })
+
+  test("replay event model.completed per-step menjaga narasi antar-step meski dto.messages kosong (terkompaksi)", () => {
+    const st = createInitialDesktopStore()
+    resetForReplay(st, "replay", "sid-compacted")
+    applyReplayBatchToStore(st, [
+      { seq: 1, provenance: "REPLAY", event: { type: "user.message", turnId: 0, ts: 1000, text: "audit kode" } },
+      { seq: 2, provenance: "REPLAY", event: { type: "turn.started", turnId: 0, ts: 1001 } },
+      { seq: 3, provenance: "REPLAY", event: { type: "model.completed", turnId: 0, stepId: 0, ts: 1005, text: "Saya cek berkas utama dulu.", truncated: false } },
+      { seq: 4, provenance: "REPLAY", event: { type: "step.started", turnId: 0, step: 0, ts: 1006 } },
+      { seq: 5, provenance: "REPLAY", event: { type: "tool.started", turnId: 0, ts: 1007, toolCallId: "tc-1", identity: { origin: "builtin", name: "read_file", qualified: "read_file" }, argsSummary: { target: "src/app.ts" } } },
+      { seq: 6, provenance: "REPLAY", event: { type: "tool.completed", turnId: 0, ts: 1010, toolCallId: "tc-1", durationMs: 3, summary: "ok" } },
+      { seq: 7, provenance: "REPLAY", event: { type: "model.completed", turnId: 0, ts: 1020, text: "Selesai diaudit.", truncated: false } },
+      { seq: 8, provenance: "REPLAY", event: { type: "turn.completed", turnId: 0, ts: 1021, summary: { durationMs: 20 } } },
+    ])
+    setStreamPhase(st, "live")
+
+    expect(st.turns).toHaveLength(1)
+    expect(st.turns[0]!.segments.map((s) => s.kind)).toEqual(["text", "tools", "text"])
+    expect((st.turns[0]!.segments[0] as { text: string }).text).toBe("Saya cek berkas utama dulu.")
+    expect((st.turns[0]!.segments[2] as { text: string }).text).toBe("Selesai diaudit.")
+  })
+
+  test("pushOptimisticUserTurn menyalakan runState RUNNING optimistik & dropOptimisticUserTurn mengembalikannya", () => {
+    const st = createInitialDesktopStore()
+    st.live = {
+      sid: "s-opt",
+      cwd: "/repo",
+      workMode: "DISCUSS",
+      permissionMode: "auto",
+      model: "fake::m",
+      contextTokens: 0,
+      contextWindow: 0,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      runState: { runId: null, status: null },
+      toolsCount: 0,
+      openApprovals: [],
+      openAsks: [],
+      startupNotices: [],
+    }
+    pushOptimisticUserTurn(st, "halo cepat")
+    expect(st.live.runState.status).toBe("RUNNING")
+    expect(st.live.runState.runId).toBeNull()
+
+    dropOptimisticUserTurn(st)
+    expect(st.turns).toHaveLength(0)
+    expect(st.live.runState.status).toBeNull()
+  })
+
+  test("pemilih model memiliki 1 kartu aktif ter-pin di atas, sorotan lebih cerah, dan tanpa jitter ke atas saat diklik", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
+    expect(mainTs).toContain('id="model-active-pinned"')
+    expect(mainTs).toContain("model-pinned-card")
+    expect(mainTs).not.toContain("Number(b.active) - Number(a.active)")
+    expect(mainTs).toContain("paintModels(false)")
+    expect(css).toContain(".model-pinned-card")
+    expect(css).toContain(".model-entry.active")
+    expect(css).toContain(".model-option.active .model-option-text strong")
   })
 })

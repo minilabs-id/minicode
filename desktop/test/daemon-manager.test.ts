@@ -684,4 +684,62 @@ describe("DaemonManager — background daemon lifecycle", () => {
       mgr.disconnect()
     }
   })
+
+  test("auto-reap mematikan daemon proyek lama yang idle segera setelah pindah proyek (tanpa menunggu 15 menit)", async () => {
+    const { dir, home } = makeEnv()
+    const repoA = join(dir, "reap-a")
+    const repoB = join(dir, "reap-b")
+    mkdirSync(repoA, { recursive: true })
+    mkdirSync(repoB, { recursive: true })
+    const provider = startFakeProvider([{ kind: "text", text: "ok" }])
+    writeFileSync(
+      join(home, ".minicode", "config.json"),
+      JSON.stringify({
+        providers: [{ id: "fake", baseUrl: provider.baseUrl, apiKey: "sk-test", models: ["gpt-4o-mini"] }],
+      }),
+      "utf8",
+    )
+
+    const mgr = new DaemonManager(
+      {
+        daemonStatus: () => {},
+        streamReset: () => {},
+        domainEvent: () => {},
+        streamPhase: () => {},
+        liveDelta: () => {},
+        approvalRequested: () => {},
+        askRequested: () => {},
+      },
+      repoA,
+      { pooledIdleReapMs: 120 },
+    )
+
+    try {
+      await mgr.openWorkspaceAndSession({ cwd: repoA })
+      expect((await probeDaemon(repoA, 300)).alive).toBe(true)
+
+      await mgr.openWorkspaceAndSession({ cwd: repoB })
+      expect((await probeDaemon(repoB, 300)).alive).toBe(true)
+
+      // Proyek repoA idle (tanpa turn & tanpa skrip latar): harus langsung dimatikan segera setelah grace.
+      const deadDeadline = Date.now() + 5_000
+      let repoAAlive = true
+      while (Date.now() < deadDeadline) {
+        if (!(await probeDaemon(repoA, 200)).alive) {
+          repoAAlive = false
+          break
+        }
+        await Bun.sleep(50)
+      }
+      expect(repoAAlive).toBe(false)
+      expect((await probeDaemon(repoB, 300)).alive).toBe(true)
+    } finally {
+      try {
+        await mgr.openWorkspaceAndSession({ cwd: repoB })
+        await mgr.stopBackgroundDaemon()
+      } catch {}
+      mgr.disconnect()
+      provider.close()
+    }
+  })
 })

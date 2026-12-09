@@ -55,6 +55,8 @@ const REQUIRED: Record<string, string[]> = {
     "parent_run_id",
     "writer_epoch",
     "default_thread_id",
+    "model",
+    "permission_mode",
   ],
   messages: [
     "toolCallId",

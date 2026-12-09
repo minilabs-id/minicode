@@ -1067,6 +1067,37 @@ body {
   contain-intrinsic-size: auto 160px;
 }
 
+/* Turn terbaru selalu diukur utuh (tanpa estimasi 160px) agar scroll bawah pas. */
+.turn:nth-last-child(-n + 16) {
+  content-visibility: visible;
+  contain-intrinsic-size: none;
+}
+
+.transcript-history-more {
+  display: flex;
+  justify-content: center;
+  margin-bottom: var(--space-4);
+}
+
+.transcript-load-more-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: none;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--ease-snap), color var(--ease-snap);
+}
+
+.transcript-load-more-btn:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text-strong);
+}
+
 .welcome-empty {
   margin-top: clamp(12px, 8vh, 72px);
   padding: clamp(16px, 3cqi, 24px) 0;
@@ -2953,6 +2984,39 @@ body {
 }
 
 
+.model-active-pinned {
+  margin-bottom: 10px;
+}
+
+.model-pinned-card {
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  padding: 9px 11px;
+}
+
+.model-pinned-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.model-pinned-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.model-pinned-card .model-option {
+  padding: 2px 0;
+  cursor: default;
+}
+
 .model-list {
   display: flex;
   flex-direction: column;
@@ -2961,8 +3025,14 @@ body {
 
 .model-entry {
   min-width: 0;
-  padding: 2px 0 6px;
+  padding: 2px 8px 6px;
+  border-radius: 8px;
   border-bottom: 1px solid var(--surface-2);
+  transition: background var(--ease-snap);
+}
+
+.model-entry.active {
+  background: color-mix(in srgb, var(--accent) 15%, var(--surface));
 }
 
 .model-option {
@@ -3000,7 +3070,11 @@ body {
   font-weight: 500;
 }
 
-.model-option.active .model-option-text strong,
+.model-option.active .model-option-text strong {
+  color: #ffffff;
+  font-weight: 600;
+}
+
 .model-option:hover .model-option-text strong,
 .model-option.focused .model-option-text strong {
   color: var(--text-strong);
@@ -3014,6 +3088,11 @@ body {
   min-width: 0;
   color: var(--faint);
   font-size: 11.5px;
+}
+
+.model-option.active .model-provider-row,
+.model-option.active .model-context {
+  color: var(--text);
 }
 
 .model-provider-name {
@@ -3039,6 +3118,10 @@ body {
   flex: 0 0 auto;
   color: var(--text-strong);
   font-size: 14px;
+}
+
+.model-option.active > .bi-icon {
+  color: var(--accent);
 }
 
 .model-option-meta {

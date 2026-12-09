@@ -584,6 +584,12 @@ export function pushOptimisticUserTurn(state: DesktopStoreState, prompt: string)
   if (existing) {
     existing.userPrompt = prompt
     existing.revision++
+    if (state.live && state.live.runState.status !== "RUNNING") {
+      state.live = {
+        ...state.live,
+        runState: { runId: null, status: "RUNNING", startedAt: existing.startedAt },
+      }
+    }
     return existing
   }
   const idx = getTurnIndex(state)
@@ -592,6 +598,12 @@ export function pushOptimisticUserTurn(state: DesktopStoreState, prompt: string)
   state.turns.push(turn)
   idx.byId.set(turn.turnId, turn)
   idx.len = state.turns.length
+  if (state.live && state.live.runState.status !== "RUNNING") {
+    state.live = {
+      ...state.live,
+      runState: { runId: null, status: "RUNNING", startedAt: turn.startedAt },
+    }
+  }
   return turn
 }
 
@@ -599,6 +611,12 @@ export function pushOptimisticUserTurn(state: DesktopStoreState, prompt: string)
 export function dropOptimisticUserTurn(state: DesktopStoreState): void {
   state.turns = state.turns.filter((t) => !t.optimistic)
   turnIndexByState.delete(state)
+  if (state.live?.runState.status === "RUNNING" && state.live.runState.runId === null) {
+    state.live = {
+      ...state.live,
+      runState: { runId: null, status: null },
+    }
+  }
 }
 
 /** True bila turn sudah menghasilkan kerja nyata (narasi, thinking, atau tool) yang patut dipertahankan. */

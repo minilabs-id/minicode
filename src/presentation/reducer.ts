@@ -780,7 +780,12 @@ export function reduce(
       }
       case "model.completed": {
         ensureTurn(state, event.sessionId, event.turnId, seq, event.ts)
-        const id = conversationKey(event.sessionId, event.turnId, "assistant")
+        const baseId = conversationKey(event.sessionId, event.turnId, "assistant")
+        const isStepNarrative =
+          typeof event.stepId === "number" &&
+          Number.isSafeInteger(event.stepId) &&
+          event.stepId >= 0
+        const id = isStepNarrative ? `${baseId}:step:${event.stepId}` : baseId
         const entry: ConversationEntry = {
           kind: "message",
           id,
@@ -798,19 +803,21 @@ export function reduce(
           state.conversation.push(entry)
           addOrder(state, "message", id, seq)
         }
-        const resultId = `${event.sessionId}:${event.turnId}:result`
-        const result: ResultEntry = {
-          kind: "result",
-          resultId,
-          seq,
-          sessionId: event.sessionId,
-          turnId: event.turnId,
-          status: "completed",
-          summary: event.text,
-          ...(event.expandRef ? { expandRef: { ...event.expandRef } } : {}),
+        if (!isStepNarrative) {
+          const resultId = `${event.sessionId}:${event.turnId}:result`
+          const result: ResultEntry = {
+            kind: "result",
+            resultId,
+            seq,
+            sessionId: event.sessionId,
+            turnId: event.turnId,
+            status: "completed",
+            summary: event.text,
+            ...(event.expandRef ? { expandRef: { ...event.expandRef } } : {}),
+          }
+          state.results.set(resultId, result)
+          addOrder(state, "result", resultId, seq)
         }
-        state.results.set(resultId, result)
-        addOrder(state, "result", resultId, seq)
         return state
       }
       case "reasoning.completed": {

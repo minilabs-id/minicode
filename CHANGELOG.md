@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.80.2] - 2026-12-09
+
+### Fixed — Desktop scroll anchoring, multi-step narratives, per-session settings, & daemon lifecycle
+- **Transcript bottom scroll & DOM windowing (`desktop/src/mainview/index.ts`, `styles.css`):** Window initial DOM rendering to the latest 14 turns (with an earlier-turns loader above), exempt recent turns from `content-visibility: auto` 160px intrinsic-size mis-estimation, and pin initial/switch scroll to the bottom across layout stabilization frames so switching sessions always lands at the latest message until the user scrolls up.
+- **Durable intermediate narratives (`src/presentation/adapter.ts`, `events.ts`, `reducer.ts`, `persistence.ts`):** Flush streamed step text (`provider:text`) as durable `model.completed` (`stepId`) before `step.started` and on `noteRunSettled` (with invalidated-attempt rollback) so multi-step narratives before tool calls survive context compaction, session switching, and interrupted/failed turns.
+- **Responsive prompt submission (`desktop/src/mainview/store.ts`, `index.ts`, `cli/setup.ts`):** Optimistically toggle the Start/Stop control to Stop immediately upon prompt submission (with safe rollback and deferred-stop support), and launch `captureBeforeTurn` (`beginTurnSnapshot`) asynchronously so `turn:started` and LLM streaming do not stall behind shadow-git snapshots.
+- **Faster session/project switching (`desktop/src/bun/daemon-manager.ts`, `src/daemon/feed.ts`):** Cache cross-project session snapshots keyed by DB/WAL/lease file stamps, cache intra-project `workspace.meta` and `session.listAll` results across switches, and raise `REPLAY_PAGE_LIMIT` to 800.
+- **Fast idle daemon cleanup (`desktop/src/bun/daemon-manager.ts`, `src/daemon/launcher.ts`, `control.ts`, `cli/commands/daemon-interactive.ts`):** Reap inactive pooled workspace daemons after 3s unless a turn (`RUNNING`), background script (`backgroundJobs > 0`), or autonomous scheduler is active, lower `DEFAULT_AUTO_DAEMON_IDLE_MS` to 20s, and auto-upgrade stale mismatched daemons (`restartOutdatedIfIdle: true`).
+- **Per-session model & mode isolation (`src/session/db/schema.ts`, `persistence.ts`, `cli/setup.ts`, `daemon.ts`, `daemon-interactive.ts`):** Persist `model` and `permission_mode` alongside `work_mode` per session in SQLite, restore each session's saved settings on switch/resume, and stop `syncExternalConfigIfChanged` from overwriting other mounted sessions with global `lastModel`.
+- **Stable model picker (`desktop/src/mainview/index.ts`, `styles.css`):** Pin one active-model card at the top of the model selector, keep the main list stably ordered without click jitter/scroll-to-top, and brighten active model highlighting.
+- **Cross-platform update lock helper (`desktop/src/bun/win-update-locks.ts`):** Use `node:path`'s `win32` helpers for Windows path resolution/checks so `daemon-manager.test.ts` passes on Linux CI runners as well as Windows.
+
 ## [0.80.1] - 2026-12-09
 
 ### Fixed — Desktop Windows auto-update swap lock & failure reporting

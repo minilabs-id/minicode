@@ -539,10 +539,14 @@ export function createPresentationAdapter(
   let turnStartTs = opts.initialTurnStartTs ?? 0
   let turnSummaryProvider: TurnSummaryProvider | undefined
   let currentStep = 0
+  let stepText = ""
+  let stepTextTruncated = false
   let reasoningText = ""
   let reasoningTruncated = false
   let activeProviderAttempt: {
     id: number
+    stepTextLength: number
+    stepTextTruncated: boolean
     reasoningLength: number
     reasoningTruncated: boolean
   } | null = null
@@ -626,6 +630,22 @@ export function createPresentationAdapter(
     idx: 0,
     kind: "reasoning",
   })
+  const flushStepNarrative = (stepId: number): void => {
+    if (!stepText) return
+    const text = stepText
+    const truncated = stepTextTruncated
+    stepText = ""
+    stepTextTruncated = false
+    if (!text.trim()) return
+    publish({
+      ...base(currentTurn),
+      type: "model.completed",
+      turnId: currentTurn,
+      stepId,
+      text,
+      truncated,
+    })
+  }
   const finishReasoning = (): void => {
     if (!reasoningText) return
     const ref = reasoningRef()
@@ -1027,6 +1047,8 @@ export function createPresentationAdapter(
     if (reuseCurrentTurnOnNextStart && hasStartedTurn) {
       reuseCurrentTurnOnNextStart = false
       currentStep = 0
+      stepText = ""
+      stepTextTruncated = false
       reasoningText = ""
       reasoningTruncated = false
       activeProviderAttempt = null
@@ -1043,6 +1065,8 @@ export function createPresentationAdapter(
       currentTurn = reported !== undefined && reported > currentTurn ? reported : currentTurn + 1
     }
     currentStep = 0
+    stepText = ""
+    stepTextTruncated = false
     reasoningText = ""
     reasoningTruncated = false
     activeProviderAttempt = null
@@ -1058,6 +1082,8 @@ export function createPresentationAdapter(
 
   sub("turn:completed", (e: { result?: unknown }) => {
     reuseCurrentTurnOnNextStart = false
+    stepText = ""
+    stepTextTruncated = false
     const r = (e?.result ?? {}) as { finalText?: unknown }
     const text = typeof r.finalText === "string" ? r.finalText : ""
     finishReasoning()
@@ -1090,6 +1116,9 @@ export function createPresentationAdapter(
   sub("step:started", (e: { step?: { index?: unknown; total?: unknown } }) => {
     if (typeof e?.step?.index !== "number") return
     currentStep = e.step.index
+    // Simpan narasi model step ini ke store durable SEBELUM tool berjalan agar
+    // narasi antar-step tidak hilang setelah kompaksi atau saat pindah sesi.
+    flushStepNarrative(currentStep)
     // Kernel hanya membawa `index` (0-based). `total` dibaca apa adanya bila
     // suatu jalur menyediakannya; absen = UI tampilkan "step N" tanpa pecahan.
     // Event DURABLE: seq naik → cache snapshot UI ter-invalidasi saat step baru.
@@ -1390,6 +1419,13 @@ export function createPresentationAdapter(
 
   sub("provider:text", (e: { text?: unknown }) => {
     if (typeof e?.text !== "string" || !e.text) return
+    if (stepText.length < MAX_SECTION_CHARS) {
+      const remaining = MAX_SECTION_CHARS - stepText.length
+      stepText += e.text.slice(0, remaining)
+      if (e.text.length > remaining) stepTextTruncated = true
+    } else {
+      stepTextTruncated = true
+    }
     publish({
       ...base(currentTurn),
       type: "model.delta",
@@ -1518,12 +1554,16 @@ export function createPresentationAdapter(
         if (data.phase === "started") {
           activeProviderAttempt = {
             id: data.attemptId,
+            stepTextLength: stepText.length,
+            stepTextTruncated,
             reasoningLength: reasoningText.length,
             reasoningTruncated,
           }
         } else if (activeProviderAttempt?.id === data.attemptId && data.phase === "completed") {
           activeProviderAttempt = null
         } else if (activeProviderAttempt?.id === data.attemptId && data.phase === "invalidated") {
+          stepText = stepText.slice(0, activeProviderAttempt.stepTextLength)
+          stepTextTruncated = activeProviderAttempt.stepTextTruncated
           reasoningText = reasoningText.slice(0, activeProviderAttempt.reasoningLength)
           reasoningTruncated = activeProviderAttempt.reasoningTruncated
           activeProviderAttempt = null
@@ -1780,6 +1820,7 @@ export function createPresentationAdapter(
     reuseCurrentTurnOnNextStart = false
     try {
       diag.turnsSettled++
+      flushStepNarrative(currentStep)
       const kind = (error as { kind?: unknown } | null)?.kind
       if (info.parentAborted) {
         cascadeOpenTools("parent-aborted")

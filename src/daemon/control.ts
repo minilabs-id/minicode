@@ -20,6 +20,10 @@ export interface HostedSessionInfo {
   presentationHead: number
   /** WorkMode efektif sesi yang di-host (bila diketahui). */
   workMode?: "DISCUSS" | "BUILD"
+  /** Jumlah background job / skrip yang masih berjalan di sesi ini. */
+  backgroundJobs?: number
+  /** True bila autonomous scheduler pada sesi ini sedang aktif. */
+  schedulerActive?: boolean
   /** Hasil recovery run terakhir yang durable; operator membedakan LIVE vs
    * reconstructed/interrupted tanpa baca log. Absen = belum ada run. */
   recoveryStatus?: string | null

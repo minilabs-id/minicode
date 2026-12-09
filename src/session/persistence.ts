@@ -419,7 +419,11 @@ function isValidEventShape(value: Record<string, unknown>): boolean {
     case "reasoning.delta":
       return isStr("delta") && validAttemptId
     case "model.completed":
-      return isStr("text")
+      return (
+        isStr("text") &&
+        (value.stepId === undefined ||
+          (Number.isSafeInteger(value.stepId) && (value.stepId as number) >= 0))
+      )
     case "reasoning.completed": {
       // ReasoningCompletedEvent menyimpan `{ truncated, expandRef }` tanpa `text`.
       // Menyatukannya dengan `model.completed` dulu menolak seluruh baris
@@ -939,6 +943,8 @@ export async function saveSession(
     expectedEpoch?: number
     runId?: string
     workMode?: "DISCUSS" | "EXECUTE"
+    model?: string
+    permissionMode?: string
     turnOrdinal?: number
   },
 ) {
@@ -964,8 +970,18 @@ export async function saveSession(
         // P2.2: upsert MEMPERTAHANKAN writer_epoch. INSERT OR REPLACE menghapus
         // lalu menyisipkan ulang (epoch kembali 0!) — dilarang untuk baris sesi.
         db.prepare(
-          "INSERT INTO sessions (id, created_at, updated_at, cwd, system, writer_epoch, work_mode) VALUES (?, ?, ?, ?, ?, COALESCE((SELECT writer_epoch FROM sessions WHERE id = ?), 0), ?) ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at, cwd = CASE WHEN excluded.cwd = '' THEN sessions.cwd ELSE excluded.cwd END, system = CASE WHEN excluded.system = '' THEN sessions.system ELSE excluded.system END, work_mode = COALESCE(excluded.work_mode, sessions.work_mode)",
-        ).run(id, createdAt, now, cwd ?? "", system ?? "", id, opts?.workMode ?? null)
+          "INSERT INTO sessions (id, created_at, updated_at, cwd, system, writer_epoch, work_mode, model, permission_mode) VALUES (?, ?, ?, ?, ?, COALESCE((SELECT writer_epoch FROM sessions WHERE id = ?), 0), ?, ?, ?) ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at, cwd = CASE WHEN excluded.cwd = '' THEN sessions.cwd ELSE excluded.cwd END, system = CASE WHEN excluded.system = '' THEN sessions.system ELSE excluded.system END, work_mode = COALESCE(excluded.work_mode, sessions.work_mode), model = COALESCE(excluded.model, sessions.model), permission_mode = COALESCE(excluded.permission_mode, sessions.permission_mode)",
+        ).run(
+          id,
+          createdAt,
+          now,
+          cwd ?? "",
+          system ?? "",
+          id,
+          opts?.workMode ?? null,
+          opts?.model ?? null,
+          opts?.permissionMode ?? null,
+        )
         // P2.4: histori dimiliki default Thread — ensure atomik dalam txn yang
         // sama (sesi + thread tak pernah terpisah; tak ada sesi threadless yang
         // durable). Backfill NULL aditif; archived menolak tulis (dorman).
@@ -1541,6 +1557,77 @@ export function saveSessionWorkMode(
     if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, id, opts.expectedEpoch)
     db.prepare("UPDATE sessions SET work_mode = ?, updated_at = ? WHERE id = ?").run(
       workMode,
+      Date.now(),
+      id,
+    )
+  })
+}
+
+export function loadSessionModel(id: string, cwd?: string): string | undefined {
+  const db = open(cwd)
+  try {
+    const row = db.prepare("SELECT model FROM sessions WHERE id = ?").get(id) as {
+      model?: string | null
+    } | null
+    const val = typeof row?.model === "string" ? row.model.trim() : ""
+    return val || undefined
+  } finally {
+    db.close()
+  }
+}
+
+export function saveSessionModel(
+  id: string,
+  model: string,
+  cwd?: string,
+  opts?: { expectedEpoch?: number },
+): void {
+  const clean = model.trim()
+  if (!clean) return
+  withSessionRetryTxn(cwd, "saveSessionModel", (db) => {
+    const existing = db.prepare("SELECT id FROM sessions WHERE id = ?").get(id) as {
+      id: string
+    } | null
+    if (!existing) return
+    if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, id, opts.expectedEpoch)
+    db.prepare("UPDATE sessions SET model = ?, updated_at = ? WHERE id = ?").run(
+      clean,
+      Date.now(),
+      id,
+    )
+  })
+}
+
+export function loadSessionPermissionMode(id: string, cwd?: string): string | undefined {
+  const db = open(cwd)
+  try {
+    const row = db.prepare("SELECT permission_mode FROM sessions WHERE id = ?").get(id) as {
+      permission_mode?: string | null
+    } | null
+    const val =
+      typeof row?.permission_mode === "string" ? row.permission_mode.trim().toLowerCase() : ""
+    return val || undefined
+  } finally {
+    db.close()
+  }
+}
+
+export function saveSessionPermissionMode(
+  id: string,
+  permissionMode: string,
+  cwd?: string,
+  opts?: { expectedEpoch?: number },
+): void {
+  const clean = permissionMode.trim().toLowerCase()
+  if (!clean) return
+  withSessionRetryTxn(cwd, "saveSessionPermissionMode", (db) => {
+    const existing = db.prepare("SELECT id FROM sessions WHERE id = ?").get(id) as {
+      id: string
+    } | null
+    if (!existing) return
+    if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, id, opts.expectedEpoch)
+    db.prepare("UPDATE sessions SET permission_mode = ?, updated_at = ? WHERE id = ?").run(
+      clean,
       Date.now(),
       id,
     )
@@ -4295,18 +4382,20 @@ export async function branchSession(
   const runTxn = () => {
     if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, dstId, opts.expectedEpoch)
     const src = db
-      .prepare("SELECT cwd, system, work_mode FROM sessions WHERE id = ?")
+      .prepare("SELECT cwd, system, work_mode, model, permission_mode FROM sessions WHERE id = ?")
       .get(srcId) as {
       cwd: string
       system: string
       work_mode: string | null
+      model: string | null
+      permission_mode: string | null
     } | null
     if (!src) throw new Error(`session not found: ${srcId}`)
     if (db.prepare("SELECT id FROM sessions WHERE id = ?").get(dstId))
       throw new Error(`branch destination already exists: ${dstId}`)
     db.prepare(
-      "INSERT INTO sessions (id, created_at, updated_at, cwd, system, work_mode) VALUES (?, ?, ?, ?, ?, ?)",
-    ).run(dstId, now, now, src.cwd, src.system, src.work_mode)
+      "INSERT INTO sessions (id, created_at, updated_at, cwd, system, work_mode, model, permission_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(dstId, now, now, src.cwd, src.system, src.work_mode, src.model, src.permission_mode)
     // P2.2: cabang = garis otoritas BARU. Epoch sumber tak diwarisi (0):
     // penulis cabang mulai dari generasi awal domainnya sendiri.
     db.prepare("UPDATE sessions SET writer_epoch = 0, updated_at = ? WHERE id = ?").run(now, dstId)
