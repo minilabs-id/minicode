@@ -20,11 +20,16 @@ export interface BrowserWindowOptions {
   titleBarStyle?: string
   renderer?: string
   sandbox?: boolean
+  navigationRules?: string
   rpc?: unknown
 }
 
 export class BrowserWindow {
   readonly ptr?: unknown
+  readonly webview: {
+    on(name: "will-navigate", handler: (event: unknown) => void): void
+    setNavigationRules(rules: string[]): void
+  }
   constructor(options: BrowserWindowOptions)
   setTitle(title: string): void | Promise<void>
   isMaximized(): boolean

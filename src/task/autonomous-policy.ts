@@ -403,7 +403,11 @@ export const AUTONOMOUS_TOOL_NAMES: readonly string[] = CONTRACT_AUTONOMOUS_TOOL
 
 // ── the ledger ───────────────────────────────────────────────────────────────
 
-export type AutonomousDenialReason = "OUT_OF_SCOPE" | "UNKNOWN_TOOL" | "NOT_AUTONOMOUS"
+export type AutonomousDenialReason =
+  | "OUT_OF_SCOPE"
+  | "UNKNOWN_TOOL"
+  | "NOT_AUTONOMOUS"
+  | "SANDBOX_UNAVAILABLE"
 
 /**
  * [PHASE 6S] Per-execution record of every denial.

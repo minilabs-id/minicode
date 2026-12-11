@@ -618,9 +618,24 @@ export const lspRenameTool: Tool = {
           written.push({ real: b.real, text: b.text })
         }
       } catch (e) {
-        // Rollback best-effort: kegagalan restore tak boleh menimpa error
-        // asli yang lebih informatif bagi pemanggil.
-        for (const w of written) await atomicWriteText(w.real, w.text).catch(() => {})
+        // Rollback best-effort, tapi kegagalannya HARUS terlihat: workspace
+        // setengah-rename tidak boleh dilaporkan seolah pulih sepenuhnya.
+        const rollbackFailures: string[] = []
+        for (const w of written) {
+          try {
+            await atomicWriteText(w.real, w.text)
+          } catch (rollbackError) {
+            rollbackFailures.push(
+              `${w.real}: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+            )
+          }
+        }
+        if (rollbackFailures.length > 0) {
+          const detail = e instanceof Error ? e.message : String(e)
+          throw new Error(
+            `${detail}\n\n[rollback gagal] file berikut mungkin masih berisi rename parsial; pulihkan manual:\n${rollbackFailures.join("\n")}`,
+          )
+        }
         throw e
       }
       return `renamed ${String(symbol ?? "symbol")} -> ${next} in ${batches.length} file(s), ${totalEdits} edit(s)`

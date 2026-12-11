@@ -128,8 +128,8 @@ describe("parent DISCUSS — child juga read-only", () => {
   })
 })
 
-describe("tanpa WorkMode induk — kompatibilitas perilaku lama", () => {
-  test("default (tanpa setSubAgentWorkMode) → child workMode EXECUTE, tools penuh", async () => {
+describe("tanpa WorkMode induk — fail-closed DISCUSS", () => {
+  test("default (tanpa setSubAgentWorkMode) → child workMode DISCUSS, tools read-only", async () => {
     const restore = providerEnv()
     const dir = tmpRoot()
     dirs.push(dir)
@@ -137,15 +137,15 @@ describe("tanpa WorkMode induk — kompatibilitas perilaku lama", () => {
     todoSession.id = "p-wm-none"
     const seen: SubAgentSpec[] = []
     setSubAgentSessionFactory(fakeFactory(seen))
-    // TIDAK memanggil setSubAgentWorkMode → default undefined → EXECUTE.
+    // TIDAK memanggil setSubAgentWorkMode → default undefined → DISCUSS (fail-closed).
     try {
       await delegateTaskTool.execute({ prompt: "x", mode: "plan" }, ctxFor(dir, "auto"))
       const spec = seen[0]!
-      expect(spec.workMode).toBe("EXECUTE")
-      // Perilaku lama: mode "plan" child mendapat tool penuh (29, non-denylist).
+      expect(spec.workMode).toBe("DISCUSS")
+      // Tanpa getter WorkMode induk, child tidak boleh melebar ke tool tulis.
       const names = new Set(spec.tools.map((t) => t.name))
-      expect(names.has("write_file")).toBe(true)
-      expect(names.has("bash")).toBe(true)
+      expect(names.has("write_file")).toBe(false)
+      expect(names.has("bash")).toBe(false)
     } finally {
       todoSession.id = prevTodo
       restore()

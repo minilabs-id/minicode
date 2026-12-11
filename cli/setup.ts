@@ -42,7 +42,7 @@ import { outputReserveFor } from "../src/policy/context-budget.ts"
 import { loadContextWindowOverlay, resolveContextWindow } from "../src/policy/context-window.ts"
 import { MICROCOMPACT_SENTINEL_PREFIX } from "../src/policy/microcompact.ts"
 import type { NoProgressDetector } from "../src/policy/no-progress.ts"
-import type { PermissionAsk } from "../src/policy/permission.ts"
+import type { PermissionAsk, PermissionMode } from "../src/policy/permission.ts"
 import type { RateLimiter } from "../src/policy/ratelimit.ts"
 import {
   AUTONOMOUS_OUTAGE_MAX_WAIT_MS,
@@ -192,6 +192,7 @@ import {
   loadSession,
   loadSessionMeta,
   loadSessionModel,
+  loadSessionPermissionMode,
   loadSessionUsageSummary,
   loadSessionWorkMode,
   loadThreadHistoryWithSeq,
@@ -203,6 +204,7 @@ import {
   type SessionTurnRecord,
   saveHistorySummary,
   saveSession,
+  saveSessionModel,
   saveSessionPermissionMode,
   saveSessionWorkMode,
   settleSessionTurn,
@@ -1315,7 +1317,24 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // ke WorkMode PLAN terjadi di effectiveWorkMode (di atas). `--allow-all` tetap
   // profil privileged. `--allowlist`/fallback no-sandbox TIDAK lagi mengubah
   // PermissionMode: ia jadi `restrictBash` (lapis kapabilitas bash terpisah).
-  const permissionMode = allowAll ? "allow-all" : ask ? "ask" : "auto"
+  const storedPermissionMode =
+    identity.resumed || identity.hasStoredSession
+      ? loadSessionPermissionMode(sessionId, cwd)
+      : undefined
+  // Profil privileged (`allow-all`/`allowlist`) hanya boleh datang dari flag
+  // invokasi, bukan dari sesi lama: resume tanpa flag tak boleh menaikkan izin.
+  const restoredPermissionMode: PermissionMode | undefined =
+    storedPermissionMode === "auto" ||
+    storedPermissionMode === "ask" ||
+    storedPermissionMode === "readonly" ||
+    storedPermissionMode === "plan"
+      ? storedPermissionMode
+      : undefined
+  const permissionMode: PermissionMode = allowAll
+    ? "allow-all"
+    : ask
+      ? "ask"
+      : (restoredPermissionMode ?? "auto")
   const restrictBash = allowlist
 
   // Home guard: sesi dibuka di home berisiko (glob rame, write berbahaya).
@@ -1513,10 +1532,19 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // `--session <id>` yang menimpa baris lama bukan resume (histori tak di-load),
   // tetapi tetap memulihkan WorkMode tersimpan. Beri tahu operator supaya
   // perubahan otoritas ini terlihat, bukan diam-diam mengubah default CLI.
-  if (!identity.resumed && identity.hasStoredSession && persistedWorkMode !== undefined) {
-    startupWrite(
-      `[session] takeover ${sessionId}: WorkMode ${effectiveWorkMode === "EXECUTE" ? "BUILD" : effectiveWorkMode} restored from stored session metadata\n`,
-    )
+  if (!identity.resumed && identity.hasStoredSession) {
+    if (persistedWorkMode !== undefined) {
+      startupWrite(
+        `[session] takeover ${sessionId}: WorkMode ${effectiveWorkMode === "EXECUTE" ? "BUILD" : effectiveWorkMode} restored from stored session metadata\n`,
+      )
+    } else if (!workModeExplicit) {
+      // Baris lama NULL ATAU metadata tak terbaca (DB gagal dibuka) → fallback
+      // DISCUSS. Harus terlihat: ini persis gejala "BUILD revert jadi DISCUSS"
+      // yang sulit diagnosa bila diam (insiden 2026-12-10 sid ba7bc1da).
+      startupWrite(
+        `[session] takeover ${sessionId}: saved WorkMode not found (legacy row or metadata unreadable) — using DISCUSS; pass --work-mode BUILD to change\n`,
+      )
+    }
   }
   if (identity.resumed) {
     // P0.2 (Q5 / Invariant #6) — transparansi resume: WorkMode dipulihkan dari
@@ -2342,12 +2370,27 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       },
       onPermissions: (ctl) => {
         permissions = {
-          setMode: (m) => {
+          setMode: (m, source) => {
+            const prev = ctl.getMode()
             ctl.setMode(m)
             setToolPermissionMode?.(m)
+            // Audit-trail pergeseran PermissionMode (insiden 2026-12-10 sid
+            // ba7bc1da): di sesi daemon baris ini mendarat di .minicode/
+            // daemon.log, sehingga insiden mode bisa dibuktikan dari log.
+            if (prev !== m) {
+              process.stderr.write(
+                `[mode] sid=${sessionId} permission ${prev}\u2192${m}${source ? ` src=${source}` : ""}\n`,
+              )
+            }
             try {
               saveSessionPermissionMode(sessionId, m, cwd, { expectedEpoch })
-            } catch {}
+            } catch (e) {
+              // Jangan telan: resume bergantung pada tulis ini; kegagalan harus
+              // terlihat agar user tahu mode tidak akan dipulihkan.
+              process.stderr.write(
+                `[warn] failed to persist permission mode: ${(e as Error).message}\n`,
+              )
+            }
           },
           getMode: () => ctl.getMode(),
           setWorkspaceRoots: (roots) => ctl.setWorkspaceRoots?.(roots) ?? Promise.resolve(),
@@ -2362,12 +2405,31 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         // P12 S2.2 Slice 5 + P0.2 - SATU sumber state: handler WorkMode (ctl).
         // Visibilitas tool + metadata sesi durable diturunkan dari state sama.
         workModeControl = {
-          setWorkMode: (m) => {
+          setWorkMode: (m, source) => {
+            const prev = ctl.getWorkMode()
             ctl.setWorkMode(m)
             setToolWorkMode?.(m)
+            // Audit-trail pergeseran WorkMode (insiden 2026-12-10 sid ba7bc1da:
+            // BUILD "revert" jadi DISCUSS tanpa jejak). Di sesi daemon baris
+            // ini mendarat di .minicode/daemon.log (append, persisten).
+            const next = ctl.getWorkMode()
+            if (prev !== next) {
+              process.stderr.write(
+                `[mode] sid=${sessionId} workMode ${prev}\u2192${next}${source ? ` src=${source}` : ""}\n`,
+              )
+            }
             try {
-              saveSessionWorkMode(sessionId, m, cwd, { expectedEpoch })
-            } catch {}
+              // Persist nilai TER-NORMALISASI (bukan `m` mentah): caller yang
+              // passing "BUILD" (nama display) tidak boleh menuliskan string
+              // itu ke DB — parseStoredWorkMode hanya mengenal DISCUSS/EXECUTE
+              // dan akan memfallback-kan nilai asing ke DISCUSS saat resume.
+              saveSessionWorkMode(sessionId, next, cwd, { expectedEpoch })
+            } catch (e) {
+              // Jangan telan (pola sama dengan permission mode di atas): resume
+              // memakai baris durable ini. Kegagalan = mode BUILD/DISCUSS tidak
+              // akan dipulihkan sesi berikutnya — harus terlihat oleh operator.
+              process.stderr.write(`[warn] failed to persist work mode: ${(e as Error).message}\n`)
+            }
           },
           getWorkMode: () => ctl.getWorkMode(),
         }
@@ -2932,15 +2994,77 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   // keras di "Batas langkah tool tercapai". Operator-facing (stderr); menembus
   // ke MODEL butuh seam system-prompt terpisah (di luar scope fase ini).
   let softStepWarned = false
+  // Soft warning utilisasi konteks (audit performa 2026-12-10): eskalasi
+  // jendela hanya reaktif (probe SETELAH overflow) — turn 1,29M token terjadi
+  // tanpa peringatan. Satu peringatan per turn di ambang 85%, pola sama
+  // dengan softStepWarned di bawah. Sumber angka: event context-window kernel
+  // (estimator satu-sumber, tanpa panggilan getter O(history) tambahan).
+  // Guard biaya per-turn (audit Q4 2026-12-10): insiden 1,29M token/turn terjadi
+  // tanpa peringatan biaya. Opt-in (default OFF = nol noise): set
+  // MINICODE_TURN_COST_WARN_USD=<usd> → sekali per turn saat delta biaya turn
+  // melewati ambang. Model tanpa pricing (cost undefined) = diam jujur.
+  const turnCostWarnUsd = (() => {
+    const raw = Number(process.env.MINICODE_TURN_COST_WARN_USD)
+    return Number.isFinite(raw) && raw > 0 ? raw : 0
+  })()
+  let turnStartCost: number | null = null
+  let turnCostWarned = false
+  const checkTurnCost = (): void => {
+    if (turnCostWarnUsd <= 0 || turnCostWarned || turnStartCost === null) return
+    try {
+      const c = usage.getSession().cost
+      if (typeof c !== "number") return
+      const delta = c - turnStartCost
+      if (delta >= turnCostWarnUsd) {
+        turnCostWarned = true
+        warnLine(
+          `biaya turn ini $${delta.toFixed(2)} ≥ ambang $${turnCostWarnUsd} (MINICODE_TURN_COST_WARN_USD) — pertimbangkan /compact, delegasikan, atau hentikan bila keliru arah`,
+        )
+      }
+    } catch {}
+  }
+  session.events.on("turn:started", () => {
+    turnCostWarned = false
+    try {
+      const c = usage.getSession().cost
+      turnStartCost = typeof c === "number" ? c : null
+    } catch {
+      // usage belum terinisialisasi (event sangat awal) — turn ini tanpa guard.
+      turnStartCost = null
+    }
+  })
+
+  let softContextWarned = false
   session.events.on("context:compacted", (e) => {
     if ((e as { forwardedChild?: unknown }).forwardedChild == null) {
       bashObservationEpoch++
+      softContextWarned = false
     }
+  })
+  session.events.on("turn:started", () => {
+    softContextWarned = false
+  })
+  session.events.on("provider:extension", (e) => {
+    try {
+      if (softContextWarned) return
+      const ev = e as { kind?: unknown; forwardedChild?: unknown; data?: unknown }
+      if (ev.kind !== "context-window" || ev.forwardedChild != null) return
+      const d = ev.data as { usedTokens?: unknown; windowTokens?: unknown } | undefined
+      if (typeof d?.usedTokens !== "number" || typeof d?.windowTokens !== "number") return
+      if (d.windowTokens <= 0) return
+      const pct = d.usedTokens / d.windowTokens
+      if (pct < 0.85) return
+      softContextWarned = true
+      warnLine(
+        `utilisasi konteks ${Math.round(pct * 100)}% dari jendela model — pertimbangkan /compact, memangksi hasil tool, atau model berjendela lebih besar sebelum turn berikutnya membakar biaya`,
+      )
+    } catch {}
   })
   session.events.on("turn:started", () => {
     softStepWarned = false
   })
   session.events.on("step:completed", (e) => {
+    checkTurnCost()
     try {
       if (softStepWarned) return
       const cap = maxSteps ?? LIMITS.DEFAULT_MAX_STEPS
@@ -4148,8 +4272,13 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
   }
   async function persistCurrentImpl(usageData: unknown) {
     try {
+      // Audit Q3 (2026-12-10): wall persistCurrent ~27 ms/turn sementara
+      // saveSession hanya ~5 ms — fase non-save diinstrumentasi agar sisa biaya
+      // terbaca (perfReport), bukan buta.
+      const __flushT = perfEnabled() ? performance.now() : 0
       flushPresentationEvents()
       await presentationWriteTail
+      perfCount("persist.presentationFlush", perfEnabled() ? performance.now() - __flushT : 0)
       // P2.2: pagar generasi di dalam txn saveSession. Basi → markWriterStale
       // (diagnostik eksplisit + flag untuk exit jujur one-shot); JANGAN
       // retry buta (akan menimpa penulis baru) dan JANGAN telan diam-diam.
@@ -4199,7 +4328,10 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
           expectedEpoch,
           workMode: workModeControl?.getWorkMode() ?? effectiveWorkMode,
           ...(modelRef.current ? { model: modelRef.current } : {}),
-          permissionMode: permissions?.getMode() ?? permissionMode,
+          permissionMode:
+            (permissions?.getMode() ?? permissionMode) === "unrestricted"
+              ? undefined
+              : (permissions?.getMode() ?? permissionMode),
           ...(currentRunId ? { runId: currentRunId } : {}),
           ...(lastTurnOrdinal !== null ? { turnOrdinal: lastTurnOrdinal } : {}),
         })
@@ -4228,6 +4360,41 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
             expectedEpoch,
             ...(lastTurnOrdinal !== null ? { turnOrdinal: lastTurnOrdinal } : {}),
           })
+          // Jalur shrink melewati upsert sesi normal — metadata (work_mode,
+          // model, permission_mode) harus ditulis ulang manual. Tanpa ini,
+          // turn terakhir yang terkompaksi tidak mempersist mode: resume
+          // berikutnya membaca baris basi (insiden 2026-12-10 sid ba7bc1da:
+          // BUILD revert jadi DISCUSS). Best-effort + warning jujur per sumbu.
+          try {
+            saveSessionWorkMode(
+              sessionId,
+              workModeControl?.getWorkMode() ?? effectiveWorkMode,
+              cwd,
+              { expectedEpoch },
+            )
+          } catch (e) {
+            warnLine(`failed to persist work mode after history shrink: ${(e as Error).message}`)
+          }
+          if (modelRef.current) {
+            try {
+              saveSessionModel(sessionId, modelRef.current, cwd, { expectedEpoch })
+            } catch (e) {
+              warnLine(`failed to persist model after history shrink: ${(e as Error).message}`)
+            }
+          }
+          const shrunkPm =
+            (permissions?.getMode() ?? permissionMode) === "unrestricted"
+              ? undefined
+              : (permissions?.getMode() ?? permissionMode)
+          if (shrunkPm) {
+            try {
+              saveSessionPermissionMode(sessionId, shrunkPm, cwd, { expectedEpoch })
+            } catch (e) {
+              warnLine(
+                `failed to persist permission mode after history shrink: ${(e as Error).message}`,
+              )
+            }
+          }
         } else {
           throw e
         }
@@ -4273,6 +4440,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       // dikirim verbatim bersama baseSeq=1 (seq kanonik tempat ringkasan itu
       // ditulis). Produsen memvalidasi marker; bila tak ada ringkasan baru,
       // ia memakai provenance ringkasan sebelumnya, lalu fallback fold mekanis.
+      const __projT = perfEnabled() ? performance.now() : 0
       try {
         const produced = produceSummaryProjection(sessionId, cwd, {
           expectedEpoch,
@@ -4287,11 +4455,14 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       } catch (e) {
         warnLine(`projection produce failed: ${(e as Error).message}`)
       }
+      perfCount("persist.projection", perfEnabled() ? performance.now() - __projT : 0)
       // Riwayat durable → mutasi turn ini boleh di-finalize (sweep record).
       // Gagal finalize tak menggagalkan persist (warn di dalam).
+      const __journalT = perfEnabled() ? performance.now() : 0
       await finalizeJournal(sessionId, cwd).catch((e) => {
         warnLine(`journal finalize failed: ${(e as Error).message}`)
       })
+      perfCount("persist.journalFinalize", perfEnabled() ? performance.now() - __journalT : 0)
     } catch (e) {
       if (e instanceof StaleWriterError) {
         markWriterStale(
@@ -4489,6 +4660,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
               ...(spec.idleTimeoutMs !== undefined ? { idleTimeoutMs: spec.idleTimeoutMs } : {}),
               permissionHandler: spec.permissionHandler as never,
               permissionMode: spec.permissionMode,
+              workMode: spec.workMode ?? "DISCUSS",
             })
             // P3.5 (N2) — jembatan kompaksi otonom. Sesi anak ini TANPA
             // presentation adapter (berbeda dari anak delegate_task yang dipasangi

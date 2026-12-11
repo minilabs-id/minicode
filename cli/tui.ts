@@ -50,7 +50,7 @@ import {
 } from "../src/ui/assistant/simple.ts"
 import type { UiBus } from "../src/ui/contract.ts"
 import { t } from "../src/ui/i18n/locale.ts"
-import { loadHistory } from "../src/ui/input/input.ts"
+import { appendHistory, loadHistory } from "../src/ui/input/input.ts"
 import { createDecoderState, createKeyStreamPump } from "../src/ui/input/prompt-engine.ts"
 import { parseSlashCommand } from "../src/ui/render/composer-wrap.ts"
 import { renderLogoRows } from "../src/ui/render/logo.ts"
@@ -1022,10 +1022,10 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
   // /status memakai live control sementara footer memakai `mode` basi, sehingga
   // label keduanya bisa berbeda setelah Shift+Tab.
   const livePermissionMode = (): string => permissions?.getMode() ?? mode
-  // Mode permission sebelum /unrestric diaktifkan — dipakai untuk memulihkan
-  // saat operator menonaktifkannya kembali (toggle, per-sesi).
+  // Permission mode sebelum /unrestric diaktifkan — dipakai untuk memulihkan
+  // izin saat operator menonaktifkannya kembali. WorkMode sengaja TIDAK
+  // disimpan/dipulihkan: kedua sumbu independen.
   let modeBeforeUnrestricted: string | null = null
-  let workModeBeforeUnrestricted: "DISCUSS" | "EXECUTE" | null = null
   if (process.env.MINICODE_COMPACT === undefined) ui.setCompactMode(true)
   if (process.env.MINICODE_MINIMIZE_TOOL === undefined) ui.setSectionMinimized("tool", true)
   // Grouping aktivitas tool jadi satu baris (opencode-like): default ON di TUI;
@@ -1064,6 +1064,10 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
   // DITUNDA sampai benar-benar dikonsumsi runTurn. Baris yang dibuang saat
   // abort tak pernah digema → tak ada prompt hantu di transkrip.
   const queuedPrompts: { text: string; echoText?: string; needsEcho: boolean }[] = []
+  // Antrean adalah buffer sementara, bukan mailbox tanpa batas. Tanpa cap,
+  // user (atau loop otonom) bisa menahan memori & menumpuk turn berjam-jam.
+  const MAX_QUEUED_PROMPTS = 32
+  const MAX_QUEUED_COMMANDS = 16
   // Antrean slash command yang aman ditunda (FIFO urutan ketikan). Dipisah dari
   // `queuedPrompts` karena command BUKAN percakapan: tak digema ke transkrip
   // (konvensi app.ts) dan tak dikirim ke model. `runTurn` menguras teks dulu,
@@ -1495,32 +1499,33 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     const idx = (WORK_MODE_CYCLE as readonly string[]).indexOf(current)
     if (idx === -1) return
     const next = WORK_MODE_CYCLE[(idx + dir + WORK_MODE_CYCLE.length) % WORK_MODE_CYCLE.length]!
-    workModeControl.setWorkMode(next)
+    workModeControl.setWorkMode(next, "tui")
   }
 
-  const clearUnrestrictedBackup = (wasUnrestricted: boolean): void => {
-    if (!wasUnrestricted) return
-    if (workModeBeforeUnrestricted) workModeControl?.setWorkMode(workModeBeforeUnrestricted)
-    modeBeforeUnrestricted = null
-    workModeBeforeUnrestricted = null
-  }
-
-  // Shift+Tab: toggle PermissionMode (AUTO ↔ ASK); pulihkan WorkMode bila keluar unrestricted.
+  // Shift+Tab: toggle PermissionMode (AUTO ↔ ASK). WorkMode tidak disentuh —
+  // mengubah izin tidak boleh membatalkan pilihan BUILD/DISCUSS operator.
+  // readonly/plan/allowlist/allow-all = profil internal/warisan: jangan diam-diam
+  // dinaikkan ke ask oleh toggle cepat.
   const togglePermissionMode = (): void => {
     if (!permissions) return
-    const wasUnrestricted = mode === "unrestricted"
-    const next = permissions.getMode() === "ask" ? "auto" : "ask"
-    permissions.setMode(next)
+    const current = permissions.getMode()
+    let next: "auto" | "ask"
+    if (current === "auto") next = "ask"
+    else if (current === "ask") next = "auto"
+    else if (current === "unrestricted") next = "ask"
+    else {
+      app.showToast(t("tui.permissionToggleLimited"))
+      return
+    }
+    permissions.setMode(next, "tui")
     mode = next
-    clearUnrestrictedBackup(wasUnrestricted)
   }
 
   function setPermissionAxis(next: (typeof PERMISSION_MODES)[number]): void {
-    permissions?.setMode(next)
+    permissions?.setMode(next, "tui")
     mode = next
     // Perubahan izin eksplisit tidak boleh menggeser sumbu kerja.
     modeBeforeUnrestricted = null
-    workModeBeforeUnrestricted = null
   }
 
   async function modePopup(): Promise<void> {
@@ -1534,7 +1539,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
         return
       }
       const work = displayWorkMode(workModeControl?.getWorkMode() ?? "DISCUSS")
-      const permission = mode === "ask" ? "Ask" : "Auto"
+      const permission = livePermissionMode() === "ask" ? "Ask" : "Auto"
       const result = await runForm(
         {
           title: t("tui.modeTitle"),
@@ -1565,7 +1570,8 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       )
       if (result.cancelled || !result.values) return
       const nextWork = parseWorkModeValue(result.values.work ?? "")
-      if (nextWork && displayWorkMode(nextWork) !== work) workModeControl?.setWorkMode(nextWork)
+      if (nextWork && displayWorkMode(nextWork) !== work)
+        workModeControl?.setWorkMode(nextWork, "tui")
       if (result.values.permission !== permission) {
         setPermissionAxis(
           result.values.permission?.toLowerCase() as (typeof PERMISSION_MODES)[number],
@@ -1831,7 +1837,8 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
             const costDelta = Math.max(0, curCost - activeAutonomousLoop.lastCostUsd)
             activeAutonomousLoop.lastCostUsd = curCost
             const rec = activeAutonomousLoop.ctl.recordEpoch({
-              progressed: true,
+              // Branch ini hanya tercapai saat max-steps: bukan progres.
+              progressed: false,
               costUsd: costDelta,
               completed: false,
             })
@@ -2169,7 +2176,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
           app.showToast(t("tui.workModeUnavailable"))
           return
         }
-        workModeControl.setWorkMode(nextWork)
+        workModeControl.setWorkMode(nextWork, "tui")
         // v7.30: kwitansi "work mode: X" / "mode: X" DIBUANG — footer sudah
         // menampilkan kedua sumbu secara live. Toast malah menimpa footer
         // dan mengulang informasi yang sudah terlihat (histori tetap dialog).
@@ -2196,31 +2203,28 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
         app.showToast(t("tui.unrestrictedUsage"))
         return
       }
-      const next = parsed === undefined ? mode !== "unrestricted" : parsed
+      const current = livePermissionMode()
+      const next = parsed === undefined ? current !== "unrestricted" : parsed
       if (next) {
-        if (mode !== "unrestricted") {
-          modeBeforeUnrestricted = mode
-          workModeBeforeUnrestricted = workModeControl?.getWorkMode() ?? "DISCUSS"
+        if (current !== "unrestricted") {
+          modeBeforeUnrestricted = current
         }
-        permissions?.setMode("unrestricted")
-        workModeControl?.setWorkMode("EXECUTE")
+        permissions?.setMode("unrestricted", "unrestric")
         mode = "unrestricted"
-        // WorkMode EXECUTE (BUILD) agar ceiling DISCUSS tak menahan tulis.
+        // Unrestricted hanya mengubah sumbu izin; WorkMode tidak disentuh.
         app.repaint()
         app.showToast(`${glyphs.unlock} ${t("tui.unrestrictedOn")}`)
         return
       }
-      if (mode !== "unrestricted") {
-        app.showToast(`${glyphs.lock} ${t("tui.unrestrictedOff", { m: mode })}`)
+      if (current !== "unrestricted") {
+        app.showToast(`${glyphs.lock} ${t("tui.unrestrictedOff", { m: current })}`)
         return
       }
       mode = modeBeforeUnrestricted ?? "auto"
-      permissions?.setMode(mode as "auto" | "ask" | "allow-all" | "allowlist")
-      // Pulihkan juga WorkMode semula (DISCUSS) agar ceiling read-only
-      // kembali berlaku — tanpa ini toggle-off meninggalkan BUILD (tulis bebas).
-      workModeControl?.setWorkMode(workModeBeforeUnrestricted ?? "DISCUSS")
+      permissions?.setMode(mode as "auto" | "ask" | "allow-all" | "allowlist", "unrestric")
+      // Jangan sentuh WorkMode: BUILD yang dipilih operator tetap aktif. Ceiling
+      // tulis hanya berubah kalau operator sendiri memilih DISCUSS/readonly/plan.
       modeBeforeUnrestricted = null
-      workModeBeforeUnrestricted = null
       app.repaint()
       app.showToast(`${glyphs.lock} ${t("tui.unrestrictedOff", { m: mode })}`)
       return
@@ -2637,6 +2641,10 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
         // Command BUKAN giliran bicara: jangan `pushUser` (lihat konvensi di `src/ui/tui/app.ts`).
         // Kwitansi cukup toast — hasil/output command punya mekanisme sendiri
         // saat dijalankan nanti (window / toast dari submit()).
+        if (queuedCommands.length >= MAX_QUEUED_COMMANDS) {
+          app.showToast(t("tui.queueFullCmd", { n: String(MAX_QUEUED_COMMANDS) }))
+          return false
+        }
         queuedCommands.push(line)
         app.showToast(t("tui.cmdQueued", { cmd: `/${name}` }))
         return true
@@ -2673,6 +2681,10 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
               return
             }
             if (turnLoopActive || abort !== null) {
+              if (queuedPrompts.length >= MAX_QUEUED_PROMPTS) {
+                app.showToast(t("tui.queueFullPrompt", { n: String(MAX_QUEUED_PROMPTS) }))
+                return
+              }
               queuedPrompts.push({ text: promptToSend, echoText: echo, needsEcho: true })
               app.showToast(t("tui.queued", { n: String(queuedPrompts.length) }))
               return
@@ -2694,6 +2706,10 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
                 })
               return
             }
+            if (queuedPrompts.length >= MAX_QUEUED_PROMPTS) {
+              app.showToast(t("tui.queueFullPrompt", { n: String(MAX_QUEUED_PROMPTS) }))
+              return
+            }
             queuedPrompts.push({ text: promptToSend, echoText: echo, needsEcho: true })
             app.showToast(t("tui.queued", { n: String(queuedPrompts.length) }))
           })
@@ -2713,6 +2729,10 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       // v7.41 (audit F1): gema DITUNDA sampai runTurn benar-benar mengonsumsi
       // baris ini. Kalau dibuang saat abort, ia tak pernah digema → tak ada
       // prompt hantu yang seolah dikirim ke model.
+      if (queuedPrompts.length >= MAX_QUEUED_PROMPTS) {
+        app.showToast(t("tui.queueFullPrompt", { n: String(MAX_QUEUED_PROMPTS) }))
+        return false
+      }
       queuedPrompts.push({ text: line, echoText: echo, needsEcho: true })
       app.showToast(t("tui.queued", { n: String(queuedPrompts.length) }))
       return true
@@ -2760,7 +2780,15 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       if (record?.branchSessionId === activeSessionId) initialDraft = record.prompt
     } catch {}
   }
-  const app = new TuiApp(transcript, host, { initialDraft })
+  // Histori prompt bertahan lintas sesi (sebelumnya hanya in-memory).
+  const initialHistory = await loadHistory().catch(() => [])
+  const app = new TuiApp(transcript, host, {
+    initialDraft,
+    initialHistory,
+    onHistory: (entry) => {
+      void appendHistory(entry)
+    },
+  })
   let unsubscribeDaemonUi: (() => void) | null = null
   // [6AD] Scheduler lifecycle → micro-toast SATU baris di footer, BUKAN entri
   // transkrip. Sink-nya `app.showToast` sudah ada di App: tak ada writer
@@ -3040,6 +3068,8 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
           },
           onSessionSwitched: (newSid, replay, swOpts) => {
             activeSessionId = newSid
+            mode = livePermissionMode()
+            modeBeforeUnrestricted = null
             app.clearView()
             if (replay.length > 0) transcript.replayHistory(replay)
             if (swOpts?.notice) transcript.pushInfo([c.muted(sanitizeAnsiLine(swOpts.notice))])
@@ -3061,7 +3091,8 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       // gagal ini (transcript tak pernah hidup) — digabung ke SATU write
       // dengan pesan noTty agar inventaris writer tidak bertambah.
       const deferred = ctx.startupNotices?.length ? ctx.startupNotices.join("") : ""
-      process.stderr.write(`${deferred}${t("tui.noTty")}\n`)
+      const refusal = res.reason === "too-small" ? t("tui.tooSmall") : t("tui.noTty")
+      process.stderr.write(`${deferred}${refusal}\n`)
       process.exitCode = 1
       return
     }

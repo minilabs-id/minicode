@@ -166,14 +166,21 @@ test("local-optin: tulis lokal tetap jalan, baca butuh flag", async () => {
     )
     // Tertulis di berkas (al workflow --cwd tak berubah).
     const raw = JSON.parse(readFileSync(join(dir, ".minicode", "config.json"), "utf8")) as {
-      providers: { id: string }[]
+      providers: { id: string; apiKey: string }[]
     }
     expect(raw.providers.some((p) => p.id === "lp")).toBe(true)
+    // Secret mentah tidak boleh ikut ke config repo; hanya token lokal acak.
+    expect(raw.providers.find((p) => p.id === "lp")?.apiKey).toMatch(/^local-keystore:/)
     // Tapi tidak aktif tanpa flag, aktif dengan flag.
     expect((await loadConfig(dir)).providers.some((p) => p.id === "lp")).toBe(false)
     expect((await loadConfig(dir, { allowLocal: true })).providers.some((p) => p.id === "lp")).toBe(
       true,
     )
+    // Referensi lokal benar-benar di-resolve saat runtime, bukan sekadar tertulis.
+    const { buildProviderListAsync } = await import("../src/providers/build.ts")
+    const built = await buildProviderListAsync(await loadConfig(dir, { allowLocal: true }))
+    // Secret yang tidak bisa di-resolve akan di-skip; provider hadir = resolve sukses.
+    expect(built.some((p) => p.id === "lp")).toBe(true)
   } finally {
     cleanup(dir)
   }

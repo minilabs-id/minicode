@@ -200,6 +200,12 @@ const GIT_CREDENTIAL_ALLOW_RE = /^(?:GITHUB_TOKEN|GH_TOKEN|SSH_AUTH_SOCK)$/i
 const PROXY_ENV_RE = /^(?:HTTP|HTTPS|ALL)_PROXY$/i
 const URL_WITH_CREDS_RE = /:\/\/[^:\s/]+:[^@\s/]+@/
 
+// Variabel yang bisa menyuntik kode ke child (Node/Python/Perl/Ruby/shell)
+// atau memuat library sebelum program berjalan. Ini bukan kredensial, tetapi
+// efeknya sama: instruksi dari env bisa mengeksekusi kode di luar permission.
+const CODE_INJECTION_ENV_RE =
+  /^(?:NODE_OPTIONS|NODE_PATH|BASH_ENV|ENV|SHELLOPTS|PS4|PYTHONSTARTUP|PERL5OPT|PERL5LIB|RUBYOPT|RUBYLIB|LD_PRELOAD|DYLD_INSERT_LIBRARIES)$/i
+
 export function stripSecretsEnv(
   env: NodeJS.ProcessEnv,
   allowGitCredentials = false,
@@ -212,6 +218,7 @@ export function stripSecretsEnv(
       continue
     }
     if (SECRET_ENV_RE.test(k)) continue
+    if (CODE_INJECTION_ENV_RE.test(k)) continue
     if (PROXY_ENV_RE.test(k) && typeof v === "string" && URL_WITH_CREDS_RE.test(v)) continue
     out[k] = v
   }

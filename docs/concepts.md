@@ -25,8 +25,9 @@ ditulis sendiri) dan membagi dua jalur secara tegas:
   sendiri.
 - **Interaktif** (TTY mampu): satu tampilan **TUI fullscreen** alternate-screen
   — transkrip ala shell + status bar satu baris + popup komposit. Sejak v0.34 chat
-  berupa kolom tengah (maksimal 50% lebar terminal, mulai `cols ≥ 120` dan
-  `rows ≥ 20`); di bawah ambang chat memakai lebar penuh. Keluar = buffer utama
+  berupa kolom tengah: mulai `cols ≥ 120` dan `rows ≥ 20`, lebarnya 120
+  kolom saat ambang, menyempit bertahap ke 50% di 200 kolom; di bawah ambang
+  chat memakai lebar penuh. Keluar = buffer utama
   kembali persis (transkrip tidak di-dump ke scrollback).
 - Warna hanya saat TTY; `NO_COLOR` selalu menang; output program tetap bersih dari cursor-control saat di-pipe.
 
@@ -81,7 +82,7 @@ istilah teknis English — tabel ini mengunci maknanya.
 | **Ledger** | Jejak aksi agent: di jalur non-interaktif berupa baris `  › name target` / `  › name: …` di stderr; di TUI interaktif baris ringkas dan rekap kategori keduanya ada di chat |
 | **Scrollback** | Riwayat layar terminal; jalur non-interaktif minicode append-only di sana (interaktif pakai alternate screen) |
 | **Transient** | UI muncul-sekali yang menghapus dirinya (spinner, garis status turn, micro-toast retry `retry n/total · Ns` dengan TTL 4 dtk) — vs transkrip yang menetap |
-| **Kolom chat tengah** | Sejak v0.34 chat dibatasi maksimal 50% lebar terminal dan di-padding ke tengah bila `cols ≥ 120` dan `rows ≥ 20`; di bawah ambang chat penuh. Footer/composer mengikuti kolom ini, dalam satu frame `paint()`. Sejak v0.36 lebar prompt/kursor dihitung terpisah via `composerWidth()` (bukan `chatWidth()` penuh) |
+| **Kolom chat tengah** | Sejak v0.34 chat di-padding ke tengah bila `cols ≥ 120` dan `rows ≥ 20`; lebarnya 120 kolom di ambang, menyempit bertahap ke 50% di 200 kolom, lalu mengikuti 50%; di bawah ambang chat penuh. Footer/composer mengikuti kolom ini, dalam satu frame `paint()`. Sejak v0.36 lebar prompt/kursor dihitung terpisah via `composerWidth()` (bukan `chatWidth()` penuh) |
 | **Rekap kategori** | Sejak v0.35: baris committed statis di footer tiap narasi (`tool → narasi → rekap(tool sebelum narasi)`, mis. `2 command · 118 read · 1 other` sejak v0.41 tanpa prefix simbol); rekap akhir turn kumulatif seluruh tool. Menggantikan rekap live dua baris/`flushActivityFold` net-nol/`liveSummaryRows` arsip v0.33/v7.x, ledger per-tool, baris `Tool:`, `/expand`, dan buffer terlipat |
 | **Label aktivitas tool** | Prefix `› …` (nama/status tool) yang memakai **locale OS** via `Intl` (id/en) di semua permukaan (TUI, one-shot/`exec`, ACP via `simple.ts`) — dibedakan dari narasi/jawaban model yang tetap memakai `/lang`. Sumber tunggal: `src/ui/render/tool-label.ts` |
 | **Composer (v0.36–v0.37)** | Area ketik TUI, tinggi **maksimal 2 baris**; draft panjang memakai jendela geser tanpa menambah baris / menggeser transkrip. `composerWidth()`/`chatWidth()` satu sumber di `chat-column.ts`; cap v0.37 = `min(chatCols, 100 + floor(max(0, chatCols-100)/4))` (100→100, 200→125, 300→150, 500→200); prefix `minicode › ` bila `w−14 ≥ 24` / else `› `, lanjutan `· ` |

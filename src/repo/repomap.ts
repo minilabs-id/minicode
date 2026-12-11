@@ -23,7 +23,11 @@ import { resolveTrustedExecutable } from "../lib/trusted-exec.ts"
 import { isRealPathOutsideRoot } from "../policy/jail.ts"
 import {
   buildDependencyGraphFromContents,
+  buildDependencyGraphFromExtracted,
   type DependencyGraph,
+  detectLang,
+  type ExtractedFileRefs,
+  extractRefsForFile,
   formatCompactGraphForPrompt,
   isTestFilePath,
   normalizeRepoPath,
@@ -523,6 +527,43 @@ function cachePath(cwd: string): string {
   }
 }
 
+// Cache compact dipisah dari cache peta penuh: formatnya peta prompt siap pakai
+// (2-3 KB), bukan salinan seluruh isi repo. Prefix tetap `repomap-` agar
+// pruneRepomapCache ikut merapikannya.
+const REPOMAP_COMPACT_CACHE_TTL_MS = 30 * 60_000
+function compactCachePath(cwd: string): string {
+  try {
+    const key = createHash("sha256").update(resolve(cwd)).digest("hex").slice(0, 32)
+    return join(homeDir(), ".minicode", `repomap-compact-${key}.json`)
+  } catch {
+    return resolve(cwd, ".minicode", "repomap-compact.json")
+  }
+}
+
+// Validasi murah: stat semua berkas sumber (≈8 ms untuk ~1.000 berkas), bukan
+// membaca isinya. mtime+ctime+size berubah pada edit normal; yang tidak berubah
+// berarti isi kemungkinan sama, dan peta hanya hint bertanda untrusted DATA.
+function compactFileSignature(cwd: string, files: string[]): string {
+  const h = createHash("sha256")
+  for (const f of files) {
+    try {
+      const st = statSync(resolve(cwd, f))
+      h.update(`${f}\0${st.size}\0${st.mtimeMs}\0${st.ctimeMs}\0`)
+    } catch {
+      h.update(`${f}\0missing\0`)
+    }
+  }
+  return h.digest("hex")
+}
+
+// Peta cache dibuat dengan cap default; bila pemanggil minta cap lebih kecil
+// (bagian prompt dipotong), potong di batas baris tanpa membangun ulang graph.
+function clampCompactMap(map: string, maxChars: number): string {
+  if (map.length <= maxChars) return map
+  const cut = map.lastIndexOf("\n", maxChars)
+  return cut > 0 ? map.slice(0, cut) : map.slice(0, maxChars)
+}
+
 function buildRepoMapFromGraph(
   graph: DependencyGraph,
   contents: { path: string; content: string }[],
@@ -609,14 +650,149 @@ async function fetchLspSymbolExtras(cwd: string): Promise<Map<string, string[]> 
 }
 
 const repomapMemo = new Map<string, { map: string; at: number; stamp: string; files: string[] }>()
+// Dua menit menutup cliff remount 30 dtk saat bolak-balik proyek. quickStamp
+// tetap membatalkan memo saat berkas sampel atau .git/index berubah, jadi ini
+// bukan cache buta; berkas non-sampel tetap menunggu TTL.
+const REPOMAP_MEMO_TTL_MS = 120_000
 const depGraphMemo = new Map<
   string,
   {
     graph: DependencyGraph
     contentsByPath: Map<string, string>
+    /** Simbol per-path dari cache ekstraksi (audit Q1); bila ada, format tidak
+     * perlu konten berkas (contentsByPath boleh kosong). */
+    symbolsByPath?: Map<string, string[]>
     stamp: string
     files: string[]
+    at: number
   }
+>()
+
+// ── Cache ekstraksi per-file di disk (audit Q1 2026-12-10) ───────────────────
+//
+// KENAPA: rebuild graph didominasi Bun.Transpiler.scan (~1,2 dtk/1000 file;
+// terukur — IO baca hanya ~216 ms). Ekstraksi ref per-file adalah fungsi murni
+// (path, konten) → cache per (path, mtimeMs, size) membuat rebuild delta hanya
+// memproses berkas yang berubah. kind edge hanya dipakai ranking — baris rusak
+// tidak pernah crash (validasi load + fallback full-path di pemanggil).
+interface ExtractCacheEntry {
+  p: string
+  m: number
+  s: number
+  sp: [string, string][]
+  ex: string[]
+  sy: string[]
+}
+const EXTRACT_SYMBOLS_CAP = 8
+
+function extractCachePath(cwd: string): string {
+  const key = createHash("sha256").update(resolve(cwd)).digest("hex").slice(0, 32)
+  return join(homeDir(), ".minicode", `repomap-extract-${key}.json`)
+}
+
+function loadExtractCache(cwd: string): Map<string, ExtractCacheEntry> {
+  const out = new Map<string, ExtractCacheEntry>()
+  try {
+    const raw = readFileSync(extractCachePath(cwd), "utf8")
+    for (const line of raw.split("\n")) {
+      if (!line) continue
+      try {
+        const e = JSON.parse(line) as Partial<ExtractCacheEntry>
+        if (
+          typeof e?.p === "string" &&
+          typeof e.m === "number" &&
+          typeof e.s === "number" &&
+          Array.isArray(e.sp) &&
+          Array.isArray(e.ex) &&
+          Array.isArray(e.sy)
+        ) {
+          out.set(e.p, e as ExtractCacheEntry)
+        }
+      } catch {}
+    }
+  } catch {}
+  return out
+}
+
+function saveExtractCache(
+  cwd: string,
+  cache: Map<string, ExtractCacheEntry>,
+  currentFiles: ReadonlySet<string>,
+): void {
+  try {
+    mkdirSync(join(homeDir(), ".minicode"), { recursive: true })
+    const lines: string[] = []
+    for (const [p, e] of cache) {
+      if (!currentFiles.has(p)) continue // berkas yang hilang tidak menempel selamanya
+      lines.push(JSON.stringify(e))
+    }
+    writeFileSync(extractCachePath(cwd), `${lines.join("\n")}\n`, "utf8")
+    const now = Date.now()
+    if (now - lastRepomapPruneAt >= REPOMAP_PRUNE_INTERVAL_MS) {
+      lastRepomapPruneAt = now
+      pruneRepomapCache()
+    }
+  } catch {}
+}
+
+/** Stat semua berkas + pakai cache ekstraksi untuk yang tak berubah; hanya
+ * miss yang dibaca + diekstraksi (Transpiler.scan). Best-effort penuh. */
+async function readSourceExtractions(
+  cwd: string,
+  files: string[],
+): Promise<{ items: ExtractedFileRefs[]; symbols: Map<string, string[]> }> {
+  const cache = loadExtractCache(cwd)
+  const items: ExtractedFileRefs[] = []
+  const symbols = new Map<string, string[]>()
+  const stats = new Map<string, { m: number; s: number }>()
+  const missFiles: string[] = []
+  for (const f of files) {
+    try {
+      const st = statSync(join(cwd, f))
+      stats.set(f, { m: st.mtimeMs, s: st.size })
+      const hit = cache.get(f)
+      if (hit && hit.m === st.mtimeMs && hit.s === st.size) {
+        items.push({ path: f, specs: hit.sp as ExtractedFileRefs["specs"], exports: hit.ex })
+        symbols.set(f, hit.sy)
+        continue
+      }
+    } catch {
+      // stat gagal: biarkan miss (readSourceContents membuang yang tak terbaca).
+    }
+    missFiles.push(f)
+  }
+  if (missFiles.length > 0) {
+    const contents = await readSourceContents(missFiles, cwd)
+    for (const c of contents) {
+      const refs = extractRefsForFile(c.path, c.content)
+      const syms = extractSymbols(c.content, detectLang(c.path)).slice(0, EXTRACT_SYMBOLS_CAP)
+      items.push({ path: c.path, specs: refs.specs, exports: refs.exports })
+      symbols.set(c.path, syms)
+      const st = stats.get(c.path)
+      if (st) {
+        cache.set(c.path, {
+          p: c.path,
+          m: st.m,
+          s: st.s,
+          sp: refs.specs,
+          ex: refs.exports,
+          sy: syms,
+        })
+      }
+    }
+    saveExtractCache(cwd, cache, new Set(files))
+  }
+  return { items, symbols }
+}
+// Memo string map-kompak yang TETERBUSKI validasi cache disk (audit performa
+// 2026-12-10 P4): sebelum memo ini, panggilan berulang dalam proses yang sama
+// mengulang `git ls-files` (~86 ms/1000 file) + baca disk setiap kali — jalur
+// hit cache disk tidak pernah mengisi depGraphMemo. Dengan memo ini panggilan
+// berulang hanya membayar quickStamp (stat, ~10 ms) dengan jaminan invalidasi
+// yang sama dengan memo graph di atas.
+const compactMapMemo = new Map<
+  string,
+  { map: string; files: string[]; stamp: string; at: number }
 >()
 
 /** Hapus cache memo per cwd (dipakai setelah move_file / delete_file). */
@@ -624,11 +800,13 @@ export function invalidateRepoGraphCache(cwd?: string): void {
   if (!cwd) {
     repomapMemo.clear()
     depGraphMemo.clear()
+    compactMapMemo.clear()
     return
   }
   const key = resolve(cwd)
   repomapMemo.delete(key)
   depGraphMemo.delete(key)
+  compactMapMemo.delete(key)
 }
 
 /**
@@ -662,22 +840,58 @@ function quickStamp(cwd: string, files: string[]): string {
   return parts.join("|")
 }
 
-export async function loadDependencyGraph(cwd: string = process.cwd()): Promise<{
+export async function loadDependencyGraph(
+  cwd: string = process.cwd(),
+  // `files` = hasil discovery yang SUDAH dipegang pemanggil (mis. jalur dingin
+  // loadCompactRepoMap yang mengambilnya untuk signature cache). Meneruskannya
+  // menghindari `git ls-files` kedua dalam satu cold build — audit performa
+  // 2026-12-10 menemukan duplikasi ~50-200 ms per proses di repo besar.
+  opts: { files?: readonly string[] } = {},
+): Promise<{
   graph: DependencyGraph
   contentsByPath: Map<string, string>
+  symbolsByPath?: Map<string, string[]>
 }> {
   const memoKey = resolve(cwd)
   const remembered = depGraphMemo.get(memoKey)
   const rememberedStamp = remembered ? quickStamp(cwd, remembered.files) : ""
-  if (remembered && rememberedStamp && remembered.stamp === rememberedStamp) {
+  if (
+    remembered &&
+    Date.now() - remembered.at < REPOMAP_MEMO_TTL_MS &&
+    rememberedStamp &&
+    remembered.stamp === rememberedStamp
+  ) {
     return { graph: remembered.graph, contentsByPath: remembered.contentsByPath }
   }
-  const files = await listSourceFiles(cwd, MAX_DISCOVERY_FILES)
+  const files =
+    opts.files && opts.files.length > 0
+      ? [...opts.files]
+      : await listSourceFiles(cwd, MAX_DISCOVERY_FILES)
+  // Q1: cache ekstraksi per-file di disk — rebuild hanya memproses berkas
+  // berubah. Best-effort: kegagalan apa pun jatuh ke jalur penuh di bawah.
+  if (files.length > 0 && shouldPersistDiskCache(cwd)) {
+    try {
+      const extracted = await readSourceExtractions(cwd, files)
+      const graph = buildDependencyGraphFromExtracted(cwd, extracted.items)
+      const stamp = quickStamp(cwd, files)
+      depGraphMemo.set(memoKey, {
+        graph,
+        contentsByPath: new Map(),
+        symbolsByPath: extracted.symbols,
+        stamp,
+        files,
+        at: Date.now(),
+      })
+      return { graph, contentsByPath: new Map(), symbolsByPath: extracted.symbols }
+    } catch {
+      // Fall through ke jalur penuh tanpa cache.
+    }
+  }
   const contents = files.length > 0 ? await readSourceContents(files, cwd) : []
   const graph = buildDependencyGraphFromContents(cwd, contents)
   const contentsByPath = new Map(contents.map((c) => [c.path, c.content]))
   const stamp = quickStamp(cwd, files)
-  depGraphMemo.set(memoKey, { graph, contentsByPath, stamp, files })
+  depGraphMemo.set(memoKey, { graph, contentsByPath, stamp, files, at: Date.now() })
   return { graph, contentsByPath }
 }
 
@@ -686,8 +900,133 @@ export async function loadCompactRepoMap(
   cwd: string = process.cwd(),
   maxChars: number = MAX_REPOMAP_CHARS,
 ): Promise<string> {
-  const { graph, contentsByPath } = await loadDependencyGraph(cwd)
-  return formatCompactGraphForPrompt(graph, extractSymbols, contentsByPath, maxChars)
+  if (maxChars <= 80) return ""
+  const memoKey = resolve(cwd)
+  // Jalur hangat in-process: graph masih valid, format langsung.
+  const remembered = depGraphMemo.get(memoKey)
+  const rememberedStamp = remembered ? quickStamp(cwd, remembered.files) : ""
+  if (
+    remembered &&
+    Date.now() - remembered.at < REPOMAP_MEMO_TTL_MS &&
+    rememberedStamp &&
+    remembered.stamp === rememberedStamp
+  ) {
+    return formatCompactGraphForPrompt(
+      remembered.graph,
+      extractSymbols,
+      remembered.contentsByPath,
+      maxChars,
+      remembered.symbolsByPath
+        ? (p: string) => remembered.symbolsByPath!.get(p) ?? null
+        : undefined,
+    )
+  }
+
+  // Memo map-kompak in-process (lihat deklarasi compactMapMemo): panggilan
+  // berulang tanpa mengulang ls-files + baca disk.
+  const rememberedCompact = compactMapMemo.get(memoKey)
+  const rememberedCompactStamp = rememberedCompact ? quickStamp(cwd, rememberedCompact.files) : ""
+  if (
+    rememberedCompact &&
+    Date.now() - rememberedCompact.at < REPOMAP_MEMO_TTL_MS &&
+    rememberedCompactStamp &&
+    rememberedCompactStamp === rememberedCompact.stamp
+  ) {
+    return clampCompactMap(rememberedCompact.map, maxChars)
+  }
+
+  // Jalur dingin: validasi cache disk dengan stat semua berkas. Ini melewati
+  // build graph (≈660 ms) dan baca isi (≈127 ms); sisanya git ls-files + stat.
+  const persistDisk = shouldPersistDiskCache(cwd)
+  let files: string[] | null = null
+  let sig = ""
+  if (persistDisk) {
+    const __valT = perfEnabled() ? performance.now() : 0
+    files = await listSourceFiles(cwd, MAX_DISCOVERY_FILES)
+    if (files.length > 0) {
+      sig = compactFileSignature(cwd, files)
+      try {
+        const cached = JSON.parse(readFileSync(compactCachePath(cwd), "utf8")) as {
+          sig?: string
+          map?: string
+          at?: number
+        }
+        if (
+          cached.sig === sig &&
+          typeof cached.map === "string" &&
+          typeof cached.at === "number" &&
+          Date.now() - cached.at < REPOMAP_COMPACT_CACHE_TTL_MS
+        ) {
+          // Hit = validasi murah membayar penuh (tanpa build graph/baca isi).
+          perfCount(
+            "repomap.cache-validate",
+            perfEnabled() ? performance.now() - __valT : 0,
+            files.length,
+          )
+          compactMapMemo.set(memoKey, {
+            map: cached.map,
+            files: [...files],
+            stamp: quickStamp(cwd, files),
+            at: Date.now(),
+          })
+          return clampCompactMap(cached.map, maxChars)
+        }
+      } catch {}
+    }
+    // Miss/rusak: catat biaya validasi yang terbuang (nama beda agar hit/miss
+    // tidak tercampur saat audit; lastN = jumlah file yang distat).
+    perfCount(
+      "repomap.cache-validate-miss",
+      perfEnabled() ? performance.now() - __valT : 0,
+      files?.length ?? 0,
+    )
+  }
+
+  // Teruskan hasil discovery di atas: satu `git ls-files` per cold build.
+  const { graph, contentsByPath, symbolsByPath } = await loadDependencyGraph(
+    cwd,
+    files ? { files } : {},
+  )
+  const map = formatCompactGraphForPrompt(
+    graph,
+    extractSymbols,
+    contentsByPath,
+    maxChars,
+    symbolsByPath ? (p: string) => symbolsByPath.get(p) ?? null : undefined,
+  )
+  if (files && files.length > 0) {
+    compactMapMemo.set(memoKey, {
+      map,
+      files: [...files],
+      stamp: quickStamp(cwd, files),
+      at: Date.now(),
+    })
+  }
+  if (persistDisk && files && files.length > 0) {
+    try {
+      const cacheDir = join(homeDir(), ".minicode")
+      mkdirSync(cacheDir, { recursive: true })
+      // Simpan versi cap penuh agar panggilan berikutnya dengan cap lebih kecil
+      // cukup dipotong, bukan membangun ulang graph.
+      const cacheMap =
+        maxChars >= MAX_REPOMAP_CHARS
+          ? map
+          : formatCompactGraphForPrompt(
+              graph,
+              extractSymbols,
+              contentsByPath,
+              MAX_REPOMAP_CHARS,
+              symbolsByPath ? (p: string) => symbolsByPath.get(p) ?? null : undefined,
+            )
+      writeFileSync(compactCachePath(cwd), JSON.stringify({ sig, map: cacheMap, at: Date.now() }))
+      const now = Date.now()
+      if (now - lastRepomapPruneAt >= REPOMAP_PRUNE_INTERVAL_MS) {
+        lastRepomapPruneAt = now
+        pruneRepomapCache(cacheDir)
+      }
+    } catch {}
+  }
+  return map
 }
 
 /**
@@ -706,7 +1045,16 @@ export async function lookupDependentImporters(
     if (!targetRel || targetRel.startsWith("..")) return []
     const remembered = depGraphMemo.get(memoKey)
     if (remembered) {
-      return (remembered.graph.nodes.get(targetRel)?.importedBy ?? []).map((e) => e.from)
+      // Jangan pakai memo tanpa cek stamp: importer yang baru ditambah setelah
+      // memo dibuat bisa terlewat dari peringatan move/delete.
+      const rememberedStamp = quickStamp(cwd, remembered.files)
+      if (
+        Date.now() - remembered.at < REPOMAP_MEMO_TTL_MS &&
+        rememberedStamp &&
+        remembered.stamp === rememberedStamp
+      ) {
+        return (remembered.graph.nodes.get(targetRel)?.importedBy ?? []).map((e) => e.from)
+      }
     }
     const loaded = await Promise.race([
       loadDependencyGraph(cwd),
@@ -727,7 +1075,13 @@ export async function loadRepoMap(cwd: string = process.cwd()): Promise<string> 
     const forceRegex = process.env.MINICODE_REPOMAP === "regex"
     const remembered = repomapMemo.get(memoKey)
     const stamp = quickStamp(cwd, remembered?.files ?? [])
-    if (remembered && stamp && remembered.stamp === stamp) return remembered.map
+    if (
+      remembered &&
+      Date.now() - remembered.at < REPOMAP_MEMO_TTL_MS &&
+      stamp &&
+      remembered.stamp === stamp
+    )
+      return remembered.map
     const files = await listSourceFiles(cwd, MAX_DISCOVERY_FILES)
     if (files.length === 0) return ""
     const freshStamp = quickStamp(cwd, files)
@@ -759,6 +1113,7 @@ export async function loadRepoMap(cwd: string = process.cwd()): Promise<string> 
       contentsByPath: new Map(contents.map((c) => [c.path, c.content])),
       stamp: freshStamp || stamp,
       files,
+      at: Date.now(),
     })
     const lspExtras = !forceRegex ? await fetchLspSymbolExtras(cwd) : undefined
     const map = buildRepoMapFromGraph(graph, contents, MAX_FILES, lspExtras)

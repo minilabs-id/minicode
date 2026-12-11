@@ -21,7 +21,11 @@ export interface Skill {
   assets: { scripts: string[]; references: string[] }
 }
 
-const GLOBAL_SKILLS = join(homedir(), ".minicode", "skills")
+// Fungsi, bukan konstanta: MINICODE_HOME bisa diset setelah module load
+// (pola sama dengan homeDir() di src/lib/db-path.ts).
+function globalSkillsDir(): string {
+  return join(process.env.MINICODE_HOME || homedir(), ".minicode", "skills")
+}
 const LOCAL_SKILLS = ".minicode/skills"
 
 function parseFrontmatter(txt: string): { meta: Record<string, string>; body: string } {
@@ -181,15 +185,22 @@ export async function loadSkills(
   cwd = process.cwd(),
   opts: LoadSkillsOptions = {},
 ): Promise<Skill[]> {
-  // cache in-memory 5 menit — loadSkills dipanggil berulang (setup, REPL, one-shot)
+  // Cache hanya untuk skill global. Skill repo bisa diedit kapan saja dan
+  // TTL 5 menit membuat katalog basi; biayanya kecil (setup/REPL).
   const now = Date.now()
   const allowLocal = opts.allowLocal === true
-  const cacheKey = `${resolve(cwd)}::local=${allowLocal ? 1 : 0}`
-  if (skillsCache && skillsCache.key === cacheKey && now - skillsCache.at < SKILLS_CACHE_TTL_MS) {
+  const globalDir = globalSkillsDir()
+  const cacheKey = `${globalDir}::local=${allowLocal ? 1 : 0}`
+  if (
+    !allowLocal &&
+    skillsCache &&
+    skillsCache.key === cacheKey &&
+    now - skillsCache.at < SKILLS_CACHE_TTL_MS
+  ) {
     return skillsCache.skills
   }
   const skills: Skill[] = []
-  await loadDir(GLOBAL_SKILLS, skills)
+  await loadDir(globalDir, skills)
   if (allowLocal) {
     const localSkills: Skill[] = []
     await loadDir(resolve(cwd, LOCAL_SKILLS), localSkills, resolve(cwd, LOCAL_SKILLS))
@@ -205,8 +216,9 @@ export async function loadSkills(
   // local overrides global by name
   const map = new Map<string, Skill>()
   for (const s of skills) map.set(s.name, s)
-  skillsCache = { key: cacheKey, at: now, skills: [...map.values()] }
-  return skillsCache.skills
+  const result = [...map.values()]
+  if (!allowLocal) skillsCache = { key: cacheKey, at: now, skills: result }
+  return result
 }
 
 export function invalidateSkillCache(): void {

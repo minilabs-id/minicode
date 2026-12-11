@@ -6,6 +6,7 @@ import {
   CHAT_COLUMN_MAX_RATIO,
   CHAT_COLUMN_MIN_COLS,
   CHAT_COLUMN_MIN_ROWS,
+  CHAT_COLUMN_TRANSITION_END_COLS,
   chatColumnGeometry,
   chatWidth,
   composerWidth,
@@ -88,9 +89,10 @@ describe("chatColumnGeometry (murni)", () => {
     expect(CHAT_COLUMN_MIN_COLS).toBe(120)
     expect(CHAT_COLUMN_MIN_ROWS).toBe(20)
     expect(CHAT_COLUMN_MAX_RATIO).toBe(0.5)
+    expect(CHAT_COLUMN_TRANSITION_END_COLS).toBe(200)
   })
 
-  test("119 kolom tetap penuh; 120/200 ter-centre maksimal 50%", () => {
+  test("119/120 penuh; 160 menyempit 110; 200 mencapai 50%; 240 kembali 120", () => {
     expect(chatColumnGeometry(30, 119)).toEqual({
       centered: false,
       cols: 119,
@@ -103,9 +105,17 @@ describe("chatColumnGeometry (murni)", () => {
       centered: true,
       cols: 120,
       rows: 30,
-      chatCols: 60,
-      padLeft: 30,
-      padRight: 30,
+      chatCols: 120,
+      padLeft: 0,
+      padRight: 0,
+    })
+    expect(chatColumnGeometry(30, 160)).toEqual({
+      centered: true,
+      cols: 160,
+      rows: 30,
+      chatCols: 110,
+      padLeft: 25,
+      padRight: 25,
     })
     expect(chatColumnGeometry(30, 200)).toEqual({
       centered: true,
@@ -115,14 +125,22 @@ describe("chatColumnGeometry (murni)", () => {
       padLeft: 50,
       padRight: 50,
     })
+    expect(chatColumnGeometry(30, 240)).toEqual({
+      centered: true,
+      cols: 240,
+      rows: 30,
+      chatCols: 120,
+      padLeft: 60,
+      padRight: 60,
+    })
     // Ganjil: padLeft membulatkan ke bawah, sisa ke kanan.
     expect(chatColumnGeometry(30, 121)).toEqual({
       centered: true,
       cols: 121,
       rows: 30,
-      chatCols: 60,
-      padLeft: 30,
-      padRight: 31,
+      chatCols: 120,
+      padLeft: 0,
+      padRight: 1,
     })
   })
 
@@ -148,7 +166,8 @@ describe("chatColumnGeometry (murni)", () => {
 describe("satu sumber geometri: chatWidth/composerWidth", () => {
   test("chatWidth = turunan ChatColumnGeometry", () => {
     expect(chatWidth(chatColumnGeometry(30, 60))).toBe(60)
-    expect(chatWidth(chatColumnGeometry(30, 120))).toBe(60)
+    expect(chatWidth(chatColumnGeometry(30, 120))).toBe(120)
+    expect(chatWidth(chatColumnGeometry(30, 200))).toBe(100)
     expect(chatWidth(chatColumnGeometry(30, 300))).toBe(150)
     expect(chatWidth(chatColumnGeometry(30, 500))).toBe(250)
   })
@@ -191,30 +210,49 @@ describe("satu sumber geometri: chatWidth/composerWidth", () => {
 })
 
 describe("TuiApp frame ter-centre", () => {
-  test("cols=200: tiap baris tepat 200 kolom, chat 53/97/50, footer 50/100/50", async () => {
-    const { app } = setup(200, 30)
+  test("cols=240: tiap baris tepat 240 kolom, chat 63/177/60, footer 60/120/60", async () => {
+    const { app } = setup(240, 30)
     const runP = app.run()
     await tty!.ready()
     await tty!.waitForOutput((o) => o.includes("00.00.00"))
     const raw = rawFrameLines(tty!.all())
     expect(raw).toHaveLength(30)
     for (const line of raw) {
-      expect(displayWidth(stripSgr(line))).toBe(200)
-      expect(line.endsWith(" ".repeat(50))).toBe(true)
+      expect(displayWidth(stripSgr(line))).toBe(240)
+      expect(line.endsWith(" ".repeat(60))).toBe(true)
     }
-    // v0.43: margin 3 adalah padding FRAME — baris chat mulai di kolom 53
-    // (padLeft 50 + 3), footer dikecualikan dan tetap mulai di kolom 50.
+    // v0.43: margin 3 adalah padding FRAME — baris chat mulai di kolom 63
+    // (padLeft 60 + 3), footer dikecualikan dan tetap mulai di kolom 60.
     for (const line of raw.slice(0, -1)) {
-      expect(line.startsWith(" ".repeat(53))).toBe(true)
+      expect(line.startsWith(" ".repeat(63))).toBe(true)
     }
-    expect(raw[raw.length - 1]!.startsWith(" ".repeat(50))).toBe(true)
-    expect(raw[raw.length - 1]!.startsWith(" ".repeat(53))).toBe(false)
+    expect(raw[raw.length - 1]!.startsWith(" ".repeat(60))).toBe(true)
+    expect(raw[raw.length - 1]!.startsWith(" ".repeat(63))).toBe(false)
     const text = tty!.screen().join("\n")
     // v0.43: composer dibingkai kotak tipis — `│` HANYA boleh muncul sebagai
     // chrome kotak (3 baris: atas/tengah/bawah), bukan panel samping.
     expect(text).toContain("╭")
     expect(text).not.toContain("Thinking")
     expect(text).not.toContain("Activity")
+    await tty!.send(KEY.ctrlD)
+    await runP
+  })
+
+  test("cols=120: chat 120, footer 120, composer 103 — bukan tebing 60", async () => {
+    const { app } = setup(120, 30)
+    const runP = app.run()
+    await tty!.ready()
+    await tty!.waitForOutput((o) => o.includes("00.00.00"))
+    const raw = rawFrameLines(tty!.all())
+    expect(raw).toHaveLength(30)
+    for (const line of raw) expect(displayWidth(stripSgr(line))).toBe(120)
+    // padLeft 0: chat mulai 3, footer mulai 0.
+    for (const line of raw.slice(0, -1)) expect(line.startsWith(" ".repeat(3))).toBe(true)
+    expect(raw[raw.length - 1]!.startsWith(" ".repeat(3))).toBe(false)
+    // Kotak composer = min(content 114, cap 103) → 103 kolom, bukan 54.
+    const boxRow = raw.find((l) => l.includes("╭"))
+    expect(boxRow).toBeTruthy()
+    expect(displayWidth(stripSgr(boxRow!).trimEnd())).toBe(3 + 103)
     await tty!.send(KEY.ctrlD)
     await runP
   })

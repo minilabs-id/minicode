@@ -58,10 +58,23 @@ const call = (tag: string, name: string, args: unknown): ToolCall => ({
 
 let tty: FakeTty | undefined
 const roots: string[] = []
-afterEach(() => {
+afterEach(async () => {
   tty?.restore()
   tty = undefined
-  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true })
+  // Windows: handle SQLite/journal dari sesi yang baru ditutup tertutup secara
+  // async (probe ~250ms) — rmSync polos sempat EBUSY. rmSync di bun tidak
+  // menghormati maxRetries, jadi retry manual singkat.
+  for (const r of roots.splice(0)) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        rmSync(r, { recursive: true, force: true })
+        break
+      } catch (e) {
+        if (attempt >= 20) throw e
+        await new Promise((res) => setTimeout(res, 50))
+      }
+    }
+  }
 })
 
 function tmpRoot(tag: string): string {

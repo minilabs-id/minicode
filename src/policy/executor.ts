@@ -95,6 +95,9 @@ export function parallelExecutor(
     writeConcurrency?: number
     maxToolsPerBatch?: number
     getAuthorizationVersion?: () => number
+    /** Grace drain batch yang ditinggalkan (default 30s). Di-inject agar jalur
+     * timeout dapat diuji tanpa menunggu 30 detik nyata. */
+    drainGraceMs?: number
   } = {},
 ): ToolExecutor {
   const concurrency = opts.concurrency ?? LIMITS.EXECUTOR_CONCURRENCY
@@ -333,9 +336,43 @@ export function parallelExecutor(
   // A cancelled caller may return while an extension ignores its signal.
   // Keep subsequent batches behind actual completion, retaining all locks.
   let drained: Promise<void> = Promise.resolve()
+  let abandoned = false
+  let drainTimedOut = false
+  const DRAIN_GRACE_MS = opts.drainGraceMs ?? 30_000
+  async function waitForDrain(): Promise<void> {
+    if (drainTimedOut) {
+      throw new Error(
+        "tool executor is still waiting for a previous tool that ignored cancellation; restart the session",
+      )
+    }
+    // Batch normal (termasuk bash 30 menit) tidak boleh kena timeout ini;
+    // hanya batch yang sudah ditinggalkan karena abort.
+    if (!abandoned) {
+      await drained
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        drained,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            drainTimedOut = true
+            reject(
+              new Error(
+                "tool executor is still waiting for a previous tool that ignored cancellation; restart the session",
+              ),
+            )
+          }, DRAIN_GRACE_MS)
+        }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
   async function dispatch(calls: readonly ToolCall[], deps: ExecutorDeps) {
     if (deps.signal.aborted) throw abortError(deps.signal)
-    const running = drained.then(() => {
+    const running = waitForDrain().then(() => {
       // Cegah batch yang mengantre pada `drained` menyentuh registry/permission
       // bila signal sudah dibatalkan sambil menunggu batch sebelumnya (A6 utuh).
       if (deps.signal.aborted) throw abortError(deps.signal)
@@ -343,6 +380,15 @@ export function parallelExecutor(
     })
     drained = running.then(
       () => {},
+      () => {},
+    )
+    // Bila tool yang menggantung akhirnya selesai, izinkan batch berikutnya
+    // lagi tanpa perlu restart sesi.
+    void drained.then(
+      () => {
+        abandoned = false
+        drainTimedOut = false
+      },
       () => {},
     )
     let onAbort!: () => void
@@ -355,6 +401,7 @@ export function parallelExecutor(
       return await Promise.race([running, cancelled])
     } finally {
       deps.signal.removeEventListener("abort", onAbort)
+      if (deps.signal.aborted) abandoned = true
     }
   }
 

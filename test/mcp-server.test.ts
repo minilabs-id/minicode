@@ -285,9 +285,10 @@ test("mcp-server: argumen invalid ditolak sebelum eksekusi", async () => {
   }
 })
 
-test("mcp-server: allowAll tolak sensitif & hook; state minicode kini boleh", async () => {
-  // Keputusan owner 2026-11-23: `.minicode/**` boleh ditulis; yang tetap
-  // dikunci hanya `.minicode/hooks/**` dan file sensitif (.env, auth.json).
+test("mcp-server: allowAll tolak sensitif, hook, & state kritis; state minicode umum boleh", async () => {
+  // Keputusan owner 2026-11-23 + kunci 2026-12-10: `.minicode/` umum boleh
+  // ditulis; yang tetap dikunci = `.minicode/hooks/**`, file sensitif
+  // (.env, auth.json), dan state kritis recovery (journal/DB sesi/checkpoint).
   const dir = tmpRoot()
   const c = await startServer(["--cwd", dir, "--allow-all"])
   try {
@@ -296,7 +297,9 @@ test("mcp-server: allowAll tolak sensitif & hook; state minicode kini boleh", as
     const h = await call(c, 42, "write_file", { path: ".minicode/hooks/x.js", content: "x" })
     expect((h.result as { isError: boolean }).isError).toBe(true)
     const o = await call(c, 44, "write_file", { path: ".minicode/sessions.db", content: "x" })
-    expect((o.result as { isError: boolean }).isError ?? false).toBe(false)
+    expect((o.result as { isError: boolean }).isError ?? false).toBe(true)
+    const n = await call(c, 45, "write_file", { path: ".minicode/notes.md", content: "x" })
+    expect((n.result as { isError: boolean }).isError ?? false).toBe(false)
     const ok = await call(c, 43, "write_file", { path: "biasa.txt", content: "ok" })
     expect((ok.result as { isError: boolean }).isError ?? false).toBe(false)
   } finally {

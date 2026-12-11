@@ -7,25 +7,29 @@
 // `tty.answerSequence()` (see helpers/tui-harness.ts) closes that gap by waiting
 // for each new listener attachment.
 //
-// Global config at `~/.minicode/config.json` is backed up and restored:
-// `src/config.ts` computes that path at import time, so it cannot be redirected
-// via env inside the same process. This mirrors `test/sync.test.ts`.
+// Home hermetic via MINICODE_HOME: `globalConfigPath()` di src/config.ts dibaca
+// PER PANGGILAN (bukan konstanta import-time), jadi config global + keystore
+// ikut pindah ke home palsu — tanpa backup/restore home asli, dan keystore
+// backend plain (tanpa DPAPI/lock lintas proses mesin dev).
 
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
-import { homedir, tmpdir } from "node:os"
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { runProviderManager } from "../cli/provider-manager.ts"
 import { clearDetectCache } from "../src/providers/detect.ts"
 import { stripAnsi } from "../src/ui/render/theme.ts"
 import { type FakeTty, installFakeTty, KEY } from "./helpers/tui-harness.ts"
 
-const globalPath = join(homedir(), ".minicode", "config.json")
-const globalBak = `${globalPath}.bak-provider-manager-test`
-const hadGlobal = existsSync(globalPath)
-if (hadGlobal) await rename(globalPath, globalBak).catch(() => {})
-await mkdir(join(homedir(), ".minicode"), { recursive: true }).catch(() => {})
+const fakeHome = mkdtempSync(join(tmpdir(), "minicode-pm-home-"))
+const prevHome = process.env.MINICODE_HOME
+const prevDisable = process.env.MINICODE_KEYSTORE_DISABLE
+process.env.MINICODE_HOME = fakeHome
+process.env.MINICODE_KEYSTORE_DISABLE = "1"
+mkdirSync(join(fakeHome, ".minicode"), { recursive: true })
+
+const globalPath = join(fakeHome, ".minicode", "config.json")
 
 const origFetch = globalThis.fetch
 /** Deteksi model berhasil dengan dua model. */
@@ -63,9 +67,12 @@ afterAll(async () => {
   globalThis.fetch = origFetch
   clearDetectCache()
   for (const d of tmpRoots) rmSync(d, { recursive: true, force: true })
+  if (prevHome === undefined) delete process.env.MINICODE_HOME
+  else process.env.MINICODE_HOME = prevHome
+  if (prevDisable === undefined) delete process.env.MINICODE_KEYSTORE_DISABLE
+  else process.env.MINICODE_KEYSTORE_DISABLE = prevDisable
   try {
-    if (hadGlobal) await rename(globalBak, globalPath)
-    else rmSync(globalPath, { force: true })
+    rmSync(fakeHome, { recursive: true, force: true })
   } catch {}
 })
 
@@ -518,12 +525,17 @@ describe.serial("provider-manager: edit (e)", () => {
     await t.send(KEY.tab)
     await t.send(KEY.tab)
     await t.send(KEY.enter)
+    // Kontrak baru (fail-closed "no models"): endpoint tanpa model tidak
+    // disimpan — user melihat alasan gagalnya, dan ROLLBACK mengembalikan
+    // entri lama agar edit yang gagal tidak menghapus provider.
     await waitFor(() => {
       const tt = tty
       if (!tt) throw new Error("tty gone")
-      return visible(tt).includes("updated")
+      return visible(tt).includes("Update failed")
     }, 2000)
-    expect(visible(t)).toContain("updated")
+    expect(visible(t)).toContain("Update failed")
+    const restored = await readConfig(localConfigPath())
+    expect(restored.providers.map((p) => p.id)).toContain("gw")
     expect(tty.failures()).toEqual([])
     await mgr.close()
   }, 5000)

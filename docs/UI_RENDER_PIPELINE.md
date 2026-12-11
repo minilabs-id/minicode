@@ -95,8 +95,8 @@ model), `diff.ts`/`table.ts`/`money.ts`/`format.ts`,
 murni, dipakai TUI + linear — tidak lagi untuk panel samping).
 
 Modul v0.34: `src/ui/render/chat-column.ts` menghitung geometri kolom tengah —
-`chatCols = floor(cols/2)` bila `cols ≥ 120 && rows ≥ 20`, padding kiri/kanan,
-footer/composer ter-centre; di bawah ambang chat penuh lebar. `agent-progress.ts`
+`chatCols` tetap 120 di 120 kolom, menyempit ke 100 (50%) di 200, lalu `floor(cols/2)`;
+padding kiri/kanan, footer/composer ter-centre; di bawah ambang chat penuh lebar. `agent-progress.ts`
 memformat agregat `✦` sub-agent di chat. Modul sidebar lama (`sidebar.ts`,
 `sidebar-layout.ts`, `sidebar-model.ts`, `activity-format.ts`) tidak lagi dipakai
 untuk panel samping. Semua tetap dilukis dalam satu frame `paint()` (I1).
@@ -195,7 +195,7 @@ memisahkan Context/Input/Output/Total/Cost/Budget di
 `docs/CONTROL-PLANE-MAP.md`.
 
 Ringkasan v0.34: chat = narration + category recap + baris tool/`✦`/finding +
-marker `+ thinking` + final answer, dalam kolom tengah (maks 50% lebar terminal).
+marker `+ thinking` + final answer, dalam kolom tengah (120 kolom di ambang, menyempit ke 50% di 200 kolom).
 `Tool:`, `/expand`, dan collapsed buffer tetap tidak dirender; klaim v0.33 bahwa
 detail berpindah ke Activity log sidebar sudah dicabut bersama sidebar.
 

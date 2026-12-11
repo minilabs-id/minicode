@@ -167,6 +167,9 @@ interface BackgroundJob {
   finishedAt?: number
   /** v7.31: timer eskalasi kill dari bash_kill — dibersihkan saat job close. */
   killTimer?: ReturnType<typeof setTimeout>
+  /** Reap mandiri setelah job selesai; tanpa ini map hanya dibersihkan saat
+   * job background berikutnya start. */
+  cleanupTimer?: ReturnType<typeof setTimeout>
   /**
    * F-03 (P5 §C2): sid kanonik pemilik job — diikat saat start dari instans
    * tool yang sudah di-composition (createBashJobTools), BUKAN dari argumen
@@ -361,6 +364,11 @@ function startBackground(
     if (emitted) return
     emitted = true
     job.finishedAt = Date.now()
+    job.cleanupTimer = setTimeout(() => {
+      const current = jobs.get(id)
+      if (current === job) jobs.delete(id)
+    }, LIMITS.BASH_BACKGROUND_MAX_LIFETIME_MS)
+    job.cleanupTimer.unref?.()
     emitBackgroundJobFinished(id, code, ownerSid)
   }
   proc.on("error", (e) => {
@@ -445,11 +453,33 @@ function makeBashTool(ownerSid: string | null): Tool {
       // tetap menang.
       const hasExplicitTimeout =
         typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      // Clamp ke batas maksimum setTimeout; nilai >2^31 overflow dan langsung
+      // selesai alih-alih menunggu selama yang diminta.
       const timeout = hasExplicitTimeout
-        ? timeoutMs
+        ? Math.min(timeoutMs as number, 2_147_483_647)
         : relaxed
           ? LIMITS.UNRESTRICTED_BASH_TIMEOUT_MS
           : LIMITS.BASH_DEFAULT_TIMEOUT_MS
+
+      // Mode sandbox tak dikenal (typo) tidak boleh diam-diam menjadi host.
+      const sandboxMode = process.env.MINICODE_SANDBOX
+      if (
+        sandboxMode &&
+        sandboxMode !== "none" &&
+        sandboxMode !== "docker" &&
+        sandboxMode !== "os" &&
+        sandboxMode !== "bwrap" &&
+        sandboxMode !== "seatbelt"
+      ) {
+        if (sandboxStrict() || !sandboxExplicitFallbackAllowed()) {
+          throw new Error(
+            `[sandbox] unknown MINICODE_SANDBOX=${sandboxMode} — refusing direct execution (set MINICODE_SANDBOX=docker|os or MINICODE_SANDBOX_ALLOW_FALLBACK=1 explicitly)`,
+          )
+        }
+        process.stderr.write(
+          `[warn] unknown MINICODE_SANDBOX=${sandboxMode} — falling back to direct execution (explicit MINICODE_SANDBOX_ALLOW_FALLBACK=1)\n`,
+        )
+      }
 
       if (background === true) {
         // Sandbox tidak diterapkan di jalur background: container/namespace

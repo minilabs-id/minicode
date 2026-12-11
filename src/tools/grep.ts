@@ -346,18 +346,22 @@ async function collectGrepCandidates(opts: {
   ignoreMatchers: ((rel: string) => boolean)[]
   relaxed: boolean
   includeDotfiles: boolean
-}): Promise<GrepCandidate[]> {
+}): Promise<{ candidates: GrepCandidate[]; unreadableDirs: number }> {
   const realRoot = resolve(opts.root)
   const primary: GrepCandidate[] = []
   const secondary: GrepCandidate[] = []
   const visitedDirs = new Set<string>()
+  let unreadableDirs = 0
 
   const walk = async (curDir: string): Promise<void> => {
     if (opts.signal.aborted) throw new Error("aborted")
     const curReal = await realpath(curDir).catch(() => curDir)
     if (visitedDirs.has(curReal)) return
     visitedDirs.add(curReal)
-    const entries = await readdir(curDir, { withFileTypes: true }).catch(() => [])
+    const entries = await readdir(curDir, { withFileTypes: true }).catch(() => {
+      unreadableDirs++
+      return []
+    })
     for (const e of entries) {
       if (e.name === "node_modules" || e.name === ".git") continue
       if (!opts.includeDotfiles && e.name.startsWith(".")) continue
@@ -392,7 +396,7 @@ async function collectGrepCandidates(opts: {
   await walk(opts.dir)
   primary.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))
   secondary.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))
-  return [...primary, ...secondary]
+  return { candidates: [...primary, ...secondary], unreadableDirs }
 }
 
 async function walkGrep(
@@ -407,8 +411,8 @@ async function walkGrep(
   relaxed = false,
   includeDotfiles = false,
   ctxLines = 0,
-): Promise<{ lines: string[]; hasMore: boolean; matchCount: number }> {
-  const candidates = await collectGrepCandidates({
+): Promise<{ lines: string[]; hasMore: boolean; matchCount: number; incomplete?: string }> {
+  const { candidates, unreadableDirs } = await collectGrepCandidates({
     dir,
     root,
     signal,
@@ -419,6 +423,14 @@ async function walkGrep(
   })
   const reader = createSafeScanReader(root, relaxed)
   const CONCURRENCY = 8
+  let skippedLongLines = 0
+  const incomplete = () => {
+    const parts: string[] = []
+    if (unreadableDirs > 0) parts.push(`${unreadableDirs} unreadable dir(s)`)
+    if (skippedLongLines > 0)
+      parts.push(`${skippedLongLines} line(s) over ${GREP_JS_LINE_MAX_CHARS} chars`)
+    return parts.length > 0 ? `grep incomplete: ${parts.join(", ")} skipped` : undefined
+  }
 
   if (ctxLines <= 0) {
     for (let i = 0; i < candidates.length && out.length < limit; i += CONCURRENCY) {
@@ -442,7 +454,10 @@ async function walkGrep(
         for (let ln = 0; ln < lines.length; ln++) {
           const line = lines[ln]!
           // v7.38 (L7): baris sangat panjang dilewati di fallback (anti-ReDoS).
-          if (line.length > GREP_JS_LINE_MAX_CHARS) continue
+          if (line.length > GREP_JS_LINE_MAX_CHARS) {
+            skippedLongLines++
+            continue
+          }
           re.lastIndex = 0
           if (re.test(line)) {
             out.push(formatGrepLine(rel, ln + 1, ":", line))
@@ -451,7 +466,7 @@ async function walkGrep(
         }
       }
     }
-    return { lines: out, hasMore: false, matchCount: out.length }
+    return { lines: out, hasMore: false, matchCount: out.length, incomplete: incomplete() }
   }
 
   let totalFound = 0
@@ -476,7 +491,10 @@ async function walkGrep(
       const matchIndices: number[] = []
       for (let ln = 0; ln < fileLines.length; ln++) {
         const line = fileLines[ln]!
-        if (line.length > GREP_JS_LINE_MAX_CHARS) continue
+        if (line.length > GREP_JS_LINE_MAX_CHARS) {
+          skippedLongLines++
+          continue
+        }
         re.lastIndex = 0
         if (re.test(line)) {
           matchIndices.push(ln)
@@ -506,7 +524,7 @@ async function walkGrep(
     )
     emitted += take.length
   }
-  return { lines: formatted, hasMore, matchCount: emitted }
+  return { lines: formatted, hasMore, matchCount: emitted, incomplete: incomplete() }
 }
 
 function includeToRegExp(include: string): RegExp | null {
@@ -841,6 +859,8 @@ interface GrepCollectResult {
   hasMore: boolean
   matchCount: number
   timedOut: boolean
+  /** Ringkasan path/baris yang dilewati; hasil bukan pencarian lengkap. */
+  incomplete?: string
 }
 
 /** Validasi batas workspace & sensitivitas untuk satu kandidat path grep; null bila tidak ada di disk. */
@@ -1031,13 +1051,20 @@ async function searchDirectoryTarget(opts: {
     const hasMore = out.length > opts.lim
     const sliced = hasMore ? out.slice(0, opts.lim) : [...out]
     sliced.sort()
-    return { lines: sliced, hasMore, matchCount: sliced.length, timedOut: false }
+    return {
+      lines: sliced,
+      hasMore,
+      matchCount: sliced.length,
+      timedOut: false,
+      ...(walked.incomplete ? { incomplete: walked.incomplete } : {}),
+    }
   }
   return {
     lines: walked.lines,
     hasMore: walked.hasMore,
     matchCount: walked.matchCount,
     timedOut: false,
+    ...(walked.incomplete ? { incomplete: walked.incomplete } : {}),
   }
 }
 
@@ -1163,6 +1190,7 @@ export const grepTool: Tool = {
     let totalMatches = 0
     let anyHasMore = false
     let anyTimedOut = false
+    let anyIncomplete: string | undefined
 
     for (const target of targets) {
       const remaining = lim - totalMatches
@@ -1205,6 +1233,7 @@ export const grepTool: Tool = {
       }
 
       if (res.timedOut) anyTimedOut = true
+      if (res.incomplete) anyIncomplete = res.incomplete
       if (remaining <= 0) {
         if (res.matchCount > 0 || res.hasMore) {
           anyHasMore = true
@@ -1225,9 +1254,11 @@ export const grepTool: Tool = {
     }
 
     if (totalMatches === 0) {
-      return anyTimedOut ? ripgrepTimeoutEmptyMessage(rawPat, targetLabel) : noMatch()
+      const base = anyTimedOut ? ripgrepTimeoutEmptyMessage(rawPat, targetLabel) : noMatch()
+      return anyIncomplete ? `${base}\n… [${anyIncomplete}]` : base
     }
-    return formatContextCapMark(allLines, anyHasMore, anyTimedOut, lim)
+    const formatted = formatContextCapMark(allLines, anyHasMore, anyTimedOut, lim)
+    return anyIncomplete ? `${formatted}\n… [${anyIncomplete}]` : formatted
   },
 }
 

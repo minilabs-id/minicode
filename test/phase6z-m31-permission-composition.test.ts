@@ -295,10 +295,9 @@ describe("§3 the production call chain, end to end", () => {
     const src = await Bun.file(join(import.meta.dir, "..", "src", "app", "session.ts")).text()
     expect(src).toContain("if (onPermissions && !injected) {")
     expect(src).not.toMatch(/if \(onPermissions\) \{/)
-    // The live mode must also collapse to readonly when injected, or a Shift+Tab
-    // caller could observe an authoritative-looking mode on a policy object.
-    expect(src).toContain(
-      'const livePermissionMode = (): PermissionMode => (injected ? "readonly" : withMode.__getMode())',
-    )
+    // The live mode must also be safe when injected: the kernel only ever sees
+    // the session's OWN metadata mode (`permissionMode` opts, default readonly),
+    // never a mode widened by Shift+Tab — decisions stay with the policy handler.
+    expect(src).toContain('injected ? (opts.permissionMode ?? "readonly") : withMode.__getMode()')
   })
 })

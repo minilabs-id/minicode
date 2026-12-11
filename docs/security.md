@@ -22,7 +22,7 @@ Permission → Jail → Bash Guard → Argument Validation → Executor → Jour
 | Tahap | Fungsi |
 |---|---|
 | **Permission** | Mode izin (`src/policy/permission.ts`) memutuskan allow/deny/ask per pasangan tool+args. Berlaku SEBELUM efek apa pun. |
-| **Jail** | Pada mode biasa, path di luar workspace, symlink keluar, dan file sensitif (`.env`, `.git/config`) ditolak oleh tool file/search — **bahkan di `--allow-all`**. `UNRESTRICTED` + `EXECUTE` melewati batas workspace, sehingga tool dapat mengakses repo lain lewat path absolut/relatif; tool file tetap memblokir rahasia dan `.minicode/hooks/**`. Root tambahan hanya alias opsional. Sejak keputusan owner 2026-11-23, `.minicode/` umum boleh ditulis. |
+| **Jail** | Pada mode biasa, path di luar workspace, symlink keluar, dan file sensitif (`.env`, `.git/config`) ditolak oleh tool file/search — **bahkan di `--allow-all`**. `UNRESTRICTED` + `EXECUTE` melewati batas workspace, sehingga tool dapat mengakses repo lain lewat path absolut/relatif; tool file tetap memblokir rahasia dan `.minicode/hooks/**`. Root tambahan hanya alias opsional. Sejak 2026-12-10, `.minicode/` umum boleh ditulis, tetapi state kritis (journal/DB/checkpoint/rewind/trash) ditolak. |
 | **Bash Guard** | Pada mode biasa, perintah shell dinormalisasi dulu (buang quote/wrapper/variabel sederhana), baru diperiksa polanya. Tokenizer sadar-platform (`src/policy/shell-tokenize.ts`: quote `'`/backslash pada POSIX, caret `^` pada Windows, single-quote literal) memecah argumen sebelum **denylist verba mutasi** dijalankan mendahului allowlist. `UNRESTRICTED` + `EXECUTE` selalu melewati pagar ini, terlepas dari root alias; `code_run` tetap memerlukan sandbox. |
 | **Argument Validation** | Skema argumen divalidasi kernel sebelum eksekusi; argumen invalid ditolak tanpa efek. |
 | **Executor** | Menjalankan yang lolos: read paralel, write dibatasi konkurensinya, abort-aware, output dipotong dengan penanda (tak pernah diam-diam). |
@@ -74,13 +74,14 @@ provider model pihak ketiga.
   (terbaca agen mana pun di workspace itu). Jurnal 0-byte = sesi terpasang
   yang belum bermutasi (by-design, bukan korupsi).
 - State milik runtime (`.minicode/` — DB, todos, plans, checkpoints, jurnal,
-  traces, allowlist, config): sejak keputusan owner 2026-11-23 **boleh ditulis**
-  agen lewat file tool maupun redirection shell; jail workspace & rahasia tetap,
-  dan jangan menimpa `sessions.db`/config sembarangan. Baca tetap boleh
-  (observability). `isOwnedState()`/`isOwnedStateReal()` kini dipakai untuk
-  deteksi/filtrasi, bukan kunci tulis.
-- Skrip hooks `.minicode/hooks/` **tetap terkunci** untuk penulisan — satu-satunya sudut `.minicode/` yang masih dilarang (audit
-  2026-11-12, ditegaskan 2026-11-23). Hook adalah kode arbitrer di luar permission system yang
+  traces, allowlist, config): sejak 2026-12-10 **state kritis** (journal, DB
+  sesi, checkpoint, rewind, trash) **ditolak** untuk ditulis agen lewat file
+  tool maupun redirection shell; state umum (notes, skills, config biasa) tetap
+  boleh. Jail workspace & rahasia tetap. Baca tetap boleh (observability).
+  `isOwnedCriticalState()`/`isOwnedCriticalStateReal()` adalah gerbangnya.
+- Skrip hooks `.minicode/hooks/` **tetap terkunci** untuk penulisan, bersama
+  state kritis `.minicode/` (journal/DB/checkpoint/rewind/trash) sejak
+  2026-12-10 (audit 2026-11-12, ditegaskan 2026-11-23). Hook adalah kode arbitrer di luar permission system yang
   dieksekusi OTOMATIS lewat scan direktori saat opt-in `MINICODE_HOOKS=1`
   (hanya WorkMode `EXECUTE`, timeout 5 dtk, env disanitasi). Kalau file tool
   boleh menulis ke sana, model/prompt-injection bisa menanam hook lalu
@@ -102,9 +103,13 @@ provider model pihak ketiga.
 - Config lokal `.minicode/config.json` + allowlist **diabaikan secara default** — repo clone-an tidak bisa men-spawn MCP, menyedot prompt, atau memasang hook. Percayai dengan `--allow-local-config`.
 - Server MCP terdaftar tidak mendapat wildcard auto-allow. Capability tetap harus diotorisasi; di ASK pemanggilan yang digate meminta persetujuan per pasangan server+tool+args, sedangkan AUTO menjalankan capability authorized tanpa prompt rutin. `[a] Always` menyimpan cakupan yang disetujui ke allowlist.
 - Config/allowlist/auth ditulis atomik + chmod 600; token OAuth terpisah di `~/.minicode/auth.json` (bukan config yang rawan ter-commit).
+- `saveProvider` ke config **lokal** tidak pernah menulis API key mentah: key disimpan ke keystore dan config hanya memuat `local-keystore:<token>` dengan token acak. Prefix ini tidak bisa menunjuk credential global lain, jadi config repo tidak bisa meminjam secret lewat tebakan nama. Config global tetap mendukung key langsung untuk kompatibilitas.
 - Daemon menaruh `bootstrap` secret di `<cwd>/.minicode/daemon-endpoint.json` (`0600`). Di Windows mode POSIX diabaikan, jadi ACL berkas itu dicabut dari warisan dan dibatasi ke user pemilik via `icacls` (best-effort). Residual: pada mesin multi-user Windows di mana `icacls` gagal, user lain yang bisa membaca folder repo masih bisa membaca secret dan menerbitkan capability daemon (loopback, bukan remote). Endpoint/secret tetap mendapat ACL penuh ini; **`writeEndpoint` tidak boleh kehilangan hardening**.
 - File lease `<cwd>/.minicode/daemon-lease.json` **sengaja tidak dipanggil `hardenAcl`**: isinya bukan secret, dan penulisan atomik (`tmp` + `renameSync`) menciptakan inode baru sehingga ACL yang dipasang pada inode lama tidak otomatis melekat. Perlindungannya = mode `0600` + direktori `.minicode` `0700` + validasi bentuk di `readLease` (`version`, `incarnation`, `updatedAt`); jangan pernah menyimpan bootstrap/capability di sini. Dua aturan penemuan tetap berlaku: **PID bukan otoritas** (dapat didaur ulang OS, hanya untuk diagnostik), dan **recency bukan liveness** (lease segar hanya "suspect"; status hidup harus dibuktikan probe koneksi oleh pemanggil).
 - `mcp serve` stdio-only (tanpa mode HTTP → tanpa permukaan jaringan), curated tools, permission aktif; `--all-tools` opt-in operator.
+- Update Desktop: base URL rilis wajib `https`, dan operator dapat mem-pin paket dengan `MINICODE_DESKTOP_UPDATE_SHA256`. Tanpa pin, keaslian bergantung pada Electrobun + akun rilis — batas kepercayaan ini eksplisit, bukan klaim signature app-level.
+- Lampiran Desktop disalin ke `.minicode/attachments/<sid>/`; tiket pending kedaluwarsa 1 jam, dan direktori sesi ikut dihapus saat sesi dihapus permanen. Workspace tetap harus meng-ignore `.minicode/`.
+- Bash otonom BUILD di Windows **fail-closed** tanpa sandbox yang tersedia (`MINICODE_SANDBOX=docker` dan backend hidup). Ini mencegah worker tanpa pengawasan mengeksekusi shell host; `code_run` tetap mensyaratkan sandbox.
 
 ## Checkpoint & recovery
 

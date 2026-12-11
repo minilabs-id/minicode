@@ -95,7 +95,7 @@ export function isTestFilePath(relPath: string): boolean {
   )
 }
 
-function detectLang(relPath: string): string {
+export function detectLang(relPath: string): string {
   const dot = relPath.lastIndexOf(".")
   if (dot === -1) return ""
   switch (relPath.slice(dot).toLowerCase()) {
@@ -660,17 +660,43 @@ function clusterKey(relPath: string): string {
   return `${parts[0]}/${parts[1]}`
 }
 
+/** Hasil ekstraksi ref per-file yang dapat di-cache di disk (audit Q1 2026-12-10):
+ * fungsi murni dari (path, konten), sehingga boleh di-cache per (path, mtime, size). */
+export interface ExtractedFileRefs {
+  path: string
+  specs: readonly (readonly [string, EdgeKind])[]
+  exports: string[]
+}
+
+/** Ekstrak ref import/export per file. Murni (path+konten) — langkah mahal di
+ * sini adalah Bun.Transpiler.scan untuk TS/JS; cache membuat rebuild delta
+ * hanya memproses berkas yang berubah. */
+export function extractRefsForFile(
+  relPath: string,
+  source: string,
+): { specs: [string, EdgeKind][]; exports: string[] } {
+  const lang = detectLang(relPath)
+  if (lang === "ts") {
+    const res = extractTsJsRefs(relPath, source)
+    return { specs: [...res.specs.entries()], exports: res.exports }
+  }
+  return { specs: [...extractOtherLangSpecs(lang, source).entries()], exports: [] }
+}
+
 /**
- * Bangun graf dependensi statis penuh dari daftar berkas yang sudah dibaca.
- * Murni in-memory (tanpa I/O/spawn) agar mudah diuji dan cepat.
+ * Bangun graf dependensi statis penuh dari ref per-file yang SUDAH diekstrak.
+ * Murni in-memory (tanpa I/O/spawn) agar mudah diuji dan cepat. Perakitan sama
+ * persis dengan buildDependencyGraphFromContents — satu-satunya beda: ekstraksi
+ * per-file dilewati (pemanggil menyuplai hasil, biasanya dari cache disk).
  */
-export function buildDependencyGraphFromContents(
+export function buildDependencyGraphFromExtracted(
   cwd: string,
-  contents: { path: string; content: string }[],
+  items: readonly ExtractedFileRefs[],
 ): DependencyGraph {
-  const normalizedItems = contents.map((item) => ({
+  const normalizedItems = items.map((item) => ({
     path: normalizeRepoPath(item.path),
-    content: item.content,
+    specs: item.specs,
+    exports: item.exports,
   }))
   const knownFiles = new Set(normalizedItems.map((i) => i.path))
   const resolveImport = createModuleResolver(cwd, knownFiles)
@@ -696,16 +722,11 @@ export function buildDependencyGraphFromContents(
   const allEdges: DependencyEdge[] = []
   const runtimeOutAdj = new Map<string, Set<string>>()
 
-  for (const { path, content } of normalizedItems) {
+  for (const { path, specs: specList, exports: fileExports } of normalizedItems) {
     const node = nodes.get(path)!
-    let specs: Map<string, EdgeKind>
-    if (node.lang === "ts") {
-      const res = extractTsJsRefs(path, content)
-      specs = res.specs
-      node.exports = res.exports
-    } else {
-      specs = extractOtherLangSpecs(node.lang, content)
-    }
+    // Non-ts selalu [] (semantik lama: hanya cabang ts yang mengisi exports).
+    node.exports = fileExports
+    const specs = new Map(specList)
 
     const extSet = new Set<string>()
     const unresolvedSet = new Set<string>()
@@ -817,6 +838,24 @@ export function buildDependencyGraphFromContents(
   }
 }
 
+/**
+ * Bangun graf dependensi statis penuh dari daftar berkas yang sudah dibaca.
+ * Pembungkus ergonomik: ekstraksi per-file lalu delegasi ke
+ * buildDependencyGraphFromExtracted (perakitan identik).
+ */
+export function buildDependencyGraphFromContents(
+  cwd: string,
+  contents: { path: string; content: string }[],
+): DependencyGraph {
+  return buildDependencyGraphFromExtracted(
+    cwd,
+    contents.map((item) => {
+      const refs = extractRefsForFile(item.path, item.content)
+      return { path: item.path, specs: refs.specs, exports: refs.exports }
+    }),
+  )
+}
+
 /** Hitung semua pemakai (reverse-dependents) secara BFS hingga kedalaman `maxDepth`. */
 export function queryReverseImpact(
   graph: DependencyGraph,
@@ -861,6 +900,10 @@ export function formatCompactGraphForPrompt(
   extractSymbolsFn: (content: string, lang: string) => string[],
   contentByPath: ReadonlyMap<string, string>,
   maxChars: number,
+  /** Override simbol per-path dari cache (audit Q1): bila non-null, format tidak
+   * perlu konten berkas sama sekali untuk path itu. Opsional — pemanggil lama
+   * (4 argumen) berperilaku identik. */
+  symbolOverride?: (path: string, lang: string) => string[] | null,
 ): string {
   if (graph.totalFiles === 0 || maxChars <= 80) return ""
   const lines: string[] = []
@@ -879,8 +922,13 @@ export function formatCompactGraphForPrompt(
     // Jika ada file produksi, dahulukan produksi; test hanya bila repo memang didominasi test atau masih muat.
     if (node.isTest && graph.prodFiles > 0) continue
     const raw = contentByPath.get(p)
+    const overridden = symbolOverride?.(p, node.lang)
     const syms =
-      raw != null ? extractSymbolsFn(raw, node.lang).slice(0, 6) : node.exports.slice(0, 6)
+      overridden != null
+        ? overridden.slice(0, 6)
+        : raw != null
+          ? extractSymbolsFn(raw, node.lang).slice(0, 6)
+          : node.exports.slice(0, 6)
     const degTag =
       node.inDegree > 0 || node.outDegree > 0 ? ` (in:${node.inDegree},out:${node.outDegree})` : ""
     const block = syms.length > 0 ? `${p}${degTag}: ${syms.join(", ")}` : `${p}${degTag}`

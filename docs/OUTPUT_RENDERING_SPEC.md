@@ -46,7 +46,7 @@ Renderer tidak boleh:
 | `cli/commands/exec.ts` | Canonical lifecycle JSONL, text delta, versioned summary | Presentation events + text transport | Canonical machine projection |
 | `cli/commands/acp.ts` | Canonical lifecycle ACP, sanitized text delta | Presentation events + compatibility fallback | Canonical lifecycle projection |
 | `src/ui/approval/prompt.ts` | Human prompt/decision | DI/sink + policy-compatible fallback | Same decision event |
-| `src/ui/render/chat-column.ts` | Geometri chat kolom tengah v0.34: `chatCols = floor(cols/2)` bila `cols ≥ 120 && rows ≥ 20`, padding kiri/kanan, footer/composer ter-centre; di bawah ambang chat penuh lebar. Sejak v0.36 satu sumber `composerWidth()`/`chatWidth()`; cap v0.37 = `min(chatCols, 100 + floor(max(0, chatCols-100)/4))` | viewport + policy | Satu sumber geometri kolom (menggantikan `sidebar-layout.ts`) |
+| `src/ui/render/chat-column.ts` | Geometri chat kolom tengah v0.34: `chatCols` tetap 120 di 120 kolom, menyempit ke 100 (50%) di 200, lalu `floor(cols/2)`; padding kiri/kanan, footer/composer ter-centre; di bawah ambang chat penuh lebar. Sejak v0.36 satu sumber `composerWidth()`/`chatWidth()`; cap v0.37 = `min(chatCols, 100 + floor(max(0, chatCols-100)/4))` | viewport + policy | Satu sumber geometri kolom (menggantikan `sidebar-layout.ts`) |
 | `src/ui/render/agent-progress.ts` | Format agregat `✦` progres sub-agent di chat | child report + tool state | View adapter |
 | `src/ui/render/tool-label.ts` | Resolusi locale OS via `Intl` → label aktivitas tool `› …` (id/en), sumber tunggal TUI + linear (`simple.ts`); narasi/model tetap `/lang` | OS locale + view adapter | Label view adapter (v0.35) |
 | `src/ui/screens/window.ts` | Jendela/frame view murni untuk popup & picker | props + callback | View murni; controller di `cli/` |
@@ -90,8 +90,8 @@ projection melalui `TuiHost`, dengan fallback deny bila DI tidak tersedia.
 
 Frame terdiri dari:
 
-1. chat kolom tengah — `cols ≥ 120 && rows ≥ 20` → `chatCols = floor(cols/2)`
-   dengan padding kiri/kanan (maks 50% terminal); di bawah ambang chat penuh lebar;
+1. chat kolom tengah — `cols ≥ 120 && rows ≥ 20` → `chatCols` tetap 120 di 120 kolom,
+   menyempit ke 100 (50%) di 200, lalu `floor(cols/2)`; di bawah ambang chat penuh lebar;
 2. optional `/` dropdown — sejak v0.36 **overlay di dalam frame yang sama**,
    menimpa baris transkrip bawah dan **tidak mengurangi `viewH`** (bukan region
    terpisah, bukan penambah tinggi frame);
@@ -302,8 +302,8 @@ arbitrator untuk transient, tetapi bukan pengganti semantic routing.
 - Resize dibaca saat paint, bukan saat event.
 - `NO_COLOR`/legacy Windows memakai glyph ASCII atau status word.
 - Narrow terminal memakai truncation/wrap yang menjaga path/target penting.
-- Chat kolom tengah: `cols ≥ 120 && rows ≥ 20` → `chatCols = floor(cols/2)` dengan
-  padding kiri/kanan (maks 50% terminal); di bawah ambang chat penuh lebar.
+- Chat kolom tengah: `cols ≥ 120 && rows ≥ 20` → `chatCols` tetap 120 di 120 kolom,
+  menyempit ke 100 (50%) di 200, lalu `floor(cols/2)`; di bawah ambang chat penuh lebar.
   Footer/composer ter-centre mengikuti kolom; popup/modal tetap full-screen
   ter-centre pada `cols` (I20). Tidak ada separator/gap pane karena sidebar dihapus.
 - TTY table boleh aligned; machine/non-TTY tidak boleh berubah makna.

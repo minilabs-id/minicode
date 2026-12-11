@@ -598,7 +598,8 @@ export async function recordCheckpointFromTrees(
         if (item.treeBefore) retained.add(item.treeBefore)
         if (item.treeAfter) retained.add(item.treeAfter)
       }
-      void import("./shadow-git.ts")
+      // Await agar crash setelah save manifest tidak meninggalkan refs yatim.
+      await import("./shadow-git.ts")
         .then(({ pruneUnlistedSessionRefs }) => pruneUnlistedSessionRefs(cwd, sessionId, retained))
         .catch(() => {})
     }
@@ -892,6 +893,19 @@ export async function undoLastCheckpoint(
       } catch {}
     }
     const restoredFiles = await applyCheckpoint(targetCp, "undo", cwd)
+    // Jangan catat sukses bila ada path yang di-skip: pointer yang maju
+    // membuat percobaan berikutnya tak pernah mengulang path yang gagal.
+    const skippedUndo = restoredFiles.filter(
+      (f) =>
+        f.includes("(skipped") && !f.includes("outside workspace") && !f.includes("protected path"),
+    ).length
+    if (skippedUndo > 0) {
+      return {
+        success: false,
+        restoredFiles,
+        message: `undo incomplete: ${skippedUndo} path(s) skipped; checkpoint pointer unchanged`,
+      }
+    }
 
     // Urutan: marker DULU (bukti durable niat+hasil apply), pointer-disk
     // TERAKHIR. Crash apply→save: marker + pointer basi → rekonsiliasi
@@ -940,6 +954,17 @@ export async function redoLastCheckpoint(
       }
     }
     const reappliedFiles = await applyCheckpoint(targetCp, "redo", cwd)
+    const skippedRedo = reappliedFiles.filter(
+      (f) =>
+        f.includes("(skipped") && !f.includes("outside workspace") && !f.includes("protected path"),
+    ).length
+    if (skippedRedo > 0) {
+      return {
+        success: false,
+        reappliedFiles,
+        message: `redo incomplete: ${skippedRedo} path(s) skipped; checkpoint pointer unchanged`,
+      }
+    }
 
     await appendUndoMarker(sessionId, cwd, "redo", targetCp.turn, {
       newIndex: targetIndex,

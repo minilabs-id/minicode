@@ -53,8 +53,10 @@ describe("runForm", () => {
     await tty!.ready()
     await tty!.send("zzz")
     await tty!.send(KEY.esc, 90)
-    // Tekan-1: field dibersihkan, form TETAP terbuka.
-    expect(tty!.screen().join("\n")).not.toContain("zzz")
+    // Tekan-1: field dibersihkan, form TETAP terbuka + hint Esc lagi.
+    const afterFirst = tty!.screen().join("\n")
+    expect(afterFirst).not.toContain("zzz")
+    expect(afterFirst).toContain("Esc again to cancel")
     // Tekan-2 (field kosong): batal total.
     await tty!.send(KEY.esc, 90)
     const res = await p

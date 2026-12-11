@@ -70,6 +70,9 @@ export function buildProviderList(
             defaultModel: p.models[0],
             ...(p.reasoningEffort ? { reasoningEffort: p.reasoningEffort } : {}),
             ...(p.reasoningEfforts ? { reasoningEfforts: p.reasoningEfforts } : {}),
+            ...(p.enablePromptCaching !== undefined
+              ? { enablePromptCaching: p.enablePromptCaching }
+              : {}),
           }) as unknown as ModelProvider,
         ),
       )
@@ -149,7 +152,20 @@ export async function buildProviderListAsync(cfg: MinicodeConfig): Promise<Model
       // Referensi keystore (`keystore:<nama>`) di-resolve ke secret OS di
       // sini (lapisan provisioning) — config.ts tetap IO murni. Gagal =
       // skip dengan peringatan, sama seperti OAuth yang belum login.
-      if (p.apiKey.startsWith("keystore:")) {
+      if (p.apiKey.startsWith("local-keystore:")) {
+        // Secret yang dibuat khusus untuk config lokal (token acak). Aman
+        // dipakai dari repo karena tidak bisa menunjuk credential global lain.
+        const secret = await getSecret(
+          `local-keystore-${p.apiKey.slice("local-keystore:".length)}`,
+        ).catch(() => null)
+        if (!secret) {
+          process.stderr.write(
+            `[auth] provider "${p.id}" local keystore entry missing — run: minicode config set-key ${p.id}\n`,
+          )
+          return null
+        }
+        return { ...p, apiKey: secret }
+      } else if (p.apiKey.startsWith("keystore:")) {
         if (fromLocal) {
           process.stderr.write(
             `[auth] provider "${p.id}" from local repo config cannot access global keystore credentials — skipped.\n`,

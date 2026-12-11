@@ -231,9 +231,50 @@ export interface SidebarSessionInput {
   pinned?: boolean
   archived?: boolean
   turnCount?: number
+  /** Sinyal daemon: sesi punya pesan/turn durable (menutup sesi legacy). */
+  hasContent?: boolean
   running?: boolean
   /** Sumber pemilik aktif bila sesi sedang dibuka di CLI/daemon lain. */
   ownerSource?: "daemon" | "cli"
+}
+
+/**
+ * Sesi tanpa isi TIDAK boleh tampil di sidebar: satu-satunya labelnya adalah
+ * hex sid ("Sesi 1a2b3c4d") yang terbaca user sebagai nama kode.
+ *
+ * `hasContent` dari daemon adalah sinyal utama karena sesi legacy bisa punya
+ * histori di `messages` tanpa baris turn_ledger/preview. Heuristik lain tetap
+ * dipakai sebagai fallback untuk snapshot lama yang belum membawa field itu.
+ */
+export function hasSidebarSessionContent(input: {
+  title?: string
+  preview?: string
+  turnCount?: number
+  hasContent?: boolean
+  running?: boolean
+}): boolean {
+  return (
+    input.hasContent === true ||
+    (input.turnCount ?? 0) > 0 ||
+    Boolean(input.preview?.trim()) ||
+    Boolean(input.title?.trim()) ||
+    input.running === true
+  )
+}
+
+/**
+ * Baris `hosted` hanya menambah sesi ke sidebar bila punya run aktif atau
+ * merupakan sesi aktif yang sudah punya prompt. Hosted tanpa baris `stored`
+ * adalah mount baru yang belum pernah menerima prompt — sembunyikan.
+ */
+export function shouldShowHostedSidebarSession(input: {
+  sid: string
+  currentSid?: string
+  currentHasPrompt: boolean
+  runStatus?: string | null
+}): boolean {
+  if (input.runStatus === "RUNNING") return true
+  return input.currentSid === input.sid && input.currentHasPrompt
 }
 
 export interface SidebarSessionGroup {
@@ -244,9 +285,12 @@ export interface SidebarSessionGroup {
   items: SidebarSessionInput[]
 }
 
-/** Pilih judul sidebar paling rapi: judul model tersimpan -> heuristik bersih -> fallback ID sesi. */
+/**
+ * Pilih judul sidebar paling rapi: judul model -> heuristik prompt -> label
+ * netral. Sid sengaja TIDAK dipakai sebagai fallback: hex sid bocor ke UI dan
+ * terbaca sebagai "nama sesi kode".
+ */
 export function resolveSidebarSessionTitle(input: {
-  sid: string
   title?: string
   preview?: string
   fallbackPrompt?: string
@@ -262,7 +306,7 @@ export function resolveSidebarSessionTitle(input: {
   if (fromLive) return fromLive
 
   const cleanRaw = input.preview ? normalizeSessionTitle(input.preview, "") : ""
-  return cleanRaw || `${input.lang === "en" ? "Session" : "Sesi"} ${input.sid}`
+  return cleanRaw || (input.lang === "en" ? "New session" : "Sesi baru")
 }
 
 /** Hitung jumlah sesi yang sedang diarsipkan di sidebar. */
@@ -282,11 +326,23 @@ export interface SidebarArchivedItem extends SidebarSessionInput {
 /** Pisahkan sesi arsip untuk bagian khusus "Diarsipkan" di bawah sidebar tanpa mencampurnya ke folder proyek. */
 export function listArchivedSidebarSessions(
   sessions: ReadonlyArray<SidebarSessionInput>,
-  opts?: { lang?: DesktopLang; currentCwd?: string },
+  opts?: {
+    lang?: DesktopLang
+    currentCwd?: string
+    hiddenWorkspaces?: ReadonlyArray<string>
+  },
 ): SidebarArchivedItem[] {
   const isEn = opts?.lang === "en"
+  const currentKey = normalizeSidebarWorkspacePath(opts?.currentCwd ?? "").toLowerCase()
+  const hiddenKeys = sidebarHiddenKeys(opts?.hiddenWorkspaces)
   return sessions
-    .filter((s) => Boolean(s.archived))
+    .filter((s) => Boolean(s.archived) && hasSidebarSessionContent(s))
+    .filter((s) => {
+      const path = (s.cwd ?? "").trim() || opts?.currentCwd?.trim() || ""
+      const key = normalizeSidebarWorkspacePath(path).toLowerCase()
+      if (!key || key === currentKey) return true
+      return !hiddenKeys.has(key)
+    })
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .map((item) => {
       const path = (item.cwd ?? "").trim() || opts?.currentCwd?.trim() || ""
@@ -311,12 +367,18 @@ export function groupSidebarSessions(
     currentCwd?: string
     /** Daftar path workspace aktif/terakhir agar proyek baru yang masih kosong tetap terlihat di sidebar. */
     knownWorkspaces?: ReadonlyArray<string>
+    /** Proyek yang disembunyikan; pencarian tetap menembusnya. */
+    hiddenWorkspaces?: ReadonlyArray<string>
   },
 ): SidebarSessionGroup[] {
   const q = query.trim().toLowerCase()
   const showArchived = Boolean(q) || opts?.includeArchived === true
   const isEn = opts?.lang === "en"
-  const sorted = [...sessions]
+  const hiddenKeys = sidebarHiddenKeys(opts?.hiddenWorkspaces)
+  // Filter di format (bukan hanya di pemanggil) agar semua permukaan sidebar
+  // aman: sesi kosong tidak pernah dirender sebagai baris tanpa judul.
+  const visible = sessions.filter((s) => hasSidebarSessionContent(s))
+  const sorted = [...visible]
     .filter((s) => {
       if (!q) return showArchived || !s.archived
       return (
@@ -329,6 +391,14 @@ export function groupSidebarSessions(
     .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
 
   const currentPath = normalizeSidebarWorkspacePath(opts?.currentCwd ?? "")
+  const shouldHide = (rawPath: string): boolean => {
+    // Hidden hanya menyaring tampilan default; search dan proyek aktif selalu menang.
+    if (q || hiddenKeys.size === 0) return false
+    const key = normalizeSidebarWorkspacePath(rawPath).toLowerCase()
+    if (!key) return false
+    if (currentPath && key === currentPath.toLowerCase()) return false
+    return hiddenKeys.has(key)
+  }
   const groups = new Map<string, SidebarSessionGroup>()
   const ensureGroup = (rawPath: string): SidebarSessionGroup => {
     const normalized = normalizeSidebarWorkspacePath(rawPath)
@@ -351,13 +421,14 @@ export function groupSidebarSessions(
   for (const item of sorted) {
     if (item.archived && !showArchived) continue
     const path = (item.cwd ?? "").trim() || opts?.currentCwd?.trim() || ""
+    if (shouldHide(path)) continue
     ensureGroup(path).items.push(item)
   }
 
   // Catat workspace yang semua sesinya diarsipkan agar proyek non-aktif tidak tampil kosong "0" di atas.
   const archivedOnlyKeys = new Set<string>()
   const activeSessionKeys = new Set<string>()
-  for (const s of sessions) {
+  for (const s of visible) {
     const k = normalizeSidebarWorkspacePath((s.cwd ?? "").trim() || opts?.currentCwd?.trim() || "").toLowerCase()
     if (!k) continue
     if (s.archived) archivedOnlyKeys.add(k)
@@ -372,6 +443,7 @@ export function groupSidebarSessions(
       const k = normalized.toLowerCase()
       const isCurrent = Boolean(currentPath && k === currentPath.toLowerCase())
       if (!isCurrent && archivedOnlyKeys.has(k) && !activeSessionKeys.has(k)) continue
+      if (shouldHide(rawPath)) continue
       ensureGroup(rawPath)
     }
   }
@@ -398,14 +470,77 @@ function normalizeSidebarWorkspacePath(path: string): string {
   return path.trim().replace(/\\/g, "/").replace(/\/+$/, "")
 }
 
+function sidebarHiddenKeys(paths?: ReadonlyArray<string>): Set<string> {
+  const out = new Set<string>()
+  for (const path of paths ?? []) {
+    const key = normalizeSidebarWorkspacePath(path).toLowerCase()
+    if (key) out.add(key)
+  }
+  return out
+}
+
 export const SIDEBAR_DEFAULT_WIDTH = 312
 export const SIDEBAR_MIN_WIDTH = 180
 export const SIDEBAR_MAX_WIDTH = 440
 export const SIDEBAR_SNAP_CLOSE_PX = 125
-export const SIDEBAR_NARROW_BREAKPOINT = 780
 
-export function isSidebarNarrowViewport(viewportWidth: number): boolean {
-  return viewportWidth < SIDEBAR_NARROW_BREAKPOINT
+// Sidebar otomatis: muncul saat jendela mendekati separuh layar, mengecil saat
+// jauh di bawahnya. Dua rasio (bukan satu) memberi hysteresis agar tarikan
+// jendela di sekitar ambang tidak membuat sidebar berkedip.
+export type SidebarAutoZone = "wide" | "narrow" | "mid"
+export const SIDEBAR_AUTO_EXPAND_RATIO = 0.48
+export const SIDEBAR_AUTO_COLLAPSE_RATIO = 0.42
+export const SIDEBAR_AUTO_MIN_EXPAND_PX = 720
+export const SIDEBAR_AUTO_MIN_COLLAPSE_PX = 640
+
+export function sidebarAutoThresholds(screenWidth: number): {
+  expandAt: number
+  collapseAt: number
+} {
+  // Layar tak terbaca (boot awal WebView) → pakai lebar desktop umum agar
+  // keputusan awal tidak jatuh ke mode sempit yang salah.
+  const width = Number.isFinite(screenWidth) && screenWidth > 0 ? screenWidth : 1280
+  return {
+    expandAt: Math.max(SIDEBAR_AUTO_MIN_EXPAND_PX, Math.round(width * SIDEBAR_AUTO_EXPAND_RATIO)),
+    collapseAt: Math.max(
+      SIDEBAR_AUTO_MIN_COLLAPSE_PX,
+      Math.round(width * SIDEBAR_AUTO_COLLAPSE_RATIO),
+    ),
+  }
+}
+
+export function sidebarAutoZone(windowWidth: number, screenWidth: number): SidebarAutoZone {
+  const { expandAt, collapseAt } = sidebarAutoThresholds(screenWidth)
+  if (windowWidth >= expandAt) return "wide"
+  if (windowWidth < collapseAt) return "narrow"
+  return "mid"
+}
+
+/**
+ * Putuskan state buka sidebar tanpa efek samping. Manual override hanya berlaku
+ * pada zona tempat user menekan toggle; begitu jendela pindah zona, auto kembali
+ * mengambil alih (atau mempertahankan state auto terakhir di zona hysteresis).
+ */
+export function resolveSidebarAutoOpen(input: {
+  windowWidth: number
+  screenWidth: number
+  currentOpen: boolean
+  manualZone: SidebarAutoZone | null
+  lastAutoOpen: boolean
+}): {
+  open: boolean
+  zone: SidebarAutoZone
+  manualZone: SidebarAutoZone | null
+  lastAutoOpen: boolean
+} {
+  const zone = sidebarAutoZone(input.windowWidth, input.screenWidth)
+  let manualZone = input.manualZone
+  if (manualZone !== null && manualZone !== zone) manualZone = null
+  if (manualZone === zone) {
+    return { open: input.currentOpen, zone, manualZone, lastAutoOpen: input.lastAutoOpen }
+  }
+  const open = zone === "wide" ? true : zone === "narrow" ? false : input.lastAutoOpen
+  return { open, zone, manualZone: null, lastAutoOpen: open }
 }
 
 /** Batasi lebar sidebar terhadap batas minimum/maksimum dan lebar viewport agar konten chat tetap leluasa. */

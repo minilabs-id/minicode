@@ -80,10 +80,12 @@ export function clearTurnActive(cwd: string | undefined, sessionId: string): voi
  * Return info untuk notice, atau null bila bersih/ada pemilik hidup.
  * Tak pernah melempar; tak menghapus (penghapusan eksplisit via clear).
  */
-export function checkStaleTurn(cwd: string | undefined, sessionId: string): TurnMarker | null {
+export function checkStaleTurn(cwd: string | undefined, _sessionId: string): TurnMarker | null {
   try {
     const prev = readMarker(cwd ?? ".")
-    if (!prev || prev.sessionId === sessionId) return null
+    if (!prev) return null
+    // Marker sesi yang sama juga bisa yatim bila prosesnya mati; justru kasus
+    // resume-setelah-crash yang marker ini dibuat untuk mendeteksinya.
     if (isPidAlive(prev.pid)) return null
     return prev
   } catch {
@@ -92,10 +94,10 @@ export function checkStaleTurn(cwd: string | undefined, sessionId: string): Turn
 }
 
 /** Hapus marker yatim yang sudah dilaporkan. Tak pernah melempar. */
-export function clearStaleTurn(cwd: string | undefined, sessionId: string): void {
+export function clearStaleTurn(cwd: string | undefined, _sessionId: string): void {
   try {
     const prev = readMarker(cwd ?? ".")
-    if (!prev || prev.sessionId === sessionId) return
+    if (!prev) return
     if (isPidAlive(prev.pid)) return
     rmSync(markerPath(cwd ?? "."), { force: true })
   } catch {}

@@ -26,6 +26,21 @@ const fakeProvider: ModelProvider = {
   },
 }
 
+// Windows: handle SQLite/journal dari sesi yang baru ditutup tertutup secara
+// async, jadi rm polos sempat EBUSY. Retry singkat (pola yang sama dengan
+// work-mode-contract.test.ts); rm di Bun tidak menghormati maxRetries.
+async function rmRetry(path: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rm(path, { recursive: true, force: true })
+      return
+    } catch (e) {
+      if (attempt >= 20) throw e
+      await new Promise((res) => setTimeout(res, 50))
+    }
+  }
+}
+
 const commandCtx = {
   cwd: process.cwd(),
   sessionId: "regress",
@@ -179,8 +194,8 @@ describe("B3 — permission mode bisa diubah saat runtime", () => {
       ctl!.setMode("auto")
       expect(ctl!.getWorkspaceRoots!()).toHaveLength(0)
     } finally {
-      await rm(primary, { recursive: true, force: true })
-      await rm(extra, { recursive: true, force: true })
+      await rmRetry(primary)
+      await rmRetry(extra)
     }
   })
 
@@ -215,8 +230,8 @@ describe("B3 — permission mode bisa diubah saat runtime", () => {
       await expect(late).rejects.toThrow("mode changed")
       expect(ctl!.getWorkspaceRoots!()).toHaveLength(0)
     } finally {
-      await rm(primary, { recursive: true, force: true })
-      await rm(extra, { recursive: true, force: true })
+      await rmRetry(primary)
+      await rmRetry(extra)
     }
   })
 

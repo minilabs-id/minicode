@@ -55,6 +55,11 @@ export function isSensitive(p: string): boolean {
 // di luar sesi (shell manual), bukan lewat file tool maupun redirection shell.
 const OWNED_STATE_RE = /(?:^|[/\\])\.minicode(?:[/\\]|$)/i
 const OWNED_HOOKS_RE = /(?:^|[/\\])\.minicode[/\\]hooks(?:[/\\]|$)/i
+// State pemulihan/otoritas yang tidak boleh ditulis agen. Kunci 2026-11-23
+// hanya menyisakan hooks; journal/DB/checkpoint/rewind/trash adalah otoritas
+// recovery, jadi penulisan oleh model/prompt-injection harus fail-closed.
+const OWNED_CRITICAL_RE =
+  /(?:^|[/\\])\.minicode[/\\](?:journal-[^/\\]+\.jsonl|sessions\.db(?:-(?:wal|shm))?|checkpoints(?:[/\\]|$)|rewinds(?:[/\\]|$)|\.trash(?:[/\\]|$))/i
 
 export function isOwnedState(p: string): boolean {
   if (!p) return false
@@ -70,6 +75,13 @@ export function isOwnedHook(p: string): boolean {
   if (!p) return false
   const cleaned = cleanPathForMatch(p)
   return OWNED_HOOKS_RE.test(p) || OWNED_HOOKS_RE.test(cleaned)
+}
+
+/** State kritis recovery (journal/DB/checkpoint/rewind/trash). */
+export function isOwnedCriticalState(p: string): boolean {
+  if (!p) return false
+  const cleaned = cleanPathForMatch(p)
+  return OWNED_CRITICAL_RE.test(p) || OWNED_CRITICAL_RE.test(cleaned)
 }
 
 /**
@@ -109,6 +121,11 @@ export function isOwnedStateReal(p: string, root: string): boolean {
 /** realpath-aware `isOwnedHook`: junction internal tak boleh menyamarkan hook. */
 export function isOwnedHookReal(p: string, root: string): boolean {
   return isOwnedReal(p, root, isOwnedHook)
+}
+
+/** realpath-aware `isOwnedCriticalState`: junction internal tak boleh menyamarkan state kritis. */
+export function isOwnedCriticalStateReal(p: string, root: string): boolean {
+  return isOwnedReal(p, root, isOwnedCriticalState)
 }
 
 /** realpath-aware `isSensitive`: symlink/junction internal ke file sensitif (mis. `.env` / `.git/hooks`) tetap tertangkap. */

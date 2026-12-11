@@ -267,7 +267,7 @@ describe("TuiApp", () => {
     expect(tty!.all()).toContain("\x1b[?1002l")
     expect(tty!.all()).toContain("\x1b[?1000l")
   })
-  test("cols=120: chat ter-centre 30/60/30 tanpa panel, frame tepat rows", async () => {
+  test("cols=120: chat 0/120/0 tanpa panel, frame tepat rows", async () => {
     const { app } = setup({ columns: 120, rows: 30 })
     const runP = app.run()
     await tty!.ready()
@@ -286,8 +286,12 @@ describe("TuiApp", () => {
     expect(raw).toHaveLength(30)
     for (const line of raw) {
       expect(stripSgr(line)).toHaveLength(120)
-      expect(line.startsWith(" ".repeat(30))).toBe(true)
     }
+    // Di ambang chat masih penuh: footer mulai kolom 0, chat di margin 3.
+    for (const line of raw.slice(0, -1)) {
+      expect(line.startsWith(" ".repeat(3))).toBe(true)
+    }
+    expect(raw[raw.length - 1]!.startsWith(" ".repeat(3))).toBe(false)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -314,7 +318,7 @@ describe("TuiApp", () => {
       const runP = app.run()
       await tty!.ready()
       await tty!.waitForOutput((o) => o.includes("00.00.00"))
-      // 200 kolom teks → 2 baris wrap di chatCols=100 (centre maupun penuh).
+      // 200 kolom teks → wrap sama di chatCols=100 (centre 200 maupun penuh 100).
       const long = (i: number) => `baris-${String(i).padStart(2, "0")} ${"kata ".repeat(40)}`
       transcript.pushInfo(Array.from({ length: 40 }, (_, i) => long(i)))
       await tty!.send("x")
@@ -1296,6 +1300,8 @@ describe("TuiApp", () => {
     await tty!.send(KEY.tab)
     await new Promise((r) => setTimeout(r, 60))
     expect(cycles).toBe(0)
+    // Tab tidak mutate mode, tetapi tidak boleh diam tanpa alasan (UCLI-6).
+    expect(screenText()).toContain(tSystem("msg.busyModeHint"))
     // Ketikan hidup (draft terlihat) dan Enter mengantri, bukan submit kedua.
     await tty!.send("zzz")
     expect(screenText()).toContain("zzz")
@@ -1939,15 +1945,16 @@ describe("TuiApp", () => {
 
   test("kursor ↑/↓ memakai composerWidth (chat 120/200 kolom), bukan cols layar", async () => {
     for (const { columns, cap } of [
-      { columns: 120, cap: 50 },
+      { columns: 120, cap: 99 },
       { columns: 200, cap: 90 },
     ]) {
       const { app } = setup({ columns, rows: 24 })
       const runP = app.run()
       await tty!.ready()
       await tty!.waitForScreen((f) => f.some((l) => l.length > 0))
-      // composerBoxWidth = 54 / 94 (chatCols - 6 margin simetris); innerW = 50 / 90
-      // (dikurangi chrome kotak `│ ` + ` │` = 4 kol). Baris 'b' sepanjang `cap`
+      // composerBoxWidth = 103 / 94 (chatCols - 6 margin simetris, lalu cap
+      // progresif); innerW = 99 / 90 (dikurangi chrome kotak `│ ` + ` │` = 4).
+      // Baris 'b' sepanjang `cap`
       // mengisi satu baris penuh di atas 'c'.
       await tty!.send(`${"a".repeat(cap - 10)}\n${"b".repeat(cap)}\n${"c".repeat(10)}`)
       // ↑ dari ekor HARUS mendarat di baris 'b' (innerW 50/90), bukan histori
@@ -1968,6 +1975,28 @@ describe("TuiApp", () => {
       tty = null
       void app
     }
+  })
+
+  test("composer 1→2 baris saat scroll ke atas tidak menggeser baris atas (UCLI-10)", async () => {
+    const { app, transcript } = setup({ columns: 60, rows: 14 })
+    const runP = app.run()
+    await tty!.ready()
+    await tty!.waitForOutput((o) => o.includes("00.00.00"))
+    transcript.pushInfo(Array.from({ length: 40 }, (_, i) => `anchor-${i}`))
+    await tty!.send("x")
+    await tty!.waitForScreen((f) => f.some((l) => l.includes("anchor-39")))
+    await tty!.send(KEY.pgUp)
+    await new Promise((r) => setTimeout(r, 50))
+    const topBefore = tty!.screen().find((l) => l.includes("anchor-")) ?? ""
+    expect(topBefore).not.toBe("")
+    const rowBefore = tty!.screen().indexOf(topBefore)
+    await tty!.send("\n")
+    await tty!.waitForScreen((f) => f.some((l) => l.includes("anchor-")))
+    const rowAfter = tty!.screen().indexOf(topBefore)
+    expect(rowAfter).toBe(rowBefore)
+    await tty!.send(KEY.ctrlC)
+    await tty!.send(KEY.ctrlD)
+    await runP
   })
 
   test("transkrip tak bergeser saat draft 8 baris maupun saat dropdown muncul", async () => {
@@ -2753,6 +2782,35 @@ describe("TUI: slash command ditunda sampai turn selesai", () => {
 })
 
 describe("Ctrl+R interactive history search & paste Ctrl+W", () => {
+  test("Ctrl+R inkremental: ketik menyempitkan query, panah berpindah match", async () => {
+    const { app, calls, screenText } = setup()
+    const runP = app.run()
+    await tty!.ready()
+    await tty!.send("refactor auth service")
+    await tty!.send(KEY.enter)
+    await waitForCall(calls, "refactor auth service")
+    await tty!.send("check auth middleware")
+    await tty!.send(KEY.enter)
+    await waitForCall(calls, "check auth middleware")
+
+    await tty!.send("auth")
+    await tty!.send("\x12")
+    await tty!.waitForScreen((f) => f.join("\n").includes("check auth middleware"))
+    // ↑/↓ tetap di dalam mode cari (bukan membuang match ke histori terbaru).
+    await tty!.send(KEY.up)
+    await tty!.waitForScreen((f) => f.join("\n").includes("refactor auth service"))
+    await tty!.send(KEY.down)
+    await tty!.waitForScreen((f) => f.join("\n").includes("check auth middleware"))
+    // Ketikan berikutnya memperpanjang QUERY, bukan menempel ke entri match.
+    await tty!.send("mid")
+    await tty!.waitForScreen((f) => f.join("\n").includes("check auth middleware"))
+    expect(screenText()).not.toContain("authmid")
+    await tty!.send(KEY.esc, 90)
+    await tty!.waitForScreen((f) => f.slice(-5).some((line) => line.includes("│ auth")))
+    app.requestQuit()
+    await runP
+  })
+
   test("Ctrl+R mencocokkan substring mundur dan Esc memulihkan draft awal", async () => {
     const { app, calls, screenText } = setup()
     const runP = app.run()

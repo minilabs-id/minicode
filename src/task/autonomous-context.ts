@@ -120,6 +120,7 @@ export interface AutonomousSessionSpec {
   readonly tools: readonly { name: string }[]
   readonly cwd: string
   readonly permissionMode: "readonly" | "auto"
+  readonly workMode?: "DISCUSS" | "EXECUTE"
   readonly maxSteps: number
   readonly timeoutMs: number
   readonly idleTimeoutMs?: number
@@ -356,6 +357,7 @@ export class AutonomousExecutionContext {
       tools: this.config.tools,
       cwd: this.cwd,
       permissionMode: "readonly",
+      workMode: workMode === "EXECUTE" ? "EXECUTE" : "DISCUSS",
       maxSteps: this.config.maxSteps ?? 8,
       timeoutMs: this.config.timeoutMs ?? LIMITS.SUB_AGENT_TIMEOUT_MS,
       ...(this.config.idleTimeoutMs !== undefined
@@ -370,9 +372,13 @@ export class AutonomousExecutionContext {
     }
     const spec: AutonomousSessionSpec = {
       ...baseSpec,
-      // Bila idleTimeoutMs aktif tanpa --wall-timeout eksplisit, dinding timer default menjadi Infinity.
+      // Idle timeout tanpa wall timeout bukan alasan membuat timer Infinity
+      // (run bisa menggantung selamanya). Pakai backstop 3× idle, minimal
+      // timeout sub-agent normal.
       ...(this.config.timeoutMs === undefined && this.config.idleTimeoutMs !== undefined
-        ? { timeoutMs: Number.POSITIVE_INFINITY }
+        ? {
+            timeoutMs: Math.max(1_000, this.config.idleTimeoutMs * 3),
+          }
         : {}),
       // WorkMode BUILD (`EXECUTE`) memperluas ke `auto` terjail di workspace (tanpa tool human/eksternal).
       ...(isBuild

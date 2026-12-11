@@ -11,6 +11,7 @@
 // enter/exit fisik hanya di lapis terluar; handle dalam = no-op paint-through.
 import { type Cell, diffCellLine, parseCells } from "../render/cells.ts"
 import { compositeBackdropBoxLine, truncateToWidth } from "../render/width.ts"
+import { motionReduced } from "./motion.ts"
 import {
   __resetTransientForTest,
   beginInteractiveScreen,
@@ -40,6 +41,10 @@ const SYNC_END = "\x1b[?2026l"
  * tambahan, tanpa writer baru. Picker/manager TIDAK lagi menggambar caret
  * glyph blok statis — kursor terminal yang diparkir jadi penanda tunggal. */
 const CARET_BAR = "\x1b[5 q"
+/** `MINICODE_MOTION=0` -> bar diam (`6 q`), bukan kedipan terminal. */
+function caretBar(): string {
+  return motionReduced() ? "\x1b[6 q" : CARET_BAR
+}
 /** DECSCUSR `0 q` = kembalikan bentuk caret terminal ke default saat keluar
  * alt-screen (simetris dengan `5 q` yang dipakai selama sesi). */
 const CARET_RESET = "\x1b[0 q"
@@ -54,6 +59,8 @@ export type ScreenBackdrop = (cols: number, rows: number) => readonly string[]
 
 let depth = 0
 let exitHookInstalled = false
+/** Penjaga sinyal fatal untuk modal di luar TuiApp (UCLI-11). */
+let signalGuard: { term: () => void; hup: () => void } | null = null
 // Penanda perubahan region (paintRegion/clearRegion) lintas handle: memastikan
 // `paint()` berikutnya pada handle induk (mis. TuiApp.resume) melakukan diff
 // ulang penuh dan tidak melewatkan sel yang ditimpa popup (krusial saat NO_COLOR=1).
@@ -79,6 +86,40 @@ export function registerScreenBackdrop(
   return () => {
     if (backdropState === entry) backdropState = null
   }
+}
+
+function installSignalGuard(): void {
+  if (signalGuard) return
+  const onSignal = (code: number) => {
+    // Hitung handler lain SEBELUM forceRestore melepas penjaga ini.
+    const signal = code === 129 ? "SIGHUP" : "SIGTERM"
+    const hasOwner = process.listenerCount(signal) > 1
+    forceRestoreScreenForSignal()
+    // Bila ada handler lain (TuiApp), biarkan handler itu yang membersihkan
+    // state host + memilih exit code. Tanpa handler lain, kita wajib keluar
+    // sendiri — handler sinyal Node menggantikan exit default.
+    if (!hasOwner) process.exit(code)
+  }
+  const term = () => onSignal(143)
+  const hup = () => onSignal(129)
+  try {
+    process.on("SIGTERM", term)
+    process.on("SIGHUP", hup)
+    signalGuard = { term, hup }
+  } catch {
+    signalGuard = null
+  }
+}
+
+function uninstallSignalGuard(): void {
+  if (!signalGuard) return
+  try {
+    process.removeListener("SIGTERM", signalGuard.term)
+  } catch {}
+  try {
+    process.removeListener("SIGHUP", signalGuard.hup)
+  } catch {}
+  signalGuard = null
 }
 
 function installExitHook(): void {
@@ -161,6 +202,9 @@ export function openAltScreen(): AltScreen {
   if ((process.env.TERM ?? "") === "dumb") return nullScreen()
   let closed = false
   const nested = depth > 0
+  // Hanya di lapisan terluar; modal standalone (picker/form di luar TuiApp)
+  // kini ikut dipulihkan saat SIGTERM/SIGHUP (UCLI-11).
+  if (!nested) installSignalGuard()
   if (!nested) {
     try {
       process.stdout.write(RESET_REGION)
@@ -174,6 +218,7 @@ export function openAltScreen(): AltScreen {
       try {
         process.stdout.write(RESET_REGION)
       } catch {}
+      uninstallSignalGuard()
       return nullScreen()
     }
   }
@@ -258,7 +303,7 @@ export function openAltScreen(): AltScreen {
         const col = Math.max(1, Math.floor(cursor.col))
         // Urutan samakan dengan moveCursor(): sembunyi → posisi → caret bar →
         // tampil. SATU mekanisme caret (CARET_BAR) dipakai paint & moveCursor.
-        out += `${HIDE_CURSOR}\x1b[${row};${col}H${CARET_BAR}${SHOW_CURSOR}`
+        out += `${HIDE_CURSOR}\x1b[${row};${col}H${caretBar()}${SHOW_CURSOR}`
       }
       out += SYNC_END
       process.stdout.write(out)
@@ -270,7 +315,7 @@ export function openAltScreen(): AltScreen {
       // Sync block + reset atribut: kursor tak boleh mewarisi warna run
       // sebelumnya, dan perpindahan kursor tak perlu menyentuh satu sel pun.
       process.stdout.write(
-        `${SYNC_START}${RESET_ATTRS}${HIDE_CURSOR}\x1b[${r};${c}H${CARET_BAR}${SHOW_CURSOR}${SYNC_END}`,
+        `${SYNC_START}${RESET_ATTRS}${HIDE_CURSOR}\x1b[${r};${c}H${caretBar()}${SHOW_CURSOR}${SYNC_END}`,
       )
     },
     setCursorVisible(visible: boolean): void {
@@ -280,7 +325,7 @@ export function openAltScreen(): AltScreen {
       // Tetap SATU `stdout.write` yang sudah ada — tanpa writer baru.
       process.stdout.write(
         visible
-          ? `${SYNC_START}${RESET_ATTRS}${CARET_BAR}${SHOW_CURSOR}${SYNC_END}`
+          ? `${SYNC_START}${RESET_ATTRS}${caretBar()}${SHOW_CURSOR}${SYNC_END}`
           : `${SYNC_START}${HIDE_CURSOR}${SYNC_END}`,
       )
     },
@@ -382,6 +427,7 @@ export function openAltScreen(): AltScreen {
         try {
           process.stdout.write(EXIT_SEQUENCE)
         } catch {}
+        uninstallSignalGuard()
       }
     },
   }
@@ -405,6 +451,7 @@ export function forceRestoreScreenForSignal(): void {
     } catch {}
     depth = 0
   }
+  uninstallSignalGuard()
 }
 
 /**
@@ -416,6 +463,7 @@ export function resetAltScreenDepth(): void {
   depth = 0
   regionEpoch = 0
   backdropState = null
+  uninstallSignalGuard()
   resetInteractiveScreenHoldForTest()
 }
 

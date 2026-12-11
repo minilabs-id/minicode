@@ -6,6 +6,8 @@
 
 import { describe, expect, test } from "bun:test"
 import {
+  __displayWidthCacheSizeForTest,
+  __resetDisplayWidthCacheForTest,
   charWidth,
   chunkByWidth,
   compositeBackdropBoxLine,
@@ -73,6 +75,23 @@ describe("displayWidth", () => {
     expect(displayWidth("\x1b[32mhijau\x1b[39m")).toBe(5)
     expect(displayWidth("\x1b[?25labc\x1b[?25h")).toBe(3)
     expect(displayWidth("\x1b[1;38;2;1;2;3mX\x1b[0m")).toBe(1)
+  })
+
+  test("cache berbatas menjaga hasil konsisten dan tidak menyimpan string panjang", () => {
+    __resetDisplayWidthCacheForTest()
+    const sample = "中文 🚀 e\u0301"
+    const expected = displayWidth(sample)
+    expect(displayWidth(sample)).toBe(expected) // hit cache
+    expect(__displayWidthCacheSizeForTest()).toBe(1)
+
+    for (let i = 0; i < 2100; i++) displayWidth(`中文${i}🚀`)
+    expect(__displayWidthCacheSizeForTest()).toBeLessThanOrEqual(2048)
+    // Entri lama boleh terbuang, hasil ukur tetap benar.
+    expect(displayWidth(sample)).toBe(expected)
+
+    __resetDisplayWidthCacheForTest()
+    displayWidth("字".repeat(600))
+    expect(__displayWidthCacheSizeForTest()).toBe(0)
   })
 
   test("OSC (judul jendela) tidak dihitung", () => {

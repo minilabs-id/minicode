@@ -2,6 +2,8 @@
 // Dipisah dari src/config.ts supaya lapisan config murni IO (baca/tulis/validasi
 // berkas) dan tidak bergantung ke providers/ — arah dependensi jadi satu arah:
 // providers → config.
+
+import { randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { resolve } from "node:path"
 import {
@@ -17,7 +19,7 @@ import {
   withConfigLock,
   writeConfigAtomic,
 } from "../config.ts"
-import { getSecret } from "../lib/keystore.ts"
+import { getSecret, setSecret } from "../lib/keystore.ts"
 import { clearDetectCache, type DetectResult, detectModels } from "./detect.ts"
 
 /**
@@ -27,6 +29,9 @@ import { clearDetectCache, type DetectResult, detectModels } from "./detect.ts"
  * JANGAN mengirim literal "keystore:..." sebagai Bearer (401 diam-diam).
  */
 export async function resolveDetectApiKey(apiKey: string): Promise<string | null> {
+  if (apiKey.startsWith("local-keystore:")) {
+    return getSecret(`local-keystore-${apiKey.slice("local-keystore:".length)}`).catch(() => null)
+  }
   if (!apiKey.startsWith("keystore:")) return apiKey
   return getSecret(apiKey.slice("keystore:".length)).catch(() => null)
 }
@@ -39,11 +44,33 @@ export async function saveProvider(
   const needsKey = entry.auth !== "oauth"
   if (!entry.id || !entry.baseUrl || (needsKey && !entry.apiKey))
     throw new Error("provider id/baseUrl/apiKey required")
+  // Config lokal berada DI DALAM repo dan bisa ikut ter-commit. Jangan pernah
+  // menulis secret mentah ke sana: simpan ke keystore dan tulis referensi.
+  // Config global tetap boleh memuat key langsung (kompatibilitas lama).
+  let stored = entry
+  const alreadyStored =
+    entry.apiKey.startsWith("keystore:") || entry.apiKey.startsWith("local-keystore:")
+  if (opts.global !== true && needsKey && !alreadyStored) {
+    // Token acak, bukan nama provider: config repo hanya bisa menunjuk secret
+    // yang dibuat untuknya, sehingga tidak bisa meminjam credential global
+    // lain lewat tebakan `keystore:<nama>`. buildProviderList/rag hanya
+    // mengizinkan prefix `local-keystore:` dari config lokal.
+    const token = randomUUID()
+    const backend = await setSecret(`local-keystore-${token}`, entry.apiKey)
+    if (!backend) {
+      throw new Error(
+        "local provider key tidak bisa disimpan ke keystore; gunakan --global atau simpan manual sebagai local-keystore:<token>",
+      )
+    }
+    stored = { ...entry, apiKey: `local-keystore:${token}` }
+  }
   // Entri baru menang mutlak agar perintah `auto` bisa menghapus kunci jendela sebelumnya.
   return updateConfigAtomic(opts, (cfg) => {
-    const idx = cfg.providers.findIndex((p) => p.id === entry.id)
-    if (idx >= 0) cfg.providers[idx] = { ...entry }
-    else cfg.providers.push(entry)
+    // Runtime memakai entri TERAKHIR untuk id duplikat; update harus mengikuti
+    // presedensi yang sama, bukan menimpa entri pertama yang tak lagi dipakai.
+    const idx = cfg.providers.map((p) => p.id).lastIndexOf(stored.id)
+    if (idx >= 0) cfg.providers[idx] = { ...stored }
+    else cfg.providers.push(stored)
   })
 }
 
@@ -120,6 +147,15 @@ export function mergeDiscoveredCapacity(
   // ditambahkan). `live` hanya dipakai untuk membuang model yang endpoint
   // TIDAK menawarkan lagi — bukan untuk membuang nilai yang belum dilaporkan.
   const live = new Set(detected.models)
+  // `*` adalah default provider-wide, bukan model. Filter `live` tak boleh
+  // membuangnya saat metadata endpoint tiba — user values tidak boleh hilang.
+  if (prevWindows["*"] !== undefined && windows["*"] === undefined) {
+    windows["*"] = prevWindows["*"]
+    sources["*"] = prevSources["*"] ?? "user"
+  }
+  if (prevMaxOut["*"] !== undefined && maxOut["*"] === undefined) {
+    maxOut["*"] = prevMaxOut["*"]
+  }
   for (const [model, tokens] of Object.entries(prevWindows)) {
     if (live.size > 0 && !live.has(model)) continue
     if (windows[model] === undefined) {
@@ -210,6 +246,13 @@ export async function detectAndSave(
       `unauthorized: ${baseUrl} menolak API key (401/403) — periksa key, provider tidak disimpan`,
     )
   }
+  // Endpoint tanpa model dan tanpa fallback = provider tak bisa dipakai.
+  // Menyimpannya sebagai sukses membuat kegagalan baru terlihat saat inferensi.
+  if (detected.models.length === 0) {
+    throw new Error(
+      `no models: ${baseUrl} tidak mengembalikan daftar model — provider tidak disimpan`,
+    )
+  }
   // dedup id: id ramah via preset/slug, tanpa hash acak (lihat deriveProviderId)
   const prevCfg = await loadConfig(opts.cwd, { allowLocal: opts.allowLocal })
   const existing = prevCfg.providers.map((p) => p.id)
@@ -241,6 +284,8 @@ export async function detectAndSave(
       : {}),
     ...capacity,
     ...(prevEffort ? { reasoningEffort: prevEffort } : {}),
+    // Map per-model juga milik user; jangan hilang saat re-detect.
+    ...(previous?.reasoningEfforts ? { reasoningEfforts: previous.reasoningEfforts } : {}),
   }
   await saveProvider(entry, opts)
   return entry

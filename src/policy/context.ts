@@ -286,6 +286,8 @@ export async function buildSystemPrompt(
     /** Ruang untuk hint live (work/permission/capacity) dari session.ts agar total ≤ cap. */
     reserveForLiveHints?: number
     allowLocalConfig?: boolean
+    /** Lewati repo map untuk build cepat saat mount; prompt penuh di-warm sesudahnya. */
+    includeRepoMap?: boolean
   } = {},
 ): Promise<string> {
   if (opts.signal?.aborted) throw new Error("aborted")
@@ -358,7 +360,9 @@ export async function buildSystemPrompt(
   // Coalesce hanya pembacaan in-flight agar fan-out sub-agen paralel (hingga 5
   // anak) berbagi satu promise disk/repo-map. Tanpa TTL, AGENTS.md/MEMORY.md
   // selalu dibaca ulang setelah promise selesai: tak ada state basi lintas turn.
-  const cacheKey = `${cwd}\0${opts.allowLocalConfig ? "1" : "0"}`
+  // Pisahkan cache build cepat (tanpa repo map) dari build penuh: kalau tidak,
+  // warm penuh bisa memakai ulang hasil cepat tanpa repo map.
+  const cacheKey = `${cwd}\0${opts.allowLocalConfig ? "1" : "0"}\0${opts.includeRepoMap === false ? "0" : "1"}`
   const cachedEntry = staticPromptSectionsCache.get(cacheKey)
   let sectionsPromise: Promise<{
     memRaw: string
@@ -427,6 +431,8 @@ export async function buildSystemPrompt(
     })()
 
     const repoSectionPromise = (async (): Promise<{ heading: string; body: string } | null> => {
+      // Build cepat saat mount sengaja melewatkan repo map; warm penuh menyusul.
+      if (opts.includeRepoMap === false) return null
       const __t = perfEnabled() ? performance.now() : 0
       try {
         const compact = await loadCompactRepoMap(cwd, LIMITS.REPOMAP_MAX_CHARS).catch(() => "")

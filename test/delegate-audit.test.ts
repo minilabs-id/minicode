@@ -188,6 +188,10 @@ test("delegate: bash anak menolak background:true (anti job yatim)", async () =>
   const prevTodo = todoSession.id
   todoSession.id = "p-nobg"
   try {
+    // Default workMode induk kini DISCUSS (fail-closed, lihat
+    // work-mode-subagent.test.ts); test ini menguji guard background bash,
+    // jadi pin EXECUTE agar toolset anak = base penuh termasuk bash.
+    setSubAgentWorkMode(() => "EXECUTE")
     const seen: SubAgentSpec[] = []
     setSubAgentSessionFactory(fakeFactory(seen))
     await delegateTaskTool.execute({ prompt: "x", mode: "plan" }, ctxFor(dir, "auto"))
@@ -200,6 +204,7 @@ test("delegate: bash anak menolak background:true (anti job yatim)", async () =>
       /not available to sub-agents/,
     )
   } finally {
+    setSubAgentWorkMode(() => undefined)
     todoSession.id = prevTodo
     clearSubAgentSessionFactory()
     restore()
@@ -507,14 +512,18 @@ test("delegate: file tool kini BOLEH tulis state minicode, kecuali hooks", async
       const h = createPermissionHandler({ mode, root: dir })
       const check = (name: string, args: Record<string, unknown> = {}) =>
         h.check({ name, args } as never, {} as never)
-      const targets = [
+      // Kunci 2026-12-10: state kritis recovery (journal/DB sesi/checkpoint/
+      // rewind/trash) DITOLAK; `.minicode/` umum tetap boleh.
+      const criticalTargets = [
         ".minicode/sessions.db",
         ".minicode/sessions.db-wal",
+        ".minicode/checkpoints/s/manifest.json",
+        ".minicode/journal-s.jsonl",
+      ]
+      const generalTargets = [
         ".minicode/vector.db",
         ".minicode/todos/s.json",
         ".minicode/plans/p.md",
-        ".minicode/checkpoints/s/manifest.json",
-        ".minicode/journal-s.jsonl",
         ".minicode/step-traces.jsonl",
         ".minicode/repomap.json",
         ".minicode/allowlist.json",
@@ -522,7 +531,14 @@ test("delegate: file tool kini BOLEH tulis state minicode, kecuali hooks", async
         ".minicode/turn.active.json",
         ".minicode/skills/agent-browser.md",
       ]
-      for (const t of targets) {
+      for (const t of criticalTargets) {
+        expect(await check("write_file", { path: t, content: "x" })).toBe("deny")
+        expect(await check("edit", { path: t, oldString: "a", newString: "b" })).toBe("deny")
+        expect(await check("delete_file", { path: t })).toBe("deny")
+        expect(await check("move_file", { path: "a.txt", destination: t })).toBe("deny")
+        expect(await check("move_file", { path: t, destination: "b.txt" })).toBe("deny")
+      }
+      for (const t of generalTargets) {
         expect(await check("write_file", { path: t, content: "x" })).toBe("allow")
         expect(await check("edit", { path: t, oldString: "a", newString: "b" })).toBe("allow")
         expect(await check("delete_file", { path: t })).toBe("allow")
@@ -690,6 +706,9 @@ test("delegate: child plan tanpa git_commit; MCP/code_run ikut gate global", asy
   const prevTodo = todoSession.id
   todoSession.id = "p-mcp"
   try {
+    // Pin EXECUTE: default workMode induk kini DISCUSS (fail-closed); test ini
+    // memfokuskan batas MCP/code_run di anak dengan toolset plan penuh.
+    setSubAgentWorkMode(() => "EXECUTE")
     const seen: SubAgentSpec[] = []
     setSubAgentSessionFactory(fakeFactory(seen))
     await delegateTaskTool.execute({ prompt: "x", mode: "plan" }, ctxFor(dir, "auto"))
@@ -705,6 +724,7 @@ test("delegate: child plan tanpa git_commit; MCP/code_run ikut gate global", asy
     expect(await check("mcp_call", { server: "s", tool: "t" })).toBe("allow")
     expect(await check("code_run", { lang: "node", code: "1" })).toBe("deny")
   } finally {
+    setSubAgentWorkMode(() => undefined)
     todoSession.id = prevTodo
     clearSubAgentSessionFactory()
     restoreEnv()

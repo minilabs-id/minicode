@@ -86,6 +86,10 @@ describe("detectAndSave menolak key salah", () => {
     const url = "https://retrykey.test/v1"
     stubFetch(200, { data: [{ id: "lama" }] })
     const cwd = mkdtempSync(join(tmpdir(), "minicode-retry-"))
+    // detectAndSave (scope lokal) menulis apiKey ke keystore: hermetic agar
+    // tidak bergantung pada store global user (lock DPAPI mesin dev).
+    const { useHermeticKeystore } = await import("./helpers/hermetic-keystore.ts")
+    const ks = useHermeticKeystore()
     try {
       const first = await detectAndSave(url, "k1", "t6", { global: false, cwd })
       expect(first.models).toEqual(["lama"])
@@ -94,6 +98,7 @@ describe("detectAndSave menolak key salah", () => {
       // Kode lama: cache 30 menit menyajikan ["lama"] di sini.
       expect(second.models).toEqual(["baru"])
     } finally {
+      ks.restore()
       rmSync(cwd, { recursive: true, force: true })
       clearDetectCache()
     }

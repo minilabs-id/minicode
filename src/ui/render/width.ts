@@ -197,6 +197,24 @@ export function charWidth(cp: number): number {
   return 1
 }
 
+// Cache hasil ukur untuk string non-ASCII yang sering diukur ulang (label,
+// footer, path, potongan wrap). String sangat panjang sengaja tidak di-cache
+// agar memori tidak tumbuh mengikuti satu jawaban model; saat penuh cache
+// dibersihkan sekali (bukan LRU per-get) supaya hot path tetap murah.
+const WIDTH_CACHE_MAX_ENTRIES = 2048
+const WIDTH_CACHE_MAX_KEY_LENGTH = 512
+const widthCache = new Map<string, number>()
+
+/** Test-only: jumlah entri cache saat ini. */
+export function __displayWidthCacheSizeForTest(): number {
+  return widthCache.size
+}
+
+/** Test-only: kosongkan cache agar pengukuran antar-test deterministik. */
+export function __resetDisplayWidthCacheForTest(): void {
+  widthCache.clear()
+}
+
 /**
  * Lebar tampil string dalam kolom terminal. Sekuens ANSI dan karakter
  * penggabung tidak dihitung; CJK/fullwidth dan emoji presentation dihitung
@@ -208,8 +226,17 @@ export function displayWidth(s: string): number {
   // Menghindari generator + Intl.Segmenter sekaligus untuk teks yang justru
   // dominan di TUI (label tool, path berkas, angka, prosa ASCII).
   if (s.indexOf("\x1b") === -1 && isAsciiPrintable(s)) return s.length
+  const cacheable = s.length <= WIDTH_CACHE_MAX_KEY_LENGTH
+  if (cacheable) {
+    const hit = widthCache.get(s)
+    if (hit !== undefined) return hit
+  }
   let w = 0
   for (const token of displayTokens(s)) if (!token.escape) w += token.width
+  if (cacheable) {
+    if (widthCache.size >= WIDTH_CACHE_MAX_ENTRIES) widthCache.clear()
+    widthCache.set(s, w)
+  }
   return w
 }
 

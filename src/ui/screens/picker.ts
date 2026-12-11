@@ -14,6 +14,7 @@ import { cleanUntrusted, sanitizeAnsiLine } from "../render/sanitize.ts"
 import { c, glyphs, stripAnsi } from "../render/theme.ts"
 import { tSystem } from "../render/tool-label.ts"
 import { displayWidth, truncateToWidth } from "../render/width.ts"
+import { announceA11y } from "../runtime/a11y.ts"
 import { type AltScreen, openAltScreen } from "../runtime/screen.ts"
 import { boxLeftPad, canRenderModal, dialogBox } from "./dialog.ts"
 import { IDLE_CANCEL_MS, IDLE_WARN_MS } from "./form.ts"
@@ -75,11 +76,16 @@ export async function runPicker(opts: PickerOptions): Promise<void> {
     let sel = 0
     let scroll = 0
     let filter = ""
+    /** Esc pertama hanya mengosongkan filter; beri tahu bahwa Esc kedua batal. */
+    let escArmed = false
     const isFilterable = opts.filterable ?? false
     // Judul SELALU ada. `showTitle` tetap diterima untuk kompatibilitas, tapi
     // tak boleh mengosongkan judul: kalau pemanggil lupa mengisinya, pakai
     // kata "select"/"pilih" agar chrome jendela tetap lengkap (fail-closed).
     const title = opts.title.trim() ? opts.title : t("hint.select")
+    // Picker juga modal penuh; satu pengumuman awal cukup agar SR tahu judul
+    // dan jumlah pilihan tanpa dibanjiri repaint tiap panah (UCLI-12).
+    announceA11y(t("a11y.picker", { title, count: opts.items.length }))
     const ownScreen = !opts.screen
     const screen: AltScreen = opts.screen ?? openAltScreen()
     // Footer seragam dari windowFooter (nav/pilih/tutup). Aksi khusus picker
@@ -184,6 +190,7 @@ export async function runPicker(opts: PickerOptions): Promise<void> {
         ...(idleWarned
           ? [{ key: "!", label: t("form.idleWarning", { s: Math.ceil(IDLE_CANCEL_MS / 1000) }) }]
           : []),
+        ...(escArmed ? [{ key: "Esc", label: t("hint.escAgain") }] : []),
         ...baseExtraHints,
       ]
       // Popup komposit: HANYA region kotak yang dilukis (tanpa clear) di atas
@@ -320,6 +327,9 @@ export async function runPicker(opts: PickerOptions): Promise<void> {
           }
           continue
         }
+        if (d.key.type !== "esc" && d.key.type !== "ctrl-c" && d.key.type !== "ctrl-d") {
+          escArmed = false
+        }
         const items = filteredItems()
         switch (d.key.type) {
           case "up":
@@ -425,6 +435,7 @@ export async function runPicker(opts: PickerOptions): Promise<void> {
               filter = ""
               sel = 0
               scroll = 0
+              escArmed = true
               render()
               break
             }

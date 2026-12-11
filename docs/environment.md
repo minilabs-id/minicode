@@ -76,6 +76,7 @@ Runner menjalankan `bun` langsung tanpa shell dengan timeout 60 dtk (`bun update
 | `MINICODE_DEBUG_BUS` | `1` → cetak satu baris diagnosis event bus per turn ke stderr (`src/ui/runtime/bus-debug.ts`; diagnostik saja, bukan perilaku) |
 | `MINICODE_DEBUG_STARTUP` | `1` → cetak durasi tiap tahap setup sesi ke stderr (diagnosis startup lambat; diagnostik saja, bukan perilaku) |
 | `MINICODE_DEBUG_PERF` | `1` → aktifkan timer ringan di jalur komputasi/persistensi (`src/lib/perf-debug.ts`): agregat count/p50/p95 lewat `perfReport()`, diagnostik saja, tanpa mengubah kompaksi/durabilitas |
+| `MINICODE_DESKTOP_METRICS` | `1`/`true` → catat metrik Desktop (`boot_ms`, `peek_ms` + pecahan, `spawn_reason`, `phase_transition`) sebagai JSONL di `<MINICODE_HOME|~>/.minicode/desktop-metrics.jsonl`; default mati, diagnostik saja, tidak mengubah jalur boot |
 | `MINICODE_MINIMIZE_ANSWER` | `1` → minimize section jawaban model (default: tidak minimize). Hanya berefek di TTY dan bila bukan `--verbose` |
 | `MINICODE_KEYSTORE_DISABLE` | `1` → matikan keystore OS seluruhnya (jatuh ke penyimpanan file; untuk CI/headless yang tak punya keychain/DPAPI) |
 | `MINICODE_KEYSTORE_FORCE_DPAPI` | `1`/`true` → paksa jalur DPAPI/Windows walau di non-Windows (khusus test portabilitas; bukan konfigurasi produksi) |
@@ -126,6 +127,20 @@ Runner menjalankan `bun` langsung tanpa shell dengan timeout 60 dtk (`bun update
 | `MINICODE_AUTO_CONTINUE` | `1` → pada `exec`, saat turn berakhir `max_steps_exceeded`, lanjutkan turn pada sesi yang sama (progres parsial sudah durable) alih-alih gagal; dibatasi `--max-turns` (default 3) |
 | `MINICODE_ALLOW_LOCAL_CONFIG` | `1` → percayai config lokal workspace (default: diabaikan) |
 
+## Guardrail konteks & performa
+
+Ringkasan kemampuan yang SUDAH ada untuk menjaga biaya turn dan latensi tetap terkontrol (audit performa 2026-12-10):
+
+- **Soft warning 85% konteks** — sekali per turn, saat utilisasi jendela melewati 85% (event `context-window` kernel). Dorongan untuk `/compact`, memangkas hasil tool, atau pindah model berjendela lebih besar SEBELUM turn berikutnya mahal.
+- **Eskalasi jendela reaktif** — probe `max_tokens:1` hanya setelah overflow terverifikasi; tangga 128K→2M satu langkah per kejadian, beranggaran per-model/per-proses. Matikan: `MINICODE_CONTEXT_PROBE=0`.
+- **Microcompact** — memangkas hasil tool lama (terukur -80%…-95% token pada sesi panjang) sebelum kompaksi penuh; `MINICODE_MICROCOMPACT=0` untuk mematikan.
+- **Ekonomi terukur** — pemakaian per turn (token + biaya) persist di tabel `turns` sesi; tren bench terarsip append-only di `bench/history.jsonl`; instrumentasi `MINICODE_DEBUG_PERF=1` mencetak p50/p95 jalur komputasi/persistensi saat CLI selesai.
+- **Daemon idle** — daemon auto-spawn (CLI/Desktop) di-reap setelah 20 dtk idle (hemat memori ±90 MB; harga: cold restart berikutnya). Daemon manual `minicode daemon` 30 menit. Atur: `MINICODE_DAEMON_IDLE_MS` atau `--idle-timeout-ms` (`0` = nonaktif).
+- **Repo-map** — cache disk `~/.minicode/repomap-compact-*.json` (signature konten, TTL 30 menit) + memo in-process + **cache ekstraksi per-file** (`repomap-extract-*.json`, key mtime+size): rebuild delta hanya memproses berkas yang berubah — terukur 7,7× lebih cepat di repo 1000+ file (158 ms vs 1218 ms); hot path <180 ms.
+- **Guard biaya per-turn (opt-in)** — `MINICODE_TURN_COST_WARN_USD=<usd>` → sekali per turn, warning saat delta biaya turn melewati ambang (model tanpa pricing = diam). Default OFF.
+- **Knob skala test** — `MINICODE_RECOVERY_BUDGET_MS` / `MINICODE_RECOVERY_MAX_DELAY_MS` overrides budget/max-delay profil pemulihan untuk test (default = profil jaringan; produksi tidak menyetel). Tanpa ini, test retry-429 nyata menunggu ~23 dtk.
+- **Lantai memori** — ekspektasi RSS ±80–110 MB per proses sesi (runtime Bun ±45 MB + module graph ±28 MB + sesi ±8 MB — terprofil 2026-12-10). GC mengembalikan memori saat idle (terukur −7 MB/3 dtk); daemon reaper membebaskan memori per project setelah idle.
+
 ## Terminal & aksesibilitas
 
 | Variabel | Fungsi |
@@ -140,7 +155,7 @@ Runner menjalankan `bun` langsung tanpa shell dengan timeout 60 dtk (`bun update
 | `MINICODE_MOTION` | `0` → matikan animasi status (pulse spark saat turn berjalan jadi glyph statis) — aksesibilitas/rekaman layar/SSH lambat |
 | `MINICODE_BELL` | `0` → matikan bell `\x07` saat approval (aksesibilitas) |
 | `MINICODE_STATUSLINE` | `rich` → statusline turn menampilkan token kumulatif + biaya sesi (default hemat) |
-| `MINICODE_A11Y` | `1` → live-region approval untuk screen reader (baris polos tanpa ANSI) |
+| `MINICODE_A11Y` | `1` → live-region approval + konteks picker/form/model/provider untuk screen reader (baris polos tanpa ANSI) |
 | `MINICODE_SHOW_THINKING` | reasoning model tersembunyi SECARA DEFAULT (`false`); `1` → tampilkan marker `+ thinking` di chat (atau `/view thinking` / `--verbose`), `0` → paksa tersembunyi. `Ctrl+T` tidak punya binding; detail lengkap tetap di jurnal |
 | `MINICODE_MINIMIZE_ACTIVITY` | ON secara default di TUI; `0` → transparan (baris per-tool). Lipat aktivitas tool per turn jadi satu ringkasan di chat — toggle fold ini TETAP berlaku sejak v0.34; baris tool/`✦`/finding sendiri kembali ke chat (v0.33 pernah memindahkannya ke panel Live + `Ctrl+O`, sekarang dicabut), bukan `/view expand` |
 | `MINICODE_ACTIVITY_PANEL` | **Legacy/deprecate (D3)** sejak v0.34: nilai `0`/`1` tetap diterima agar konfigurasi lama tidak error, tetapi tidak lagi mengubah tampilan. Dulu mengontrol panel aktivitas/sidebar (aktif bila `cols ≥ 100` dan `rows ≥ 20`); sidebar sudah dihapus total, jadi variabel ini tidak ada efeknya |

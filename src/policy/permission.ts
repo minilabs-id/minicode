@@ -18,6 +18,8 @@ import {
 import { inspectBashCommand, normalizeCommand, stripCaretEscapes } from "./bash-guard.ts"
 import {
   isCwdOutsideRoot,
+  isOwnedCriticalState,
+  isOwnedCriticalStateReal,
   isOwnedHook,
   isOwnedHookReal,
   isRealPathOutsideRoot,
@@ -672,7 +674,9 @@ function decideBashCommand(
         // tetap dikunci = skrip hook (audit 2026-11-12) — string + realpath
         // supaya junction/symlink internal tak bisa menyamarkannya.
         isOwnedHook(target) ||
-        isOwnedHookReal(target, root)
+        isOwnedHookReal(target, root) ||
+        isOwnedCriticalState(target) ||
+        isOwnedCriticalStateReal(target, root)
       )
         return { ok: false, reason: "redirection outside workspace", command: cmd }
     }
@@ -1552,7 +1556,12 @@ export function createPermissionHandler(
           if (alias && !extra) return deny(call, "jail: unknown or unavailable workspace alias")
           const targetRoot = extra?.path ?? root
           const targetPath = extra ? resolve(targetRoot, alias?.[2] ?? "") : rawPath
-          if (isOwnedHook(targetPath) || isOwnedHookReal(targetPath, targetRoot)) {
+          if (
+            isOwnedHook(targetPath) ||
+            isOwnedHookReal(targetPath, targetRoot) ||
+            isOwnedCriticalState(targetPath) ||
+            isOwnedCriticalStateReal(targetPath, targetRoot)
+          ) {
             return deny(call, "jail: owned state")
           }
         }

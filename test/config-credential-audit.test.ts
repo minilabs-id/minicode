@@ -64,6 +64,8 @@ test("provision: 8× saveProvider paralel tidak saling menelan", async () => {
   const { mkdirSync } = await import("node:fs")
   const dir = mkdtempSync(join(tmpdir(), "mc-prov-"))
   mkdirSync(join(dir, ".minicode"), { recursive: true })
+  const { useHermeticKeystore } = await import("./helpers/hermetic-keystore.ts")
+  const ks = useHermeticKeystore() // setSecret hermetic; jangan sentuh store global
   try {
     await Promise.all(
       Array.from({ length: 8 }, (_, i) =>
@@ -79,6 +81,7 @@ test("provision: 8× saveProvider paralel tidak saling menelan", async () => {
     // lokal, bukan panjang eksak yang rapuh terhadap global.
     for (let i = 0; i < 8; i++) expect(cfg.providers.some((p) => p.id === `p${i}`)).toBe(true)
   } finally {
+    ks.restore()
     rmSync(dir, { recursive: true, force: true })
   }
 })

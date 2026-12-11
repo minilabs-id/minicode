@@ -29,6 +29,7 @@ import { gitCommitTool } from "../src/tools/git.ts"
 import { forgetMemoryTool } from "../src/tools/memory.ts"
 import { moveFileTool } from "../src/tools/move_file.ts"
 import { writeFileTool } from "../src/tools/write_file.ts"
+import { useHermeticKeystore } from "./helpers/hermetic-keystore.ts"
 import { isolateGitConfigForTests } from "./helpers/isolated-git-config.ts"
 
 isolateGitConfigForTests()
@@ -165,6 +166,7 @@ const GOOD_LOCAL = {
 
 test("§11 saveProvider berkas korup: throw + backup + entri lain selamat", async () => {
   const dir = tmpRoot()
+  const ks = useHermeticKeystore() // setSecret hermetic; jangan sentuh store global
   try {
     const p = writeLocalConfig(dir, GOOD_LOCAL)
     writeFileSync(p, `${readFileSync(p, "utf8")}{RUSAK`, "utf8")
@@ -182,6 +184,7 @@ test("§11 saveProvider berkas korup: throw + backup + entri lain selamat", asyn
     // Backup tersedia.
     expect(readdirSync(join(dir, ".minicode")).some((f) => f.includes(".corrupt."))).toBe(true)
   } finally {
+    ks.restore()
     cleanup(dir)
   }
 })
@@ -202,6 +205,7 @@ test("§11 removeProvider berkas korup: throw, tak menghapus apa pun", async () 
 
 test("§11 saveProvider tanpa berkas (ENOENT): buat baru normal", async () => {
   const dir = tmpRoot()
+  const ks = useHermeticKeystore()
   try {
     await saveProvider(
       { id: "baru", baseUrl: "https://n/v1", apiKey: "k", models: ["m"] },
@@ -213,6 +217,7 @@ test("§11 saveProvider tanpa berkas (ENOENT): buat baru normal", async () => {
     const cfg = await loadConfig(dir, { allowLocal: true })
     expect(cfg.providers.some((x) => x.id === "baru")).toBe(true)
   } finally {
+    ks.restore()
     cleanup(dir)
   }
 })

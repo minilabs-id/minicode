@@ -23,6 +23,7 @@ import { sanitizeAnsiLine } from "../render/sanitize.ts"
 import { c, glyphs, stripAnsi } from "../render/theme.ts"
 import { tSystem } from "../render/tool-label.ts"
 import { displayWidth, truncateToWidth, wrapByWidth } from "../render/width.ts"
+import { announceA11y } from "../runtime/a11y.ts"
 import type { AltScreen } from "../runtime/screen.ts"
 import { boxLeftPad, canRenderModal, dialogBox } from "./dialog.ts"
 import { createIdleTimer } from "./lifecycle.ts"
@@ -187,9 +188,37 @@ export async function runForm(spec: FormSpec, screen: AltScreen): Promise<FormRe
   }
   return new Promise<FormResult>((resolve) => {
     const fields = spec.fields.map(toState)
+    // Modal alt-screen nyaris bisu bagi pembaca layar; umumkan konteks awal
+    // sebagai teks polos saat MINICODE_A11Y=1 (opt-in).
+    announceA11y(
+      t("a11y.form", {
+        title: sanitizeAnsiLine(spec.title),
+        field: sanitizeAnsiLine(fields[0]?.def.label ?? ""),
+      }),
+    )
     let idx = 0
     let done = false
     let idleWarned = false
+    let idleHold = false
+    // Draft yang sudah berubah tidak boleh dibuang oleh idle timer. Hanya form
+    // yang masih sama dengan nilai awal (tidak ada pekerjaan user) yang aman
+    // ditutup otomatis saat terminal benar-benar diam.
+    const isDirty = (): boolean =>
+      fields.some((st) => {
+        if (st.def.kind === "select") {
+          const n = Math.max(1, st.def.options?.length ?? 1)
+          const init = typeof st.def.initial === "number" ? st.def.initial : 0
+          return st.selectIdx !== Math.min(Math.max(0, init), n - 1)
+        }
+        if (st.def.kind === "confirm") {
+          const init = typeof st.def.initial === "boolean" ? st.def.initial : false
+          return st.confirmed !== init
+        }
+        const init = typeof st.def.initial === "string" ? sanitizeAnsiLine(st.def.initial) : ""
+        return st.text !== init
+      })
+    /** Esc tahap-1 sudah dipakai; footer perlu menjelaskan Esc kedua = batal. */
+    let escArmed = false
     // Idle dua-fase via helper bersama (audit D1): 80 dtk diam → peringatan
     // di footer kotak (draft TIDAK dibuang); 10 dtk lagi hening → batal.
     // TOTAL tetap 90 dtk (semantik anti-hang dipertahankan). `finish`/`render`
@@ -199,12 +228,15 @@ export async function runForm(spec: FormSpec, screen: AltScreen): Promise<FormRe
       cancelMs: IDLE_CANCEL_MS,
       onWarn: () => {
         idleWarned = true
+        idleHold = isDirty()
         render()
       },
       onCancel: () => finish(true),
+      shouldCancel: () => !isDirty(),
     })
     const resetIdle = () => {
       idleWarned = false
+      idleHold = false
       idle.reset()
     }
 
@@ -314,8 +346,16 @@ export async function runForm(spec: FormSpec, screen: AltScreen): Promise<FormRe
       // hilang tanpa jejak 10 dtk sebelum batal) masuk lewat extraHints.
       const extraHints: HintItem[] = [
         ...(idleWarned
-          ? [{ key: "!", label: t("form.idleWarning", { s: Math.ceil(IDLE_CANCEL_MS / 1000) }) }]
+          ? [
+              {
+                key: "!",
+                label: idleHold
+                  ? t("form.idleHold")
+                  : t("form.idleWarning", { s: Math.ceil(IDLE_CANCEL_MS / 1000) }),
+              },
+            ]
           : []),
+        ...(escArmed ? [{ key: "Esc", label: t("hint.escAgain") }] : []),
         ...(spec.footerHints ?? defaultExtraHints(fields[idx], fields.length > 1)),
       ]
       const box = dialogBox(
@@ -483,6 +523,7 @@ export async function runForm(spec: FormSpec, screen: AltScreen): Promise<FormRe
       const usable = canRenderModal(screen.cols || 80, screen.rows || 24)
       for (const d of keys) {
         const k = d.key
+        if (k.type !== "esc") escArmed = false
         if (!usable) {
           if (k.type === "esc" || k.type === "ctrl-c" || k.type === "ctrl-d") {
             finish(true)
@@ -507,6 +548,7 @@ export async function runForm(spec: FormSpec, screen: AltScreen): Promise<FormRe
         // menghapus).
         if (k.type === "esc" || k.type === "ctrl-c") {
           if (revertField(fields[idx]!)) {
+            escArmed = k.type === "esc"
             render()
             continue
           }

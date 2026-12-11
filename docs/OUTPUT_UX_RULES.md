@@ -127,8 +127,9 @@ Sidebar kanan DIHAPUS total. Chat berisi narration + category recap (mis.
 masuk `/logs`, bukan chat utama). Label `Tool:`, `/expand`, dan collapsed
 buffer tetap DIHAPUS.
 
-Chat adalah kolom tengah: `cols ≥ 120 && rows ≥ 20` → `chatCols = floor(cols/2)`
-dengan padding kiri/kanan (maks 50% terminal), footer/composer ikut ter-centre;
+Chat adalah kolom tengah: `cols ≥ 120 && rows ≥ 20` → `chatCols` tetap 120 di 120 kolom,
+menyempit bertahap ke 100 (50%) di 200 kolom, lalu `floor(cols/2)`; padding
+kiri/kanan, footer/composer ikut ter-centre;
 di bawah ambang chat memakai lebar penuh. Popup/modal tetap full-screen ter-centre
 pada `cols` (I20 tidak berubah). Semuanya dilukis dalam **satu frame `paint()` /
 satu write** (I1), bukan scrollback.
@@ -451,8 +452,9 @@ terminal task event dan summary tepat satu kali.
 ## 10. Terminal geometry
 
 - Target lebar 80, 100, dan 120+ columns.
-- Chat kolom tengah: `cols ≥ 120 && rows ≥ 20` → `chatCols = floor(cols/2)` dengan
-  padding kiri/kanan (maks 50% terminal), footer/composer ter-centre; di bawah
+- Chat kolom tengah: `cols ≥ 120 && rows ≥ 20` → `chatCols` tetap 120 di 120 kolom,
+  menyempit ke 100 (50%) di 200 kolom, lalu `floor(cols/2)`; padding kiri/kanan,
+  footer/composer ter-centre; di bawah
   ambang chat penuh lebar. Popup/modal tetap full-screen ter-centre pada `cols`
   (I20). Tidak ada sidebar/pane sejak v0.34.
 - Semua ukuran memakai display columns; CJK/emoji dua kolom.
@@ -535,7 +537,7 @@ Native terminal drag selection is not promised while the app owns mouse tracking
 - [ ] Finding dan evidence terpisah secara semantic.
 - [ ] Copy/paste tetap berguna tanpa color.
 - [ ] 80-column/narrow/Unicode/resize/Windows fallback teruji.
-- [ ] Chat kolom tengah: `cols ≥ 120`/`rows ≥ 20` → `chatCols = floor(cols/2)` (padding, maks 50%), penuh lebar di bawah ambang; satu frame dengan popup ter-centre.
+- [ ] Chat kolom tengah: `cols ≥ 120`/`rows ≥ 20` → `chatCols` 120→100 (120→200 kolom) lalu 50%, penuh lebar di bawah ambang; satu frame dengan popup ter-centre.
 - [ ] Chat memuat recap + narration + answer + baris tool/`✦`/finding/`+ thinking`; tanpa `Tool:`, `/expand`, atau collapsed buffer.
 - [ ] Finding tampil di chat (TUI) / transkrip (linear) dan tetap typed di machine.
 - [ ] Retry hanya satu micro-toast footer 4 dtk, bukan baris ledger atau envelope machine.

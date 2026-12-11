@@ -26,6 +26,12 @@ export interface IdleTimerOptions {
   onWarn?: () => void
   /** Dipanggil saat batal karena diam. Wajib. */
   onCancel: () => void
+  /**
+   * Guard sebelum fase batal. `false` = jangan tutup; timer berhenti dengan
+   * peringatan tetap terlihat. Dipakai layar yang memegang draft: idle lama
+   * tidak boleh menghapus pekerjaan user (UCLI-7).
+   */
+  shouldCancel?: () => boolean
 }
 
 export interface IdleTimer {
@@ -54,6 +60,14 @@ export function createIdleTimer(opts: IdleTimerOptions): IdleTimer {
   }
   const fireCancel = () => {
     if (disposed) return
+    // Idle bukan alasan membuang pekerjaan. Caller yang punya draft memakai
+    // guard ini; peringatan tetap tampil sampai user kembali.
+    if (opts.shouldCancel && !opts.shouldCancel()) {
+      try {
+        opts.onWarn?.()
+      } catch {}
+      return
+    }
     opts.onCancel()
   }
   const reset = () => {

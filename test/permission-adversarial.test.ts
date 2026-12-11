@@ -16,6 +16,7 @@ import {
   EXPLORE_TOOL_NAMES,
   type SubAgentSpec,
   setSubAgentSessionFactory,
+  setSubAgentWorkMode,
 } from "../src/tools/task.ts"
 import { webSearchTool } from "../src/tools/web_search.ts"
 
@@ -327,6 +328,9 @@ test("delegate_task parent auto + mode plan = child bertulis (jalur eskalasi sad
   const prevKey = process.env.OPENAI_API_KEY
   if (!process.env.OPENAI_API_KEY && !process.env.AGENT_API_KEY)
     process.env.OPENAI_API_KEY = "sk-test-hermetic"
+  // Tanpa injeksi composition root, WorkMode fail-closed ke DISCUSS. Test ini
+  // menguji jalur EXECUTE, jadi set eksplisit seperti sesi produksi.
+  setSubAgentWorkMode(() => "EXECUTE")
   let seen2: SubAgentSpec | undefined
   setSubAgentSessionFactory(async (spec) => {
     seen2 = spec
@@ -344,6 +348,7 @@ test("delegate_task parent auto + mode plan = child bertulis (jalur eskalasi sad
     expect(new Set((seen2?.tools ?? []).map((t) => t.name)).has("write_file")).toBe(true)
   } finally {
     clearSubAgentSessionFactory()
+    setSubAgentWorkMode(() => undefined)
     if (prevKey === undefined) delete process.env.OPENAI_API_KEY
     else process.env.OPENAI_API_KEY = prevKey
   }
@@ -369,12 +374,15 @@ function accessCount(dbPath: string): number {
   }
 }
 
-test("searchHybrid default menaikkan access_count; trackAccess:false tidak", async () => {
+test("searchHybrid default tidak menulis access_count; trackAccess:true menaikkan", async () => {
   const root = tmpRoot()
   try {
     const dbPath = await seedVector(root)
     expect(accessCount(dbPath)).toBe(0)
+    // Retrieval adalah baca: default tidak boleh mengubah statistik.
     await searchHybrid("audit probe", { cwd: root, topK: 5 })
+    expect(accessCount(dbPath)).toBe(0)
+    await searchHybrid("audit probe", { cwd: root, topK: 5, trackAccess: true })
     expect(accessCount(dbPath)).toBeGreaterThan(0)
     const before = accessCount(dbPath)
     await searchHybrid("audit probe", { cwd: root, topK: 5, trackAccess: false })
@@ -424,19 +432,22 @@ test("jail argumen: git paths, lsp file, bash cwd di luar root ditolak", async (
   }
 })
 
-// ── .minicode/** kini BOLEH ditulis (keputusan owner 2026-11-23) ──
-// Dulu seluruh segmen .minicode/ dikunci untuk tool tulis (audit #13).
-// Sekarang yang masih dikunci HANYA `.minicode/hooks/**` (hook dieksekusi
-// otomatis). State lain (skills, notes, .trash) boleh ditulis agen.
+// ── .minicode/** umum boleh ditulis; state kritis dikunci (2026-12-10) ──
+// Hook dan state kritis (journal/DB/checkpoint/rewind/trash) ditolak agar agen
+// tidak bisa memalsukan pemulihan atau merusak otoritas sesi. Catatan/skills
+// tetap boleh ditulis.
 
-test("allow-all boleh tulis/edit/hapus ke .minicode kecuali hooks", async () => {
+test("allow-all boleh tulis .minicode umum, tetapi menolak hooks & state kritis", async () => {
   const root = tmpRoot()
   try {
     expect(await check("allow-all", root, "write_file", { path: ".minicode/notes.md" })).toBe(
       "allow",
     )
     expect(await check("allow-all", root, "write_file", { path: ".minicode/.trash/x" })).toBe(
-      "allow",
+      "deny",
+    )
+    expect(await check("allow-all", root, "write_file", { path: ".minicode/sessions.db" })).toBe(
+      "deny",
     )
     expect(await check("allow-all", root, "edit", { path: ".minicode/custom.json" })).toBe("allow")
     expect(await check("allow-all", root, "delete_file", { path: ".minicode/notes.md" })).toBe(
@@ -455,37 +466,36 @@ test("allow-all boleh tulis/edit/hapus ke .minicode kecuali hooks", async () => 
   }
 })
 
-test("move restore & state biasa kini lolos; hooks tetap deny", async () => {
+test("move: state kritis dan hooks ditolak dua arah; state umum tetap boleh", async () => {
   const root = tmpRoot()
   try {
-    // Restore sah: bukan deny (allow-all → allow; mode lain ikut mode check).
+    // Trash adalah state kritis: jangan izinkan agen memalsukan pemulihan.
     expect(
       await check("allow-all", root, "move_file", {
         path: join(".minicode", ".trash", "a.txt"),
         destination: "docs/a.txt",
       }),
-    ).toBe("allow")
-    // Menanam ke state biasa: kini allow.
+    ).toBe("deny")
+    // Menanam ke state umum: allow.
     expect(
       await check("allow-all", root, "move_file", {
         path: "docs/a.txt",
         destination: ".minicode/x.txt",
       }),
     ).toBe("allow")
-    // Menggeser state biasa keluar: allow.
+    // DB sesi adalah state kritis: deny dua arah.
     expect(
       await check("allow-all", root, "move_file", {
         path: join(".minicode", "sessions.db"),
         destination: "docs/s.db",
       }),
-    ).toBe("allow")
-    // Trash ke trash = state biasa: allow.
+    ).toBe("deny")
     expect(
       await check("allow-all", root, "move_file", {
         path: join(".minicode", ".trash", "a.txt"),
         destination: join(".minicode", "b.txt"),
       }),
-    ).toBe("allow")
+    ).toBe("deny")
     // Hook tetap deny dua arah.
     expect(
       await check("allow-all", root, "move_file", {

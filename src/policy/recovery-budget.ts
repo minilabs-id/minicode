@@ -278,8 +278,20 @@ export const RECOVERY_PROFILES: Record<NetworkProfile, RecoveryProfileConfig> = 
   },
 }
 
+/** Override env untuk skala test (audit Q2 2026-12-10): test retry-429 nyata
+ * menunggu kuota profil penuh (~23 dtk). Nilai harus positif & finite; selain
+ * itu (atau unset) = default profil. production tidak pernah menyetel ini. */
+function envPositiveMs(name: string, fallback: number): number {
+  const raw = Number(process.env[name])
+  return Number.isFinite(raw) && raw > 0 ? raw : fallback
+}
+
 export function getRecoveryProfile(profile?: NetworkProfile): RecoveryProfileConfig {
-  return RECOVERY_PROFILES[profile ?? "standard"] ?? RECOVERY_PROFILES.standard
+  const base = RECOVERY_PROFILES[profile ?? "standard"] ?? RECOVERY_PROFILES.standard
+  const budgetMs = envPositiveMs("MINICODE_RECOVERY_BUDGET_MS", base.budgetMs)
+  const maxDelayMs = envPositiveMs("MINICODE_RECOVERY_MAX_DELAY_MS", base.maxDelayMs)
+  if (budgetMs === base.budgetMs && maxDelayMs === base.maxDelayMs) return base
+  return { ...base, budgetMs, maxDelayMs }
 }
 
 function isNetworkProfile(v: unknown): v is NetworkProfile {

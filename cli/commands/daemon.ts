@@ -807,7 +807,8 @@ export async function startDaemonHostedRuntime(opts: {
           const costDelta = Math.max(0, curCost - prevCost)
           prevCost = curCost
           const rec = loopCtl.recordEpoch({
-            progressed: err === null || isStepLimit(err),
+            // Step limit bukan progres (lihat autonomous-loop).
+            progressed: err === null,
             costUsd: costDelta,
             completed: err === null,
           })
@@ -969,9 +970,17 @@ export async function startDaemonHostedRuntime(opts: {
       }
     },
     buildSession: (bOpts) => {
-      const restoredPerm =
-        bOpts.permissionMode ??
-        (bOpts.resumeId ? loadSessionPermissionMode(bOpts.resumeId, cwd) : undefined)
+      const storedPerm = bOpts.resumeId ? loadSessionPermissionMode(bOpts.resumeId, cwd) : undefined
+      // Nilai eksplisit dari request tetap dihormati; fallback DB hanya untuk
+      // mode yang tidak menaikkan otoritas saat resume tanpa flag.
+      const safeStoredPerm =
+        storedPerm === "auto" ||
+        storedPerm === "ask" ||
+        storedPerm === "readonly" ||
+        storedPerm === "plan"
+          ? storedPerm
+          : undefined
+      const restoredPerm = bOpts.permissionMode ?? safeStoredPerm
       return buildSession({
         ...bOpts,
         permissionMode: restoredPerm ?? "auto",

@@ -3,7 +3,12 @@ import type { FileHandle } from "node:fs/promises"
 import { lstat as lstatPath, open, realpath, stat as statPath } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from "node:path"
-import { isOwnedHook, isPathOutsideRoot, isSensitive } from "../policy/jail.ts"
+import {
+  isOwnedCriticalState,
+  isOwnedHook,
+  isPathOutsideRoot,
+  isSensitive,
+} from "../policy/jail.ts"
 
 // O_NOFOLLOW mencegah open mengikuti symlink pada POSIX. Windows tidak
 // menyediakan flag Node yang setara; semua platform juga membandingkan dev+ino
@@ -323,7 +328,8 @@ export async function assertSafeWriteTarget(
   if (!relaxed && isPathOutsideRoot(realAbs, realRoot))
     throw new Error(`symlink points outside workspace: ${abs}`)
   if (isSensitive(realAbs)) throw new Error(`blocked sensitive file: ${abs}`)
-  if (isOwnedHook(realAbs)) throw new Error(`blocked hook path: ${abs}`)
+  if (isOwnedHook(realAbs) || isOwnedCriticalState(realAbs))
+    throw new Error(`blocked owned state: ${abs}`)
   return realAbs
 }
 

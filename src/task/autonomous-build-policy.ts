@@ -1,5 +1,7 @@
 import { createPermissionHandler } from "../policy/permission.ts"
 import { createWorkModePermissionHandler, type WorkMode } from "../policy/work-mode.ts"
+import { dockerAvailable } from "../sandbox/docker.ts"
+import { osSandboxAvailable } from "../sandbox/os.ts"
 import {
   AUTONOMOUS_TOOL_NAMES,
   type AutonomousPermissionHandler,
@@ -60,6 +62,24 @@ export function assertModeBoundedAutonomousToolScope(
   }
 }
 
+/**
+ * HOOK-1: di Windows tidak ada OS sandbox, jadi bash otonom = eksekusi host
+ * tanpa pagar. Hanya izinkan bila operator memilih backend yang benar-benar
+ * tersedia; `MINICODE_SANDBOX_ALLOW_FALLBACK` sengaja TIDAK dihormati di sini
+ * karena fallback itu untuk sesi interaktif yang punya manusia di depan layar.
+ */
+export function autonomousBashSandboxAvailable(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== "win32") return true
+  const mode = (env.MINICODE_SANDBOX ?? "").trim().toLowerCase()
+  if (mode === "docker") return dockerAvailable()
+  if (mode === "os" || mode === "bwrap" || mode === "seatbelt") return osSandboxAvailable()
+  // Tanpa permintaan eksplisit, jangan menganggap host aman.
+  return false
+}
+
 export interface ModeBoundedAutonomousPermissionOptions {
   readonly ledger: AutonomousPolicyLedger
   readonly workMode: WorkMode
@@ -96,6 +116,10 @@ export function createModeBoundedAutonomousPermissionHandler(
     async check(call, deps) {
       if (!AUTONOMOUS_BUILD_TOOL_SET.has(call.name)) {
         opts.ledger.deny(call.name, "NOT_AUTONOMOUS")
+        return "deny"
+      }
+      if (call.name === "bash" && !autonomousBashSandboxAvailable()) {
+        opts.ledger.deny(call.name, "SANDBOX_UNAVAILABLE")
         return "deny"
       }
       const decision = await inner.check(

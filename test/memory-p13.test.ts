@@ -49,7 +49,10 @@ test("P13 access_count: hit yang dikembalikan search menaikkan counter", async (
     // Kata kunci unik + panjang agar lolos threshold keyword-only (>=0.25).
     await addMemory(`deploy pipeline checklist ${marker} rollback runbook staging`, { cwd })
     expect(accessOf(cwd, marker)).toBe(0)
-    const hits = await searchHybrid(`deploy pipeline checklist ${marker} rollback`, { cwd })
+    const hits = await searchHybrid(`deploy pipeline checklist ${marker} rollback`, {
+      cwd,
+      trackAccess: true,
+    })
     expect(hits.some((h) => h.text.includes(marker))).toBe(true)
     expect(accessOf(cwd, marker)).toBe(1)
     // Query yang tidak match tidak menyentuh counter row ini.

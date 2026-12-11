@@ -26,6 +26,10 @@
 > - **Amandemen ergonomi composer & isolasi scroll transkrip (disetujui pemilik 2026-12-03)** — (1) edit composer (`applyEngine`, paste, `deleteComposerSelection`, `completeMention`, `setLine`) memakai `repinIfAtTail()` agar tidak menggeser posisi baca user yang sedang scroll ke atas (hanya submit, resume, `/clear`, dan `End`/`PgDn` sampai dasar yang memanggil `followTail()`); (2) `Esc` tunggal saat idle+draft berisi tidak menghapus draft melainkan menampilkan toast hint (`msg.escClearDraftHint`), sedangkan `Esc Esc` (< 1 dtk) atau `Ctrl+C` menyimpan draft ke histori + stack undo lalu mengosongkan composer; (3) undo multi-langkah via `Ctrl+Z`/`Ctrl+_` (memulihkan teks, kursor, dan `pastedBlocks`) serta yank kill-ring via `Ctrl+Y`; (4) `Home`/`End` bergerak per **baris logis** (`Ctrl+Home`/`Ctrl+End` ke awal/akhir draft), `Ctrl+U` menghapus ke awal baris logis aktif (ulang menembus `\n`), dan `Ctrl+K`/`Ctrl+U`/`Ctrl+W` menghormati `composerSelection` serta mengisi kill-ring; (5) `Tab` saat menu tertutup hanya memutar `WorkMode` jika composer kosong (`Shift+Tab` tetap toggle `PermissionMode`), ditambah seleksi keyboard `Shift+←/→/Home/End` & `Shift+Ctrl+←/→`; (6) `composerScrollOffset` manual dipertahankan selama kursor masih di dalam jendela composer. Peta proteksi: `test/composer-ergonomics.test.ts`, `test/tui-app.test.ts`, `test/prompt-engine.test.ts`, `test/composer-box-and-paste.test.ts`.
 > - **Amandemen micro-toast retry: cooldown outage (disetujui pemilik 2026-12-03)** — event `provider:extension` kind `minicode:retry` kini boleh membawa `phase: "outage"` + `nextRetryAtMs`. Untuk fase ini footer menampilkan SATU baris `Reconnecting #n · next in Ns · Esc cancel` (i18n `msg.retryOutage`) dengan countdown live, TTL toast diperpanjang hingga `nextRetryAtMs + 2 dtk` (bukan 4 dtk), tetap ditimpa tiap event (tidak menumpuk baris di chat), dan Esc/Ctrl+C memutus jeda seketika. Fase `retry` biasa tidak berubah. Peta proteksi: `test/network-resilience.test.ts`, `test/audit-fix-retry-visibility.test.ts`.
 > - **Amandemen warna & jeda gema prompt user di transkrip (disetujui pemilik 2026-12-03)** — di `Transcript.pushUser()`, isi prompt user (`first` dan baris lanjutan `rest`) diwarnai `c.info` (biru lembut `#75BEFF` di truecolor; patuh `NO_COLOR`/`MINICODE_COLOR=0`, `minicode` tetap `c.accent`, `›` tetap `c.muted`) agar langsung terbaca berbeda dari narasi model (putih/default), dan jeda kosong setelah prompt sebelum thinking/aktivitas/narasi model ditambah dari 1 menjadi **2 baris kosong**. Guard *orphan-prefix* di `projectText` menjaga pewarnaan SGR tetap utuh pada kata panjang yang terpotong lintas baris, sementara `sourceTexts` untuk seleksi & `/copy` tetap teks polos. Peta proteksi: `test/tui-transcript.test.ts`.
+> - **Amandemen interaksi TUI (disetujui pemilik 2026-12-10)** — Ctrl+R kini **inkremental**: karakter/Backspace mengubah query, ↑/↓ berpindah match, Esc memulihkan draft, dan `histIdx` mengikuti match. Saat busy, Tab/Shift+Tab tetap ditahan tetapi menampilkan alasan (`msg.busyModeHint`), sedangkan Ctrl+R tetap boleh. Picker/form memberi hint `Esc again to cancel` setelah Esc tahap pertama. Footer memakai tangga **full → compact → value** sebelum membuang CWD. Perubahan tinggi composer 1↔2 baris tidak lagi menggeser baris atas saat user membaca histori. Modal standalone di luar TuiApp ikut memulihkan alt-screen pada SIGTERM/SIGHUP. Peta proteksi: `test/tui-app.test.ts`, `test/footer-render.test.ts`, `test/form.test.ts`, `test/tui-classic.test.ts`, `test/tui-signal.test.ts`.
+> - **Amandemen idle aman & aksesibilitas modal (disetujui pemilik 2026-12-10)** — form berisi draft tidak ditutup idle; approval tidak auto-deny; `MINICODE_A11Y=1` mengumumkan konteks picker/form/manager; caret `6 q` saat `MINICODE_MOTION=0`. Peta proteksi: `test/ui-idle-a11y.test.ts`, `test/screen.test.ts`.
+> - **Amandemen geometri 120×20 (disetujui pemilik 2026-12-10)** — kolom chat tidak lagi jatuh dari lebar penuh ke 50% tepat di 120 kolom. Di 120 kolom chat tetap **120 kolom** (lebar penuh, isi 114), lalu menyempit 1 kolom tiap 4 kolom terminal hingga **100 kolom (50%) pada lebar 200**; setelah itu mengikuti `floor(cols/2)` yang melebar lagi. Di bawah 120 kolom / 20 baris tetap lebar penuh. Composer memakai lebar isi yang sama dan footer memakai `chatCols`; popup tetap full-screen. Peta proteksi: `test/chat-column.test.ts`.
+> - **Amandemen fail-closed approval & caret (2026-12-10)** — dialog approval tanpa pilihan awal menyorot **Deny** (Enter tidak menyetujui diam-diam), dan Enter Desktop menghormati tombol yang sedang fokus; saat `MINICODE_MOTION=0`, caret DECSCUSR memakai `6 q` (bar diam) alih-alih `5 q`; terminal di bawah minimum menghasilkan pesan `tui.tooSmall`, bukan `tui.noTty`. Peta proteksi: `test/approval-tui.test.ts`, `test/tui-app.test.ts`.
 > - **Perbaikan parser markdown & pemisah horizontal (disetujui pemilik 2026-11-28)** — `renderInline()` memakai stack delimiter ala CommonMark + pencocokan run backtick `N`-panjang + parser tautan seimbang + `paintWithRestore()` sehingga penekanan bersarang (`**… *…***`, `***…***`), span multi-backtick (```` ```…``` ````), dan SGR di dalam heading/tautan tidak menyisakan `**`/`***`/`` ` `` mentah; helper bersama `renderMarkdownContentLine()` di `markdown.ts` & `Transcript.renderAssistantLine()` juga membuang `#` pada heading berindentasi maupun di dalam list/kutipan dan merender garis pemisah horizontal mandiri (`***`/`---`/`___`) dengan `c.dim(glyphs.hLine.repeat(…))`. Peta proteksi: `test/tui-format.test.ts`, `test/tui-transcript.test.ts`, `test/tui-theme-highlight.test.ts`.
 > - **Amandemen tampilan live & agregat sub-agent (disetujui pemilik 2026-11-28)** — baris agregat `✦` menghapus jumlah live/selesai dalam kurung (`(R running)` / `(R running · D done)`) sehingga selalu ringkas `✦ N sub agent · T tool · F failed` (plus perincian gagal bila `F > 0`). Baris live sub-agent (`delegate_task`) hanya menampilkan `› <nama>` dengan pulse warna halus (`c.info` terang ↔ `c.gray` redup tiap `600 ms`, statis `c.info` bila `MINICODE_MOTION=0`) dan timer `MM:SS` (`HH:MM:SS` bila `≥ 1 jam`) berwarna redup `c.faint` setelah `≥ 2 dtk`, tanpa teks status `… running`/`… berjalan`; tool non-sub-agent tetap memakai format `› <label> … running/berjalan (<Ns>)`.
 > - **Amandemen durasi akhir turn bersama rekap (disetujui pemilik 2026-11-28)** — di akhir setiap turn TUI (`turn:completed`/`turn.completed`/`turn.failed`/`turn.cancelled`, serta `--resume` bila `summary.durationMs` tersedia), `flushTurnTotal()` selalu mencatat lama turn berjalan dengan `formatElapsed` berspasi antara menit dan detik (`14s`, `1m 05s`, `1h 02m`) terlepas dari ada-tidaknya tool: jika ada tool digabung di baris rekap kumulatif (`2 command · 118 read · 1m 05s`, tetap ber-`rekap:true` untuk `/copy` dan menimpa rekap segmen terakhir via `replaceEntry`), sedangkan turn tanpa tool (`0` tool) menampilkan baris durasi saja (`1m 05s`, `kind:"system"` tanpa `rekap:true` agar `/copy` tetap menyalin narasi bersih). Rekap segmen tengah turn (`flushActivityFold`) tidak menyertakan durasi turn.
@@ -165,6 +169,71 @@ Disetujui pemilik (2026-11-27) di atas kontrak `v0.52.1` tanpa mengubah geometri
 1. **Tampilan live sub-agent 2 lapis (selaras live tool non-sub-agent).** `Transcript.orderedRunning()` hanya merender aktivitas root (`!parentToolCallId`); baris tool anak `  ↳` tidak lagi berkedip di tail live (`runningRows()`/`liveRows()`). Tool anak tetap dihitung di baris agregat `✦` secara real-time.
 2. **Agregat `✦` per putaran (`wave`) & riwayat tetap di atas.** Setiap gelombang delegasi `delegate_task` membuat dan memperbarui baris `✦ N sub agent · T tool · F failed` sendiri. Saat gelombang masih berjalan dan sebagian sub-agent sudah selesai, baris tersebut menampilkan progres aktif (`✦ N sub agent (R running · D done) · …` / `(R berjalan · D selesai)`), lalu kembali bersih `✦ N sub agent · …` setelah seluruh root gelombang selesai. Saat putaran lama selesai dan putaran baru dimulai dalam turn yang sama, putaran lama tetap tertinggal di atas beserta baris kegagalan `delegate_task` berlabel tugasnya, sementara putaran baru membuka blok `✦` + live root putaran baru di bawahnya setelah satu jeda baris kosong (dan antar-baris aktivitas di dalam blok tetap rapat tanpa jeda kosong berulang).
 3. **Label tugas & diagnosis kegagalan.** `extractIntent()` merangkum frasa pertama `args.prompt` ketika `delegate_task` dipanggil tanpa `name`; `getPresentationSnapshot()` meneruskan `intent` ke `UiPresentationActivity` dan `minicode:child-link` non-placeholder menyinkronkan `activity.label` ke induk; `cleanDelegateRole()` memblokir placeholder `"delegate_task"` dan `"sub-agent (…) done:"`; `deriveSupersedes()` mencegah `delegate_task` berbeda tugas menimpa kegagalan putaran sebelumnya; serta `friendlyToolFailureTag()`/`agentFailureReason()` mengklasifikasikan `step limit reached` sebagai `stepLimit` (`step limit`/`batas langkah`).
+
+## Perubahan 2026-12-10 — interaksi TUI (Ctrl+R, busy, Esc, footer, viewport, sinyal)
+
+Enam temuan UI/UX CLI yang disetujui pemilik:
+
+- **Ctrl+R inkremental:** query hidup di state pencarian, bukan di composer. Karakter
+  dan Backspace memperpanjang/memendekkan query; ↑/↓ berpindah match; Enter
+  menerima match; Esc memulihkan draft awal. `histIdx` disinkronkan ke match agar
+  ↑/↓ setelah pencarian tidak melompat ke entri terbaru.
+- **Busy tidak diam:** Tab/Shift+Tab tetap ditahan saat turn berjalan (mode tidak
+  dimutasi di tengah turn), tetapi footer menampilkan `msg.busyModeHint`. Ctrl+R
+  tetap tersedia karena hanya membaca histori.
+- **Esc modal dua tahap terlihat:** picker yang punya filter dan form yang punya
+  perubahan menampilkan `Esc again to cancel` setelah Esc pertama, sebelum Esc
+  kedua membatalkan.
+- **Tangga footer hidup:** Work Mode/Permission Mode menyusut `full → compact →
+  value` (`Discuss → Disc → Di`, `Auto → Aut → Au`) dan semua gaya dicoba dulu
+  sebelum CWD/model dibuang.
+- **Viewport composer stabil:** tinggi dinamis 1–2 baris dipertahankan, tetapi
+  saat tinggi viewport berubah dan user tidak di ekor, baris atas dijangkarkan
+  ulang (id+offset) sehingga tidak bergeser satu baris.
+- **Restore sinyal terpusat:** `openAltScreen()` memasang penjaga SIGTERM/SIGHUP
+  untuk lapisan terluar; modal standalone memulihkan alt-screen + keluar 143/129,
+  sedangkan TuiApp tetap menjalankan cleanup/onTeardown-nya sendiri.
+
+Peta proteksi: `test/tui-app.test.ts` (Ctrl+R, busy hint, viewport), `test/
+footer-render.test.ts` (tangga), `test/form.test.ts` + `test/tui-classic.test.ts`
+(Esc hint), `test/tui-signal.test.ts` (modal standalone).
+
+## Perubahan 2026-12-10 — idle aman & aksesibilitas modal
+
+Disetujui pemilik 2026-12-10. Idle guard tetap ada sebagai backstop anti-hang,
+tetapi tidak boleh menghapus pekerjaan user:
+
+- Form yang **sudah berubah** dari nilai awal tidak ditutup otomatis; footer
+  menampilkan `form.idleHold` dan draft tetap hidup sampai user kembali. Form
+  yang masih pristine boleh ditutup setelah 90 dtk (tidak ada pekerjaan hilang).
+- Approval tidak lagi auto-deny karena idle. Peringatan tetap muncul; keputusan
+  hanya dari user, Esc, atau abort turn. Ini menghindari penolakan senyap saat
+  user sedang membaca diff panjang.
+- `MINICODE_A11Y=1` mengumumkan konteks awal picker, form, model manager, dan
+  provider manager sebagai satu baris teks polos ke stderr (tanpa SGR). Opt-in
+  agar pipe/CI tetap bersih; approval memakai jalur yang sama.
+- Caret modal mengikuti reduced-motion: `MINICODE_MOTION=0` memakai DECSCUSR
+  `6 q` (bar diam), bukan `5 q` berkedip.
+
+Peta proteksi: `test/ui-idle-a11y.test.ts`, `test/screen.test.ts`,
+`test/form.test.ts`, `test/approval-tui.test.ts`, `test/tui-classic.test.ts`.
+
+## Perubahan 2026-12-10 — interpolasi geometri 120×20
+
+Disetujui pemilik 2026-12-10. Mengganti tebing 50% di `chat-column.ts` dengan
+transisi halus agar resize tidak me-rewrap seluruh transkrip secara brutal:
+
+- `cols < 120` atau `rows < 20`: lebar penuh (kontrak narrow tidak berubah).
+- `120 ≤ cols`: `chatCols = min(cols, max(floor(cols/2), 120 - floor((cols-120)/4)))`.
+  Jadi 120→120, 160→110, 200→100; setelah 200 `floor(cols/2)` yang menang.
+- Composer memakai `contentCols = chatCols - 6` (kotak min dengan cap progresif),
+  footer memakai `chatCols`; padding kiri/kanan, caret, wrap, scroll, dan klik
+  tetap diturunkan dari satu `ChatColumnGeometry` yang sama. Popup/dropdown
+  tetap full-screen.
+- Tinggi tetap memakai ambang 20 baris; di bawahnya pemusatan dibatalkan.
+
+Peta proteksi: `test/chat-column.test.ts` (helper murni, frame 120/240,
+composer, footer, CUP, klik, wheel).
 
 ## Perubahan 2026-12-07 — `/unrestric` tanpa dialog tambahan
 

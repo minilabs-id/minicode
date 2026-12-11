@@ -299,13 +299,12 @@ test("matriks jail: berkas sensitif ditolak di semua mode", async () => {
   }
 })
 
-test("matriks jail: state .minicode/ BOLEH ditulis, hook tetap dikunci", async () => {
+test("matriks jail: .minicode/ umum boleh, state recovery & hook dikunci", async () => {
   const root = mkdtempSync(join(tmpdir(), "mc-matrix-owned-"))
   try {
-    // Keputusan owner 2026-11-23: blok owned-state lama DICABUT — `.minicode/`
-    // kini ditulis agen seperti workspace biasa. Matriks ini mengunci perilaku
-    // baru supaya regresi ke "deny lama" ketahuan. Jail workspace & isSensitive
-    // (mis. `.minicode/auth.json`) tetap dijaga di test jail lain.
+    // Keputusan owner 2026-11-23 mengizinkan `.minicode/` umum, tetapi state
+    // recovery (journal/DB/checkpoint/rewind/trash) tetap harus fail-closed:
+    // menulisnya bisa memalsukan/menghapus otoritas pemulihan.
     for (const mode of ["auto", "allow-all", "allowlist"] as const) {
       expect(
         await decideArgs(mode, root, "write_file", {
@@ -320,16 +319,24 @@ test("matriks jail: state .minicode/ BOLEH ditulis, hook tetap dikunci", async (
           newString: "b",
         }),
       ).toBe("allow")
-      expect(await decideArgs(mode, root, "delete_file", { path: ".minicode/sessions.db" })).toBe(
-        "allow",
-      )
-      // Menggeser state ke dalam workspace juga sah (masih di dalam jail).
+      for (const critical of [
+        ".minicode/sessions.db",
+        ".minicode/journal-s1.jsonl",
+        ".minicode/checkpoints/s1/manifest.json",
+        ".minicode/rewinds/s1.json",
+        ".minicode/.trash/x",
+      ]) {
+        expect(await decideArgs(mode, root, "delete_file", { path: critical })).toBe("deny")
+        expect(await decideArgs(mode, root, "write_file", { path: critical, content: "x" })).toBe(
+          "deny",
+        )
+      }
       expect(
         await decideArgs(mode, root, "move_file", {
           path: ".minicode/sessions.db",
           destination: "docs/s.db",
         }),
-      ).toBe("allow")
+      ).toBe("deny")
       // SATU-SATUNYA yang tetap dikunci: skrip hook — dieksekusi otomatis saat
       // MINICODE_HOOKS=1, jadi menanamnya = kode jalan di luar permission.
       expect(

@@ -1,12 +1,16 @@
 // Sumber tunggal budget ukuran paket (dipakai `scripts/pack-check.ts` dan `test/pack-integrity.test.ts`).
 // Satuan: KiB (1 KiB = 1024 byte), diukur dari `unpackedSize` `npm pack --dry-run --json`.
-// Budget 6.000 KiB berfungsi sebagai alarm regresi agar test/artefak/node_modules tak ikut terkemas.
+// Budget berfungsi sebagai alarm regresi agar test/artefak/node_modules tak ikut terkemas.
 // [Re-baseline 5.800 -> 6.000 KiB, disetujui pemilik 2026-12-09, rilis v0.70.5]
 // Bukti: paket v0.70.4 sudah 5.721 KiB; pertumbuhan sah v0.70.5 (Single-Engine CLI-Desktop sync:
 // `cli/daemon-tui-session.ts` +58 KiB, `src/daemon/launcher.ts` +14 KiB, kontrol interaktif &
 // ketahanan daemon/checkpoint/provider) membawa aktual ke 5.902 KiB (360 file; 22/23 cek pack
-// lulus; tanpa node_modules/test/artefak/rahasia). Memberi margin ketat ~98 KiB di atas aktual.
-export const PACK_SIZE_BUDGET_KIB = 6000
+// lulus; tanpa node_modules/test/artefak/rahasia).
+// [Re-baseline 6.000 -> 6.200 KiB, disetujui pemilik 2026-12-11, rilis v0.81.0]
+// Bukti: kandidat v0.81.0 aktual 6.006 KiB (364 file) — pertumbuhan sah (warm system prompt/repo-map,
+// drain-grace eksekutor paralel, kunci state kritis, sinkronisasi CLI-daemon) seluruhnya source
+// runtime tanpa artefak. Margin ~194 KiB di atas aktual.
+export const PACK_SIZE_BUDGET_KIB = 6200
 
 /**
  * True bila ukuran paket (KiB) masih di dalam budget.

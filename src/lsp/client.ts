@@ -211,6 +211,8 @@ class LspConnection {
   private diagnosticWaiters = new Map<string, Set<() => void>>()
   /** [P13.2] true saat stop() yang kita minta → keluarannya BUKAN "tak terduga". */
   private stopping = false
+  /** Server baru tidak tahu dokumen di `opened`; buka ulang setelah start. */
+  private needsReopen = false
   /** [P13.2] root workspace — dipakai lagi saat restart. */
   private rootPath = ""
   /** Referensi handle stabil supaya restart berulang tetap memakai identitas yang sama di supervisor. */
@@ -233,11 +235,15 @@ class LspConnection {
     return this.projectRoot || this.rootPath
   }
 
-  start(rootPath: string): Promise<void> {
-    if (this.started) return Promise.resolve()
+  async start(rootPath: string): Promise<void> {
+    if (this.started) return
     this.rootPath = rootPath
     this.starting ??= this.doStart(rootPath)
-    return this.starting
+    await this.starting
+    if (this.needsReopen && this.started) {
+      this.needsReopen = false
+      this.reopenDocuments()
+    }
   }
 
   private async doStart(rootPath: string): Promise<void> {
@@ -270,6 +276,7 @@ class LspConnection {
       this.started = false
       this.starting = undefined
       this.proc = null
+      if (!this.stopping) this.needsReopen = true
       this.failAll(new Error(`LSP server ${this.entry.ext} exited (${code})`))
       // [P13.2] Keluar saat kita TIDAK minta = anak hilang: serahkan ke jalur
       // proses (bounded restart / eskalasi jujur). Keluar karena stop() kita
@@ -377,10 +384,9 @@ class LspConnection {
         // dibuang setelah, diagnostics yang baru saja dipublish server baru ikut
         // hilang (dan hasil waitForDiagnostics jadi kosong tanpa sebab).
         this.diagnostics.clear()
+        // `start()` membuka ulang `opened` bila proses sebelumnya keluar tak
+        // terduga; jangan mengirim didOpen dua kali di sini.
         await this.start(this.rootPath)
-        // Server baru tak tahu dokumen yang tadi dibuka → buka ulang dengan isi
-        // terakhir yang klien kirim (bukan isi basi dari disk).
-        this.reopenDocuments()
       },
     }
   }

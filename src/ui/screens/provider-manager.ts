@@ -17,6 +17,7 @@ import { sanitizeAnsiLine } from "../render/sanitize.ts"
 import { c, glyphs } from "../render/theme.ts"
 import { tSystem } from "../render/tool-label.ts"
 import { displayWidth, truncateToWidth, wrapByWidth } from "../render/width.ts"
+import { announceA11y } from "../runtime/a11y.ts"
 import { type AltScreen, openAltScreen } from "../runtime/screen.ts"
 import { canRenderModal, dialogBox } from "./dialog.ts"
 import { IDLE_CANCEL_MS, IDLE_WARN_MS, runForm, validateRequired, validateUrl } from "./form.ts"
@@ -208,6 +209,7 @@ export async function runProviderManagerView(opts: ProviderManagerViewOptions): 
 
     // Popup butuh layar mampu; selain itu tolak BERSUARA + batal.
     const screen: AltScreen = openAltScreen()
+    announceA11y(t("a11y.providers", { count: providers.length }))
     const useModal =
       screen.ok && canRenderModal(process.stdout.columns || 80, process.stdout.rows || 24)
     if (!useModal) {
@@ -412,7 +414,10 @@ export async function runProviderManagerView(opts: ProviderManagerViewOptions): 
         notice = res.ok
         noticeKind = "success"
       } else if (res.err) {
-        notice = formatError(res.err)
+        // `res.err` SUDAH berupa teks siap-tampil (diformat + diredash di
+        // controller). Melewatkan formatError lagi menggantikannya jadi pesan
+        // generik "unexpected problem" — alasan kehilangan konteks.
+        notice = res.err
         noticeKind = "error"
       }
     }

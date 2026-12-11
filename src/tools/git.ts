@@ -422,11 +422,22 @@ export const gitCommitTool: Tool = {
       try {
         // Seed a private index from HEAD. Existing staged changes stay in the
         // user's index and can never leak into this scoped commit.
-        const headRef = await runGit(
-          ["rev-parse", "--verify", "HEAD"],
-          resolvedCwd,
-          ctx.signal,
-        ).catch(() => "")
+        let headRef = ""
+        try {
+          headRef = await runGit(["rev-parse", "--verify", "HEAD"], resolvedCwd, ctx.signal)
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          // Hanya repo tanpa commit yang boleh memakai index kosong. Dulu
+          // semua kegagalan (timeout, repo rusak) dianggap "belum ada HEAD",
+          // sehingga commit parsial bisa menghapus isi tree dari commit baru.
+          if (
+            !/^exit \d+\n[\s\S]*(?:Needed a single revision|unknown revision|ambiguous argument 'HEAD'|not a valid object name: 'HEAD')/i.test(
+              detail,
+            )
+          ) {
+            throw error
+          }
+        }
         await runGit(
           ["read-tree", headRef.trim() ? "HEAD" : "--empty"],
           resolvedCwd,

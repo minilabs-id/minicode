@@ -229,6 +229,18 @@ const DB_INIT_ATTEMPTS = 8
 const withBusyRetrySync = <T>(fn: () => T, attempts = DB_INIT_ATTEMPTS): T | null =>
   withSqliteBusyRetrySync(fn, { attempts, backoffMs: 15, jitterMaxMs: 15 })
 
+function openReadOnlyAt(p: string): Database | null {
+  if (!existsSync(p)) return null
+  const db = new Database(p, { readonly: true })
+  try {
+    db.exec(`PRAGMA busy_timeout=${LIMITS.SQLITE_BUSY_TIMEOUT_MS}`)
+  } catch {
+    db.close()
+    return null
+  }
+  return db
+}
+
 function openAt(p: string): Database {
   const db = new Database(p)
   // [Audit #3 RL-2] Langkah pasca-konstruksi (busy_timeout + WAL + DDL/migrasi)
@@ -1300,9 +1312,11 @@ export async function searchHybrid(
     topK?: number
     embeddingModel?: string
     scope?: "cwd" | "global" | "all"
-    // false = jangan sentuh DB (readonly/plan: retrieval tak boleh menulis
-    // access_count/WAL). Default true agar perilaku lama tidak berubah.
+    // true = boleh menulis access_count. Default false: retrieval adalah
+    // operasi baca; pemanggil yang memang ingin statistik harus opt-in.
     trackAccess?: boolean
+    /** Mode retrieval aktual; `keyword` berarti embedding gagal/dilewati. */
+    onMode?: (mode: "hybrid" | "keyword") => void
     /** [Fase 6A / ACE-03] default false: pelajaran `provisional`/`rejected` disembunyikan. */
     includeProvisional?: boolean
     /** [Fase 8 / 8.1] default false: baris yang sudah di-supersede disembunyikan dari recall. */
@@ -1378,7 +1392,16 @@ export async function searchHybrid(
   }
 
   let rows: SourcedMemoryRow[] = []
-  const db = scope === "global" ? openGlobalDb() : open(opts.cwd)
+  // Retrieval tanpa trackAccess tidak boleh membuka DB writable (mode readonly/
+  // plan): open writable membuat file/ WAL baru dan bisa gagal di media read-only.
+  const db =
+    opts.trackAccess === true
+      ? scope === "global"
+        ? openGlobalDb()
+        : open(opts.cwd)
+      : scope === "global"
+        ? openReadOnlyAt(globalVectorPath())
+        : openReadOnlyAt(dbPath(opts.cwd))
   if (!db) return []
   try {
     try {
@@ -1388,14 +1411,16 @@ export async function searchHybrid(
           const globalPath = globalVectorPath()
           const localPath = dbPath(opts.cwd)
           if (globalPath !== localPath && existsSync(globalPath)) {
-            const gdb = openAt(globalPath)
-            try {
-              const gRows = fetchRows(gdb, "global")
-              const merged = new Map<string, SourcedMemoryRow>()
-              for (const r of [...rows, ...gRows]) if (!merged.has(r.text)) merged.set(r.text, r)
-              rows = [...merged.values()].slice(0, LIMITS.VECTOR_SEARCH_LIMIT)
-            } finally {
-              gdb.close()
+            const gdb = opts.trackAccess === true ? openAt(globalPath) : openReadOnlyAt(globalPath)
+            if (gdb) {
+              try {
+                const gRows = fetchRows(gdb, "global")
+                const merged = new Map<string, SourcedMemoryRow>()
+                for (const r of [...rows, ...gRows]) if (!merged.has(r.text)) merged.set(r.text, r)
+                rows = [...merged.values()].slice(0, LIMITS.VECTOR_SEARCH_LIMIT)
+              } finally {
+                gdb.close()
+              }
             }
           }
         } catch {}
@@ -1415,6 +1440,7 @@ export async function searchHybrid(
       if (vecs?.[0]) queryVec = vecs[0]
     }
 
+    opts.onMode?.(queryVec ? "hybrid" : "keyword")
     const queryWords = query.toLowerCase().split(/\W+/).filter(Boolean)
     const nowMs = Date.now()
     const hasDecisionHint = /fix|decide|decision|perbaiki|keputusan|selesaikan/i.test(query)
@@ -1475,7 +1501,7 @@ export async function searchHybrid(
     // P13 P1 — naikkan access_count hanya untuk baris lokal (berdasarkan id eksak).
     // Dilewati bila trackAccess === false (mode readonly/plan). Pakai kembali handle `db` lokal.
     const localIds = ranked.filter((h) => h.row._sourceDb === "local").map((h) => h.row.id)
-    if (localIds.length > 0 && opts.trackAccess !== false) {
+    if (localIds.length > 0 && opts.trackAccess === true) {
       try {
         const ph = localIds.map(() => "?").join(",")
         db.prepare(

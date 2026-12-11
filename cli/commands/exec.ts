@@ -402,7 +402,8 @@ export async function handleExec(
         prevCost = curCost
         if (loopCtl) {
           const rec = loopCtl.recordEpoch({
-            progressed: err === null || isStepLimit(err),
+            // Step limit bukan progres (lihat autonomous-loop).
+            progressed: err === null,
             costUsd: stepCostDelta,
             completed: err === null,
             ...(err !== null && !isStepLimit(err)

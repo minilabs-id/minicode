@@ -131,6 +131,10 @@ export async function handleConfig(
         global: !useLocal,
         cwd: getArg("--cwd"),
         allowLocal: useLocal,
+        // Anthropic tidak punya GET /models; tanpa fallback provider valid
+        // akan ditolak sebagai "no models". Custom OpenAI-compat tetap harus
+        // melaporkan modelnya sendiri.
+        ...(baseUrl.includes("anthropic") ? { fallbackModels: ["claude-sonnet-4"] } : {}),
       })
     } catch (e) {
       errLog(`failed: ${formatError(e)}`)

@@ -813,7 +813,13 @@ export function createLlmCompaction(opts: LlmCompactionOptions = {}): Compaction
           ? Math.max(LIMITS.COMPACTION_LLM_BUDGET_MS, profile.budgetMs * 2)
           : LIMITS.COMPACTION_LLM_BUDGET_MS
         let out: readonly import("#minicore/core/types.ts").Message[] | undefined
+        // Batas keras selain budget: recoveryState bisa gagal maju dan membuat
+        // loop retry tak pernah berhenti.
+        const MAX_LLM_COMPACTION_ROUNDS = 8
         for (let round = 0; ; round++) {
+          if (round >= MAX_LLM_COMPACTION_ROUNDS) {
+            throw new Error("llm compaction retry limit reached")
+          }
           let roundTimedOut = false
           const timer = setTimeout(() => {
             roundTimedOut = true

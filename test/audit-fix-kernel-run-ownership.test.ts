@@ -63,8 +63,15 @@ describe("audit #2: penolakan busy tak merusak state turn aktif", () => {
 
       // Run 2: pindah ke DISCUSS. Anotasi BUILD -> DISCUSS menempel pada
       // request run 2. Provider digate jadi run 2 masih berjalan.
+      // `run()` menunggu warm system prompt (repo map) sebelum admission, jadi
+      // request ke provider tidak lagi tiba secara sinkron; tunggu sampai
+      // request kedua muncul (inti uji tetap: kepemilikan state turn).
       wm.setWorkMode("DISCUSS")
       const active = s.run("dua")
+      {
+        const start = Date.now()
+        while (provider.requests.length < 2 && Date.now() - start < 5_000) await Bun.sleep(5)
+      }
       expect(provider.requests).toHaveLength(2)
       expect(lastUserContent(provider.requests[1]!)).toContain("WorkMode BUILD -> DISCUSS")
 

@@ -860,7 +860,9 @@ if (enterRepl) {
         const costDelta = Math.max(0, curCost - prevCost)
         prevCost = curCost
         const rec = loopCtl.recordEpoch({
-          progressed: err === null || isStepLimit(err),
+          // Step limit bukan progres: jika dikredit, breaker stagnasi tak pernah
+          // menembak dan epoch autonomous bisa berjalan tanpa batas.
+          progressed: err === null,
           costUsd: costDelta,
           completed: err === null,
         })

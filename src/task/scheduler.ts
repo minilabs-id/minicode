@@ -291,6 +291,8 @@ export class Scheduler {
   private authorityLost = false
   /** Renewal heartbeat. unref'd, and cleared on every stop path. */
   private renewTimer: ReturnType<typeof setInterval> | null = null
+  /** Kegagalan renew berturut-turut; SQLITE_BUSY transien bukan kehilangan otoritas. */
+  private renewFailures = 0
 
   /**
    * V1 is SERIAL. A cycle in progress makes any further call wait for it, which
@@ -383,19 +385,18 @@ export class Scheduler {
     this.renewTimer = setInterval(() => {
       if (this.authorityToken === null) return
       try {
-        if (
-          this.store.renewSessionAuthority(
-            this.sessionId,
-            this.authorityToken,
-            SESSION_LEASE_MS,
-          ) === "AUTHORITY_LOST"
-        ) {
-          this.loseAuthority()
-        }
+        const renewed = this.store.renewSessionAuthority(
+          this.sessionId,
+          this.authorityToken,
+          SESSION_LEASE_MS,
+        )
+        this.renewFailures = 0
+        if (renewed === "AUTHORITY_LOST") this.loseAuthority()
       } catch {
-        // Kegagalan SQLite (SQLITE_BUSY/IOERR) di dalam interval tidak boleh
-        // melempar uncaughtException yang membunuh proses — fail-closed.
-        this.loseAuthority()
+        // SQLITE_BUSY/IOERR transien tidak boleh langsung mencabut otoritas
+        // permanen; beri beberapa tick. Bila terus gagal, fail-closed.
+        this.renewFailures += 1
+        if (this.renewFailures >= 3) this.loseAuthority()
       }
     }, SESSION_RENEW_INTERVAL_MS)
     this.renewTimer.unref?.()

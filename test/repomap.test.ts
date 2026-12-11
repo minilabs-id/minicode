@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   buildRepoMap,
   extractSymbols,
+  invalidateRepoGraphCache,
+  loadCompactRepoMap,
   loadRepoMap,
   pruneRepomapCache,
 } from "../src/repo/repomap.ts"
@@ -99,6 +101,48 @@ test("loadRepoMap excludes tracked symlinks whose target is outside the workspac
 test("loadRepoMap memprioritaskan hub src/ di atas bench/scripts meskipun indeks awal > 60 berkas", async () => {
   const map = await loadRepoMap(process.cwd())
   expect(map).toContain("src/")
+})
+
+test("loadCompactRepoMap: cache disk dipakai lintas memo dan invalid saat berkas berubah", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "minicode-repomap-compact-"))
+  const home = await mkdtemp(join(tmpdir(), "minicode-repomap-compact-home-"))
+  const prevHome = process.env.MINICODE_HOME
+  try {
+    // home di dalam tmp membuat shouldPersistDiskCache mengizinkan cache tulis.
+    process.env.MINICODE_HOME = home
+    await mkdir(join(dir, "src"), { recursive: true })
+    await writeFile(join(dir, "src", "core.ts"), "export function ALPHA_SYMBOL() {}\n", "utf8")
+
+    const first = await loadCompactRepoMap(dir)
+    expect(first).toContain("src/core.ts")
+    expect(first).toContain("ALPHA_SYMBOL")
+    const cacheNames = (await readdir(join(home, ".minicode"))).filter((n) =>
+      n.startsWith("repomap-compact-"),
+    )
+    expect(cacheNames).toHaveLength(1)
+    const cachePath = join(home, ".minicode", cacheNames[0]!)
+    const stampBefore = JSON.parse(await readFile(cachePath, "utf8")) as { at: number }
+
+    // Simulasi proses baru: memo in-process dibuang; cache disk harus dipakai
+    // tanpa menulis ulang (stamp `at` tidak berubah).
+    invalidateRepoGraphCache(dir)
+    const second = await loadCompactRepoMap(dir)
+    expect(second).toBe(first)
+    const stampAfter = JSON.parse(await readFile(cachePath, "utf8")) as { at: number }
+    expect(stampAfter.at).toBe(stampBefore.at)
+
+    // Edit isi mengubah mtime/size → signature berbeda → cache dibangun ulang.
+    await writeFile(join(dir, "src", "core.ts"), "export function BETA_SYMBOL() {}\n", "utf8")
+    invalidateRepoGraphCache(dir)
+    const third = await loadCompactRepoMap(dir)
+    expect(third).toContain("BETA_SYMBOL")
+    expect(third).not.toContain("ALPHA_SYMBOL")
+  } finally {
+    if (prevHome === undefined) delete process.env.MINICODE_HOME
+    else process.env.MINICODE_HOME = prevHome
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+    await rm(home, { recursive: true, force: true }).catch(() => {})
+  }
 })
 
 test("pruneRepomapCache memangkas cache repomap-*.json berlebih tanpa menyentuh berkas lain", async () => {

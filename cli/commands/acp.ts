@@ -20,7 +20,6 @@ import {
   displayWorkMode,
   guardSubcommand,
   parseWorkModeValue,
-  resolveWorkModeFlag,
 } from "../args.ts"
 import { createCliSession } from "../setup.ts"
 
@@ -139,10 +138,9 @@ export function parseRunParams(
     return { ok: false, error: "params.budget must be a non-negative number" }
   const mode = p.mode === undefined || p.mode === "auto" ? "auto" : p.mode === "ask" ? "ask" : null
   if (mode === null) return { ok: false, error: 'params.mode must be "auto" or "ask"' }
-  const workMode =
-    p.workMode === undefined
-      ? resolveWorkModeFlag(() => undefined).workMode
-      : parseWorkModeValue(String(p.workMode))
+  // Default ACP harus fail-closed: jangan warisi MINICODE_WORK_MODE dari
+  // lingkungan proses; klien yang tak mengirim workMode mendapat DISCUSS.
+  const workMode = p.workMode === undefined ? "DISCUSS" : parseWorkModeValue(String(p.workMode))
   if (workMode === undefined)
     return { ok: false, error: 'params.workMode must be "DISCUSS" | "BUILD"' }
   const out: AcpRunParams = { prompt, mode, workMode }

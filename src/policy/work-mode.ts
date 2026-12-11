@@ -21,6 +21,15 @@ import {
 export type WorkMode = "DISCUSS" | "EXECUTE"
 
 export function normalizeWorkMode(mode?: WorkMode | string | null): WorkMode {
+  // "BUILD" adalah nama PRODUK dari EXECUTE (cli/args.ts displayWorkMode) dan
+  // bocor lintas batas IPC/UI (mode.set mengirim "BUILD"). Tanpa alias ini,
+  // caller runtime yang passing nama display diam-diam DITURUNKAN ke DISCUSS
+  // (insiden 2026-12-10 sid ba7bc1da: toggle BUILD terbaca DISCUSS). Nilai
+  // lain tetap fail-closed ke DISCUSS.
+  if (typeof mode === "string") {
+    const norm = mode.trim().toUpperCase()
+    if (norm === "EXECUTE" || norm === "BUILD") return "EXECUTE"
+  }
   return mode === "EXECUTE" ? "EXECUTE" : "DISCUSS"
 }
 

@@ -400,6 +400,94 @@ describe("Fase 0 — daemon interaktif untuk Desktop", () => {
     }
   })
 
+  test("turn.submit idempotencyKey deduplikasi retry ambigu tanpa turn kedua", async () => {
+    const { dir, home } = workspace()
+    isolateHome(home)
+    const provider = startFakeProvider([
+      { kind: "text", text: "respons pertama" },
+      { kind: "text", text: "respons kedua" },
+    ])
+    writeProvider(home, provider.baseUrl)
+    try {
+      const started = await startDaemonHostedRuntime({
+        sub: [],
+        getArg: noArg,
+        cwd: dir,
+      })
+      const cap = started.host.issueCapability({
+        scopes: ["subscribe", "read:session", "control:session", "approve"],
+        who: "desktop",
+      })
+      const client = await DaemonClient.connect({
+        target: { host: "127.0.0.1", port: started.host.port },
+        capability: cap,
+        consumer: "desktop",
+      })
+      try {
+        const opened = await client.interactive("session.open", {
+          workMode: "DISCUSS",
+          permissionMode: "auto",
+        })
+        expect(opened.ok).toBe(true)
+        const sid = (opened.result as { sid: string }).sid
+        const seen: ServerMessage[] = []
+        client.on((e) => {
+          if (e.kind === "message") seen.push(e.msg)
+        })
+        client.subscribe(sid, 0)
+        await client.next((m) => m.t === "tail_marker", 5_000)
+        const completedCount = () =>
+          seen.filter(
+            (m): m is Extract<ServerMessage, { t: "event" }> =>
+              m.t === "event" && (m.event as { type?: string }).type === "turn.completed",
+          ).length
+
+        const key = `idem-${Date.now()}`
+        const first = await client.interactive("turn.submit", {
+          sid,
+          prompt: "pesan idem",
+          idempotencyKey: key,
+        })
+        expect(first.ok).toBe(true)
+        await waitUntil(() => completedCount() >= 1)
+        const before = completedCount()
+
+        // Retry submit ambigu (respons hilang) dengan key sama → dedup, tanpa turn baru.
+        const retry = await client.interactive("turn.submit", {
+          sid,
+          prompt: "pesan idem",
+          idempotencyKey: key,
+        })
+        expect(retry.ok).toBe(true)
+        const retryResult = retry.result as { accepted?: boolean; deduplicated?: boolean }
+        expect(retryResult.accepted).toBe(true)
+        expect(retryResult.deduplicated).toBe(true)
+        await Bun.sleep(400)
+        expect(completedCount()).toBe(before)
+
+        // Key baru setelah turn selesai → diterima sebagai turn baru.
+        const fresh = await client.interactive("turn.submit", {
+          sid,
+          prompt: "pesan kedua",
+          idempotencyKey: "kunci-lain",
+        })
+        expect(fresh.ok).toBe(true)
+        expect((fresh.result as { deduplicated?: boolean }).deduplicated).toBeUndefined()
+        await waitUntil(() => completedCount() >= before + 1)
+
+        // Tanpa key → submit biasa tetap diterima (kompatibilitas klien lama).
+        const plain = await client.interactive("turn.submit", { sid, prompt: "pesan tanpa key" })
+        expect(plain.ok).toBe(true)
+        expect((plain.result as { deduplicated?: boolean }).deduplicated).toBeUndefined()
+      } finally {
+        client.close()
+        await started.host.shutdown("test")
+      }
+    } finally {
+      provider.close()
+    }
+  })
+
   test("DaemonClient menolak interactive ID duplikat tanpa menimpa waiter pertama", async () => {
     const { dir } = workspace()
     let releaseOpen!: () => void

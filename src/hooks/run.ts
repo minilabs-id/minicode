@@ -4,7 +4,7 @@ import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { killProcessTree, signalProcessGroupGraceful } from "../lib/process-tree.ts"
 import { isRealPathOutsideRoot } from "../policy/jail.ts"
-import { sanitizeSpawnEnv } from "../policy/scrub.ts"
+import { sanitizeSpawnEnv, scrubSecrets } from "../policy/scrub.ts"
 
 export interface RunHookCtx {
   phase: "pre" | "post"
@@ -49,7 +49,10 @@ export function findRunHooks(
   opts: RunHooksOptions = {},
 ): { pre: string[]; post: string[] } {
   const dirs: { dir: string; jail: boolean }[] = [
-    { dir: join(homedir(), ".minicode", "hooks"), jail: false },
+    {
+      dir: join(process.env.MINICODE_HOME || homedir(), ".minicode", "hooks"),
+      jail: false,
+    },
   ]
   if (cwd && opts.allowLocal === true) {
     dirs.push({ dir: resolve(cwd, ".minicode", "hooks"), jail: true })
@@ -73,6 +76,19 @@ export function findRunHooks(
     }
   }
   return out
+}
+
+// Prompt/result penuh di env bisa membludak dan membawa rahasia; hook cukup
+// menerima preview yang sudah di-scrub dan dibatasi.
+function hookContextEnv(ctx: RunHookCtx): string {
+  const safe = { ...ctx }
+  if (typeof safe.prompt === "string") {
+    safe.prompt = scrubSecrets(safe.prompt).slice(0, 4096)
+  }
+  if (safe.result !== undefined) {
+    safe.result = scrubSecrets(JSON.stringify(safe.result)).slice(0, 4096)
+  }
+  return scrubSecrets(JSON.stringify(safe)).slice(0, 12_000)
 }
 
 export async function runRunHooks(
@@ -104,7 +120,7 @@ export async function runRunHooks(
         // menambahkan konteksnya sendiri — jangan sanitasi ulang process.env
         // per hook (biaya O(env) × N) dan jangan paralelisasi (efek samping hook
         // harus berurutan).
-        env: { ...baseKillEnv, MINICODE_HOOK_CTX: JSON.stringify(ctx) },
+        env: { ...baseKillEnv, MINICODE_HOOK_CTX: hookContextEnv(ctx) },
         stdio: "ignore",
         detached: process.platform !== "win32",
         windowsHide: true,

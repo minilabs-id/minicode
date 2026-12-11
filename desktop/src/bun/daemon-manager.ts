@@ -14,6 +14,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -37,14 +38,22 @@ import {
 } from "../../../src/daemon/launcher.ts"
 import type { DaemonScope, ServerMessage } from "../../../src/daemon/protocol.ts"
 import { isProcessAlive } from "../../../src/session/authority.ts"
+import { loadLocalWorkspaceMeta } from "../../../src/session/local-meta.ts"
+import { peekLatestSession, peekSession, type PeekedSession } from "../../../src/session/peek.ts"
 import {
   deleteSessionPermanently,
   listRunningSessionsReadOnly,
   listSessionSummariesReadOnly,
   setSessionFlags,
 } from "../../../src/session/persistence.ts"
+import { clearWorkspaceFilesCache } from "../../../src/session/workspace-files.ts"
 import { readActiveSessionAuthoritiesReadOnly } from "../../../src/task/store.ts"
 import { formatFriendlyError } from "../shared/errors.ts"
+import {
+  type DesktopPhase,
+  recordDesktopMetric,
+  roundMetricMs,
+} from "./desktop-metrics.ts"
 import { stopAppInstallLockProcesses } from "./win-update-locks.ts"
 import {
   MAX_ATTACHMENT_COUNT,
@@ -82,9 +91,21 @@ const CAPABILITY_TTL_MS = 12 * 60 * 60 * 1000
 const DAEMON_SPAWN_WAIT_MS = 15_000
 const DELTA_FLUSH_MS = 20
 const ACK_COALESCE_MS = 180
-const MAX_POOLED_CLIENTS = 4
-const POOLED_IDLE_REAP_MS = 3_000
+// Pool dibatasi 2 (proyek aktif + satu sebelumnya): tiap daemon yang pernah
+// mount menahan ~170-220 MB, jadi menambah slot berarti menambah risiko RSS.
+const MAX_POOLED_CLIENTS = 2
+// Dua menit: cukup untuk bolak-balik proyek tanpa spawn ulang, tetapi daemon
+// yang tidak lagi disentuh tetap dilepas agar RAM kembali ke OS.
+const POOLED_IDLE_REAP_MS = 120_000
 const REPLAY_BATCH_CHUNK = 400
+
+// P3 (peek tanpa daemon) — default OFF sesuai rencana rilis: boot hanya membaca
+// SQLite/config lokal, daemon baru lahir saat ada kerja (prompt/rewind/aksi
+// kernel). `1`/`true` mengaktifkan; nilai lain mempertahankan jalur lama.
+function desktopPeekEnabled(): boolean {
+  const raw = (process.env.MINICODE_DESKTOP_PEEK ?? "").trim().toLowerCase()
+  return raw === "1" || raw === "true"
+}
 
 interface PooledClient {
   key: string
@@ -150,6 +171,10 @@ export interface DesktopWindowFrame {
 interface DesktopPersistedState {
   lastCwd?: string
   recentCwds?: string[]
+  /** Proyek yang disembunyikan dari sidebar; sesi & berkas tetap utuh. */
+  hiddenProjects?: string[]
+  /** Sesi terakhir per proyek; dipakai boot peek agar tidak menebak dari urutan. */
+  lastSessionByCwd?: Record<string, string>
   windowFrame?: DesktopWindowFrame
   sidebarWidth?: number
   sidebarOpen?: boolean
@@ -157,6 +182,7 @@ interface DesktopPersistedState {
 }
 
 const MAX_RECENT_WORKSPACES = 8
+const MAX_HIDDEN_PROJECTS = 50
 
 function sameWorkspacePath(a: string, b: string): boolean {
   const na = resolve(a).replace(/[\\/]+$/, "")
@@ -201,6 +227,27 @@ export function loadRecentDesktopWorkspaces(): DesktopRecentWorkspaceDto[] {
   return out
 }
 
+/** Daftar proyek tersembunyi yang tahan terhadap path duplikat/kasing berbeda. */
+export function loadHiddenDesktopProjects(): string[] {
+  const raw = readDesktopState().hiddenProjects
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const entry of raw) {
+    if (typeof entry !== "string" || !entry.trim()) continue
+    let resolved: string
+    try {
+      resolved = resolve(entry.trim())
+    } catch {
+      continue
+    }
+    if (isInternalAppDir(resolved)) continue
+    if (out.some((p) => sameWorkspacePath(p, resolved))) continue
+    out.push(resolved)
+    if (out.length >= MAX_HIDDEN_PROJECTS) break
+  }
+  return out
+}
+
 export function recordRecentDesktopCwd(cwd: string): DesktopRecentWorkspaceDto[] {
   let resolved: string
   try {
@@ -213,24 +260,57 @@ export function recordRecentDesktopCwd(cwd: string): DesktopRecentWorkspaceDto[]
     .map((w) => w.cwd)
     .filter((p) => !sameWorkspacePath(p, resolved))
   const nextCwds = [resolved, ...existing].slice(0, MAX_RECENT_WORKSPACES)
-  writeDesktopState({ lastCwd: resolved, recentCwds: nextCwds })
+  // Membuka proyek selalu memunculkannya kembali; hide bukan pengunci permanen.
+  const hidden = loadHiddenDesktopProjects().filter((p) => !sameWorkspacePath(p, resolved))
+  writeDesktopState({ lastCwd: resolved, recentCwds: nextCwds, hiddenProjects: hidden })
   return nextCwds.map(toRecentWorkspaceDto)
 }
 
-export function removeRecentDesktopCwd(cwd: string): DesktopRecentWorkspaceDto[] {
-  const existing = loadRecentDesktopWorkspaces()
-    .map((w) => w.cwd)
-    .filter((p) => !sameWorkspacePath(p, cwd))
-  const state = readDesktopState()
-  const nextLast =
-    typeof state.lastCwd === "string" && sameWorkspacePath(state.lastCwd, cwd)
-      ? existing[0]
-      : state.lastCwd
-  writeDesktopState({
-    ...(nextLast ? { lastCwd: nextLast } : { lastCwd: undefined }),
-    recentCwds: existing,
-  })
-  return existing.filter((p) => existsSync(p) && !isInternalAppDir(p)).map(toRecentWorkspaceDto)
+/**
+ * Sembunyikan/pulihkan proyek dari sidebar tanpa menyentuh sesi atau berkas.
+ * Saat hide, proyek juga dicabut dari recent/lastCwd dan lastSessionByCwd agar
+ * boot berikutnya tidak auto-membuka proyek yang sengaja disembunyikan.
+ */
+export function setDesktopProjectHidden(
+  cwd: string,
+  hidden: boolean,
+): { recentWorkspaces: DesktopRecentWorkspaceDto[]; hiddenProjects: string[] } {
+  let resolved: string
+  try {
+    resolved = resolve(cwd)
+  } catch {
+    return { recentWorkspaces: loadRecentDesktopWorkspaces(), hiddenProjects: loadHiddenDesktopProjects() }
+  }
+  if (!isInternalAppDir(resolved)) {
+    if (!hidden) {
+      writeDesktopState({
+        hiddenProjects: loadHiddenDesktopProjects().filter((p) => !sameWorkspacePath(p, resolved)),
+      })
+      recordRecentDesktopCwd(resolved)
+    } else {
+      const state = readDesktopState()
+      const hiddenProjects = [
+        resolved,
+        ...loadHiddenDesktopProjects().filter((p) => !sameWorkspacePath(p, resolved)),
+      ].slice(0, MAX_HIDDEN_PROJECTS)
+      const recentCwds = loadRecentDesktopWorkspaces()
+        .map((w) => w.cwd)
+        .filter((p) => !sameWorkspacePath(p, resolved))
+      const nextLast =
+        typeof state.lastCwd === "string" && sameWorkspacePath(state.lastCwd, resolved)
+          ? recentCwds[0]
+          : state.lastCwd
+      const lastSessionByCwd = { ...(state.lastSessionByCwd ?? {}) }
+      delete lastSessionByCwd[poolKeyForCwd(resolved)]
+      writeDesktopState({
+        ...(nextLast ? { lastCwd: nextLast } : { lastCwd: undefined }),
+        recentCwds,
+        hiddenProjects,
+        lastSessionByCwd,
+      })
+    }
+  }
+  return { recentWorkspaces: loadRecentDesktopWorkspaces(), hiddenProjects: loadHiddenDesktopProjects() }
 }
 
 const DEFAULT_WINDOW_FRAME: DesktopWindowFrame = {
@@ -297,10 +377,13 @@ export function readWorkspaceSessionsSnapshotReadOnly(
   wsCwd: string,
   now = Date.now(),
 ): DesktopSessionListDto {
+  // Sesi tanpa pesan/turn (mount kosong yang belum pernah menerima prompt)
+  // tidak boleh muncul di sidebar; `hasContent` juga menutup sesi legacy yang
+  // punya histori tanpa baris turn_ledger.
   const storedRows = listSessionSummariesReadOnly(wsCwd, {
     excludeEmpty: false,
     localOnly: true,
-  })
+  }).filter((s) => s.hasContent)
   if (storedRows.length === 0) return { hosted: [], stored: [] }
   const authorities = readActiveSessionAuthoritiesReadOnly(wsCwd, now)
   const authBySid = new Map(authorities.map((a) => [a.sessionId, a]))
@@ -347,6 +430,7 @@ export function readWorkspaceSessionsSnapshotReadOnly(
       createdAt: s.created_at,
       updatedAt: s.updated_at,
       cwd: s.cwd || wsCwd,
+      hasContent: true,
       ...(s.title ? { title: s.title } : {}),
       ...(s.preview ? { preview: s.preview } : {}),
       ...(s.pinned ? { pinned: true } : {}),
@@ -618,7 +702,22 @@ function sleep(ms: number): Promise<void> {
 export function isAllowedExternalUrl(raw: string): boolean {
   try {
     const u = new URL(raw)
-    return u.protocol === "https:" || u.protocol === "http:"
+    if (u.protocol !== "https:") return false
+    const host = u.hostname.toLowerCase()
+    // Jangan arahkan browser ke admin lokal/plaintext dari link buatan model.
+    if (
+      host === "localhost" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      host === "0.0.0.0" ||
+      host === "[::]" ||
+      host.endsWith(".local")
+    )
+      return false
+    if (/^(?:127\.|10\.|192\.168\.|169\.254\.)/.test(host)) return false
+    const m = /^172\.(\d{1,3})\./.exec(host)
+    if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return false
+    return true
   } catch {
     return false
   }
@@ -702,6 +801,18 @@ export interface StagedPromptAttachments {
 }
 
 const READABLE_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"])
+
+/**
+ * Lampiran hasil staging disalin ke dalam workspace agar bisa dibaca model.
+ * Saat sesi dihapus, salinan itu ikut dihapus — kalau tidak, isi berkas user
+ * menetap di `.minicode/attachments/<sid>` selamanya.
+ */
+export function removeSessionAttachmentDir(cwd: string, sid: string): void {
+  const safeSid = sid.replace(/[^A-Za-z0-9_-]/g, "_") || "session"
+  try {
+    rmSync(join(cwd, ".minicode", "attachments", safeSid), { recursive: true, force: true })
+  } catch {}
+}
 
 export function stagePromptAttachments(
   cwd: string,
@@ -843,11 +954,16 @@ export function stageClipboardImage(params: {
 }
 
 export class DaemonManager {
+  /** Batas percobaan reconnect otomatis beruntun sebelum menyerah dan meminta aksi user. */
+  static readonly MAX_RECONNECT_ATTEMPTS = 5
   readonly #sink: DaemonEmitSink
   readonly #attachmentSelections = new AttachmentSelections()
+  #lastAttachmentSweepAt = 0
   /** Pool LRU koneksi TCP daemon lintas proyek (maks 4) agar bolak-balik proyek instan tanpa handshake ulang. */
   readonly #clientPool = new Map<string, PooledClient>()
   readonly #idleReapTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Kegagalan reap berturut-turut; polling tak boleh berputar selamanya. */
+  readonly #idleReapAttempts = new Map<string, number>()
   readonly #crossProjectCache = new Map<string, { stamp: string; snap: DesktopSessionListDto }>()
   readonly #workspaceMetaCache = new Map<string, { at: number; meta: DesktopWorkspaceMetaDto }>()
   readonly #workspaceSessionsCache = new Map<string, { at: number; list: DesktopSessionListDto }>()
@@ -857,16 +973,29 @@ export class DaemonManager {
   #client: DaemonClient | null = null
   #unsubClient: (() => void) | null = null
   #activeSid: string | null = null
+  /** true = `#activeSid` sedang ditampilkan dari proyeksi lokal, bukan kernel. */
+  #peekActive = false
+  /** Timer ringan saat peek: deteksi tulisan CLI/proses lain tanpa `fs.watch`. */
+  #peekWatchTimer: ReturnType<typeof setInterval> | null = null
+  #peekWatchStamp: string | null = null
   #lastAckSeq = -1
   #openSeq = 0
   #clientIssuedAt = 0
   #intentionalDisconnect = false
   #updatingForRestart = false
+  /** Snapshot workspace/sesi yang harus dihidupkan lagi bila applyUpdate gagal. */
+  #updateRecovery: { cwd: string; sid: string | null; aliveCwds: string[] } | null = null
   #haltedReason: string | null = null
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null
   #reconnectAttempts = 0
+  #lastReconnectAt = 0
   #connectPromise: { cwd: string; promise: Promise<DaemonClient> } | null = null
   #opTail: Promise<void> = Promise.resolve()
+  // Fase 6: fase tampilan untuk `phase_transition`, plus satu sampel boot_ms
+  // per proses (open pertama = bootstrap renderer).
+  #phase: DesktopPhase = "idle"
+  #bootStartedAt = performance.now()
+  #bootRecorded = false
 
   // Buffer batching replay event: mengumpulkan semua event antara `subscribed(replay)`
   // hingga `tail_marker(live)` agar sesi berat dikirim dalam 1-2 panggilan IPC, bukan ribuan.
@@ -897,6 +1026,24 @@ export class DaemonManager {
 
   get activeSid(): string | null {
     return this.#activeSid
+  }
+
+  #setPhase(to: DesktopPhase, reason: string): void {
+    const from = this.#phase
+    if (from === to) return
+    this.#phase = to
+    recordDesktopMetric({ metric: "phase_transition", from, to, reason })
+  }
+
+  #recordBoot(phase: DesktopPhase, sid?: string): void {
+    if (this.#bootRecorded) return
+    this.#bootRecorded = true
+    recordDesktopMetric({
+      metric: "boot_ms",
+      ms: roundMetricMs(performance.now() - this.#bootStartedAt),
+      phase,
+      ...(sid ? { sid } : {}),
+    })
   }
 
   #clearDeltaBuffer(): void {
@@ -949,6 +1096,19 @@ export class DaemonManager {
   #clearAllIdleReapTimers(): void {
     for (const t of this.#idleReapTimers.values()) clearTimeout(t)
     this.#idleReapTimers.clear()
+    this.#idleReapAttempts.clear()
+  }
+
+  #retryIdleReap(key: string): void {
+    const failures = (this.#idleReapAttempts.get(key) ?? 0) + 1
+    if (failures >= 6) {
+      this.#idleReapAttempts.delete(key)
+      const entry = this.#clientPool.get(key)
+      if (entry) this.#closePooledEntry(entry, "desktop-idle-reap-failed")
+      return
+    }
+    this.#idleReapAttempts.set(key, failures)
+    this.#schedulePooledIdleReap(key, 10_000)
   }
 
   #schedulePooledIdleReap(key: string, delayMs = this.#pooledIdleReapMs): void {
@@ -991,9 +1151,10 @@ export class DaemonManager {
         return
       }
       if (!listRes.ok || !Array.isArray(listRes.result)) {
-        this.#schedulePooledIdleReap(key, 10_000)
+        this.#retryIdleReap(key)
         return
       }
+      this.#idleReapAttempts.delete(key)
       const hosted = listRes.result as Array<{
         runStatus?: string | null
         backgroundJobs?: number
@@ -1021,7 +1182,7 @@ export class DaemonManager {
       } catch {}
       this.#closePooledEntry(entry, "desktop-idle-reap")
     } catch {
-      this.#schedulePooledIdleReap(key, 10_000)
+      this.#retryIdleReap(key)
     }
   }
 
@@ -1166,6 +1327,8 @@ export class DaemonManager {
     }
     this.#clientIssuedAt = 0
     this.#activeSid = null
+    this.#peekActive = false
+    this.#stopPeekWatch()
   }
 
   #withOpLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -1205,7 +1368,7 @@ export class DaemonManager {
     return res.endpoint
   }
 
-  async #ensureClient(cwd: string): Promise<DaemonClient> {
+  async #ensureClient(cwd: string, reason = "unspecified"): Promise<DaemonClient> {
     if (this.#updatingForRestart) {
       throw new Error("Aplikasi sedang memasang pembaruan")
     }
@@ -1244,6 +1407,7 @@ export class DaemonManager {
         }
         this.#cwd = targetCwd
         this.#activeSid = null
+        this.#peekActive = false
         this.#client = null
         this.#unsubClient = null
         this.#clientIssuedAt = 0
@@ -1286,7 +1450,11 @@ export class DaemonManager {
         this.#closePooledEntry(pooled, "desktop-pool-stale")
       }
 
+      // `spawn_reason` hanya dicatat bila benar-benar melahirkan proses baru;
+      // attach ke daemon/pool yang sudah hidup bukan spawn.
+      const spawnStartedAt = performance.now()
       const probe = await probeDaemon(this.#cwd, 350)
+      let spawned = !probe.alive
       let ep = probe.alive
         ? (probe.discovery.endpoint ?? readEndpoint(this.#cwd))
         : await this.#spawnDetachedDaemon(this.#cwd)
@@ -1329,6 +1497,7 @@ export class DaemonManager {
             await sleep(60)
           }
           ep = await this.#spawnDetachedDaemon(this.#cwd)
+          spawned = true
           client = await connectEndpoint(ep)
         }
         if (client.welcome?.interactive !== true) {
@@ -1339,6 +1508,14 @@ export class DaemonManager {
             "Daemon minicode tidak mendukung RPC interaktif Desktop (versi terlalu lama). Perbarui minicode ke v0.54+.",
           )
         }
+      }
+
+      if (spawned) {
+        recordDesktopMetric({
+          metric: "spawn_reason",
+          reason,
+          ms: roundMetricMs(performance.now() - spawnStartedAt),
+        })
       }
 
       const issuedAt = Date.now()
@@ -1359,24 +1536,40 @@ export class DaemonManager {
           if (!halted) {
             void this.daemonInfo().then((info) => {
               this.#sink.daemonStatus(info)
-              // Jika daemon masih hidup dan putus bukan disengaja, coba pulihkan stream satu-dua kali.
+              // Jika daemon masih hidup dan putus bukan disengaja, coba pulihkan stream
+              // dengan backoff eksponensial; hitungan di-reset setelah jeda panjang.
               if (
                 !this.#intentionalDisconnect &&
                 info.alive &&
                 this.#activeSid &&
-                this.#reconnectAttempts < 2 &&
                 !this.#reconnectTimer
               ) {
-                this.#reconnectAttempts++
-                const sid = this.#activeSid
-                const cwdSnap = this.#cwd
-                this.#reconnectTimer = setTimeout(() => {
-                  this.#reconnectTimer = null
-                  if (!this.#intentionalDisconnect && !this.#client && this.#activeSid === sid) {
-                    void this.openWorkspaceAndSession({ cwd: cwdSnap, sid }).catch(() => {})
-                  }
-                }, 250)
-                this.#reconnectTimer.unref?.()
+                if (
+                  this.#reconnectAttempts > 0 &&
+                  Date.now() - this.#lastReconnectAt > 10 * 60_000
+                ) {
+                  this.#reconnectAttempts = 0
+                }
+if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
+                  this.#reconnectAttempts++
+                  this.#lastReconnectAt = Date.now()
+                  const delayMs = Math.min(
+                    250 * 2 ** (this.#reconnectAttempts - 1),
+                    10_000,
+                  )
+                  const sid = this.#activeSid
+                  const cwdSnap = this.#cwd
+                  this.#reconnectTimer = setTimeout(() => {
+                    this.#reconnectTimer = null
+                    if (!this.#intentionalDisconnect && !this.#client && this.#activeSid === sid) {
+                      void this.openWorkspaceAndSession({ cwd: cwdSnap, sid }).catch(() => {})
+                    }
+                  }, delayMs)
+                  this.#reconnectTimer.unref?.()
+                } else {
+                  // Menyerah: beri tahu UI agar menawarkan pemulihan manual, bukan diam-diam mati.
+                  this.#sink.daemonStatus({ ...info, reconnectExhausted: true })
+                }
               }
             })
           }
@@ -1581,6 +1774,143 @@ export class DaemonManager {
     }
   }
 
+  /** Simpan sesi terakhir per proyek agar boot peek deterministik. */
+  #rememberLastSession(cwd: string, sid: string): void {
+    try {
+      const state = readDesktopState()
+      const key = poolKeyForCwd(cwd)
+      if (state.lastSessionByCwd?.[key] === sid) return
+      writeDesktopState({
+        lastSessionByCwd: { ...(state.lastSessionByCwd ?? {}), [key]: sid },
+      })
+    } catch {}
+  }
+
+  #lastSessionFor(cwd: string): string | undefined {
+    return readDesktopState().lastSessionByCwd?.[poolKeyForCwd(cwd)]
+  }
+
+  #stopPeekWatch(): void {
+    if (this.#peekWatchTimer) {
+      clearInterval(this.#peekWatchTimer)
+      this.#peekWatchTimer = null
+    }
+    this.#peekWatchStamp = null
+  }
+
+  /**
+   * Poll stamp DB saat peek. Tanpa daemon tidak ada event stream, jadi sidebar
+   * bisa basi bila CLI menulis sesi yang sama. Interval (bukan fs.watch) dipilih
+   * karena semantik watcher berbeda antar Windows/jaringan; 4 dtk cukup murah.
+   */
+  #startPeekWatch(cwd: string): void {
+    this.#stopPeekWatch()
+    this.#peekWatchStamp = this.#workspaceFilesStamp(cwd)
+    const timer = setInterval(() => {
+      if (!this.#peekActive || this.#client) {
+        this.#stopPeekWatch()
+        return
+      }
+      const stamp = this.#workspaceFilesStamp(cwd)
+      if (stamp === this.#peekWatchStamp) return
+      this.#peekWatchStamp = stamp
+      this.#workspaceSessionsCache.delete(poolKeyForCwd(cwd))
+      this.#sink.stateChanged?.({ kind: "sessions_changed" })
+    }, 4_000)
+    // Jangan tahan proses hidup hanya karena watcher tampilan.
+    timer.unref?.()
+    this.#peekWatchTimer = timer
+  }
+
+  /** Pilih sesi stored (idle) untuk diproyeksikan lokal, tanpa spawn. */
+  async #peekTarget(cwd: string, sid?: string): Promise<PeekedSession | null> {
+    if (sid) return peekSession({ cwd, sid })
+    return peekLatestSession({ cwd, preferSid: this.#lastSessionFor(cwd) })
+  }
+
+  /**
+   * Bentuk `DesktopSessionStateDto` dari proyeksi lokal. Daemon sengaja TIDAK
+   * disentuh: `alive` hanya mencerminkan discovery, `connected:false`, dan
+   * state kernel (skills/live/tools/approval) dikosongkan + ditandai parsial.
+   */
+  async #buildPeekState(
+    peeked: PeekedSession,
+    targetCwd: string,
+    recentWorkspaces: DesktopRecentWorkspaceDto[],
+    // Snapshot sidebar sudah dibaca pemanggil untuk memutuskan jalur peek;
+    // memakai hasil yang sama menghindari query DB kedua (dulu ~paruh stateMs).
+    listDto: DesktopSessionListDto,
+  ): Promise<DesktopSessionStateDto> {
+    const meta = await loadLocalWorkspaceMeta({ cwd: targetCwd, langFallback: "id" }).catch(
+      () => null,
+    )
+    const hadActiveSession = Boolean(this.#activeSid)
+    this.#activeSid = peeked.sid
+    this.#peekActive = true
+    this.#rememberLastSession(targetCwd, peeked.sid)
+    this.#startPeekWatch(targetCwd)
+    this.#setPhase("peek", hadActiveSession ? "switch" : "boot")
+    this.#recordBoot("peek", peeked.sid)
+    const metaDto = meta as DesktopWorkspaceMetaDto | null
+    return {
+      phase: "peek",
+      metaPartial: true,
+      daemon: this.#buildInfoFromDiscovery(targetCwd, false),
+      live: {
+        sid: peeked.sid,
+        ...(peeked.title ? { title: peeked.title } : {}),
+        cwd: peeked.cwd,
+        // Peek menyimpan WorkMode kanonik CLI (EXECUTE); DTO Desktop memakai
+        // label tampilan BUILD. Tanpa pemetaan ini mode UI jatuh ke default.
+        workMode: peeked.workMode === "EXECUTE" ? "BUILD" : "DISCUSS",
+        permissionMode: peeked.permissionMode,
+        model: peeked.model,
+        // Token konteks hanya diketahui kernel; peek menampilkan netral.
+        contextTokens: 0,
+        contextWindow: peeked.contextWindow,
+        usage: {
+          inputTokens: peeked.usageSummary.inputTokens,
+          outputTokens: peeked.usageSummary.outputTokens,
+          totalTokens: peeked.usageSummary.totalTokens,
+          cost: peeked.usageSummary.totalCostUsd ?? null,
+          cacheReadTokens: peeked.usageSummary.cacheReadTokens,
+          cacheWriteTokens: peeked.usageSummary.cacheWriteTokens,
+        },
+        runState: peeked.runState,
+        toolsCount: 0,
+        openApprovals: [],
+        openAsks: [],
+        startupNotices: [],
+      },
+      messages: peeked.messages,
+      turns: peeked.turns.map((t) => ({
+        ordinal: t.ordinal,
+        turnId: t.turnId,
+        prompt: t.prompt,
+        ts: t.ts,
+        eventSeq: t.eventSeq,
+        ...(t.checkpointId !== undefined ? { checkpointId: t.checkpointId } : {}),
+        ...(t.status ? { status: t.status } : {}),
+      })),
+      usageSummary: {
+        inputTokens: peeked.usageSummary.inputTokens,
+        outputTokens: peeked.usageSummary.outputTokens,
+        totalTokens: peeked.usageSummary.totalTokens,
+        cost: peeked.usageSummary.totalCostUsd ?? null,
+        cacheReadTokens: peeked.usageSummary.cacheReadTokens,
+        cacheWriteTokens: peeked.usageSummary.cacheWriteTokens,
+        turnCount: peeked.usageSummary.turnCount,
+      },
+      lang: metaDto?.lang === "en" ? "en" : "id",
+      sessions: this.#mergeCrossProjectSessions(listDto),
+      ...(metaDto ? { meta: metaDto } : {}),
+      recentWorkspaces,
+      hiddenProjects: loadHiddenDesktopProjects(),
+      promptHistory: loadSharedPromptHistory(),
+      uiPrefs: loadDesktopUiPrefs(),
+    }
+  }
+
   #supersededState(cwd: string): DesktopSessionStateDto {
     return {
       superseded: true,
@@ -1610,7 +1940,9 @@ export class DaemonManager {
   #workspaceFilesStamp(cwd: string): string {
     const mini = join(cwd, ".minicode")
     const parts: string[] = []
-    for (const file of ["sessions.db", "sessions.db-wal", "daemon-lease.json"]) {
+    // `tasks.db` ikut: authority/lease sesi hidup di sana, jadi watcher peek
+    // perlu melihat perpindahan pemilik yang tidak menyentuh sessions.db.
+    for (const file of ["sessions.db", "sessions.db-wal", "daemon-lease.json", "tasks.db"]) {
       try {
         const st = statSync(join(mini, file))
         parts.push(`${st.mtimeMs}:${st.size}`)
@@ -1668,6 +2000,8 @@ export class DaemonManager {
     recentWorkspaces: DesktopRecentWorkspaceDto[]
   }): Promise<DesktopSessionStateDto> {
     const { client, targetCwd, watchSid, watch, recentWorkspaces } = params
+    this.#peekActive = false
+    this.#stopPeekWatch()
     const prevActiveSid = this.#activeSid
     if (prevActiveSid && prevActiveSid !== watchSid) {
       try {
@@ -1725,6 +2059,8 @@ export class DaemonManager {
     }
 
     client.subscribe(watchSid, 0)
+    this.#setPhase("live", "watch")
+    this.#recordBoot("live", watchSid)
 
     return {
       daemon: this.#buildInfoFromDiscovery(this.#cwd, !client.closed),
@@ -1741,6 +2077,7 @@ export class DaemonManager {
       sessions: mergedSessions,
       ...(metaDto ? { meta: metaDto } : {}),
       recentWorkspaces,
+      hiddenProjects: loadHiddenDesktopProjects(),
       readOnlyWatch: watch,
       promptHistory: loadSharedPromptHistory(),
       uiPrefs: loadDesktopUiPrefs(),
@@ -1775,9 +2112,44 @@ export class DaemonManager {
     const targetCwd = resolve(opts.cwd ?? this.#cwd)
     const isStale = () => openSeq !== undefined && openSeq !== this.#openSeq
     if (isStale()) return this.#supersededState(targetCwd)
-    const client = await this.#ensureClient(targetCwd)
-    if (isStale()) return this.#supersededState(targetCwd)
     const recentWorkspaces = recordRecentDesktopCwd(targetCwd)
+
+    // P3: sesi stored idle dibuka dari proyeksi lokal tanpa men-spawn daemon.
+    // Owner hidup/RUNNING atau sesi hosted tetap lewat jalur attach/watch lama
+    // karena hanya kernel yang punya state live-nya.
+    if (desktopPeekEnabled() && !opts.resumeId && !opts.createNew && !this.#client) {
+      // peek_ms mencakup snapshot sidebar + proyeksi sesi + meta lokal, yaitu
+      // latensi yang benar-benar dirasakan saat boot/pindah tanpa daemon.
+      const peekStartedAt = performance.now()
+      const snapshotStartedAt = performance.now()
+      const snapshot = readWorkspaceSessionsSnapshotReadOnly(targetCwd)
+      const snapshotMs = performance.now() - snapshotStartedAt
+      if (snapshot.hosted.length === 0) {
+        const sessionStartedAt = performance.now()
+        const peeked = await this.#peekTarget(targetCwd, opts.sid)
+        const sessionMs = performance.now() - sessionStartedAt
+        if (isStale()) return this.#supersededState(targetCwd)
+        if (peeked && !(peeked.owner?.alive ?? false) && peeked.runState.status !== "RUNNING") {
+          const stateStartedAt = performance.now()
+          const state = await this.#buildPeekState(peeked, targetCwd, recentWorkspaces, snapshot)
+          recordDesktopMetric({
+            metric: "peek_ms",
+            ms: roundMetricMs(performance.now() - peekStartedAt),
+            sid: peeked.sid,
+            messages: peeked.messages.length,
+            snapshotMs: roundMetricMs(snapshotMs),
+            sessionMs: roundMetricMs(sessionMs),
+            stateMs: roundMetricMs(performance.now() - stateStartedAt),
+          })
+          return state
+        }
+      }
+    }
+    const client = await this.#ensureClient(targetCwd, "open-live")
+    if (isStale()) return this.#supersededState(targetCwd)
+    const phaseBeforeOpen = this.#phase
+    this.#peekActive = false
+    this.#stopPeekWatch()
 
     let targetSid = opts.sid
     let targetResume = opts.resumeId
@@ -1797,7 +2169,10 @@ export class DaemonManager {
               !s.archived &&
               sameWorkspacePath(s.cwd, targetCwd) &&
               !(s.activeOwner?.alive && s.activeOwner.source === "cli") &&
-              ((s.turnCount ?? 0) > 0 || Boolean(s.preview?.trim())),
+              // `hasContent` menutup sesi legacy berhistori tanpa turn/preview.
+              (s.hasContent === true ||
+                (s.turnCount ?? 0) > 0 ||
+                Boolean(s.preview?.trim())),
           )
           if (latestStored) targetResume = latestStored.sid
         }
@@ -1870,6 +2245,8 @@ export class DaemonManager {
           listDto = postListRes.result as DesktopSessionListDto
         }
         const mergedSessions = listDto ? this.#mergeCrossProjectSessions(listDto) : undefined
+        this.#setPhase("idle", "no-provider")
+        this.#recordBoot("idle")
         return {
           noProvider: true,
           daemon: this.#buildInfoFromDiscovery(this.#cwd, !client.closed),
@@ -1895,8 +2272,9 @@ export class DaemonManager {
           ...(mergedSessions ? { sessions: mergedSessions } : {}),
           ...(metaDto ? { meta: metaDto } : {}),
           recentWorkspaces,
+          hiddenProjects: loadHiddenDesktopProjects(),
           promptHistory: loadSharedPromptHistory(),
-      uiPrefs: loadDesktopUiPrefs(),
+          uiPrefs: loadDesktopUiPrefs(),
         }
       }
       throw new Error(msg)
@@ -1971,6 +2349,8 @@ export class DaemonManager {
     const mergedSessions = listDto ? this.#mergeCrossProjectSessions(listDto) : undefined
 
     client.subscribe(live.sid, 0)
+    this.#setPhase("live", phaseBeforeOpen === "peek" ? "owner-live" : "open")
+    this.#recordBoot("live", live.sid)
 
     return {
       daemon: this.#buildInfoFromDiscovery(this.#cwd, !client.closed),
@@ -1987,16 +2367,23 @@ export class DaemonManager {
       ...(mergedSessions ? { sessions: mergedSessions } : {}),
       ...(metaDto ? { meta: metaDto } : {}),
       recentWorkspaces,
+      hiddenProjects: loadHiddenDesktopProjects(),
       promptHistory: loadSharedPromptHistory(),
       uiPrefs: loadDesktopUiPrefs(),
     }
   }
 
   async listSessions(): Promise<DesktopSessionListDto> {
-    const client = await this.#ensureClient(this.#cwd)
+    // P3: saat belum ada koneksi (mode peek), sidebar dibaca lokal — membaca
+    // daftar sesi bukan alasan yang cukup untuk men-spawn daemon.
+    if (desktopPeekEnabled() && !this.#client) {
+      return this.#mergeCrossProjectSessions(readWorkspaceSessionsSnapshotReadOnly(this.#cwd))
+    }
+    const client = await this.#ensureClient(this.#cwd, "list-sessions")
     const res = await client.interactive("session.listAll", {})
     if (!res.ok) throw new Error(res.refusal?.message ?? "gagal memuat daftar sesi")
     const listDto = res.result as DesktopSessionListDto
+    this.#pruneOrphanAttachmentDirs(listDto)
     this.#workspaceSessionsCache.set(poolKeyForCwd(this.#cwd), { at: Date.now(), list: listDto })
     return this.#mergeCrossProjectSessions(listDto)
   }
@@ -2025,6 +2412,7 @@ export class DaemonManager {
               action: params.action,
             })
             if (!remoteRes.ok) return this.#failResult(remoteRes.refusal, "Gagal memperbarui sesi")
+            if (params.action === "delete") removeSessionAttachmentDir(targetCwd, params.sid)
           } else {
             if (params.action === "delete" || params.action === "archive") {
               const auth = readActiveSessionAuthoritiesReadOnly(targetCwd).find(
@@ -2053,18 +2441,20 @@ export class DaemonManager {
               }
             } else {
               deleteSessionPermanently(params.sid, targetCwd)
+              removeSessionAttachmentDir(targetCwd, params.sid)
             }
           }
           const sessions = await this.listSessions()
           return { ok: true, sessions }
         }
 
-        const client = await this.#ensureClient(this.#cwd)
+        const client = await this.#ensureClient(this.#cwd, "manage")
         const res = await client.interactive("session.manage", {
           sid: params.sid,
           action: params.action,
         })
         if (!res.ok) return this.#failResult(res.refusal, "Gagal memperbarui sesi")
+        if (params.action === "delete") removeSessionAttachmentDir(this.#cwd, params.sid)
         const data = res.result as {
           wasCurrent?: boolean
           sessions?: DesktopSessionListDto
@@ -2075,7 +2465,11 @@ export class DaemonManager {
             (s) =>
               !s.archived &&
               s.sid !== params.sid &&
-              !(s.activeOwner?.alive && s.activeOwner.source === "cli"),
+              !(s.activeOwner?.alive && s.activeOwner.source === "cli") &&
+              // Jangan buka sesi kosong sebagai pengganti sesi yang dihapus.
+              (s.hasContent === true ||
+                (s.turnCount ?? 0) > 0 ||
+                Boolean(s.preview?.trim())),
           )?.sid
           replacement = await this.#openWorkspaceAndSessionImpl({
             cwd: this.#cwd,
@@ -2102,7 +2496,8 @@ export class DaemonManager {
     sid: string
     prompt: string
     attachmentSelectionIds?: string[]
-  }): Promise<{ ok: boolean; error?: string; mentionNotes?: string[] }> {
+    idempotencyKey?: string
+  }): Promise<{ ok: boolean; error?: string; mentionNotes?: string[]; deduplicated?: boolean }> {
     if (params.sid !== this.#activeSid) {
       return { ok: false, error: "Sesi aktif berubah. Pilih sesi yang benar lalu coba lagi." }
     }
@@ -2116,16 +2511,44 @@ export class DaemonManager {
     const quotaError = validateAttachmentSizes(selections.map((selection) => selection.sizeBytes))
     if (quotaError) return { ok: false, error: quotaError }
 
-    const client = await this.#ensureClient(this.#cwd)
+    const client = await this.#ensureClient(this.#cwd, "prompt")
+    // P3/Fase 4: prompt pertama dari peek = satu-satunya spawn yang disengaja.
+    // Sesi harus di-mount dulu; staging lampiran menulis ke `.minicode/<sid>`,
+    // jadi mount didahulukan agar tulisan itu tidak mendahului pemilik sesi.
+    let promptSid = params.sid
+    if (this.#peekActive) {
+      // `resumeId` (bukan `sid`) WAJIB di sini: `sid` berarti "buat sesi baru
+      // dengan id itu" sehingga histori yang dibaca peek akan tertimpa. Jalur
+      // lama juga memakai `resumeId` untuk sesi stored yang belum ter-mount.
+      const opened = await client.interactive(
+        "session.open",
+        { resumeId: params.sid },
+        undefined,
+        30_000,
+      )
+      if (!opened.ok) {
+        return {
+          ok: false,
+          error: opened.refusal?.message ?? "Gagal membuka sesi untuk menjalankan prompt.",
+        }
+      }
+      const live = opened.result as DesktopLiveSummary
+      promptSid = live.sid
+      this.#activeSid = live.sid
+      this.#peekActive = false
+      this.#stopPeekWatch()
+      this.#setPhase("live", "first-prompt")
+      client.subscribe(live.sid, 0)
+    }
     let fullPrompt = params.prompt.trim()
     let staged: StagedPromptAttachments | undefined
     if (selections.length > 0) {
       const sourcePaths = selections.map((selection) => selection.stagedPath ?? selection.path)
-      staged = stagePromptAttachments(this.#cwd, params.sid, sourcePaths, {
+      staged = stagePromptAttachments(this.#cwd, promptSid, sourcePaths, {
         deferTempCleanup: true,
       })
       if (staged.error) return { ok: false, error: staged.error }
-      const safeSid = params.sid.replace(/[^A-Za-z0-9_-]/g, "_") || "session"
+      const safeSid = promptSid.replace(/[^A-Za-z0-9_-]/g, "_") || "session"
       const stagedRoot = join(this.#cwd, ".minicode", "attachments", safeSid)
       for (let i = 0; i < selections.length; i++) {
         const selection = selections[i]
@@ -2143,10 +2566,17 @@ export class DaemonManager {
         .join("\n")
       fullPrompt = fullPrompt ? `${fullPrompt}\n\n${refs}` : refs
     }
-    const res = await client.interactive("turn.submit", { sid: params.sid, prompt: fullPrompt })
+    const idemKey =
+      typeof params.idempotencyKey === "string" ? params.idempotencyKey.trim().slice(0, 128) : ""
+    const res = await client.interactive("turn.submit", {
+      sid: promptSid,
+      prompt: fullPrompt,
+      ...(idemKey ? { idempotencyKey: idemKey } : {}),
+    })
     if (!res.ok) return this.#failResult(res.refusal, "Gagal mengirim pesan")
-    if (params.prompt.trim()) appendSharedPromptHistory(params.prompt)
-    const data = res.result as { mentionNotes?: string[] }
+    const data = res.result as { mentionNotes?: string[]; deduplicated?: boolean }
+    // Submit ter-dedup (retry ambigu): jangan duplikasi histori prompt lokal.
+    if (params.prompt.trim() && data.deduplicated !== true) appendSharedPromptHistory(params.prompt)
     for (let i = 0; i < selections.length; i++) {
       const selection = selections[i]
       const stagedPath = staged?.paths[i]
@@ -2160,6 +2590,7 @@ export class DaemonManager {
     }
     return {
       ok: true,
+      ...(data.deduplicated === true ? { deduplicated: true } : {}),
       ...(data.mentionNotes ? { mentionNotes: data.mentionNotes } : {}),
     }
   }
@@ -2307,6 +2738,31 @@ export class DaemonManager {
     }
   }
 
+  /**
+   * Bersihkan direktori lampiran yang sesinya sudah tidak ada. Dibatasi 24 jam
+   * agar race dengan sesi yang baru dibuat/diimpor tidak menghapus data hidup;
+   * sweep maksimal sekali per 10 menit agar `listSessions` tetap ringan.
+   */
+  #pruneOrphanAttachmentDirs(list: DesktopSessionListDto): void {
+    const now = Date.now()
+    if (now - this.#lastAttachmentSweepAt < 10 * 60 * 1000) return
+    this.#lastAttachmentSweepAt = now
+    const root = join(this.#cwd, ".minicode", "attachments")
+    if (!existsSync(root)) return
+    const active = new Set<string>()
+    for (const s of [...list.hosted, ...list.stored]) {
+      active.add(s.sid.replace(/[^A-Za-z0-9_-]/g, "_") || "session")
+    }
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || active.has(entry.name)) continue
+      const full = join(root, entry.name)
+      try {
+        if (now - statSync(full).mtimeMs < 24 * 60 * 60 * 1000) continue
+        rmSync(full, { recursive: true, force: true })
+      } catch {}
+    }
+  }
+
   #pruneAttachmentSelections(): void {
     for (const selection of this.#attachmentSelections.prune()) this.#cleanupAttachmentSelection(selection)
   }
@@ -2332,11 +2788,17 @@ export class DaemonManager {
     return { ok: false, error: formatFriendlyError(refusal?.message, { fallback }).summary }
   }
 
-  async steerTurn(params: { sid: string; text: string }): Promise<{ steered: boolean }> {
-    const client = await this.#ensureClient(this.#cwd)
+  async steerTurn(params: { sid: string; text: string }): Promise<{ steered: boolean; refusal?: string }> {
+    const client = await this.#ensureClient(this.#cwd, "control")
     const res = await client.interactive("turn.steer", { sid: params.sid, text: params.text })
-    if (!res.ok) return { steered: false }
-    return res.result as { steered: boolean }
+    if (!res.ok) {
+      return {
+        steered: false,
+        refusal: formatFriendlyError(res.refusal?.message, { fallback: "Steer ditolak" }).summary,
+      }
+    }
+    const result = res.result as { steered?: unknown } | null
+    return { steered: result?.steered === true }
   }
 
   async interruptRun(params: {
@@ -2351,7 +2813,7 @@ export class DaemonManager {
     forced?: boolean
     recovered?: boolean
   }> {
-    const client = await this.#ensureClient(this.#cwd)
+    const client = await this.#ensureClient(this.#cwd, "control")
     if (params.force) {
       const forcedRes = await client.interactive("session.forceStop", { sid: params.sid })
       if (!forcedRes.ok) {
@@ -2457,7 +2919,7 @@ export class DaemonManager {
     sid: string
     roots: Array<{ id: string; path: string }>
   }): Promise<{ ok: boolean; roots?: Array<{ id: string; path: string }>; error?: string }> {
-    const client = await this.#ensureClient(this.#cwd)
+    const client = await this.#ensureClient(this.#cwd, "control")
     const res = await client.interactive("workspace.roots.set", params)
     if (!res.ok) return this.#failResult(res.refusal, "Gagal mengatur workspace roots")
     const result = res.result as { workspaceRoots?: Array<{ id: string; path: string }> }
@@ -2469,7 +2931,7 @@ export class DaemonManager {
     workMode?: DesktopWorkMode
     permissionMode?: DesktopPermissionMode
   }): Promise<{ ok: boolean; live?: DesktopLiveSummary; error?: string }> {
-    const client = await this.#ensureClient(this.#cwd)
+    const client = await this.#ensureClient(this.#cwd, "control")
     const res = await client.interactive("mode.set", params)
     if (!res.ok) return this.#failResult(res.refusal, "Gagal mengubah mode")
     return { ok: true, live: res.result as DesktopLiveSummary }
@@ -2479,7 +2941,7 @@ export class DaemonManager {
     sid: string
     model: string
   }): Promise<{ ok: boolean; live?: DesktopLiveSummary; error?: string }> {
-    const client = await this.#ensureClient(this.#cwd)
+    const client = await this.#ensureClient(this.#cwd, "control")
     const res = await client.interactive("model.set", params)
     if (!res.ok) return this.#failResult(res.refusal, "Gagal mengganti model")
     return { ok: true, live: res.result as DesktopLiveSummary }
@@ -2490,7 +2952,7 @@ export class DaemonManager {
     approvalId: string
     decision: "accept" | "deny" | "always"
   }): Promise<{ ok: boolean; error?: string }> {
-    const client = await this.#ensureClient(this.#cwd)
+    const client = await this.#ensureClient(this.#cwd, "control")
     if (params.decision === "always") {
       const res = await client.interactive("approval.allowAlways", {
         sid: params.sid,
@@ -2513,7 +2975,7 @@ export class DaemonManager {
     askId: string
     answer: string | null
   }): Promise<{ ok: boolean; error?: string }> {
-    const client = await this.#ensureClient(this.#cwd)
+    const client = await this.#ensureClient(this.#cwd, "control")
     const res = await client.interactive("ask.answer", params)
     if (!res.ok) return this.#failResult(res.refusal, "Gagal mengirim jawaban")
     return { ok: true }
@@ -2531,7 +2993,7 @@ export class DaemonManager {
     error?: string
   }> {
     return this.#withOpLock(async () => {
-      const client = await this.#ensureClient(this.#cwd)
+      const client = await this.#ensureClient(this.#cwd, "rewind")
       const res = await client.interactive("session.rewind", params, undefined, 30_000)
       if (!res.ok) return this.#failResult(res.refusal, "Gagal melakukan rewind sesi")
       const data = res.result as { branchId?: string; restoredFiles?: string[]; prompt?: string }
@@ -2549,7 +3011,13 @@ export class DaemonManager {
   }
 
   async getWorkspaceMeta(refresh = false): Promise<DesktopWorkspaceMetaDto> {
-    const client = await this.#ensureClient(this.#cwd)
+    // P3: selama peek belum di-mount, meta dijawab lokal (tanpa tasks/skills).
+    if (desktopPeekEnabled() && this.#peekActive && !this.#client) {
+      if (refresh) clearWorkspaceFilesCache(this.#cwd)
+      const local = await loadLocalWorkspaceMeta({ cwd: this.#cwd, langFallback: "id" })
+      return local as DesktopWorkspaceMetaDto
+    }
+    const client = await this.#ensureClient(this.#cwd, "meta")
     const res = await client.interactive("workspace.meta", refresh ? { refresh: true } : {})
     if (!res.ok) throw new Error(res.refusal?.message ?? "gagal membaca metadata workspace")
     return res.result as DesktopWorkspaceMetaDto
@@ -2577,7 +3045,7 @@ export class DaemonManager {
     updated?: Array<{ id: string; from: number; to: number }>
     failed?: Array<{ id: string; reason: string }>
   }> {
-    const client = await this.#ensureClient(this.#cwd)
+    const client = await this.#ensureClient(this.#cwd, "settings")
     const res = await client.interactive("config.save", params)
     if (!res.ok) return this.#failResult(res.refusal, "Gagal menyimpan pengaturan")
     const extra = res.result && typeof res.result === "object" ? (res.result as Record<string, unknown>) : {}
@@ -2710,12 +3178,62 @@ export class DaemonManager {
   }
 
   /**
+   * Dipanggil HANYA setelah `Updater.applyUpdate()` gagal. `prepareForAppUpdate`
+   * sudah mematikan daemon; tanpa langkah ini UI tetap terputus dan turn yang
+   * sedang berjalan hilang tanpa jejak. Snapshot disimpan sebelum disconnect,
+   * lalu daemon workspace aktif dihidupkan dan sesi yang sama di-subscribe ulang.
+   */
+  async recoverAfterAppUpdateFailure(): Promise<void> {
+    const recovery = this.#updateRecovery
+    this.#updateRecovery = null
+    this.#updatingForRestart = false
+    this.#intentionalDisconnect = false
+    if (!recovery) return
+
+    // Workspace lain yang tadi hidup cukup dihidupkan kembali di latar; UI hanya
+    // perlu state workspace aktif. Jangan biarkan satu kegagalan menghalangi yang lain.
+    const others = recovery.aliveCwds.filter((cwd) => !sameWorkspacePath(cwd, recovery.cwd))
+    await Promise.all(
+      others.map(async (cwd) => {
+        try {
+          await this.#spawnDetachedDaemon(cwd)
+        } catch (error) {
+          console.warn(`[MiniCode Desktop] Gagal memulihkan daemon ${cwd}:`, error)
+        }
+      }),
+    )
+
+    const reopen = (sid?: string) =>
+      this.#withOpLock(() =>
+        this.#openWorkspaceAndSessionImpl({
+          cwd: recovery.cwd,
+          ...(sid ? { sid } : {}),
+        }),
+      )
+    try {
+      await reopen(recovery.sid ?? undefined)
+    } catch (error) {
+      // Sesi lama bisa sudah tidak valid setelah shutdown paksa; coba sesi terbaru
+      // di workspace yang sama sebelum menyerah. Error asli update tetap di caller.
+      console.warn("[MiniCode Desktop] Gagal membuka sesi lama setelah update gagal:", error)
+      if (recovery.sid) {
+        try {
+          await reopen()
+        } catch (fallbackError) {
+          console.warn("[MiniCode Desktop] Gagal memulihkan workspace setelah update gagal:", fallbackError)
+        }
+      }
+    }
+  }
+
+  /**
    * Hentikan koneksi dan seluruh daemon latar yang berjalan dari direktori aplikasi
    * sebelum `Updater.applyUpdate()` menukar folder `app/` di Windows (`AccessDenied` fix).
    */
   async prepareForAppUpdate(): Promise<void> {
     this.#updatingForRestart = true
     const candidates: string[] = []
+    const aliveCwds: string[] = []
     const addCandidate = (raw: string | undefined) => {
       if (!raw?.trim()) return
       let abs: string
@@ -2730,6 +3248,8 @@ export class DaemonManager {
     for (const cwd of this.#touchedCwds) addCandidate(cwd)
     for (const ws of loadRecentDesktopWorkspaces()) addCandidate(ws.cwd)
 
+    // Simpan sebelum disconnect: `#activeSid` dikosongkan oleh disconnect.
+    this.#updateRecovery = { cwd: this.#cwd, sid: this.#activeSid, aliveCwds }
     this.disconnect()
 
     await Promise.all(
@@ -2739,6 +3259,7 @@ export class DaemonManager {
         const inc = pre.endpoint?.incarnation ?? pre.lease?.incarnation
         const probe = await probeDaemon(ws, 250).catch(() => ({ alive: false as const, discovery: pre }))
         const ep = probe.alive ? (probe.discovery.endpoint ?? readEndpoint(ws)) : null
+        if (probe.alive) aliveCwds.push(ws)
         if (probe.alive && ep) {
           try {
             const cap = issueCapabilityFromEndpoint(ep, { scopes: ["admin"], who: "desktop" })

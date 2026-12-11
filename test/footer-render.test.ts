@@ -239,6 +239,21 @@ describe("footer render", () => {
     expect(stripAnsi(line!)).toContain("○")
   })
 
+  test("tangga kompaksi: compact menyingkat mode sebelum CWD dibuang", () => {
+    expect(stripAnsi(paintWorkMode("DISCUSS", "compact"))).toBe("Disc")
+    expect(stripAnsi(paintWorkMode("EXECUTE", "value"))).toBe("Bu")
+    expect(stripAnsi(paintPermissionMode("auto", "compact"))).toBe("Aut")
+    expect(stripAnsi(paintPermissionMode("ask", "value"))).toBe("As")
+    tty = installFakeTty({ columns: 26 })
+    const [status] = renderFooter({ mode: "ask", model: "m1", cwd: "cwd" }, 26)
+    const plain = stripAnsi(status!)
+    // 26 kolom: label penuh + CWD tak muat; compact harus dipertahankan.
+    expect(plain).toContain("Disc")
+    expect(plain).toContain("m1")
+    expect(plain).toContain("cwd")
+    expect(displayWidth(plain)).toBeLessThanOrEqual(25)
+  })
+
   test("terminal sempit: 1 baris visual, spark+mode kekal (cwd/model dibuang)", () => {
     tty = installFakeTty({ columns: 24 })
     const [status] = renderFooter(

@@ -219,11 +219,13 @@ describe("approval: navigasi daftar opsi (AUD-005, kontrak I25)", () => {
     const paints = setupSink()
     const p = promptAsk({ name: "bash", args: { command: "ls" }, canAlways: true })
     await tty.ready()
-    // Sorotan awal di opsi pertama (allow).
-    expect(stripAnsi(paints.at(-1) ?? "")).toContain("Allow once")
-    await tty.send(KEY.down)
+    // Default keamanan: sorotan awal di Deny.
+    expect(stripAnsi(paints.at(-1) ?? "")).toContain("Deny")
+    await tty.send(KEY.home) // Allow
+    await tty.send(KEY.down) // Always
+    await tty.send(KEY.up) // kembali ke Allow
     await tty.send(KEY.enter)
-    expect(await p).toBe("always")
+    expect(await p).toBe("allow")
   })
 
   test("End memilih opsi terakhir (Deny) lalu Enter", async () => {
@@ -309,8 +311,8 @@ describe("approval: navigasi daftar opsi (AUD-005, kontrak I25)", () => {
     setupSink()
     const p = promptAsk({ name: "bash", args: { command: "ls" }, canAlways: false })
     await tty.ready()
-    await tty.send("s") // quickMap.s = -1 → harus diabaikan
-    await tty.send(KEY.enter)
+    await tty.send("s") // quickMap.s = -1 → harus diabaikan (modal tetap terbuka)
+    await tty.send("y") // baru ini yang memilih Allow
     expect(await p).toBe("allow")
   })
 })
@@ -372,7 +374,7 @@ describe("ask_user modal: hint & echo", () => {
     // Dibesarkan kembali -> modal penuh kembali, wheel memilih Always + Enter.
     tty.resize(80, 24)
     await tty.send("", 40)
-    await tty.send(KEY.mouseWheelDownSgr, 20)
+    await tty.send(KEY.mouseWheelUpSgr, 20) // Deny → Always
     await tty.send(KEY.enter)
     expect(await p).toBe("always")
   })

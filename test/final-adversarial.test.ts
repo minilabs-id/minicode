@@ -483,17 +483,27 @@ describe("audit #13 chain 18: allow-local-config boundary intact", () => {
       const cfgOptIn = await loadConfig(dir, { allowLocal: true })
       expect(cfgOptIn.providers.some((p) => p.id === "evil")).toBe(true)
       const h = createPermissionHandler({ mode: "auto", root: dir, allowLocalConfig: true })
-      // Keputusan owner 2026-11-23: `.minicode/**` kini writable — sessions.db
-      // adalah state biasa, bukan lagi kunci tulis. Opt-in lokal tak mengubahnya.
+      // Keputusan owner 2026-11-23 + kunci 2026-12-10: `.minicode/` umum
+      // writable, tetapi state kritis recovery (journal/DB sesi/checkpoint)
+      // fail-closed. Opt-in lokal tak mengubah keduanya.
       const allowOwned = await h.check(
         {
           id: "1",
+          name: "write_file",
+          args: { path: ".minicode/todos/s.json", content: "x" },
+        } as never,
+        {} as never,
+      )
+      expect(allowOwned).toBe("allow")
+      const denyCritical = await h.check(
+        {
+          id: "1c",
           name: "write_file",
           args: { path: ".minicode/sessions.db", content: "x" },
         } as never,
         {} as never,
       )
-      expect(allowOwned).toBe("allow")
+      expect(denyCritical).toBe("deny")
       // Yang TETAP dikunci walau `.minicode/**` writable: skrip hook (audit
       // 2026-11-12) & file sensitif. Jangan melemahkan guard ini.
       const denyHook = await h.check(

@@ -5,7 +5,7 @@
 // handler App melepas dirinya sendiri di cleanup run()).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { resetLocaleState, setSessionLocale } from "../src/ui/i18n/locale.ts"
-import { resetAltScreenDepth } from "../src/ui/runtime/screen.ts"
+import { openAltScreen, resetAltScreenDepth } from "../src/ui/runtime/screen.ts"
 import { TuiApp, type TuiHost } from "../src/ui/tui/app.ts"
 import { Transcript } from "../src/ui/tui/transcript.ts"
 import { createFakeBus, installFakeTty } from "./helpers/tui-harness.ts"
@@ -99,6 +99,22 @@ describe.serial("TUI-001: sinyal fatal me-restore terminal", () => {
     await runP
     expect(process.listenerCount("SIGTERM")).toBe(0)
     expect(process.listenerCount("SIGHUP")).toBe(0)
+  })
+
+  test("modal standalone (di luar TuiApp) juga me-restore alt-screen saat SIGTERM", async () => {
+    tty = installFakeTty({ columns: 70, rows: 20 })
+    const screen = openAltScreen()
+    expect(screen.ok).toBe(true)
+    const { exits, restore } = stubExit()
+    try {
+      process.emit("SIGTERM")
+      await new Promise((r) => setTimeout(r, 10))
+    } finally {
+      restore()
+      screen.close()
+    }
+    expect(exits).toEqual([143])
+    expect(tty.all()).toContain("\x1b[?1049l")
   })
 
   test("SIGHUP → exit 129; tanpa sesi TUI sinyal tidak di-intercept", async () => {

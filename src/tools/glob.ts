@@ -108,6 +108,13 @@ export const globTool: Tool = {
     // tanpa sort hasil berubah-ubah antar mesin dan limit memotong file yang
     // berbeda. Sort dulu supaya output deterministik sebelum dipotong.
     out.sort()
-    return out.slice(0, lim).join("\n")
+    const shown = out.slice(0, lim)
+    // Jangan potong diam-diam: model butuh tahu ada hasil lain di luar limit.
+    if (out.length > shown.length) {
+      shown.push(
+        `… [truncated: showing first ${shown.length} of ${out.length} matches — increase limit or narrow pattern]`,
+      )
+    }
+    return shown.join("\n")
   },
 }

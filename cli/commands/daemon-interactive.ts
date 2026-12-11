@@ -5,10 +5,8 @@
 // `src/daemon` maupun `src/ui`. Tidak memanggil `console.*` / `stdout` /
 // `stderr` agar inventaris writer tetap 0.
 
-import { execFile } from "node:child_process"
-import { type Dirent, readdirSync, statSync } from "node:fs"
+import { statSync } from "node:fs"
 import { join as joinPath, resolve as resolvePath } from "node:path"
-import { promisify } from "node:util"
 import { expandMentions } from "../../src/app/mentions.ts"
 import { reloadProviders } from "../../src/app/provider-layer.ts"
 import {
@@ -28,6 +26,7 @@ import type { InteractiveActions, InteractiveHandlerResult } from "../../src/dae
 import type { LiveDeltaKind, RefusalBody } from "../../src/daemon/protocol.ts"
 import { homeDir } from "../../src/lib/db-path.ts"
 import { resolveContextWindow } from "../../src/policy/context-window.ts"
+import type { PermissionMode } from "../../src/policy/permission.ts"
 import { canAlwaysForCall } from "../../src/policy/permission.ts"
 import { DURABILITY } from "../../src/presentation/events.ts"
 import { detectModels } from "../../src/providers/detect.ts"
@@ -62,14 +61,13 @@ import {
   restoreRewindTarget,
   rewindToTurn,
 } from "../../src/session/rewind.ts"
+import { clearWorkspaceFilesCache, listWorkspaceFiles } from "../../src/session/workspace-files.ts"
 import { readActiveSessionAuthoritiesReadOnly, TaskStore } from "../../src/task/store.ts"
 import { listBackgroundJobs } from "../../src/tools/bash.ts"
 import { currentLocale, setConfigLocale, t } from "../../src/ui/i18n/locale.ts"
 import { displayWorkMode, parseWorkModeValue } from "../args.ts"
 import { persistModelChoice } from "../commands.ts"
 import type { CliSession } from "../setup.ts"
-
-const execFileAsync = promisify(execFile)
 
 export interface DaemonInteractiveContext {
   cwd: string | undefined
@@ -274,58 +272,6 @@ function sanitizeJsonMessages(messages: readonly unknown[]): unknown[] {
 
     return next
   })
-}
-
-const workspaceFilesCache = new Map<string, { at: number; files: string[] }>()
-const WORKSPACE_FILES_CACHE_TTL_MS = 15_000
-
-async function listWorkspaceFiles(root: string, limit = 400, timeoutMs = 3_000): Promise<string[]> {
-  const cached = workspaceFilesCache.get(root)
-  if (cached && Date.now() - cached.at < WORKSPACE_FILES_CACHE_TTL_MS) {
-    return cached.files
-  }
-  try {
-    // Sertakan berkas baru yang belum di-track git agar mention `@file` langsung melihat file baru.
-    const { stdout } = await execFileAsync(
-      "git",
-      ["ls-files", "--cached", "--others", "--exclude-standard"],
-      {
-        cwd: root,
-        timeout: timeoutMs,
-        maxBuffer: 2 * 1024 * 1024,
-        windowsHide: true,
-      },
-    )
-    const files = stdout
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0)
-      .slice(0, limit)
-    workspaceFilesCache.set(root, { at: Date.now(), files })
-    return files
-  } catch {
-    if (cached) return cached.files
-    const out: string[] = []
-    const walk = (dir: string, prefix: string, depth: number) => {
-      if (out.length >= limit || depth > 3) return
-      let entries: Dirent[]
-      try {
-        entries = readdirSync(dir, { encoding: "utf8", withFileTypes: true })
-      } catch {
-        return
-      }
-      for (const e of entries) {
-        if (out.length >= limit) break
-        if (e.name === ".git" || e.name === "node_modules" || e.name === ".minicode") continue
-        const rel = prefix ? `${prefix}/${e.name}` : e.name
-        if (e.isDirectory()) walk(resolvePath(dir, e.name), rel, depth + 1)
-        else if (e.isFile()) out.push(rel)
-      }
-    }
-    walk(root, "", 0)
-    workspaceFilesCache.set(root, { at: Date.now(), files: out })
-    return out
-  }
 }
 
 export function liveSessionSummary(session: CliSession, host: DaemonHost | null) {
@@ -537,6 +483,7 @@ function mapStoredSessionSummary(
     pinned?: boolean
     archived?: boolean
     turnCount: number
+    hasContent: boolean
   },
   activeOwner?: StoredSessionOwnerInfo,
 ) {
@@ -545,6 +492,7 @@ function mapStoredSessionSummary(
     createdAt: s.created_at,
     updatedAt: s.updated_at,
     cwd: s.cwd,
+    hasContent: s.hasContent,
     ...(s.title ? { title: s.title } : {}),
     ...(s.preview ? { preview: s.preview } : {}),
     ...(s.pinned ? { pinned: true } : {}),
@@ -584,6 +532,26 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
   // Kunci per-sid selama `submitTurn` melakukan `await expandMentions` agar
   // dua submit paralel pada sesi yang sama tidak sama-sama lolos cek `isRunning`.
   const submittingSids = new Set<string>()
+  // Idempotency `turn.submit`: kunci → hasil acceptance. Client yang retry submit
+  // ambigu (respons hilang di tengah jaringan) tidak menduplikasi turn.
+  const submitIdempotency = new Map<string, { at: number; sid: string; mentionNotes?: string[] }>()
+  const SUBMIT_IDEMPOTENCY_TTL_MS = 10 * 60_000
+  const SUBMIT_IDEMPOTENCY_CAP = 64
+  const rememberSubmitIdempotency = (
+    key: string,
+    entry: { sid: string; mentionNotes?: string[] },
+  ): void => {
+    const now = Date.now()
+    for (const [k, v] of submitIdempotency) {
+      if (now - v.at > SUBMIT_IDEMPOTENCY_TTL_MS) submitIdempotency.delete(k)
+    }
+    while (submitIdempotency.size >= SUBMIT_IDEMPOTENCY_CAP) {
+      const oldest = submitIdempotency.keys().next().value
+      if (oldest === undefined) break
+      submitIdempotency.delete(oldest)
+    }
+    submitIdempotency.set(key, { at: now, ...entry })
+  }
 
   const broadcastSessionState = (session: CliSession | null): void => {
     const host = dctx.getHost()
@@ -686,43 +654,47 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
     const runningBySid = listRunningSessionsReadOnly(dctx.cwd)
     const disc = discover(dctx.cwd)
     const daemonPid = disc.lease?.pid ?? process.pid
-    return listSessionSummaries(dctx.cwd, { excludeEmpty: false }).map((s) => {
-      const h = dctx.hosted.get(s.id)
-      let activeOwner: StoredSessionOwnerInfo | undefined
-      if (h?.hosted) {
-        activeOwner = {
-          source: "daemon",
-          pid: process.pid,
-          alive: true,
-          running: h.runStatus === "RUNNING",
-          ...(h.runId ? { runId: h.runId } : {}),
-        }
-      } else {
-        const auth = authBySid.get(s.id)
-        if (auth) {
-          const alive = isProcessAlive(auth.ownerPid)
-          if (alive) {
-            const run = runningBySid.get(s.id)
-            activeOwner = {
-              source: auth.ownerPid === daemonPid ? "daemon" : "cli",
-              pid: auth.ownerPid,
-              alive: true,
-              running: Boolean(run),
-              ...(run?.runId ? { runId: run.runId } : {}),
-            }
-          } else {
-            activeOwner = {
-              source: "cli",
-              pid: auth.ownerPid,
-              alive: false,
-              running: false,
-              staleDeadLease: true,
+    // Sesi tanpa pesan/turn adalah sisa mount kosong (belum pernah dikirim
+    // prompt). Jangan bocorkan ke daftar sidebar: labelnya hanya hex sid.
+    return listSessionSummaries(dctx.cwd, { excludeEmpty: false })
+      .filter((s) => s.hasContent)
+      .map((s) => {
+        const h = dctx.hosted.get(s.id)
+        let activeOwner: StoredSessionOwnerInfo | undefined
+        if (h?.hosted) {
+          activeOwner = {
+            source: "daemon",
+            pid: process.pid,
+            alive: true,
+            running: h.runStatus === "RUNNING",
+            ...(h.runId ? { runId: h.runId } : {}),
+          }
+        } else {
+          const auth = authBySid.get(s.id)
+          if (auth) {
+            const alive = isProcessAlive(auth.ownerPid)
+            if (alive) {
+              const run = runningBySid.get(s.id)
+              activeOwner = {
+                source: auth.ownerPid === daemonPid ? "daemon" : "cli",
+                pid: auth.ownerPid,
+                alive: true,
+                running: Boolean(run),
+                ...(run?.runId ? { runId: run.runId } : {}),
+              }
+            } else {
+              activeOwner = {
+                source: "cli",
+                pid: auth.ownerPid,
+                alive: false,
+                running: false,
+                staleDeadLease: true,
+              }
             }
           }
         }
-      }
-      return mapStoredSessionSummary(s, activeOwner)
-    })
+        return mapStoredSessionSummary(s, activeOwner)
+      })
   }
 
   const awaitSettlingIfDone = async (session: CliSession | null): Promise<void> => {
@@ -741,14 +713,15 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         const createNew = args.createNew === true
         const targetRaw = requestedResume ?? requestedSid
 
-        const applyRequestedOverridesIfIdle = (existing: CliSession): void => {
-          if (dctx.isRunning(existing.sessionId) || existing.runState().status === "RUNNING") {
-            return
-          }
+        const applyRequestedOverridesIfIdle = (
+          existing: CliSession,
+        ): { changed: boolean; modelIgnored: boolean } => {
+          const running =
+            dctx.isRunning(existing.sessionId) || existing.runState().status === "RUNNING"
           let changed = false
           const reqWm = resolveRequestedWorkMode(args.workMode)
           if (reqWm && existing.workModeControl && existing.workMode !== reqWm) {
-            existing.workModeControl.setWorkMode(reqWm)
+            existing.workModeControl.setWorkMode(reqWm, "session.open")
             changed = true
           }
           const reqPm =
@@ -767,20 +740,27 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
               reqPm === "allowlist") &&
             existing.permissions.getMode() !== reqPm
           ) {
-            existing.permissions.setMode(reqPm)
+            existing.permissions.setMode(reqPm, "session.open")
             changed = true
           }
           const reqModel = typeof args.model === "string" ? args.model.trim() : ""
+          let modelIgnored = false
           if (reqModel && existing.modelRef.current !== reqModel) {
-            persistModelChoice(reqModel, existing.modelRef)
-            try {
-              saveSessionModel(existing.sessionId, reqModel, existing.cwd ?? dctx.cwd, {
-                expectedEpoch: existing.writerEpoch,
-              })
-            } catch {}
-            changed = true
+            // Model baru tak boleh menimpa run yang sedang berjalan; mode work/permission tetap live.
+            if (running) {
+              modelIgnored = true
+            } else {
+              persistModelChoice(reqModel, existing.modelRef)
+              try {
+                saveSessionModel(existing.sessionId, reqModel, existing.cwd ?? dctx.cwd, {
+                  expectedEpoch: existing.writerEpoch,
+                })
+              } catch {}
+              changed = true
+            }
           }
           if (changed) broadcastSessionState(existing)
+          return { changed, modelIgnored }
         }
 
         if (!createNew) {
@@ -792,15 +772,21 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
             const already = dctx.getSession(canonical) ?? dctx.getSession(targetRaw)
             if (already) {
               dctx.touchSession?.(already.sessionId)
-              applyRequestedOverridesIfIdle(already)
-              return ok(liveSessionSummary(already, dctx.getHost()))
+              const overrides = applyRequestedOverridesIfIdle(already)
+              return ok({
+                ...liveSessionSummary(already, dctx.getHost()),
+                ...(overrides.modelIgnored ? { modelOverrideIgnored: true } : {}),
+              })
             }
           } else {
             const current = dctx.getSession()
             if (current) {
               dctx.touchSession?.(current.sessionId)
-              applyRequestedOverridesIfIdle(current)
-              return ok(liveSessionSummary(current, dctx.getHost()))
+              const overrides = applyRequestedOverridesIfIdle(current)
+              return ok({
+                ...liveSessionSummary(current, dctx.getHost()),
+                ...(overrides.modelIgnored ? { modelOverrideIgnored: true } : {}),
+              })
             }
           }
         }
@@ -1093,6 +1079,21 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       if (!resolved.ok) return resolved.res
       const current = resolved.session
       const sid = current.sessionId
+      const idemKey =
+        typeof args.idempotencyKey === "string" && args.idempotencyKey.trim().length > 0
+          ? args.idempotencyKey.trim().slice(0, 128)
+          : ""
+      if (idemKey) {
+        const hit = submitIdempotency.get(idemKey)
+        if (hit && Date.now() - hit.at <= SUBMIT_IDEMPOTENCY_TTL_MS) {
+          return ok({
+            accepted: true,
+            sid: hit.sid,
+            deduplicated: true,
+            ...(hit.mentionNotes ? { mentionNotes: hit.mentionNotes } : {}),
+          })
+        }
+      }
       dctx.touchSession?.(sid)
       if (submittingSids.has(sid)) {
         return err("RUN_TERMINAL", "turn sedang diproses; gunakan turn.steer atau tunggu sebentar")
@@ -1121,6 +1122,9 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         if (started === false) {
           return err("RUN_TERMINAL", "turn sedang berjalan; gunakan turn.steer atau interrupt dulu")
         }
+        if (idemKey) {
+          rememberSubmitIdempotency(idemKey, { sid, mentionNotes: expanded.notes })
+        }
         return ok({
           accepted: true,
           sid,
@@ -1148,37 +1152,43 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       if (!resolved.ok) return resolved.res
       const current = resolved.session
 
-      if (typeof args.workMode === "string" && args.workMode) {
-        const wm = resolveRequestedWorkMode(args.workMode)
-        if (!wm) {
-          return err("PROTOCOL_ERROR", "workMode hanya mendukung DISCUSS atau BUILD")
-        }
-        if (!current.workModeControl) {
-          return err("SCOPE_DENIED", "workMode tidak dapat diubah pada sesi terpolicy")
-        }
-        current.workModeControl.setWorkMode(wm)
+      // Validasi dulu semua sumbu, baru terapkan — tidak boleh ada partial update
+      // (sebelumnya WorkMode diterapkan lalu PermissionMode baru divalidasi).
+      const wm =
+        typeof args.workMode === "string" && args.workMode
+          ? resolveRequestedWorkMode(args.workMode)
+          : undefined
+      if (typeof args.workMode === "string" && args.workMode && !wm) {
+        return err("PROTOCOL_ERROR", "workMode hanya mendukung DISCUSS atau BUILD")
       }
-      if (typeof args.permissionMode === "string" && args.permissionMode) {
-        const pm = args.permissionMode.toLowerCase()
-        if (
-          pm !== "auto" &&
-          pm !== "ask" &&
-          pm !== "readonly" &&
-          pm !== "plan" &&
-          pm !== "unrestricted" &&
-          pm !== "allow-all" &&
-          pm !== "allowlist"
-        ) {
-          return err(
-            "PROTOCOL_ERROR",
-            "permissionMode hanya mendukung auto | ask | readonly | plan | unrestricted | allow-all | allowlist",
-          )
-        }
-        if (!current.permissions) {
-          return err("SCOPE_DENIED", "permissionMode tidak dapat diubah pada sesi ini")
-        }
-        current.permissions.setMode(pm)
+      const rawPm =
+        typeof args.permissionMode === "string" && args.permissionMode
+          ? args.permissionMode.toLowerCase()
+          : undefined
+      if (
+        rawPm &&
+        rawPm !== "auto" &&
+        rawPm !== "ask" &&
+        rawPm !== "readonly" &&
+        rawPm !== "plan" &&
+        rawPm !== "unrestricted" &&
+        rawPm !== "allow-all" &&
+        rawPm !== "allowlist"
+      ) {
+        return err(
+          "PROTOCOL_ERROR",
+          "permissionMode hanya mendukung auto | ask | readonly | plan | unrestricted | allow-all | allowlist",
+        )
       }
+      const pm = rawPm as PermissionMode | undefined
+      if (wm && !current.workModeControl) {
+        return err("SCOPE_DENIED", "workMode tidak dapat diubah pada sesi terpolicy")
+      }
+      if (pm && !current.permissions) {
+        return err("SCOPE_DENIED", "permissionMode tidak dapat diubah pada sesi ini")
+      }
+      if (wm) current.workModeControl!.setWorkMode(wm, "mode.set")
+      if (pm) current.permissions!.setMode(pm, "mode.set")
       const summary = liveSessionSummary(current, dctx.getHost())
       broadcastSessionState(current)
       return ok(summary)
@@ -1431,7 +1441,7 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       await syncExternalConfigIfChanged()
       const rootCwd = dctx.cwd ?? process.cwd()
       const fastMode = args?.fast === true
-      if (args?.refresh === true) workspaceFilesCache.delete(rootCwd)
+      if (args?.refresh === true) clearWorkspaceFilesCache(rootCwd)
       const [cfg, lang, files] = await Promise.all([
         loadConfig(rootCwd, { allowLocal: dctx.allowLocalConfig }),
         loadLang().then((v) => v ?? currentLocale()),

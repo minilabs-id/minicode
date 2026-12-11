@@ -67,7 +67,9 @@ export const codeRunTool: Tool = {
     if (src.includes("\0")) throw new Error("code contains NUL byte")
     const root = requireToolCwd(ctx)
     const timeoutMs =
-      typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : 10000
+      typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0
+        ? Math.min(timeout, 2_147_483_647)
+        : 10000
     // Tanpa shell perantara di sisi kita: kode jadi SATU argumen single-quoted
     // untuk `sh -c` runner — $()/backtick milik snippet, bukan shell luar.
     const inner =

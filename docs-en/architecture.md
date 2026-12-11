@@ -142,9 +142,9 @@ An interactive session (`minicode` on a capable TTY) ALWAYS opens the
 **fullscreen alternate-screen** TUI: a shell-like transcript + a one-line status
 bar + composite popups on top of the still-visible (dimmed) transcript. Since
 v0.34 the **right sidebar is removed**: the chat is a centred middle column —
-`cols ≥ 120 && rows ≥ 20` gives `chatCols = floor(cols/2)` (max 50% of the
-terminal) with left/right padding and a centred footer/composer; below that
-threshold the chat uses the full width. Popups/modals remain full-screen centred
+`cols ≥ 120 && rows ≥ 20` keeps `chatCols` at 120 at 120 cols, narrowing it
+gradually to 100 (50%) at 200 cols and then following `floor(cols/2)`, with
+left/right padding and a centred footer/composer; below that threshold the chat uses the full width. Popups/modals remain full-screen centred
 on `cols` (I20 unchanged), and one frame / one `stdout.write` (I1) is unchanged.
 Since v0.43/v0.51 the composer is framed in a rounded thin-line box of **1–2 dynamic rows** without an inner prefix (longer drafts scroll in a sliding window — no added lines and no transcript shift); symmetrical 3-column left/right frame padding yields `contentCols = chatCols - 6` wrapped once; the `/` and `@mention` dropdown is an **overlay inside the same frame**, without reducing `viewH` (no separate `paintRegion()`, avoiding a second write and flicker on steer); prompt/cursor width comes from the single helper `composerWidth()` using the progressive cap `min(contentCols, 100 + floor(max(0, contentCols-100)/4))`; bracketed paste, `{paste text N lines}` placeholders, composer drag/`Ctrl+A`/`Ctrl+C`, and a resize stabiliser are active; and live tool rows use adaptive tail quota `max(3, floor(viewH * 0.5))` with human intent/auto labels.
 The non-interactive path (one-shot prompt, `exec`, pipe/redirect/CI, `TERM=dumb`,
@@ -196,9 +196,9 @@ in `DISCUSS`+`AUTO`, timer dim when idle and brighter when active); a single-box
 composite popup (`/model`, `/provider`, `/sessions`, forms, approvals) via
 `openAltScreen`/`paintRegion`; thinking via `+ thinking` in chat
 (`MINICODE_SHOW_THINKING`); an actionable error message once per failure
-(`takePendingError`); the centred chat column (`cols ≥ 120 && rows ≥ 20` ->
-`chatCols = floor(cols/2)`, full width below threshold, computed in
-`src/ui/render/chat-column.ts`); colour-only command statuses; and one footer
+(`takePendingError`); the centred chat column (`cols ≥ 120 && rows ≥ 20` -> `chatCols` 120 at 120
+cols, narrowing to 100 (50%) at 200, then `floor(cols/2)`, full width below
+threshold, computed in `src/ui/render/chat-column.ts`); colour-only command statuses; and one footer
 micro-toast `retry n/total · Ns` (4 s TTL, live counter).
 
 Since v0.36–v0.43: `composerWidth()` and `chatWidth()` come from **one geometry

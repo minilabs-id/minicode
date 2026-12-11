@@ -417,6 +417,8 @@ class McpConnection {
   /** P2.3: reconnect single-flight + ownership. */
   private reconnectInFlight: Promise<void> | null = null
   private closedByOwner = false
+  /** Backoff yang tumbuh antar siklus reconnect; reset setelah sukses. */
+  private reconnectFailures = 0
 
   constructor(public config: McpServerConfig) {
     // Transport dipilih dari bentuk config: `url` → HTTP, else stdio.
@@ -460,10 +462,12 @@ class McpConnection {
     if (this.reconnectInFlight) return this.reconnectInFlight
     const run = (async () => {
       let lastError: Error | null = null
+      const baseAttempt = this.reconnectFailures
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         signal?.throwIfAborted()
-        if (attempt > 0) {
-          const backoff = Math.min(8_000, 250 * 2 ** (attempt - 1))
+        const step = baseAttempt + attempt
+        if (step > 0) {
+          const backoff = Math.min(8_000, 250 * 2 ** (step - 1))
           const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(backoff / 4)))
           await abortableSleep(backoff + jitter, signal)
         }
@@ -472,12 +476,14 @@ class McpConnection {
           this.ready = false
           this.transport = this.buildTransport()
           await this.connect()
+          this.reconnectFailures = 0
           return
         } catch (e) {
           lastError = e as Error
           if (!isRecoverableMcpError(lastError)) throw lastError
         }
       }
+      this.reconnectFailures = Math.min(6, baseAttempt + maxAttempts)
       throw new Error(
         `MCP reconnect failed for ${this.config.id} after ${maxAttempts} attempts: ${lastError?.message ?? "unknown"}`,
       )
@@ -576,6 +582,11 @@ class McpConnection {
   /** Baca seluruh halaman `method`; batas 100 halaman mencegah loop server jahat. */
   private async listAll<T>(method: string, key: string): Promise<T[]> {
     const out: T[] = []
+    // Cap total, bukan hanya per-frame: server hostil bisa mengirim 100 halaman
+    // berukuran 8 MiB dan menghabiskan memori sebelum tool call pertama.
+    const MAX_LIST_ITEMS = 10_000
+    const MAX_LIST_BYTES = 32 * 1024 * 1024
+    let totalBytes = 0
     let cursor: string | undefined
     for (let page = 0; page < 100; page++) {
       const res = (await this.transport.request(
@@ -584,7 +595,15 @@ class McpConnection {
         LIMITS.MCP_HANDSHAKE_TIMEOUT_MS,
       )) as Record<string, unknown> | undefined
       const arr = res?.[key]
-      if (Array.isArray(arr)) out.push(...(arr as T[]))
+      if (Array.isArray(arr)) {
+        out.push(...(arr as T[]))
+        totalBytes += Buffer.byteLength(JSON.stringify(arr))
+        if (out.length > MAX_LIST_ITEMS || totalBytes > MAX_LIST_BYTES) {
+          throw new Error(
+            `MCP_LIST_LIMIT: ${method} exceeded ${MAX_LIST_ITEMS} items or ${MAX_LIST_BYTES} bytes`,
+          )
+        }
+      }
       const next = res?.nextCursor
       if (typeof next !== "string" || next.length === 0) return out
       cursor = next
@@ -598,10 +617,9 @@ class McpConnection {
     } catch (e) {
       // "method not found" adalah normal untuk resources/prompts. Batas
       // pagination BUKAN normal: operator harus tahu daftar tidak lengkap.
-      if ((e as Error).message.includes("MCP_PAGINATION_LIMIT")) {
-        process.stderr.write(
-          `[mcp] ${method}: ${(e as Error).message}; list treated as unsupported\n`,
-        )
+      const msg = (e as Error).message
+      if (msg.includes("MCP_PAGINATION_LIMIT") || msg.includes("MCP_LIST_LIMIT")) {
+        process.stderr.write(`[mcp] ${method}: ${msg}; list incomplete, treated as unavailable\n`)
       }
       return []
     }
@@ -691,7 +709,7 @@ class McpConnection {
             ? `mcp_rpc_${Math.abs(error.rpcCode)}`
             : "mcp_remote_error"
         throw new Error(
-          `[TOOL_OUTCOME status=failure code=${rpcCode}] MCP tool ${sanitizeIncoming(name)} was rejected: ${scrubSecrets(sanitizeIncoming(error.message))}`,
+          `[TOOL_OUTCOME status=failure code=${rpcCode}] MCP tool ${sanitizeIncoming(name)} was rejected: ${capMcpText(sanitizeIncoming(error.message))}`,
         )
       }
       // Once the transport call begins, timeout/abort/connection failure does

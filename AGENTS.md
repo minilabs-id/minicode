@@ -71,9 +71,11 @@ Gejala flake Windows yang tercatat pada suite penuh lama (lulus saat dijalankan 
   `chat-column.ts`. `src/ui/screens/window.ts` bukan lagi view sidebar.
 - Jalur non-interaktif shell-first (append-only ke scrollback); sesi
   interaktif SELALU TUI alternate-screen (invariant terminal #1, tanpa opsi linear).
-- Sejak v0.34 sesi interaktif memakai **kolom chat ter-centre**: `chatCols =
-  floor(cols/2)` bila `cols ≥ 120 && rows ≥ 20`, lebar penuh di bawah ambang;
-  padding kiri/kanan, footer & composer ikut ter-centre, popup tetap full-screen.
+-   Sejak v0.34 sesi interaktif memakai **kolom chat ter-centre**: bila `cols ≥
+  120 && rows ≥ 20`, `chatCols` tetap **120** di 120 kolom lalu menyempit
+  bertahap ke **100** (50%) di 200 kolom; setelah itu `floor(cols/2)` melebar
+  lagi. Lebar penuh di bawah ambang. Padding kiri/kanan, footer & composer ikut ter-centre, popup
+  tetap full-screen. (Diamandemen 2026-12-10: bukan lagi tebing 50% di 120.)
   Sejak v0.36 composer maks 2 baris, dropdown `/` overlay dalam frame yang sama.
   Sejak v0.37 `composerWidth()`/`chatWidth()` satu sumber di `chat-column.ts`
   dengan cap progresif, bracketed paste aktif, Ctrl+A = select-all transkrip bila

@@ -894,11 +894,20 @@ export class TaskStore {
    */
   bumpSessionIncarnation(sessionId: string): number {
     const db = handle(this.cwd)
-    const next = this.getSessionIncarnation(sessionId) + 1
-    db.prepare(
-      `INSERT INTO task_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    ).run(incarnationKey(sessionId), String(next))
-    return next
+    // Baca+naik harus satu transaksi: dua proses yang bump bersamaan tidak
+    // boleh sama-sama membaca nilai lama lalu menulis angka yang sama.
+    return db.transaction((): number => {
+      const row = db
+        .prepare(`SELECT value FROM task_meta WHERE key = ?`)
+        .get(incarnationKey(sessionId)) as { value: string } | null | undefined
+      const parsed = row === null || row === undefined ? 1 : Number(row.value)
+      const current = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 1
+      const next = current + 1
+      db.prepare(
+        `INSERT INTO task_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      ).run(incarnationKey(sessionId), String(next))
+      return next
+    })()
   }
 
   /**

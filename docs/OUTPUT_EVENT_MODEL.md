@@ -304,8 +304,8 @@ sengaja bersifat live-only.
 - I-A12: `interrupted`, `failed`, dan `cancelled` eksplisit berbeda.
 
 Catatan v0.34 — sidebar kanan sudah **dihapus total**, jadi tidak ada lagi view state
-panel yang perlu dibedakan dari semantic truth. Geometri kolom chat (`chatCols =
-floor(cols/2)` bila `cols ≥ 120 && rows ≥ 20`, level penuh di bawah ambang) tidak
+panel yang perlu dibedakan dari semantic truth. Geometri kolom chat (`chatCols` tetap 120 di 120 kolom, menyempit ke
+100 (50%) di 200, lalu `floor(cols/2)`; level penuh di bawah ambang) tidak
 mengubah event, durability, atau lifecycle di atas. Temuan tampil di chat/transkrip,
 dan reasoning memakai marker `+ thinking` di chat dengan detail di jurnal. Catatan
 v0.33 tentang Activity log sidebar bersifat historis dan sudah dicabut.

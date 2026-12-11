@@ -556,9 +556,11 @@ export function loadLegacyUserMessageEvents(
   sessionId: string,
   beforeEventSeq: number,
   cwd?: string,
+  opts?: { readOnly?: boolean },
 ): Array<Extract<DomainEvent, { type: "user.message" }>> {
   if (!Number.isFinite(beforeEventSeq) || beforeEventSeq <= 1) return []
-  const db = open(cwd)
+  const db = opts?.readOnly ? openSessionReadOnly(cwd) : open(cwd)
+  if (!db) return []
   try {
     const rows = db
       .prepare(
@@ -1531,8 +1533,13 @@ function parseStoredWorkMode(raw: unknown): "DISCUSS" | "EXECUTE" | undefined {
   return undefined
 }
 
-export function loadSessionWorkMode(id: string, cwd?: string): "DISCUSS" | "EXECUTE" | undefined {
-  const db = open(cwd)
+export function loadSessionWorkMode(
+  id: string,
+  cwd?: string,
+  opts?: { readOnly?: boolean },
+): "DISCUSS" | "EXECUTE" | undefined {
+  const db = opts?.readOnly ? openSessionReadOnly(cwd) : open(cwd)
+  if (!db) return undefined
   try {
     const row = db.prepare("SELECT work_mode FROM sessions WHERE id = ?").get(id) as {
       work_mode?: string | null
@@ -1563,8 +1570,13 @@ export function saveSessionWorkMode(
   })
 }
 
-export function loadSessionModel(id: string, cwd?: string): string | undefined {
-  const db = open(cwd)
+export function loadSessionModel(
+  id: string,
+  cwd?: string,
+  opts?: { readOnly?: boolean },
+): string | undefined {
+  const db = opts?.readOnly ? openSessionReadOnly(cwd) : open(cwd)
+  if (!db) return undefined
   try {
     const row = db.prepare("SELECT model FROM sessions WHERE id = ?").get(id) as {
       model?: string | null
@@ -1598,15 +1610,20 @@ export function saveSessionModel(
   })
 }
 
-export function loadSessionPermissionMode(id: string, cwd?: string): string | undefined {
-  const db = open(cwd)
+export function loadSessionPermissionMode(
+  id: string,
+  cwd?: string,
+  opts?: { readOnly?: boolean },
+): string | undefined {
+  const db = opts?.readOnly ? openSessionReadOnly(cwd) : open(cwd)
+  if (!db) return undefined
   try {
     const row = db.prepare("SELECT permission_mode FROM sessions WHERE id = ?").get(id) as {
       permission_mode?: string | null
     } | null
     const val =
       typeof row?.permission_mode === "string" ? row.permission_mode.trim().toLowerCase() : ""
-    return val || undefined
+    return val === "unrestricted" || !val ? undefined : val
   } finally {
     db.close()
   }
@@ -1619,7 +1636,7 @@ export function saveSessionPermissionMode(
   opts?: { expectedEpoch?: number },
 ): void {
   const clean = permissionMode.trim().toLowerCase()
-  if (!clean) return
+  if (!clean || clean === "unrestricted") return
   withSessionRetryTxn(cwd, "saveSessionPermissionMode", (db) => {
     const existing = db.prepare("SELECT id FROM sessions WHERE id = ?").get(id) as {
       id: string
@@ -1640,6 +1657,8 @@ export function loadSession(
   opts?: {
     /** false = kembalikan marker JSON mentah (export), bukan byte gambar. */
     hydrate?: boolean
+    /** true = baca murni (peek): tak membuat DB/DDL, null bila belum ada. */
+    readOnly?: boolean
   },
 ): {
   messages: unknown[]
@@ -1647,14 +1666,21 @@ export function loadSession(
   cwd?: string
   turnCount?: number
   workMode?: "DISCUSS" | "PLAN" | "EXECUTE"
+  title?: string
+  model?: string
+  permissionMode?: string
 } | null {
-  const db = open(cwd)
+  const db = opts?.readOnly ? openSessionReadOnly(cwd) : open(cwd)
+  if (!db) return null
   try {
     const sess = db.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as {
       system: string
       cwd: string
       default_thread_id: string | null
       work_mode?: string | null
+      title?: string | null
+      model?: string | null
+      permission_mode?: string | null
     } | null
     if (!sess) {
       return null
@@ -1673,12 +1699,19 @@ export function loadSession(
     const messages = decodeMessageRows(rows, sess.cwd || cwd, opts?.hydrate !== false, refs)
     const turnCount = readSessionTurnCount(db, id)
     const workMode = parseStoredWorkMode(sess.work_mode)
+    const title = typeof sess.title === "string" ? sess.title.trim() : ""
+    const model = typeof sess.model === "string" ? sess.model.trim() : ""
+    const permission =
+      typeof sess.permission_mode === "string" ? sess.permission_mode.trim().toLowerCase() : ""
     return {
       messages,
       system: sess.system,
       cwd: sess.cwd,
       turnCount,
       ...(workMode ? { workMode } : {}),
+      ...(title ? { title } : {}),
+      ...(model ? { model } : {}),
+      ...(permission && permission !== "unrestricted" ? { permissionMode: permission } : {}),
     }
   } finally {
     db.close()
@@ -1963,7 +1996,42 @@ export interface SessionTurnRecord {
 export function listSessionTurnMetadata(
   id: string,
   cwd?: string,
+  opts?: { readOnly?: boolean },
 ): Omit<SessionTurnRecord, "beforeMessages" | "beforeMessagesPruned">[] {
+  if (opts?.readOnly) {
+    return withReadOnlyDb(
+      cwd,
+      (db) => {
+        const rows = db
+          .prepare(
+            "SELECT ordinal, run_id, prompt, status, before_seq, before_event_seq, checkpoint_id, started_at, ended_at FROM turn_ledger WHERE session_id = ? ORDER BY ordinal",
+          )
+          .all(id) as {
+          ordinal: number
+          run_id: string
+          prompt: string
+          status: SessionTurnRecord["status"]
+          before_seq: number
+          before_event_seq: number
+          checkpoint_id: string | null
+          started_at: number
+          ended_at: number | null
+        }[]
+        return rows.map((row) => ({
+          ordinal: row.ordinal,
+          runId: row.run_id,
+          prompt: row.prompt,
+          status: row.status,
+          beforeSeq: row.before_seq,
+          beforeEventSeq: row.before_event_seq,
+          checkpointId: row.checkpoint_id,
+          startedAt: row.started_at,
+          endedAt: row.ended_at,
+        }))
+      },
+      [],
+    )
+  }
   return execBusyRetryOrThrow(
     () =>
       withSessionDb(cwd, (db) => {
@@ -1998,7 +2066,50 @@ export function listSessionTurnMetadata(
   )
 }
 
-export function listSessionTurns(id: string, cwd?: string): SessionTurnRecord[] {
+export function listSessionTurns(
+  id: string,
+  cwd?: string,
+  opts?: { readOnly?: boolean },
+): SessionTurnRecord[] {
+  if (opts?.readOnly) {
+    return withReadOnlyDb(
+      cwd,
+      (db) =>
+        (
+          db.prepare("SELECT * FROM turn_ledger WHERE session_id = ? ORDER BY ordinal").all(id) as {
+            ordinal: number
+            run_id: string
+            prompt: string
+            status: SessionTurnRecord["status"]
+            before_seq: number
+            before_event_seq: number
+            before_messages: string
+            checkpoint_id: string | null
+            started_at: number
+            ended_at: number | null
+          }[]
+        ).map((row) => {
+          let parsed: unknown[] = []
+          try {
+            const p = JSON.parse(row.before_messages)
+            if (Array.isArray(p)) parsed = p
+          } catch {}
+          return {
+            ordinal: row.ordinal,
+            runId: row.run_id,
+            prompt: row.prompt,
+            status: row.status,
+            beforeSeq: row.before_seq,
+            beforeEventSeq: row.before_event_seq,
+            beforeMessages: parsed,
+            checkpointId: row.checkpoint_id,
+            startedAt: row.started_at,
+            endedAt: row.ended_at,
+          }
+        }),
+      [],
+    )
+  }
   return execBusyRetryOrThrow(
     () =>
       withSessionDb(cwd, (db) => {
@@ -2197,8 +2308,22 @@ export interface SessionUsageSummary {
  * Dipakai saat `--resume` untuk meng-seed `createUsageCollector` sehingga
  * budget token/USD dan `turnCount` tidak ter-reset ke nol saat restart.
  */
-export function loadSessionUsageSummary(id: string, cwd?: string): SessionUsageSummary {
-  const db = open(cwd)
+export function loadSessionUsageSummary(
+  id: string,
+  cwd?: string,
+  opts?: { readOnly?: boolean },
+): SessionUsageSummary {
+  const db = opts?.readOnly ? openSessionReadOnly(cwd) : open(cwd)
+  if (!db) {
+    return {
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      turnCount: 0,
+    }
+  }
   try {
     const rows = db
       .prepare("SELECT turn_idx, usage FROM turns WHERE session_id = ? ORDER BY turn_idx")
@@ -2265,6 +2390,13 @@ export interface SessionSummaryRecord {
   cwd: string
   turnCount: number
   preview: string
+  /**
+   * Ada pesan durable atau baris turn (prompt pernah dikirim). Sesi tanpa isi
+   * ini tidak boleh masuk daftar sidebar: label satu-satunya adalah hex sid.
+   * Dipisah dari `turnCount`/`preview` karena sesi legacy bisa punya histori
+   * di `messages` tanpa baris `turn_ledger` dan tanpa prompt preview.
+   */
+  hasContent: boolean
   title?: string
   pinned?: boolean
   archived?: boolean
@@ -2386,6 +2518,8 @@ export function listSessionSummaries(
             `SELECT sessions.id, sessions.created_at, sessions.updated_at, sessions.cwd,
               sessions.title, sessions.pinned, sessions.archived,
               (SELECT COUNT(*) FROM turn_ledger tl WHERE tl.session_id = sessions.id) AS turn_count,
+              (EXISTS (SELECT 1 FROM messages mx WHERE mx.session_id = sessions.id)
+                OR EXISTS (SELECT 1 FROM turn_ledger tx WHERE tx.session_id = sessions.id)) AS has_content,
               (SELECT tl.prompt FROM turn_ledger tl WHERE tl.session_id = sessions.id AND TRIM(tl.prompt) != '' ORDER BY tl.ordinal ASC LIMIT 1) AS first_prompt
              FROM sessions ${where}
              ORDER BY COALESCE(sessions.pinned, 0) DESC, COALESCE(sessions.updated_at, sessions.created_at) DESC
@@ -2400,6 +2534,7 @@ export function listSessionSummaries(
           pinned: number | null
           archived: number | null
           turn_count: number
+          has_content: number
           first_prompt: string | null
         }>
         return rows.map((r, idx) => {
@@ -2413,6 +2548,7 @@ export function listSessionSummaries(
             cwd: r.cwd,
             turnCount: Number(r.turn_count ?? 0),
             preview,
+            hasContent: Boolean(r.has_content),
             ...(cleanTitle ? { title: cleanTitle } : {}),
             ...(r.pinned ? { pinned: true } : {}),
             ...(r.archived ? { archived: true } : {}),
@@ -2473,11 +2609,16 @@ export function listSessionSummariesReadOnly(
         const firstPromptExpr = hasTurnLedger
           ? "(SELECT tl.prompt FROM turn_ledger tl WHERE tl.session_id = sessions.id AND TRIM(tl.prompt) != '' ORDER BY tl.ordinal ASC LIMIT 1)"
           : "(SELECT m.content FROM messages m WHERE m.session_id = sessions.id AND m.role = 'user' ORDER BY m.seq ASC LIMIT 1)"
+        // Sesi legacy bisa punya histori di `messages` tanpa baris turn_ledger,
+        // jadi "berisi" = pesan ATAU turn — bukan hanya preview/turnCount.
+        const hasContentExpr = hasTurnLedger
+          ? "(EXISTS (SELECT 1 FROM messages hc_m WHERE hc_m.session_id = sessions.id)\n                OR EXISTS (SELECT 1 FROM turn_ledger hc_t WHERE hc_t.session_id = sessions.id))"
+          : "EXISTS (SELECT 1 FROM messages hc_m WHERE hc_m.session_id = sessions.id)"
         const rows = db
           .prepare(
             `SELECT sessions.id, sessions.created_at, sessions.updated_at, sessions.cwd,
               ${titleExpr} AS title, ${pinnedExpr} AS pinned, ${archivedExpr} AS archived,
-              ${turnCountExpr} AS turn_count, ${firstPromptExpr} AS first_prompt
+              ${turnCountExpr} AS turn_count, ${hasContentExpr} AS has_content, ${firstPromptExpr} AS first_prompt
              FROM sessions ${where}
              ORDER BY COALESCE(${pinnedExpr}, 0) DESC, COALESCE(sessions.updated_at, sessions.created_at) DESC
              LIMIT 60`,
@@ -2491,6 +2632,7 @@ export function listSessionSummariesReadOnly(
           pinned: number | null
           archived: number | null
           turn_count: number
+          has_content: number
           first_prompt: string | null
         }>
         return rows.map((r, idx) => {
@@ -2504,6 +2646,7 @@ export function listSessionSummariesReadOnly(
             cwd: r.cwd,
             turnCount: Number(r.turn_count ?? 0),
             preview,
+            hasContent: Boolean(r.has_content),
             ...(cleanTitle ? { title: cleanTitle } : {}),
             ...(r.pinned ? { pinned: true } : {}),
             ...(r.archived ? { archived: true } : {}),
@@ -2555,12 +2698,29 @@ export function listSessions(
  * resolusi yang dipakai `saveSession`, jadi meta yang dibaca proyeksi
  * dan meta yang ditulis lifecycle tak bisa berbeda domain.
  */
-function withReadOnlyDb<T>(cwd: string | undefined, fn: (db: Database) => T, fallback: T): T {
+/**
+ * Buka handle SQLite baca-murni untuk jalur proyeksi (peek Desktop/CLI).
+ *
+ * Beda dengan `open()`, helper ini TIDAK membuat berkas, WAL, atau DDL saat DB
+ * belum ada — membaca sesi tidak boleh meninggalkan `.minicode/` di workspace
+ * baru. `null` berarti "belum ada data", bukan error.
+ */
+export function openSessionReadOnly(cwd?: string): Database | null {
   const p = dbPath(cwd)
-  if (!existsSync(p)) return fallback
+  if (!existsSync(p)) return null
+  try {
+    return new Database(p, { readonly: true })
+  } catch {
+    return null
+  }
+}
+
+function withReadOnlyDb<T>(cwd: string | undefined, fn: (db: Database) => T, fallback: T): T {
+  if (!existsSync(dbPath(cwd))) return fallback
   try {
     const res = withBusyRetrySync(() => {
-      const db = new Database(p, { readonly: true })
+      const db = openSessionReadOnly(cwd)
+      if (!db) return fallback
       try {
         try {
           db.exec(`PRAGMA busy_timeout=${LIMITS.SQLITE_BUSY_TIMEOUT_MS}`)

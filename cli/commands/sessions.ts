@@ -171,13 +171,19 @@ export async function handleSessions(
   } else if (sub === "purge") {
     const cwdArg = getArg("--cwd")
     const localPath = resolve(cwdArg ?? process.cwd(), ".minicode", "sessions.db")
-    const dbPath = existsSync(localPath)
-      ? localPath
-      : (() => {
-          const g = join(homeDir(), ".minicode")
-          mkdirSync(g, { recursive: true })
-          return join(g, "sessions.db")
-        })()
+    let dbPath: string
+    if (existsSync(localPath)) {
+      dbPath = localPath
+    } else {
+      // Fallback ke DB global harus terlihat: user di repo tanpa .minicode
+      // bisa mengira memurge sesi lokal, padahal menghapus sesi global.
+      const g = join(homeDir(), ".minicode")
+      mkdirSync(g, { recursive: true })
+      dbPath = join(g, "sessions.db")
+      process.stderr.write(
+        `[warn] no local sessions.db at ${localPath}; purging global ${dbPath}\n`,
+      )
+    }
     const db = new Database(dbPath)
     try {
       try {

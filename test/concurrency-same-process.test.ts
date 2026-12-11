@@ -377,6 +377,13 @@ test("§24 undo+redo konkuren: hasil valid (salah satu urutan penuh)", async () 
 
 test("§21 8 tulis + 8 baca konkuren: semua parse, final lengkap", async () => {
   const dir = tmpRoot()
+  // Hermetic: saveProvider menyimpan apiKey ke keystore OS. Tanpa isolasi
+  // MINICODE_HOME, test ini menyentuh store global user (lock lintas proses,
+  // powershell DPAPI) — rapuh di mesin dev dan bisa gagal karena lock basi.
+  const prevHome = process.env.MINICODE_HOME
+  const prevDisable = process.env.MINICODE_KEYSTORE_DISABLE
+  process.env.MINICODE_HOME = dir
+  process.env.MINICODE_KEYSTORE_DISABLE = "1" // backend plain, deterministik
   try {
     const { mkdirSync: mk } = await import("node:fs")
     mk(join(dir, ".minicode"), { recursive: true })
@@ -393,6 +400,10 @@ test("§21 8 tulis + 8 baca konkuren: semua parse, final lengkap", async () => {
     const final = await loadConfig(dir, { allowLocal: true })
     for (let i = 0; i < 8; i++) expect(final.providers.some((p) => p.id === `cp${i}`)).toBe(true)
   } finally {
+    if (prevHome === undefined) delete process.env.MINICODE_HOME
+    else process.env.MINICODE_HOME = prevHome
+    if (prevDisable === undefined) delete process.env.MINICODE_KEYSTORE_DISABLE
+    else process.env.MINICODE_KEYSTORE_DISABLE = prevDisable
     cleanup(dir)
   }
 })

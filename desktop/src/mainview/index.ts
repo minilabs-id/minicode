@@ -18,7 +18,6 @@ import type {
   DesktopSessionListDto,
   DesktopSessionStateDto,
   DesktopUpdateStatusDto,
-  DesktopWorkMode,
   DesktopWorkspaceMetaDto,
   MinicodeDesktopRPC,
 } from "../shared/rpc.ts"
@@ -32,7 +31,6 @@ import {
   clampSidebarWidth,
   computeDraggedSidebarWidth,
   computeKeyboardSidebarWidth,
-  countArchivedSessions,
   deriveProviderIdFromBaseUrl,
   FOOTER_HIDE_ORDER,
   formatCompactCategoryLabel,
@@ -44,13 +42,17 @@ import {
   formatProviderDisplayName,
   groupSidebarSessions,
   groupSubagentHierarchy,
-  isSidebarNarrowViewport,
+  hasSidebarSessionContent,
   listArchivedSidebarSessions,
+  shouldShowHostedSidebarSession,
+  resolveSidebarAutoOpen,
+  sidebarAutoZone,
   resolveRunningBannerView,
   resolveSidebarSessionTitle,
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
+  type SidebarAutoZone,
   type DesktopStatusNotice,
   type DesktopStatusNoticeTone,
   type SidebarSessionInput,
@@ -100,6 +102,8 @@ let pasteBlocks: PasteBlock[] = []
 let attachedFiles: DesktopAttachmentSelectionDto[] = []
 let promptHistory: string[] = []
 let historyCursor = -1
+// Draft yang belum dikirim, disimpan saat mulai menelusuri riwayat.
+let savedPromptDraft = ""
 let draftUndoStack: string[] = []
 let lastEscAt = 0
 let toastTimer: ReturnType<typeof setTimeout> | null = null
@@ -114,8 +118,8 @@ let activeModal:
 let cachedMeta: DesktopWorkspaceMetaDto | null = null
 let cachedSessions: DesktopSessionListDto | null = null
 let cachedRecentWorkspaces: DesktopRecentWorkspaceDto[] = []
+let cachedHiddenProjects: string[] = []
 let daemonActionPending = false
-let workModeBeforeUnrestricted: DesktopWorkMode | null = null
 let projectPickerOpen = false
 let expectedSwitchSid: string | null = null
 let switchingSessionDepth = 0
@@ -163,6 +167,9 @@ let liveRenderScheduled = false
 let pendingLiveScroll = false
 let footerReflowScheduled = false
 let lastSendStopMode = ""
+let lastSendStopDisabled = false
+let submitPending = false
+let modeToggleInFlight = false
 let lastSidebarSig = ""
 let lastFooterSig = ""
 let desktopAppVersion = ""
@@ -172,6 +179,10 @@ let lastStopAttemptAt = 0
 let stopRequestInFlight = false
 let submitInFlightSid = ""
 let pendingStopAfterSubmitSid = ""
+let pendingStopRetryTimer: ReturnType<typeof setTimeout> | null = null
+/** Retry submit ambigu memakai key yang sama agar daemon tidak menduplikasi turn. */
+let lastAmbiguousSubmit: { sid: string; prompt: string; key: string; at: number } | null = null
+const AMBIGUOUS_SUBMIT_TTL_MS = 10 * 60_000
 const TRANSCRIPT_INITIAL_WINDOW = 14
 const TRANSCRIPT_LOAD_STEP = 14
 let visibleTurnsLimit = TRANSCRIPT_INITIAL_WINDOW
@@ -190,7 +201,6 @@ const elLayout = $<HTMLElement>("layout")
 const elSidebar = $<HTMLElement>("sidebar")
 const elSidebarUpdate = $<HTMLButtonElement>("sb-update")
 const elSidebarUpdateLabel = $<HTMLElement>("sb-update-label")
-const elSidebarBackdrop = $<HTMLElement>("sidebar-backdrop")
 const elSidebarHeadLabel = $<HTMLElement>("sb-head-label")
 const elSidebarAddProject = $<HTMLButtonElement>("sb-add-project")
 const elSidebarSearchToggle = $<HTMLButtonElement>("sb-search-toggle")
@@ -334,6 +344,7 @@ function openConfirmModal(opts: {
 
 const STORAGE_SIDEBAR_WIDTH = "minicode.desktop.sidebarWidth"
 const STORAGE_SIDEBAR_OPEN = "minicode.desktop.sidebarOpen"
+const STORAGE_SIDEBAR_AUTO = "minicode.desktop.sidebarAuto"
 let transcriptAnnouncementSid = ""
 let pendingTranscriptAnnouncementTurnKey: string | null = null
 
@@ -430,11 +441,23 @@ function saveSidebarOpen(open: boolean): void {
   } catch {}
 }
 
+function loadSidebarAuto(): boolean {
+  try {
+    // Default ON: perilaku otomatis adalah bawaan Desktop.
+    return localStorage.getItem(STORAGE_SIDEBAR_AUTO) !== "false"
+  } catch {
+    return true
+  }
+}
+
 let sidebarWidth = loadSidebarWidth()
-let sidebarOpenDesktop = loadSidebarOpen()
-let sidebarDrawerOpen = false
+// Satu state buka untuk mode docked maupun drawer: pilihan pengguna bertahan
+// saat jendela melewati ambang sempit (mis. snap separuh layar).
+let sidebarOpen = loadSidebarOpen()
+let sidebarAuto = loadSidebarAuto()
+let sidebarManualZone: SidebarAutoZone | null = null
+let lastAutoOpen = sidebarOpen
 let sidebarResizeActive = false
-let wasNarrowMode = isSidebarNarrowViewport(window.innerWidth)
 let sidebarSearchQuery = ""
 let sidebarSearchOpen = false
 
@@ -646,6 +669,8 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
           renderSettingsPane("workspace", true)
         }
         if (wasRunning && (!info.alive || !info.connected)) {
+          // Event terminal tidak akan datang saat putus; pulihkan prompt dari jalur status.
+          recoverPromptsAfterDaemonLoss()
           renderTranscript(false)
           syncTurnTimer()
         }
@@ -654,6 +679,16 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
         renderRuntimeDialogs()
         if (!info.alive && info.reason && info.reason !== "desktop-user") {
           toastError(info.reason, tr("Koneksi daemon terputus", "Daemon connection closed"))
+        }
+        if (info.reconnectExhausted) {
+          showToast(
+            tr(
+              "Sambungan otomatis ke daemon berhenti. Buka ulang sesi atau mulai ulang daemon untuk menyambung lagi.",
+              "Automatic daemon reconnection stopped. Reopen the session or restart the daemon to reconnect.",
+            ),
+            6_000,
+            "warn",
+          )
         }
       },
       windowState: ({ maximized }) => {
@@ -1338,8 +1373,14 @@ function renderSendStopBtn(): void {
   const running = state.live?.runState.status === "RUNNING"
   const hasDraft = elComposer.value.trim().length > 0 || attachedFiles.length > 0
   const mode = running && !hasDraft ? "stop" : running && hasDraft ? "steer" : "send"
-  if (mode === lastSendStopMode) return
+  // Tombol kirim kosong tidak boleh tampak aktif; saat RPC berjalan tombol
+  // juga dikunci agar klik ganda tidak mengirim dua prompt (UDSK-5).
+  const disabled = mode === "send" && (!hasDraft || submitPending)
+  if (mode === lastSendStopMode && disabled === lastSendStopDisabled) return
   lastSendStopMode = mode
+  lastSendStopDisabled = disabled
+  btn.disabled = disabled
+  btn.setAttribute("aria-busy", submitPending ? "true" : "false")
   if (mode === "stop") {
     btn.innerHTML = biIcon("stop-fill")
     btn.title = tr("Hentikan run (Esc)", "Stop run (Esc)")
@@ -1351,9 +1392,14 @@ function renderSendStopBtn(): void {
     btn.setAttribute("aria-label", tr("Arahkan langkah berikutnya", "Steer next step"))
     btn.classList.remove("stop")
   } else {
-    btn.innerHTML = biIcon("play-fill")
-    btn.title = tr("Kirim pesan (Enter)", "Send message (Enter)")
-    btn.setAttribute("aria-label", tr("Kirim pesan", "Send message"))
+    btn.innerHTML = submitPending ? biIcon("hourglass-split") : biIcon("play-fill")
+    btn.title = submitPending
+      ? tr("Mengirim pesan…", "Sending message…")
+      : hasDraft
+        ? tr("Kirim pesan (Enter)", "Send message (Enter)")
+        : tr("Tulis pesan dulu", "Write a message first")
+    if (submitPending) btn.setAttribute("aria-label", tr("Mengirim pesan", "Sending message"))
+    else btn.setAttribute("aria-label", tr("Kirim pesan", "Send message"))
     btn.classList.remove("stop")
   }
 }
@@ -1363,6 +1409,27 @@ function setCachedInnerHtml(key: string, el: HTMLElement, html: string): boolean
   footerHtmlCache.set(key, html)
   el.innerHTML = html
   return true
+}
+
+function permissionModeLabel(pm: string): string {
+  switch (pm) {
+    case "auto":
+      return tr("Otomatis", "Auto")
+    case "ask":
+      return tr("Tanya", "Ask")
+    case "unrestricted":
+      return tr("Bebas", "Unrestricted")
+    case "readonly":
+      return tr("Hanya baca", "Read-only")
+    case "plan":
+      return tr("Rencana", "Plan")
+    case "allow-all":
+      return tr("Semua", "Allow all")
+    case "allowlist":
+      return tr("Daftar izin", "Allowlist")
+    default:
+      return pm || "auto"
+  }
 }
 
 function renderFooter(): void {
@@ -1377,7 +1444,10 @@ function renderFooter(): void {
   const fWm = $("f-workmode")
   const workModeLabel = wm === "BUILD" ? tr("Bangun", "Build") : tr("Diskusi", "Discuss")
   setCachedInnerHtml("f-workmode", fWm, `${biIcon(wm === "BUILD" ? "code" : "chat-right")}<span>${workModeLabel}</span>`)
-  fWm.title = tr("Ganti mode kerja (Tab)", "Switch work mode (Tab)")
+  fWm.title = tr(
+    "Ganti mode kerja (Tab saat composer kosong)",
+    "Switch work mode (Tab when composer is empty)",
+  )
   fWm.setAttribute("aria-label", tr(`Mode kerja: ${workModeLabel}`, `Work mode: ${workModeLabel}`))
   fWm.classList.toggle("build", wm === "BUILD")
 
@@ -1424,7 +1494,7 @@ function renderFooter(): void {
   fContext.setAttribute("aria-label", contextLabel)
 
   const pm = state.live?.permissionMode ?? "auto"
-  const pmLabel = pm === "auto" ? tr("Otomatis", "Auto") : pm === "ask" ? tr("Tanya", "Ask") : tr("Bebas", "Unrestricted")
+  const pmLabel = permissionModeLabel(pm)
   const fPermissionMode = $("f-permmode")
   setCachedInnerHtml("f-permmode", fPermissionMode, escapeHtml(pmLabel))
   fPermissionMode.title = tr("Ganti mode akses alat (Shift+Tab)", "Change tool access mode (Shift+Tab)")
@@ -1468,10 +1538,6 @@ async function invokeWindowAction(
   }
 }
 
-function isNarrowSidebarMode(): boolean {
-  return isSidebarNarrowViewport(window.innerWidth)
-}
-
 function applySidebarWidth(width: number): void {
   const clamped = clampSidebarWidth(width, window.innerWidth)
   elSidebar.style.setProperty("--sidebar-width", `${clamped}px`)
@@ -1479,22 +1545,39 @@ function applySidebarWidth(width: number): void {
   elSidebarResizer.setAttribute("aria-valuemax", String(clampSidebarWidth(SIDEBAR_MAX_WIDTH, window.innerWidth)))
 }
 
+function currentScreenWidth(): number {
+  const width = window.screen?.availWidth ?? 0
+  return Number.isFinite(width) && width > 0 ? width : window.innerWidth
+}
+
+/** Terapkan kebijakan sidebar otomatis; dipanggil dari resize, boot, dan akhir drag. */
+function syncSidebarAutoLayout(): boolean {
+  if (!sidebarAuto || sidebarResizeActive) return false
+  const width = window.innerWidth
+  if (!Number.isFinite(width) || width <= 0) return false
+  const next = resolveSidebarAutoOpen({
+    windowWidth: width,
+    screenWidth: currentScreenWidth(),
+    currentOpen: sidebarOpen,
+    manualZone: sidebarManualZone,
+    lastAutoOpen,
+  })
+  sidebarManualZone = next.manualZone
+  lastAutoOpen = next.lastAutoOpen
+  if (sidebarOpen === next.open) return false
+  sidebarOpen = next.open
+  saveSidebarOpen(sidebarOpen)
+  return true
+}
+
 function syncSidebarLayout(): void {
-  const narrow = isNarrowSidebarMode()
-  if (narrow && !wasNarrowMode) {
-    // Saat jendela menyempit ke mode overlay, mulai dalam keadaan tertutup agar ruang chat utuh.
-    sidebarDrawerOpen = false
-  }
-  wasNarrowMode = narrow
-  elLayout.classList.toggle("sidebar-narrow", narrow)
-  if (!narrow && !sidebarResizeActive) {
+  if (!sidebarResizeActive) {
     applySidebarWidth(sidebarWidth)
   }
 
-  const expanded = narrow ? sidebarDrawerOpen : sidebarOpenDesktop
+  const expanded = sidebarOpen
   const isEn = state.lang === "en"
   elSidebar.classList.toggle("collapsed", !expanded)
-  setSmoothVisible(elSidebarBackdrop, narrow && expanded, 200)
   elSidebarToggle.title = expanded
     ? isEn
       ? "Hide sidebar (Ctrl+B)"
@@ -1515,7 +1598,8 @@ function syncSidebarLayout(): void {
   elSidebarToggle.setAttribute("aria-expanded", String(expanded))
   const toggleIcon = elSidebarToggle.querySelector(".bi-icon")
   if (toggleIcon) {
-    toggleIcon.className = `bi bi-icon ${expanded ? "bi-chevron-left" : "bi-chevron-right"}`
+    // Ikon panel (bukan panah) agar tombol terbaca sebagai kontrol sidebar.
+    toggleIcon.className = "bi bi-icon bi-layout-sidebar"
   }
   elTbNewSession.classList.toggle("hidden", expanded)
   if (typeof requestAnimationFrame !== "undefined") {
@@ -1524,12 +1608,18 @@ function syncSidebarLayout(): void {
 }
 
 function toggleSidebar(force?: boolean): void {
-  if (isNarrowSidebarMode()) {
-    sidebarDrawerOpen = force ?? !sidebarDrawerOpen
-  } else {
-    sidebarOpenDesktop = force ?? !sidebarOpenDesktop
-    saveSidebarOpen(sidebarOpenDesktop)
+  // Satu state buka yang persisten; sidebar selalu docked sehingga toggle
+  // berlaku sama saat jendela penuh maupun separuh.
+  sidebarOpen = force ?? !sidebarOpen
+  if (sidebarAuto) {
+    const width = window.innerWidth
+    if (Number.isFinite(width) && width > 0) {
+      sidebarManualZone = sidebarAutoZone(width, currentScreenWidth())
+    }
+    // Manual mengalahkan auto hanya di zona ini; pindah zona = auto kembali.
+    lastAutoOpen = sidebarOpen
   }
+  saveSidebarOpen(sidebarOpen)
   syncSidebarLayout()
 }
 
@@ -1611,10 +1701,6 @@ async function openWorkspaceProject(
     renderRuntimeDialogs()
     if (!dto.meta) void refreshWorkspaceMeta()
     if (!dto.sessions) void refreshSidebarSessions()
-    if (isNarrowSidebarMode()) {
-      sidebarDrawerOpen = false
-      syncSidebarLayout()
-    }
     if (dto.noProvider) {
       showToast(
         tr(
@@ -1827,9 +1913,17 @@ function renderSidebarSessionsList(): void {
   const bySid = new Map<string, SidebarSessionInput>()
 
   for (const s of cachedSessions?.stored ?? []) {
-    const hasPrompt = (s.turnCount ?? 0) > 0 || Boolean(s.preview?.trim())
+    const hasPrompt = hasSidebarSessionContent({
+      title: s.title,
+      preview: s.preview,
+      turnCount: s.turnCount,
+      hasContent: s.hasContent,
+      running: Boolean(s.activeOwner?.running),
+    })
     const cliAlive = Boolean(s.activeOwner?.alive && s.activeOwner.source === "cli")
-    if (!hasPrompt && !cliAlive && !(s.sid === curSid && currentHasPrompt)) continue
+    // Sesi kosong tidak pernah masuk daftar, termasuk yang sedang dipegang CLI:
+    // barisnya hanya akan tampil dengan hex sid sebagai judul.
+    if (!hasPrompt && !(s.sid === curSid && currentHasPrompt)) continue
     const h = hostedBySid.get(s.sid)
     const isCur = s.sid === curSid
     const daemonRunning =
@@ -1850,6 +1944,7 @@ function renderSidebarSessionsList(): void {
       ...(s.pinned ? { pinned: true } : {}),
       ...(s.archived ? { archived: true } : {}),
       turnCount: s.turnCount,
+      ...(s.hasContent ? { hasContent: true } : {}),
       running,
       ...(cliAlive ? { ownerSource: "cli" as const } : {}),
     })
@@ -1857,7 +1952,15 @@ function renderSidebarSessionsList(): void {
 
   for (const h of hostedBySid.values()) {
     if (bySid.has(h.sid)) continue
-    if (h.sid === curSid && !currentHasPrompt) continue
+    if (
+      !shouldShowHostedSidebarSession({
+        sid: h.sid,
+        currentSid: curSid,
+        currentHasPrompt,
+        runStatus: h.runStatus,
+      })
+    )
+      continue
     const running = h.sid === curSid ? isCurRunning : h.runStatus === "RUNNING"
     if (running && h.sid !== curSid) hasOtherRunning = true
     bySid.set(h.sid, {
@@ -1865,6 +1968,9 @@ function renderSidebarSessionsList(): void {
       updatedAt: Date.now(),
       cwd: state.live?.cwd ?? "",
       ...(h.sid === curSid && state.live?.title ? { title: state.live.title } : {}),
+      // Hosted yang lolos guard punya run aktif atau prompt; jangan sampai
+      // filter format membuang baris running yang belum sempat dipersist.
+      hasContent: true,
       running,
     })
   }
@@ -1888,6 +1994,7 @@ function renderSidebarSessionsList(): void {
         ...(state.live?.title ? { title: state.live.title } : {}),
         preview: livePreview,
         turnCount: Math.max(state.turns.length, state.durableTurns.length),
+        hasContent: true,
         running: isCurRunning,
       })
     }
@@ -1896,24 +2003,37 @@ function renderSidebarSessionsList(): void {
   syncBackgroundSessionPoll(hasOtherRunning || hasExternalCliActive || state.readOnlyWatch !== null)
 
   const allValues = [...bySid.values()]
-  const archivedCount = countArchivedSessions(allValues)
   const hasSearch = sidebarSearchQuery.trim().length > 0
   const liveFallback = state.turns[0]?.userPrompt ?? state.durableTurns[0]?.prompt
   // Proyek aktif dan recent workspace tetap ditampilkan walau belum memiliki sesi.
   const knownWorkspaces: string[] = []
   if (state.live?.cwd) knownWorkspaces.push(state.live.cwd)
   for (const rw of cachedRecentWorkspaces) {
-    if (rw.cwd) knownWorkspaces.push(rw.cwd)
+    if (!rw.cwd) continue
+    if (state.live?.cwd && sameWorkspaceCwd(rw.cwd, state.live.cwd)) {
+      knownWorkspaces.push(rw.cwd)
+      continue
+    }
+    if (cachedHiddenProjects.some((p) => sameWorkspaceCwd(p, rw.cwd))) continue
+    knownWorkspaces.push(rw.cwd)
   }
   const groups = groupSidebarSessions(allValues, sidebarSearchQuery, Date.now(), {
     includeArchived: hasSearch,
     lang: state.lang,
     currentCwd: state.live?.cwd,
     ...(hasSearch ? {} : { knownWorkspaces }),
+    hiddenWorkspaces: cachedHiddenProjects,
   })
   const archivedItems = !hasSearch
-    ? listArchivedSidebarSessions(allValues, { lang: state.lang, currentCwd: state.live?.cwd })
+    ? listArchivedSidebarSessions(allValues, {
+        lang: state.lang,
+        currentCwd: state.live?.cwd,
+        hiddenWorkspaces: cachedHiddenProjects,
+      })
     : []
+  // Hitung dari daftar yang sudah difilter agar badge arsip tidak menghitung
+  // sesi milik proyek yang disembunyikan.
+  const archivedCount = archivedItems.length
   const nextSig = groups
     .map(
       (g) =>
@@ -1933,7 +2053,7 @@ function renderSidebarSessionsList(): void {
         )
         .join(",")
     : ""
-  const fullSig = `${state.lang}:${hasSearch ? "q" : showArchivedSessions ? "A" : "a"}:${sidebarSearchOpen ? "s" : "h"}:${archivedCount}:${nextSig}#${archivedSig}`
+  const fullSig = `${state.lang}:${hasSearch ? "q" : showArchivedSessions ? "A" : "a"}:${sidebarSearchOpen ? "s" : "h"}:${archivedCount}:${cachedHiddenProjects.join("|")}:${nextSig}#${archivedSig}`
   elSidebarHeadLabel.textContent = tr("Proyek", "Projects")
   if (fullSig === lastSidebarSig) return
   lastSidebarSig = fullSig
@@ -1951,7 +2071,6 @@ function renderSidebarSessionsList(): void {
     const active = s.sid === curSid
     const actionPending = pendingSidebarActionSids.has(s.sid)
     const title = resolveSidebarSessionTitle({
-      sid: s.sid,
       title: s.title,
       preview: s.preview,
       fallbackPrompt: active ? liveFallback : undefined,
@@ -2070,15 +2189,18 @@ function applySessionSnapshot(dto: DesktopSessionStateDto, mergePromptHistory = 
       sidebarPrefChanged = true
     }
     if (!hasLocalSidebarOpen && typeof dto.uiPrefs.sidebarOpen === "boolean") {
-      sidebarOpenDesktop = dto.uiPrefs.sidebarOpen
+      sidebarOpen = dto.uiPrefs.sidebarOpen
       hasLocalSidebarOpen = true
       try {
-        localStorage.setItem(STORAGE_SIDEBAR_OPEN, sidebarOpenDesktop ? "true" : "false")
+        localStorage.setItem(STORAGE_SIDEBAR_OPEN, sidebarOpen ? "true" : "false")
       } catch {}
       sidebarPrefChanged = true
     }
     if (sidebarPrefChanged) {
       applySidebarWidth(sidebarWidth)
+      // Pref tersimpan bisa berasal dari lebar lama; auto tetap yang menentukan
+      // state akhir pada lebar jendela saat ini.
+      syncSidebarAutoLayout()
       syncSidebarLayout()
     }
   }
@@ -2088,6 +2210,7 @@ function applySessionSnapshot(dto: DesktopSessionStateDto, mergePromptHistory = 
   if (dto.meta) cachedMeta = dto.meta
   if (dto.sessions) cachedSessions = dto.sessions
   if (Array.isArray(dto.recentWorkspaces)) cachedRecentWorkspaces = dto.recentWorkspaces
+  if (Array.isArray(dto.hiddenProjects)) cachedHiddenProjects = dto.hiddenProjects
   lastStopAttemptSid = ""
   lastStopAttemptAt = 0
   const basePromptSeed = Array.isArray(dto.promptHistory)
@@ -2143,10 +2266,6 @@ async function openSessionFromSidebar(sid: string, targetCwd?: string, forceRelo
       }
     }
   }
-  if (isNarrowSidebarMode()) {
-    sidebarDrawerOpen = false
-    syncSidebarLayout()
-  }
   elComposer.focus()
 }
 
@@ -2171,10 +2290,6 @@ async function pickAndOpenWorkspaceFolder(): Promise<void> {
     renderRuntimeDialogs()
     if (!res.state.meta) void refreshWorkspaceMeta()
     if (!res.state.sessions) void refreshSidebarSessions()
-    if (isNarrowSidebarMode()) {
-      sidebarDrawerOpen = false
-      syncSidebarLayout()
-    }
     if (res.state.noProvider) {
       showToast(
         tr(
@@ -2204,7 +2319,7 @@ function layoutResponsiveFooter(): void {
   for (const id of FOOTER_HIDE_ORDER) {
     document.getElementById(id)?.classList.remove("f-hidden-item")
   }
-  elFooter.classList.remove("f-compact-model")
+  elFooter.classList.remove("f-compact-model", "f-overflow")
 
   if (elFooter.scrollWidth <= avail + 1) return
 
@@ -2216,6 +2331,8 @@ function layoutResponsiveFooter(): void {
     document.getElementById(id)?.classList.add("f-hidden-item")
     if (elFooter.scrollWidth <= avail + 1) break
   }
+  // Fallback terlihat: jangan biarkan sisa konten terpotong seolah-olah utuh.
+  if (elFooter.scrollWidth > avail + 1) elFooter.classList.add("f-overflow")
 }
 
 function renderAttachments(): void {
@@ -2973,6 +3090,111 @@ function setFailureBannerFromError(
   renderFailureBanner()
 }
 
+function newSubmitIdempotencyKey(): string {
+  const c: Crypto | undefined = globalThis.crypto
+  if (c && typeof c.randomUUID === "function") return c.randomUUID()
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+}
+
+/**
+ * Key submit per logical kirim; retry submit ambigu (respons jaringan hilang) dengan
+ * sid+prompt identik memakai ulang key yang sama sehingga daemon menolak duplikat turn.
+ */
+function submitIdempotencyKeyFor(sid: string, prompt: string): string {
+  if (
+    lastAmbiguousSubmit &&
+    lastAmbiguousSubmit.sid === sid &&
+    lastAmbiguousSubmit.prompt === prompt &&
+    Date.now() - lastAmbiguousSubmit.at <= AMBIGUOUS_SUBMIT_TTL_MS
+  ) {
+    return lastAmbiguousSubmit.key
+  }
+  lastAmbiguousSubmit = null
+  return newSubmitIdempotencyKey()
+}
+
+const PENDING_STOP_FLUSH_MS = 400
+const PENDING_STOP_TTL_MS = 15_000
+
+function clearPendingStopRetry(): void {
+  if (pendingStopRetryTimer) {
+    clearTimeout(pendingStopRetryTimer)
+    pendingStopRetryTimer = null
+  }
+}
+
+/**
+ * Stop yang diminta saat submit masih in-flight tidak dibuang: dicoba ulang sampai
+ * run terlihat RUNNING, run berakhir, atau TTL habis (dengan peringatan ke user).
+ */
+function schedulePendingStopFlush(sid: string): void {
+  clearPendingStopRetry()
+  const deadline = Date.now() + PENDING_STOP_TTL_MS
+  const tick = (): void => {
+    pendingStopRetryTimer = null
+    if (pendingStopAfterSubmitSid !== sid) return
+    const live = state.live
+    if (live?.sid === sid && live.runState.status === "RUNNING") {
+      pendingStopAfterSubmitSid = ""
+      void requestStopActiveRun()
+      return
+    }
+    if (
+      live?.sid === sid &&
+      (live.runState.status === "COMPLETED" ||
+        live.runState.status === "FAILED" ||
+        live.runState.status === "INTERRUPTED")
+    ) {
+      // Run berakhir cepat; stop tidak lagi diperlukan.
+      pendingStopAfterSubmitSid = ""
+      return
+    }
+    if (Date.now() >= deadline) {
+      pendingStopAfterSubmitSid = ""
+      showToast(
+        tr("Stop tidak terkirim — tidak ada proses berjalan di sesi ini", "Stop was not sent — no running process in this session"),
+        3_000,
+        "warn",
+      )
+      return
+    }
+    pendingStopRetryTimer = setTimeout(tick, PENDING_STOP_FLUSH_MS)
+    pendingStopRetryTimer.unref?.()
+  }
+  pendingStopRetryTimer = setTimeout(tick, PENDING_STOP_FLUSH_MS)
+  pendingStopRetryTimer.unref?.()
+}
+
+/** Daemon putus di tengah turn: event terminal tak akan datang, pulihkan prompt dari jalur status. */
+function recoverPromptsAfterDaemonLoss(): void {
+  if (!state.live) return
+  for (let i = state.turns.length - 1; i >= 0; i--) {
+    const turn = state.turns[i]!
+    const recovery = promptRecoveries.get(turn)
+    if (!recovery || recovery.restored) continue
+    const prompts = [recovery.prompt, ...recovery.steers.map((item) => item.prompt)].filter(
+      (value) => value.trim().length > 0,
+    )
+    const prompt = prompts.join("\n\n") || turn.userPrompt.trim()
+    if (!prompt && recovery.attachments.length === 0) continue
+    recovery.restored = true
+    restorePromptToComposer(prompt, recovery.attachments)
+    turn.promptRestored = true
+    // Turn tanpa visible work tidak ditumpuk di transkrip; banner memberi jalur retry.
+    if (!turnHasVisibleWork(turn)) removeTurnById(state, turn.turnId)
+    state.failureBanner = {
+      message: tr(
+        "Koneksi daemon terputus saat proses berjalan. Prompt dikembalikan; kirim ulang aman dari duplikat turn.",
+        "Daemon connection dropped mid-run. Your prompt was restored; resending is safe from duplicate turns.",
+      ),
+      ...(prompt ? { prompt } : {}),
+      canRetry: true,
+    }
+    renderFailureBanner()
+    return
+  }
+}
+
 function recoverPromptAfterTerminalTurn(type: string, turnId: number): void {
   const turn = state.turns.find((item) => item.turnId === turnId)
   if (!turn) return
@@ -3020,11 +3242,15 @@ async function submitDirectPromptText(text: string): Promise<void> {
   renderTranscript(true)
   renderSidebarSessionsList()
   renderSendStopBtn()
+  const directSubmitSid = state.live.sid
+  const directIdemKey = submitIdempotencyKeyFor(directSubmitSid, raw)
   try {
     const res = await rpc.request.submitPrompt({
-      sid: state.live.sid,
+      sid: directSubmitSid,
       prompt: raw,
+      idempotencyKey: directIdemKey,
     })
+    if (lastAmbiguousSubmit?.key === directIdemKey) lastAmbiguousSubmit = null
     if (!res.ok) {
       if (optimisticTurn.optimistic) dropOptimisticUserTurn(state)
       renderTranscript(false)
@@ -3038,6 +3264,8 @@ async function submitDirectPromptText(text: string): Promise<void> {
       showToast(res.mentionNotes.join(" · "))
     }
   } catch (e) {
+    // Ambigu: daemon mungkin sudah accept; simpan key agar retry tidak menduplikasi turn.
+    lastAmbiguousSubmit = { sid: directSubmitSid, prompt: raw, key: directIdemKey, at: Date.now() }
     if (optimisticTurn.optimistic) dropOptimisticUserTurn(state)
     renderTranscript(false)
     renderSidebarSessionsList()
@@ -3049,6 +3277,7 @@ async function submitDirectPromptText(text: string): Promise<void> {
 }
 
 async function submitComposer(): Promise<void> {
+  if (submitPending) return
   if (state.readOnlyWatch) {
     showToast(
       tr(
@@ -3060,7 +3289,19 @@ async function submitComposer(): Promise<void> {
     return
   }
   const raw = expandPasteTokens(elComposer.value).trim()
-  if (!raw && attachedFiles.length === 0) return
+  if (!raw && attachedFiles.length === 0) {
+    showToast(
+      state.live?.runState.status === "RUNNING"
+        ? tr(
+            "Ketik pesan untuk mengarahkan langkah berikutnya",
+            "Type a message to steer the next step",
+          )
+        : tr("Tulis pesan dulu sebelum mengirim", "Write a message before sending"),
+      1_800,
+      "warn",
+    )
+    return
+  }
 
   if (!state.live?.sid) {
     if (lastBootHadNoProvider) {
@@ -3127,7 +3368,7 @@ async function submitComposer(): Promise<void> {
                 "Steer queued (attachments kept for the next turn)",
               )
             : tr("Steer disisipkan ke step berikutnya", "Steer queued for the next step")
-          : tr("Gagal menyisipkan steer", "Failed to queue steer"),
+          : (res.refusal ?? tr("Gagal menyisipkan steer", "Failed to queue steer")),
       )
     } catch (e) {
       if (recovery) {
@@ -3167,15 +3408,23 @@ async function submitComposer(): Promise<void> {
   renderSendStopBtn()
 
   submitInFlightSid = submitSid
+  submitPending = true
+  renderSendStopBtn()
+  const idemKey = submitIdempotencyKeyFor(submitSid, raw)
   try {
     const res = await rpc.request.submitPrompt({
       sid: submitSid,
       prompt: raw,
+      idempotencyKey: idemKey,
       ...(files.length > 0 ? { attachmentSelectionIds: files.map((file) => file.selectionId) } : {}),
     })
     if (submitInFlightSid === submitSid) submitInFlightSid = ""
+    if (lastAmbiguousSubmit?.key === idemKey) lastAmbiguousSubmit = null
     if (!res.ok) {
-      if (pendingStopAfterSubmitSid === submitSid) pendingStopAfterSubmitSid = ""
+      if (pendingStopAfterSubmitSid === submitSid) {
+        pendingStopAfterSubmitSid = ""
+        clearPendingStopRetry()
+      }
       if (optimisticTurn.optimistic) {
         const recovery = promptRecoveries.get(optimisticTurn)
         if (recovery) recovery.restored = true
@@ -3195,16 +3444,17 @@ async function submitComposer(): Promise<void> {
     } else {
       if (res.mentionNotes?.length) showToast(res.mentionNotes.join(" · "))
       if (pendingStopAfterSubmitSid === submitSid) {
-        pendingStopAfterSubmitSid = ""
-        const liveStatus: string | null | undefined = state.live?.runState.status
-        if (state.live?.sid === submitSid && liveStatus === "RUNNING") {
-          void requestStopActiveRun()
-        }
+        schedulePendingStopFlush(submitSid)
       }
     }
   } catch (e) {
     if (submitInFlightSid === submitSid) submitInFlightSid = ""
-    if (pendingStopAfterSubmitSid === submitSid) pendingStopAfterSubmitSid = ""
+    // Ambigu: daemon mungkin sudah accept; simpan key agar retry tidak menduplikasi turn.
+    lastAmbiguousSubmit = { sid: submitSid, prompt: raw, key: idemKey, at: Date.now() }
+    if (pendingStopAfterSubmitSid === submitSid) {
+      pendingStopAfterSubmitSid = ""
+      clearPendingStopRetry()
+    }
     if (optimisticTurn.optimistic) {
       const recovery = promptRecoveries.get(optimisticTurn)
       if (recovery) recovery.restored = true
@@ -3215,11 +3465,13 @@ async function submitComposer(): Promise<void> {
     renderTranscript(false)
     renderFooter()
     renderSidebarSessionsList()
-    renderSendStopBtn()
     setFailureBannerFromError(e, tr("Gagal mengirim pesan", "Failed to send message"), {
       prompt: raw,
       canRetry: true,
     })
+  } finally {
+    submitPending = false
+    renderSendStopBtn()
   }
 }
 
@@ -3236,10 +3488,6 @@ async function startNewSession(): Promise<void> {
     renderSidebarSessionsList()
     if (!dto.meta) void refreshWorkspaceMeta()
     if (!dto.sessions) void refreshSidebarSessions()
-    if (isNarrowSidebarMode()) {
-      sidebarDrawerOpen = false
-      syncSidebarLayout()
-    }
     showToast(tr("Sesi baru siap", "New session ready"))
     elComposer.focus()
   } catch (e) {
@@ -3306,7 +3554,14 @@ function clearTranscriptView(): void {
 }
 
 async function toggleWorkMode(): Promise<void> {
-  if (!state.live?.sid) return
+  if (!state.live?.sid) {
+    showToast(tr("Sesi workspace belum siap", "Workspace session is not ready yet"), 1_800, "warn")
+    return
+  }
+  // Satu toggle dalam satu waktu: dua Tab cepat tidak boleh menghitung
+  // `next` dari state yang sama lalu mengirim RPC paralel (UDSK-9).
+  if (modeToggleInFlight) return
+  modeToggleInFlight = true
   const next = state.live.workMode === "BUILD" ? "DISCUSS" : "BUILD"
   try {
     const res = await rpc.request.setMode({ sid: state.live.sid, workMode: next })
@@ -3321,23 +3576,41 @@ async function toggleWorkMode(): Promise<void> {
     } else if (res.error) toastError(res.error)
   } catch (e) {
     toastError(e, tr("Gagal mengubah WorkMode", "Failed to switch WorkMode"))
+  } finally {
+    modeToggleInFlight = false
   }
 }
 
 async function togglePermissionMode(): Promise<void> {
-  if (!state.live?.sid) return
-  const wasUnrestricted = state.live.permissionMode === "unrestricted"
-  const next = state.live.permissionMode === "ask" ? "auto" : "ask"
-  const workMode = wasUnrestricted && workModeBeforeUnrestricted !== null ? workModeBeforeUnrestricted : undefined
+  if (!state.live?.sid) {
+    showToast(tr("Sesi workspace belum siap", "Workspace session is not ready yet"), 1_800, "warn")
+    return
+  }
+  if (modeToggleInFlight) return
+  modeToggleInFlight = true
+  const current = state.live.permissionMode
+  let next: "auto" | "ask"
+  if (current === "auto") next = "ask"
+  else if (current === "ask") next = "auto"
+  else if (current === "unrestricted") next = "ask"
+  else {
+    showToast(
+      tr(
+        "Mode akses saat ini hanya bisa diubah di Pengaturan",
+        "Tool access mode can only be changed in Settings",
+      ),
+      2_000,
+    )
+    modeToggleInFlight = false
+    return
+  }
   try {
     const res = await rpc.request.setMode({
       sid: state.live.sid,
       permissionMode: next,
-      ...(workMode ? { workMode } : {}),
     })
     if (res.ok && res.live) {
       state.live = res.live
-      if (state.live.permissionMode !== "unrestricted") workModeBeforeUnrestricted = null
       renderFooter()
       const permLabel =
         res.live.permissionMode === "auto"
@@ -3350,6 +3623,8 @@ async function togglePermissionMode(): Promise<void> {
     } else if (res.error) toastError(res.error)
   } catch (e) {
     toastError(e, tr("Gagal mengubah PermissionMode", "Failed to switch PermissionMode"))
+  } finally {
+    modeToggleInFlight = false
   }
 }
 
@@ -3367,6 +3642,10 @@ function getSettingsTabs(): Array<{ id: SettingsTab; label: string; key: string;
     },
     { id: "providers", label: isEn ? "Providers" : "Provider", key: "3", icon: "plug" },
     { id: "help", label: isEn ? "Shortcuts" : "Pintasan", key: "4", icon: "keyboard" },
+    // Pane ini sudah dirender tetapi dulu tak pernah bisa dibuka. Jadikan tab
+    // nyata agar kode tidak mati dan Alt+N tetap jujur (UDSK-10).
+    { id: "sessions", label: isEn ? "Sessions" : "Sesi", key: "5", icon: "collection" },
+    { id: "status", label: isEn ? "Status" : "Status", key: "6", icon: "activity" },
   ]
 }
 
@@ -3402,6 +3681,16 @@ function syncRuntimeTtlTimer(): void {
 
 function renderRuntimeDialogs(): void {
   const isEn = state.lang === "en"
+  // Re-render tidak boleh mencuri fokus atau menghapus jawaban yang diketik.
+  const previousFocusId =
+    document.activeElement instanceof HTMLElement ? document.activeElement.id : ""
+  const previousAskValue =
+    (document.getElementById("ask-input") as HTMLInputElement | null)?.value ?? ""
+  const restoreDialogFocus = (fallbackId: string): void => {
+    const preferred = previousFocusId ? document.getElementById(previousFocusId) : null
+    const target = preferred ?? document.getElementById(fallbackId)
+    if (target instanceof HTMLElement) target.focus()
+  }
   const pendingApproval: DesktopApprovalDto | undefined = state.pendingApprovals[0]
   if (pendingApproval) {
     const queueLabel =
@@ -3428,7 +3717,7 @@ function renderRuntimeDialogs(): void {
     if (pendingApproval.canAlways) {
       $("apr-always").onclick = () => void sendApprovalDecision(pendingApproval, "always")
     }
-    $("apr-allow").focus()
+    restoreDialogFocus("apr-allow")
     syncRuntimeTtlTimer()
     return
   }
@@ -3464,7 +3753,8 @@ function renderRuntimeDialogs(): void {
       `<div class="dialog-actions"><button type="button" class="btn primary" id="ask-submit">${biIcon("send")}<span>${isEn ? "Send (Enter)" : "Kirim (Enter)"}</span></button></div>` +
       `</div></div>`
     const askInput = $<HTMLInputElement>("ask-input")
-    askInput.focus()
+    askInput.value = previousAskValue
+    restoreDialogFocus("ask-input")
     for (const btn of elRuntimeBackdrop.querySelectorAll<HTMLButtonElement>("[data-ask-opt]")) {
       btn.onclick = () => void sendAskAnswer(pendingAsk, btn.dataset.askOpt ?? "")
     }
@@ -3572,6 +3862,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
     const wm = state.live?.workMode ?? "DISCUSS"
     const pm = (state.live?.permissionMode ?? "auto").toLowerCase()
     const hasSession = Boolean(state.live?.sid)
+    const pmSelectable = pm === "auto" || pm === "ask" || pm === "unrestricted"
     pane.innerHTML =
        `<div class="pane-section-title">${isEn ? "Workspace" : "Ruang kerja"}</div>` +
        `<div class="field-row"><div><strong>${isEn ? "Active repository" : "Repositori aktif"}</strong><div class="f-meta settings-path">${escapeHtml(cwd)}</div>${(state.live?.workspaceRoots?.length ?? 0) > 0 ? `<div class="f-meta settings-path">${isEn ? `Additional roots: ${state.live!.workspaceRoots!.map((r) => escapeHtml(r.path)).join(", ")}` : `Root tambahan: ${state.live!.workspaceRoots!.map((r) => escapeHtml(r.path)).join(", ")}`}</div>` : ""}</div></div>` +
@@ -3581,7 +3872,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
       `<button type="button" class="seg-btn ${wm === "DISCUSS" ? "active" : ""}" data-set-wm="DISCUSS" aria-pressed="${wm === "DISCUSS"}" ${!hasSession || permissionModeBusy ? "disabled" : ""}>${isEn ? "Discuss" : "Diskusi"}</button>` +
       `<button type="button" class="seg-btn ${wm === "BUILD" ? "active" : ""}" data-set-wm="BUILD" aria-pressed="${wm === "BUILD"}" ${!hasSession || permissionModeBusy ? "disabled" : ""}>${isEn ? "Build" : "Bangun"}</button>` +
       `</div></div>` +
-      `<div class="field-row access-row"><div><strong>${isEn ? "Tool access" : "Akses alat"}</strong><div class="f-meta">${isEn ? "Controls what tools may read, change, or run in this workspace." : "Mengatur alat yang boleh membaca, mengubah, atau menjalankan perintah di workspace ini."}</div></div>` +
+      `<div class="field-row access-row"><div><strong>${isEn ? "Tool access" : "Akses alat"}</strong><div class="f-meta">${isEn ? "Controls what tools may read, change, or run in this workspace." : "Mengatur alat yang boleh membaca, mengubah, atau menjalankan perintah di workspace ini."}</div>${!pmSelectable ? `<div class="f-meta">${isEn ? "Current: " : "Aktif: "}${escapeHtml(permissionModeLabel(pm))}</div>` : ""}</div>` +
       `<div class="seg-group" role="group" aria-label="${isEn ? "Tool access mode" : "Mode akses alat"}">` +
       `${(["auto", "ask", "unrestricted"] as const)
         .map((m) => {
@@ -3677,22 +3968,18 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
       const currentLive = state.live
       const sid = currentLive?.sid
       if (!currentLive || !sid || permissionModeBusy) return
-      if (currentLive.permissionMode === "unrestricted" && currentLive.workMode === "BUILD") return
-      const previousWorkMode = currentLive.workMode
+      if (currentLive.permissionMode === "unrestricted") return
       permissionModeBusy = true
       renderSettingsPane("workspace", true)
       try {
-        if (workModeBeforeUnrestricted === null) workModeBeforeUnrestricted = previousWorkMode
         const changed = await rpc.request.setMode({
           sid,
           permissionMode: "unrestricted",
-          workMode: "BUILD",
         })
         if (!changed.ok) throw new Error(changed.error || "Mode change failed")
         if (changed.live) state.live = changed.live
-        showToast(tr("Akses bebas aktif · mode kerja Bangun", "Unrestricted access enabled · Build mode active"))
+        showToast(tr("Akses bebas aktif", "Unrestricted access enabled"))
       } catch (error) {
-        if (state.live?.permissionMode !== "unrestricted") workModeBeforeUnrestricted = null
         toastError(error, tr("Gagal mengubah akses alat", "Failed to change tool access"))
       } finally {
         permissionModeBusy = false
@@ -3712,18 +3999,12 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
         permissionModeBusy = true
         renderSettingsPane("workspace", true)
         try {
-          const workMode =
-            state.live.permissionMode === "unrestricted" && workModeBeforeUnrestricted !== null
-              ? workModeBeforeUnrestricted
-              : undefined
           const res = await rpc.request.setMode({
             sid: state.live.sid,
             permissionMode,
-            ...(workMode ? { workMode } : {}),
           })
           if (res.ok && res.live) state.live = res.live
           else if (res.error) throw new Error(res.error)
-          if (state.live.permissionMode !== "unrestricted") workModeBeforeUnrestricted = null
         } catch (error) {
           toastError(error, tr("Gagal mengubah akses alat", "Failed to change tool access"))
         } finally {
@@ -4263,7 +4544,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
         .slice(0, 20)
         .map((s) => {
           const isCur = s.sid === state.live?.sid
-          const label = resolveSidebarSessionTitle({ sid: s.sid, title: s.title, preview: s.preview })
+          const label = resolveSidebarSessionTitle({ title: s.title, preview: s.preview })
           const statusNote = s.pinned
             ? isEn
               ? "pinned"
@@ -4411,7 +4692,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
           ["Ctrl+B", "Show / hide left sidebar"],
           ["Ctrl+Shift+O", "Add a project folder"],
           ["Ctrl+,", "Open / close Settings dialog"],
-          ["Alt+1..3 / arrows / Home / End", "Switch category in Settings"],
+          ["Alt+1..6 / arrows / Home / End", "Switch category in Settings"],
           ["Enter / A / Esc", "Approval: Allow Once / Allow Always / Deny"],
           ["1..9 / Esc", "Ask User: quick-pick option / cancel"],
           ["Esc / Esc x2", "Close modal / stop active run / clear draft"],
@@ -4427,7 +4708,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false): void 
           ["Ctrl+B", "Tampilkan / sembunyikan sidebar halaman depan"],
           ["Ctrl+Shift+O", "Tambah folder proyek"],
           ["Ctrl+,", "Buka / tutup Pengaturan"],
-          ["Alt+1..3 / panah / Home / End", "Pindah kategori Settings"],
+          ["Alt+1..6 / panah / Home / End", "Pindah kategori Settings"],
           ["Enter / A / Esc", "Approval: Allow Once / Allow Always / Deny"],
           ["1..9 / Esc", "Ask User: pilih opsi cepat / batal"],
           ["Esc / Esc x2", "Tutup modal / hentikan run aktif / bersihkan draft"],
@@ -4861,10 +5142,6 @@ elTbDrag.ondblclick = () => {
 elWinMin.onclick = () => void invokeWindowAction("minimize")
 elWinMax.onclick = () => void invokeWindowAction("toggleMaximize")
 elWinClose.onclick = () => void invokeWindowAction("close")
-elSidebarBackdrop.onclick = () => {
-  sidebarDrawerOpen = false
-  syncSidebarLayout()
-}
 elSidebarAddProject.onclick = () => void pickAndOpenWorkspaceFolder()
 $("sb-settings").onclick = () => void openSettings("workspace")
 elSidebarUpdate.onclick = () => void installDesktopUpdateFromUi()
@@ -5035,6 +5312,16 @@ function setupSidebarResizer(): void {
       sidebarWidth = prevWidth
       applySidebarWidth(prevWidth)
     }
+    // Drag lebar adalah aksi manual: jangan biarkan auto langsung menutup
+    // sidebar yang baru saja dibuka/dilebarkan di zona sempit.
+    if (commit && sidebarOpen && sidebarAuto) {
+      const width = window.innerWidth
+      if (Number.isFinite(width) && width > 0) {
+        sidebarManualZone = sidebarAutoZone(width, currentScreenWidth())
+        lastAutoOpen = true
+      }
+    }
+    syncSidebarAutoLayout()
     syncSidebarLayout()
     layoutResponsiveFooter()
   }
@@ -5059,7 +5346,7 @@ function setupSidebarResizer(): void {
   const handleWindowBlur = () => finishDrag(true)
 
   elSidebarResizer.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || isNarrowSidebarMode()) return
+    if (e.button !== 0) return
     e.preventDefault()
     prevWidth = sidebarWidth
     dragCollapsed = false
@@ -5079,7 +5366,6 @@ function setupSidebarResizer(): void {
   })
 
   elSidebarResizer.addEventListener("keydown", (e) => {
-    if (isNarrowSidebarMode()) return
     const nextWidth = computeKeyboardSidebarWidth(e.key, sidebarWidth, window.innerWidth)
     if (nextWidth === undefined) return
     e.preventDefault()
@@ -5090,11 +5376,10 @@ function setupSidebarResizer(): void {
   })
 
   elSidebarResizer.addEventListener("dblclick", () => {
-    if (isNarrowSidebarMode()) return
     sidebarWidth = SIDEBAR_DEFAULT_WIDTH
     saveSidebarWidth(SIDEBAR_DEFAULT_WIDTH)
     applySidebarWidth(SIDEBAR_DEFAULT_WIDTH)
-    if (!sidebarOpenDesktop) toggleSidebar(true)
+    if (!sidebarOpen) toggleSidebar(true)
     layoutResponsiveFooter()
   })
 }
@@ -5203,6 +5488,15 @@ function insertComposerPastedText(text: string, start: number, end: number): boo
   }
   pasteBlocks.push({ token, raw: text })
   elComposer.setRangeText(token, start, end, "end")
+  // Jangan diam-diam mengganti teks besar dengan token: beri tahu bahwa isi
+  // asli tetap disimpan dan akan dikirim utuh (UDSK-15).
+  showToast(
+    tr(
+      `Teks ${text.length.toLocaleString("id-ID")} karakter ditempel sebagai ${token}`,
+      `${text.length.toLocaleString("en-US")} characters pasted as ${token}`,
+    ),
+    2_500,
+  )
   draftUndoStack.push(elComposer.value)
   if (draftUndoStack.length > 50) draftUndoStack.shift()
   autoResizeComposer()
@@ -5281,16 +5575,36 @@ elComposer.addEventListener("keydown", (e) => {
     void togglePermissionMode()
     return
   }
-  if (e.key === "Tab" && !e.shiftKey && elComposer.value === "") {
+  if (e.key === "Tab" && !e.shiftKey) {
+    // Tab bukan tombol fokus saat composer berisi draft: jangan biarkan fokus
+    // meninggalkan textarea tanpa penjelasan. Shift+Tab tetap untuk akses alat.
     e.preventDefault()
-    void toggleWorkMode()
+    if (elComposer.value === "") void toggleWorkMode()
+    else
+      showToast(
+        tr(
+          "Tab memutar WorkMode saat composer kosong; Shift+Tab mengganti akses alat",
+          "Tab switches WorkMode when the composer is empty; Shift+Tab changes tool access",
+        ),
+        2_200,
+        "warn",
+      )
     return
   }
-  if (e.key === "ArrowUp" && elComposer.selectionStart === 0 && promptHistory.length > 0) {
+  const browsingHistory =
+    historyCursor >= 0 && elComposer.value === promptHistory[historyCursor]
+  if (
+    e.key === "ArrowUp" &&
+    (elComposer.selectionStart === 0 || browsingHistory) &&
+    promptHistory.length > 0
+  ) {
     e.preventDefault()
-    if (historyCursor < 0) historyCursor = promptHistory.length - 1
-    else if (historyCursor > 0) historyCursor--
+    if (historyCursor < 0) {
+      savedPromptDraft = elComposer.value
+      historyCursor = promptHistory.length - 1
+    } else if (historyCursor > 0) historyCursor--
     elComposer.value = promptHistory[historyCursor] ?? ""
+    elComposer.setSelectionRange(elComposer.value.length, elComposer.value.length)
     autoResizeComposer()
     return
   }
@@ -5301,8 +5615,11 @@ elComposer.addEventListener("keydown", (e) => {
       elComposer.value = promptHistory[historyCursor] ?? ""
     } else {
       historyCursor = -1
-      elComposer.value = ""
+      // Kembalikan draft yang belum dikirim, bukan mengosongkannya.
+      elComposer.value = savedPromptDraft
+      savedPromptDraft = ""
     }
+    elComposer.setSelectionRange(elComposer.value.length, elComposer.value.length)
     autoResizeComposer()
     return
   }
@@ -5365,7 +5682,7 @@ window.addEventListener("keydown", (e) => {
   if (focusContainer && e.key === "Tab") {
     const focusables = [
       ...focusContainer.querySelectorAll<HTMLElement>(
-        "button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])",
+        "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])",
       ),
     ].filter((el) => el.offsetParent !== null)
     if (focusables.length > 0) {
@@ -5393,6 +5710,10 @@ window.addEventListener("keydown", (e) => {
   if (state.pendingApprovals.length > 0) {
     const a = state.pendingApprovals[0]!
     if (e.key === "Enter") {
+      // Hormati tombol yang sedang fokus: biarkan aktivasi native (Deny/Always/
+      // Allow) berjalan. preventDefault lama membuat Enter selalu = Allow.
+      const active = document.activeElement
+      if (active instanceof HTMLButtonElement && elRuntimeBackdrop.contains(active)) return
       e.preventDefault()
       void sendApprovalDecision(a, "accept")
     } else if (e.key === "Escape") {
@@ -5449,7 +5770,7 @@ window.addEventListener("keydown", (e) => {
   }
   if (activeModal?.kind === "settings") {
     const order = getSettingsTabs().map((t) => t.id)
-    if (e.altKey && e.key >= "1" && e.key <= "3") {
+    if (e.altKey && /^[1-9]$/.test(e.key)) {
       e.preventDefault()
       const nextTab = order[Number(e.key) - 1]
       if (nextTab) {
@@ -5501,13 +5822,6 @@ window.addEventListener("keydown", (e) => {
       e.preventDefault()
       closeSidebarSearch(true)
       elSidebarSearchToggle.focus()
-      return
-    }
-    if (isNarrowSidebarMode() && sidebarDrawerOpen) {
-      e.preventDefault()
-      sidebarDrawerOpen = false
-      syncSidebarLayout()
-      elComposer.focus()
       return
     }
     if (state.live?.runState.status === "RUNNING") {
@@ -5824,20 +6138,34 @@ function buildContextMenuItems(target: HTMLElement | null): DesktopContextMenuIt
           },
         },
       )
-      if (isEmpty && !isCurrent) {
+      // Proyek aktif tidak boleh hilang dari sidebar; run aktif juga ditahan agar
+      // proses latar tidak menjadi tak terlihat.
+      if (!isCurrent) {
+        const hasRunning = Boolean(sidebarProject.querySelector(".sb-sess-item.running"))
         projItems.push({
-          id: "project-remove",
-          label: isEn ? "Remove from list" : "Hapus dari daftar",
+          id: "project-hide",
+          label: hasRunning
+            ? tr("Sembunyikan proyek (run aktif)", "Hide project (run active)")
+            : tr("Sembunyikan proyek", "Hide project"),
           icon: "x-lg",
+          disabled: hasRunning,
           separatorBefore: true,
           action: async () => {
             try {
-              const res = await rpc.request.removeRecentWorkspace({ cwd: path })
+              const res = await rpc.request.setProjectHidden({ cwd: path, hidden: true })
               cachedRecentWorkspaces = res.recentWorkspaces
+              cachedHiddenProjects = res.hiddenProjects
               lastSidebarSig = ""
               renderSidebarSessionsList()
+              showToast(
+                tr(
+                  "Proyek disembunyikan. Buka folder untuk memunculkannya lagi.",
+                  "Project hidden. Open the folder to bring it back.",
+                ),
+                4_500,
+              )
             } catch (err) {
-              toastError(err, tr("Gagal menghapus proyek dari daftar", "Failed to remove project"))
+              toastError(err, tr("Gagal menyembunyikan proyek", "Failed to hide project"))
             }
           },
         })
@@ -6039,7 +6367,9 @@ if (typeof ResizeObserver !== "undefined") {
   const ro = new ResizeObserver(() => scheduleFooterReflow())
   ro.observe(elFooter)
 }
-window.addEventListener("resize", () => {
+let windowResizeScheduled = false
+function applyWindowResizeLayout(): void {
+  windowResizeScheduled = false
   closeContextMenu()
   const settingsNav = elModalBackdrop.querySelector<HTMLElement>(".side-nav")
   if (settingsNav) {
@@ -6048,10 +6378,30 @@ window.addEventListener("resize", () => {
       window.matchMedia("(max-width: 680px)").matches ? "horizontal" : "vertical",
     )
   }
+  // syncSidebarLayout sudah menjadwalkan layoutResponsiveFooter pada frame
+  // berikutnya; jangan ukur footer dua kali di frame yang sama.
+  syncSidebarAutoLayout()
   syncSidebarLayout()
   autoResizeComposer()
-  layoutResponsiveFooter()
   updateScrollBottomBtn()
+}
+function scheduleWindowResizeLayout(): void {
+  // Resize native membanjiri event; setiap pass membaca clientWidth/scrollWidth
+  // dan membangun ulang layout. Satu pass per frame membuat tarikan jendela
+  // mulus tanpa mengubah hasil akhir (event terakhir tetap diproses).
+  if (windowResizeScheduled) return
+  windowResizeScheduled = true
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(applyWindowResizeLayout)
+  } else {
+    setTimeout(applyWindowResizeLayout, 0)
+  }
+}
+window.addEventListener("resize", scheduleWindowResizeLayout)
+// Pindah monitor bisa mengubah screen.availWidth tanpa resize; evaluasi ulang
+// saat jendela kembali fokus, dan hanya repaint bila state benar-benar berubah.
+window.addEventListener("focus", () => {
+  if (syncSidebarAutoLayout()) syncSidebarLayout()
 })
 
 let bootSplashDismissed = false
@@ -6073,6 +6423,7 @@ function dismissBootSplash(): void {
 
 async function boot(): Promise<void> {
   applySidebarWidth(sidebarWidth)
+  syncSidebarAutoLayout()
   syncSidebarLayout()
   setBootSplashStatus(tr("Menyiapkan workspace…", "Preparing workspace…"))
   void invokeWindowAction("state")

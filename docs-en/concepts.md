@@ -24,8 +24,9 @@ is hand-written) and splits the two paths sharply:
 - **Interactive** (capable TTY): a single **fullscreen alternate-screen TUI** —
   shell-like transcript + one-line status bar + composite popups. Since v0.34
   there is no right sidebar: the chat is a centred middle column — `cols ≥ 120
-  && rows ≥ 20` gives `chatCols = floor(cols/2)` (max 50% of the terminal) with
-  padding and a centred footer/composer, full width below that threshold; popups
+  && rows ≥ 20` keeps `chatCols` at 120 at 120 cols, narrowing it gradually to
+  100 (50%) at 200 cols and then following `floor(cols/2)`, with padding and a
+  centred footer/composer, full width below that threshold; popups
   stay centred on the full terminal width. It is all one paint frame, not
   scrollback.
   Exiting restores the primary buffer exactly (the transcript is not dumped to

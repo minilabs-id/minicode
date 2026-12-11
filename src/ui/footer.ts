@@ -88,22 +88,46 @@ function workModeValue(workMode?: string): string {
 
 type ModeLabelStyle = "full" | "compact" | "value"
 
-/** Work Mode memakai warna semantik; nilai title case tanpa label (v0.24:
- * footer lebih lega — nilai saja, pembeda sumbu = warna). */
-export function paintWorkMode(workMode?: string, _style: ModeLabelStyle = "full"): string {
-  const value = workModeValue(workMode)
+/** Work Mode memakai warna semantik; label menyusut bertahap agar model/CWD
+ * bertahan lebih lama (tangga kompaksi UCLI-9): full → compact → value. */
+export function paintWorkMode(workMode?: string, style: ModeLabelStyle = "full"): string {
+  const full = workModeValue(workMode)
+  const value =
+    style === "value"
+      ? full === "Discuss"
+        ? "Di"
+        : full === "Build"
+          ? "Bu"
+          : full.slice(0, 2)
+      : style === "compact"
+        ? full === "Discuss"
+          ? "Disc"
+          : full === "Build"
+            ? "Bld"
+            : full
+        : full
   const normalized = sanitizeAnsiLine(workMode || "DISCUSS").toUpperCase()
   const labelWidth = displayWidth(sanitizeAnsiLine(value))
+  const width = style === "full" ? WORK_MODE_VALUE_WIDTH : style === "compact" ? 4 : 2
   // Discuss = default sesi baru (biru aksen), Build = eksekusi penuh (hijau).
   const colorValue = normalized === "DISCUSS" ? c.accent : c.success
-  return `${colorValue(value)}${" ".repeat(Math.max(0, WORK_MODE_VALUE_WIDTH - labelWidth))}`
+  return `${colorValue(value)}${" ".repeat(Math.max(0, width - labelWidth))}`
 }
 
 /** Permission Mode selalu cyan agar terpisah dari Work Mode. `unrestricted`:
- * label disembunyikan — cukup titik terbuka ○ (lihat paintBashStrict). */
-export function paintPermissionMode(mode: string, _style: ModeLabelStyle = "full"): string {
+ * label disembunyikan — cukup titik terbuka ○ (lihat paintBashStrict).
+ * Gaya compact/value ikut menyingkat label pada terminal sempit. */
+export function paintPermissionMode(mode: string, style: ModeLabelStyle = "full"): string {
   if (mode === "unrestricted") return ""
-  const value = titleCaseMode(mode, "Auto")
+  const full = titleCaseMode(mode, "Auto")
+  const value =
+    style === "value"
+      ? full === "Ask"
+        ? "As"
+        : full.slice(0, 2)
+      : style === "compact"
+        ? full.slice(0, 3)
+        : full
   return c.info(value)
 }
 
@@ -308,8 +332,10 @@ function buildFooterLine(s: FooterStatus, cols: number): string {
       ["value", "full"],
     ],
   ]
-  for (const pairGroup of labelPairGroups) {
-    for (const leftCandidates of [leftWithCwdFor, leftWithoutCwdFor]) {
+  // Coba SEMUA gaya label sebelum membuang CWD: tangga kompaksi harus
+  // menyingkat mode dulu, bukan langsung menghapus konteks (UCLI-9).
+  for (const leftCandidates of [leftWithCwdFor, leftWithoutCwdFor]) {
+    for (const pairGroup of labelPairGroups) {
       for (const [workStyle, permissionStyle] of pairGroup) {
         for (const left of leftCandidates(workStyle)) {
           const line = align(left, rightFor(permissionStyle))

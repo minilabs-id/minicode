@@ -24,6 +24,7 @@ import { sanitizeAnsiLine } from "../render/sanitize.ts"
 import { c, glyphs, stripAnsi } from "../render/theme.ts"
 import { tSystem } from "../render/tool-label.ts"
 import { displayWidth, truncateToWidth, wrapByWidth } from "../render/width.ts"
+import { announceA11y } from "../runtime/a11y.ts"
 import { boxLeftPad, canRenderModal, dialogBox } from "../screens/dialog.ts"
 import { IDLE_CANCEL_MS, IDLE_WARN_MS } from "../screens/form.ts"
 import { createIdleTimer } from "../screens/lifecycle.ts"
@@ -134,6 +135,7 @@ function readModalInput<T extends "line" | "choice">(
         count: number
         quick: Readonly<Record<string, number>>
         expandable?: boolean
+        initialSel?: number
         onCancelReason?: (reason: "user" | "idle" | "abort") => void
       }
     : { options?: readonly string[]; onCancelReason?: (reason: "user" | "idle" | "abort") => void },
@@ -146,6 +148,7 @@ function readModalInput<T extends "line" | "choice">(
       quick?: Record<string, number>
       options?: readonly string[]
       expandable?: boolean
+      initialSel?: number
       onCancelReason?: (reason: "user" | "idle" | "abort") => void
     }
     const count = o.count ?? 0
@@ -153,7 +156,7 @@ function readModalInput<T extends "line" | "choice">(
     const lineOptions = o.options ?? []
     const expandable = o.expandable === true
     let done = false
-    let sel = 0
+    let sel = Math.min(Math.max(0, o.initialSel ?? 0), Math.max(0, count - 1))
     let optSel = -1
     let lineState: PromptState = createState()
     let warned = false
@@ -276,6 +279,9 @@ function readModalInput<T extends "line" | "choice">(
         o.onCancelReason?.("idle")
         finish(null as R)
       },
+      // Jangan pernah auto-deny hanya karena user membaca diff lama. Modal
+      // tetap terbuka dengan peringatan; abort turn/Esc tetap jalan (UCLI-7).
+      shouldCancel: () => false,
     })
     const finish = (v: R) => {
       if (done) return
@@ -436,8 +442,7 @@ export async function promptAsk(call: ApprovalRequest): Promise<"allow" | "deny"
     // Bell hanya bila stdout TTY: `\x07` di stdout pipe mengotori output program.
     if (process.env.MINICODE_BELL !== "0" && process.stdout.isTTY) process.stdout.write("\x07")
     // Live-region screen reader: teks polos, bukan escape mentah.
-    if (process.env.MINICODE_A11Y === "1")
-      process.stderr.write(`${t("appr.a11y", { name: sanitizeAnsiLine(call.name) })}\n`)
+    announceA11y(t("appr.a11y", { name: sanitizeAnsiLine(call.name) }))
 
     // toolName/actionSummary dari model/MCP (tak terpercaya): `\x1b[2J` di args
     // bisa membersihkan layar saat prompt tampil → sanitasi wajib.
@@ -536,7 +541,7 @@ export async function promptAsk(call: ApprovalRequest): Promise<"allow" | "deny"
           ? [{ key: "d", label: t(isExpanded ? "appr.summaryToggle" : "appr.detailToggle") }]
           : []),
       ])
-    const idleHint = c.error(t("form.idleWarning", { s: Math.ceil(IDLE_CANCEL_MS / 1000) }))
+    const idleHint = c.error(t("form.idleHold"))
     let pickedIndex: number | null = null
     let cancelReason: "user" | "idle" | "abort" | null = null
     if (sink) {
@@ -563,6 +568,9 @@ export async function promptAsk(call: ApprovalRequest): Promise<"allow" | "deny"
           {
             count: choices.length,
             quick: quickMap,
+            // Keamanan: sorotan awal = Deny, bukan Allow. Enter buta tidak boleh
+            // menyetujui aksi mutatif; user harus memilih Allow secara sadar.
+            initialSel: choices.length - 1,
             expandable,
             onCancelReason: (r) => {
               cancelReason = r
@@ -657,7 +665,7 @@ export async function promptAskText(
       ...(options?.length ? [{ key: glyphs.upDown, label: t("hint.move") }] : []),
       { key: "Enter", label: t("hint.submit") },
     ])
-    const idleHint = c.error(t("form.idleWarning", { s: Math.ceil(IDLE_CANCEL_MS / 1000) }))
+    const idleHint = c.error(t("form.idleHold"))
     const sink = textSink
     let ans: string | null = null
     if (sink) {

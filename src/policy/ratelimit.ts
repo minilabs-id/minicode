@@ -25,9 +25,13 @@ export class RateLimiter {
   }
 
   /** Ambil 1 token; tunggu dibatalkan bila pemanggilnya timeout/cancel. */
-  async acquire(signal?: AbortSignal): Promise<void> {
+  async acquire(signal?: AbortSignal, deadlineMs = 120_000): Promise<void> {
+    const startedAt = performance.now()
     while (true) {
       if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError")
+      if (performance.now() - startedAt > deadlineMs) {
+        throw new Error(`rate limit wait exceeded ${deadlineMs}ms (rpm too low or burst exhausted)`)
+      }
       this.refill()
       if (this.tokens >= 1) {
         this.tokens -= 1

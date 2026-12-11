@@ -391,8 +391,11 @@ export function stalledMsFromMessage(message: string): number | undefined {
 }
 
 export type PermissionControl = {
+  /** `source` = label audit-trail opsional (mis. "tui", "mode.set") — hanya
+   * untuk log diagnostik, tidak memengaruhi perilaku. */
   setMode(
     m: "auto" | "readonly" | "plan" | "allow-all" | "ask" | "allowlist" | "unrestricted",
+    source?: string,
   ): void
   getMode(): "auto" | "readonly" | "plan" | "allow-all" | "ask" | "allowlist" | "unrestricted"
   setWorkspaceRoots?(
@@ -406,20 +409,28 @@ export type PermissionControl = {
 /** Kontrol WorkMode runtime: handler menyimpan mode MUTABLE yang dikonsultasi
  * kernel per tool call. Composition root meneruskan handle live (bukan snapshot). */
 export type WorkModeControl = {
-  setWorkMode(m: WorkMode): void
+  /** `source` = label audit-trail opsional (mis. "tui", "mode.set") — hanya
+   * untuk log diagnostik, tidak memengaruhi perilaku. */
+  setWorkMode(m: WorkMode, source?: string): void
   getWorkMode(): WorkMode
 }
 
 /** Guidance WorkMode (lapis intent, bukan PermissionMode): DISCUSS = baca-saja
  * dan sajikan opsi; BUILD = implementasi diizinkan, abaikan pembatasan DISCUSS
  * lama. Enforcement tetap di handler `work-mode.ts`. */
-export function workModeHint(workMode: WorkMode): string {
+export function workModeHint(workMode: WorkMode, permissionMode?: PermissionMode): string {
   if (workMode === "DISCUSS") {
     return (
       "\n\nDISCUSS MODE (active): You are in read-only investigation, discussion, and planning mode. " +
       "Do NOT modify files, run bash, or use write/edit tools. " +
-      "Read, search, and reason — investigate the question thoroughly, discuss findings, options, and trade-offs with the user, and produce a concrete implementation plan. " +
+      "Read, search, and reason — investigate the question thoroughly, discuss findings, options, and trade-offs in your reply, and produce a concrete implementation plan. " +
       "Do not implement or execute any change."
+    )
+  }
+  if (permissionMode === "readonly" || permissionMode === "plan") {
+    return (
+      `\n\nBUILD MODE (requested): implementation intent is recorded, but the active permission mode is ${permissionMode.toUpperCase()}, ` +
+      "so write/edit/bash tools are NOT available. Read and plan only until the permission mode changes."
     )
   }
   return (
@@ -481,11 +492,17 @@ export function buildModeTransitionNote(
 ): string {
   const parts: string[] = []
   if (prev.workMode !== curr.workMode) {
-    parts.push(
-      curr.workMode === "EXECUTE"
-        ? `WorkMode ${workModeLabel(prev.workMode)} -> BUILD (write/edit/bash tools NOW ENABLED; ignore prior read-only/planning statements in history and implement directly without asking written confirmation)`
-        : `WorkMode ${workModeLabel(prev.workMode)} -> DISCUSS (read-only mode NOW ACTIVE; do NOT modify files or run mutating commands)`,
-    )
+    if (curr.workMode === "EXECUTE") {
+      parts.push(
+        curr.permissionMode === "readonly" || curr.permissionMode === "plan"
+          ? `WorkMode ${workModeLabel(prev.workMode)} -> BUILD (permission mode ${curr.permissionMode.toUpperCase()} keeps tools read-only; do not attempt writes until permission changes)`
+          : `WorkMode ${workModeLabel(prev.workMode)} -> BUILD (write/edit/bash tools NOW ENABLED; ignore prior read-only/planning statements in history and implement directly without asking written confirmation)`,
+      )
+    } else {
+      parts.push(
+        `WorkMode ${workModeLabel(prev.workMode)} -> DISCUSS (read-only mode NOW ACTIVE; do NOT modify files or run mutating commands)`,
+      )
+    }
   }
   if (prev.permissionMode !== curr.permissionMode && curr.permissionMode) {
     const fromLabel = (prev.permissionMode ?? "auto").toUpperCase()
@@ -501,6 +518,22 @@ export function buildModeTransitionNote(
     } else if (curr.permissionMode === "ask") {
       parts.push(
         `PermissionMode ${fromLabel} -> ASK (supervised; call tools directly — approval prompt is automatic in UI)`,
+      )
+    } else if (curr.permissionMode === "readonly") {
+      parts.push(
+        `PermissionMode ${fromLabel} -> READONLY (read-only tools only; write/edit/bash disabled)`,
+      )
+    } else if (curr.permissionMode === "plan") {
+      parts.push(
+        `PermissionMode ${fromLabel} -> PLAN (read-only planning; write/edit/bash disabled)`,
+      )
+    } else if (curr.permissionMode === "allow-all") {
+      parts.push(
+        `PermissionMode ${fromLabel} -> ALLOW-ALL (workspace tools run autonomously subject to path jail)`,
+      )
+    } else if (curr.permissionMode === "allowlist") {
+      parts.push(
+        `PermissionMode ${fromLabel} -> ALLOWLIST (shell restricted to the configured allowlist; jail active)`,
       )
     } else {
       parts.push(
@@ -770,21 +803,60 @@ export async function createMinicodeSession(
       "workspaceRoots are unsupported with injected permission handlers (fail-closed)",
     )
   }
-  if (opts.permissionHandler !== undefined && resolvedWorkMode !== "EXECUTE") {
+  // Yang berbahaya adalah handler MODE-KAPABEL (punya `__setMode`) yang
+  // berinteraksi dengan ceiling WorkMode. Handler policy murni (mis. ledger 6S
+  // pada child otonom readonly) tidak punya mode sama sekali — tidak ada yang
+  // bisa dibungkus atau dicabut — sehingga aman combined dengan WorkMode apa pun.
+  const injectedModeCapable =
+    opts.permissionHandler !== undefined &&
+    typeof (opts.permissionHandler as { __setMode?: unknown }).__setMode === "function"
+  if (injectedModeCapable && resolvedWorkMode !== "EXECUTE") {
     throw new Error(
       `createMinicodeSession: workMode ${resolvedWorkMode} dengan permissionHandler terinjeksi belum didukung (fail-closed S2.1)`,
     )
   }
   // Dasar prompt dirakit sekali; hint mode ditambah per-turn lewat wrapper
   // provider agar transisi `/work-mode`/`/mode` tercermin langsung di prompt.
-  const baseSystem = await buildSystemPrompt({
+  // Repo map (0,8-0,9 dtk di repo besar) tidak ikut build cepat: `session.open`
+  // harus selesai lebih dulu, lalu prompt penuh di-warm di latar dan ditunggu
+  // sebelum turn pertama. Jadi model tetap menerima peta repo yang sama.
+  const promptSignal = (opts as unknown as { signal?: AbortSignal }).signal
+  let baseSystem = await buildSystemPrompt({
     cwd: defaultCwd,
     extra: opts.systemExtra ?? "",
-    signal: (opts as unknown as { signal?: AbortSignal }).signal,
+    signal: promptSignal,
     // Cadangkan ruang hint live agar total system ≤ cap.
     reserveForLiveHints: 1600,
     allowLocalConfig: opts.allowLocalConfig,
+    includeRepoMap: false,
   })
+  let cachedLiveSystem: { key: string; value: string } | null = null
+  let promptWarm: Promise<void> | null = null
+  const warmSystemPrompt = (): Promise<void> => {
+    if (!promptWarm) {
+      const __t = perfEnabled() ? performance.now() : 0
+      promptWarm = buildSystemPrompt({
+        cwd: defaultCwd,
+        extra: opts.systemExtra ?? "",
+        signal: promptSignal,
+        reserveForLiveHints: 1600,
+        allowLocalConfig: opts.allowLocalConfig,
+      })
+        .then((full) => {
+          baseSystem = full
+          // Cache hint live dibangun dari baseSystem; buang agar turn berikutnya
+          // memakai peta repo penuh, bukan versi cepat.
+          cachedLiveSystem = null
+        })
+        .catch(() => {
+          // Repo map hanya hint; kegagalan warm tidak boleh menggagalkan sesi.
+        })
+        .finally(() => {
+          perfCount("session.systemPromptWarm", perfEnabled() ? performance.now() - __t : 0)
+        })
+    }
+    return promptWarm
+  }
   const {
     concurrency,
     writeConcurrency,
@@ -813,6 +885,8 @@ export async function createMinicodeSession(
     ...rest
   } = opts
   if (!provider) throw new Error("createMinicodeSession: provider is required")
+  // Mulai warm sekarang agar selesai saat user selesai membaca transkrip.
+  void warmSystemPrompt()
   // Store binding per-sesi (bukan global): dua sesi tak saling pakai bukti.
   // Root = cwd sesi (sama untuk resolve path target tool).
   const approvalBindings = _approvalBindings ?? new ApprovalBindingStore(defaultCwd)
@@ -1083,7 +1157,8 @@ export async function createMinicodeSession(
   }
   // Teruskan mode live ke kernel agar ToolContext.permissionMode selalu
   // mencerminkan Shift+Tab saat itu (bukan snapshot saat sesi dibuat).
-  const livePermissionMode = (): PermissionMode => (injected ? "readonly" : withMode.__getMode())
+  const livePermissionMode = (): PermissionMode =>
+    injected ? (opts.permissionMode ?? "readonly") : withMode.__getMode()
   const liveWorkModeForSystem = (): WorkMode =>
     injected ? resolvedWorkMode : (wmCtl.__getWorkMode?.() ?? resolvedWorkMode)
   const livePermissionModeForSystem = (): PermissionMode | undefined =>
@@ -1095,7 +1170,9 @@ export async function createMinicodeSession(
   // state turn aktif lewat finally. Token monoton + pemilik aktif menjaga cleanup.
   let runSeq = 0
   let stateOwner = 0
-  let cachedLiveSystem: { key: string; value: string } | null = null
+  // Abort saat warm prompt belum selesai harus membatalkan turn yang belum
+  // masuk kernel; `core.abort()` no-op saat core belum running.
+  let abortSeq = 0
   const computeLiveSystem = (): string => {
     const __t = perfEnabled() ? performance.now() : 0
     try {
@@ -1112,7 +1189,7 @@ export async function createMinicodeSession(
       const capacityHint = `\n\n# Harness context capacity\nThe harness currently budgets ${contextWindow} tokens for the selected model. This is the configured/resolved session limit, not a guarantee from the provider. It is independent of the Windows operating system and shell. System instructions, tool schemas, history, and output share this budget; compaction starts before the full window is exhausted. Preserve durable task progress before compaction.`
       const value =
         baseSystem +
-        workModeHint(wm) +
+        workModeHint(wm, pm) +
         permissionModeHint(pm, wm, activeWorkspaceRoots) +
         capacityHint
       cachedLiveSystem = { key, value }
@@ -1814,9 +1891,8 @@ export async function createMinicodeSession(
     core.events.on("turn:completed", () => {
       detector.noteAssistantResponse()
     })
-    core.events.on("context:compacted", () => {
-      detector.noteAssistantResponse()
-    })
+    // Kompaksi bukan tindakan model: jangan beri budget denial gate baru.
+    // Cukup turn.completed yang menandai intent user berikutnya.
   }
   // Guard volume-baca (opt-in MINICODE_READ_VOLUME_GUARD=1): menghitung char hasil
   // tool per turn dan memperingatkan sekali saat lewat ambang. Guard token hanya
@@ -1866,6 +1942,7 @@ export async function createMinicodeSession(
       runOpts?: { signal?: AbortSignal; model?: string; recoveryLedger?: RecoveryLedger },
     ) {
       const myToken = ++runSeq
+      const abortAtStart = abortSeq
       // Hanya pemilik core yang menulis state bersama; penolakan "busy" dari
       // run lain tak boleh menjalankan cleanup.
       if (stateOwner === 0) {
@@ -1889,8 +1966,15 @@ export async function createMinicodeSession(
               ...(runOpts.model !== undefined ? { model: runOpts.model } : {}),
             }
           : undefined
-      return core
-        .run(input, coreRunOpts)
+      // Tunggu prompt penuh (repo map) sebelum admission/turn pertama. Warm
+      // biasanya sudah selesai; kalau belum, hanya turn pertama yang menunggu.
+      return warmSystemPrompt()
+        .then(() => {
+          if (abortSeq !== abortAtStart || runOpts?.signal?.aborted) {
+            throw new AgentError("aborted", "turn aborted")
+          }
+          return core.run(input, coreRunOpts)
+        })
         .finally(() => {
           // Bersihkan hanya bila masih pemilik; run "busy" tak boleh menyentuh state aktif.
           if (myToken !== stateOwner) return
@@ -1929,6 +2013,7 @@ export async function createMinicodeSession(
         })
     },
     abort() {
+      abortSeq++
       core.abort()
     },
     /** Steering ke kernel: pesan disisipkan di batas step turn aktif. Keputusan

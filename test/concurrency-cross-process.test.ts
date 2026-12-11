@@ -132,6 +132,10 @@ test("§29 dua proses konkuren ×20 append: semua baris JSON valid", async () =>
 
 test("§30 dua proses tulis config bersamaan: berkas selalu parse", async () => {
   const dir = tmpRoot()
+  // Worker subprocess mewarisi env: keystore hermetic (store tmp + backend
+  // plain) agar saveProvider worker tidak menyentuh store global user.
+  const { useHermeticKeystore } = await import("./helpers/hermetic-keystore.ts")
+  const ks = useHermeticKeystore()
   try {
     const [a, b] = await Promise.all([
       runWorker(dir, "cfgwrite", "xa"),
@@ -147,6 +151,7 @@ test("§30 dua proses tulis config bersamaan: berkas selalu parse", async () => 
     const ids = cfg.providers.map((p) => p.id)
     expect(ids.includes("xa") || ids.includes("xb")).toBe(true)
   } finally {
+    ks.restore()
     cleanup(dir)
   }
 }, 30000)

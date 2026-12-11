@@ -561,6 +561,8 @@ describe("runPicker", () => {
     await tty.send("model-1")
     await tty.send(KEY.esc, 20)
     expect(canceled).toBe(false)
+    // Lone-ESC baru diproses setelah flush ~50ms; tunggu frame hint-nya.
+    await tty.waitForScreen((f) => f.join("\n").includes("Esc again to cancel"))
     await tty.send(KEY.esc, 20)
     await p
     expect(canceled).toBe(true)

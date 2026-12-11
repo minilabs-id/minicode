@@ -35,7 +35,10 @@ import {
   settleSessionTurn,
 } from "../src/session/persistence.ts"
 import { buildRuntimeStateHeader } from "../src/session/runtime-header.ts"
-import { AUTONOMOUS_BUILD_TOOL_NAMES } from "../src/task/autonomous-build-policy.ts"
+import {
+  AUTONOMOUS_BUILD_TOOL_NAMES,
+  autonomousBashSandboxAvailable,
+} from "../src/task/autonomous-build-policy.ts"
 import { AutonomousExecutionContext } from "../src/task/autonomous-context.ts"
 import { AUTONOMOUS_TOOL_NAMES } from "../src/task/autonomous-policy.ts"
 import { createProductionScheduler, schedulerGateFor } from "../src/task/production-scheduler.ts"
@@ -461,7 +464,8 @@ describe("Long-running autonomous runtime invariants", () => {
       tools: dummyTools,
       sessionFactory: async (spec) => {
         expect(spec.permissionMode).toBe("auto")
-        expect(spec.timeoutMs).toBe(Number.POSITIVE_INFINITY)
+        // Idle-only harus tetap punya backstop wall-clock 3× idle (bukan Infinity).
+        expect(spec.timeoutMs).toBe(15_000)
         expect(spec.idleTimeoutMs).toBe(5_000)
         capturedHandler = spec.permissionHandler
         return {
@@ -479,7 +483,10 @@ describe("Long-running autonomous runtime invariants", () => {
         args: { path: "inside.txt", content: "ok" },
       }),
     ).toBe("allow")
-    expect(await capturedHandler!.check({ name: "bash", args: { cmd: "echo ok" } })).toBe("allow")
+    // HOOK-1: Windows tanpa sandbox tidak boleh mengeksekusi bash otonom.
+    expect(await capturedHandler!.check({ name: "bash", args: { cmd: "echo ok" } })).toBe(
+      autonomousBashSandboxAvailable() ? "allow" : "deny",
+    )
     expect(
       await capturedHandler!.check({
         name: "write_file",

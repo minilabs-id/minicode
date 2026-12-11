@@ -1,7 +1,9 @@
 // Pengaman pre-swap auto-update Electrobun di Windows:
 //   - Menemukan root instalasi `<channel>/app` saat Desktop berjalan dari build terpasang.
 //   - Menghentikan proses anak/daemon yang binary-nya berada di dalam `app/` via Win32 FFI
-//     (0 subproses, 0 kedipan CMD) sebelum `Updater.applyUpdate()` menukar folder `app/`.
+//     sebelum `Updater.applyUpdate()` menukar folder `app/`.
+//   - Menyaring hanya proses daemon MiniCode (command line), bukan semua proses di folder app.
+//   - Mencoba `taskkill` tanpa `/F` lebih dulu agar daemon sempat flush state sebelum force kill.
 //   - Membaca hasil transaksi update Electrobun terakhir bila tahap `swapping` pernah gagal.
 
 import { existsSync, readFileSync } from "node:fs"
@@ -10,6 +12,7 @@ import { win32 as winPath } from "node:path"
 export interface WindowsAppLockProcess {
   pid: number
   imagePath: string
+  commandLine?: string
 }
 
 export interface ElectrobunUpdateFailureInfo {
@@ -48,12 +51,60 @@ export function resolveWindowsAppInstallRoot(opts?: {
 }
 
 /**
+ * Command line daemon MiniCode mengandung entry CLI dan subcommand `daemon`.
+ * Path saja tidak cukup: proses user lain yang kebetulan berada di folder app
+ * tidak boleh ikut dibunuh saat update.
+ */
+export function isMiniCodeDaemonCommandLine(commandLine: string | undefined): boolean {
+  const line = (commandLine ?? "").trim()
+  if (!line) return false
+  return /\bdaemon\b/i.test(line) && /(?:minicode|cli[\\/]index\.ts)/i.test(line)
+}
+
+/**
+ * Baca command line kandidat PID lewat PowerShell/CIM. Kegagalan query berarti
+ * daftar kosong (fail-closed): lebih baik update gagal karena AccessDenied
+ * daripada membunuh proses user yang tidak terkait.
+ */
+export function readWindowsProcessCommandLines(pids: number[]): Map<number, string> {
+  const ids = pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0)
+  if (process.platform !== "win32" || ids.length === 0) return new Map()
+  const script =
+    `$ids=@(${ids.join(",")}); ` +
+    `Get-CimInstance Win32_Process | Where-Object { $ids -contains [int]$_.ProcessId } | ` +
+    `ForEach-Object { "$($_.ProcessId)\`t$($_.CommandLine)" }`
+  try {
+    const res = Bun.spawnSync(
+      ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+      { stdout: "pipe", stderr: "ignore", windowsHide: true },
+    )
+    if (res.exitCode !== 0) return new Map()
+    const out = res.stdout.toString("utf8")
+    const map = new Map<number, string>()
+    for (const line of out.split(/\r?\n/)) {
+      const tab = line.indexOf("\t")
+      if (tab <= 0) continue
+      const pid = Number(line.slice(0, tab))
+      if (!Number.isSafeInteger(pid) || pid <= 0) continue
+      map.set(pid, line.slice(tab + 1))
+    }
+    return map
+  } catch {
+    return new Map()
+  }
+}
+
+/**
  * Daftarkan PID proses aktif (selain proses ini & parent `launcher.exe`) yang
  * file executable-nya berada di dalam folder `appRoot` via Toolhelp32 `kernel32.dll`.
+ * Hanya proses dengan command line daemon MiniCode yang dikembalikan.
  */
 export async function listExternalProcessesInAppDir(
   appRoot: string,
-  opts?: { selfPid?: number },
+  opts?: {
+    selfPid?: number
+    commandLineFn?: (pids: number[]) => Map<number, string>
+  },
 ): Promise<WindowsAppLockProcess[]> {
   if (process.platform !== "win32") return []
   const selfPid = opts?.selfPid ?? process.pid
@@ -117,14 +168,22 @@ export async function listExternalProcessesInAppDir(
     kernel32.symbols.CloseHandle(snap)
   }
 
-  return rawList
-    .filter(
-      (item) =>
-        item.pid !== selfPid &&
-        (selfPpid <= 0 || item.pid !== selfPpid) &&
-        isPathInsideWindowsDir(item.imagePath, appRoot),
-    )
-    .map(({ pid, imagePath }) => ({ pid, imagePath }))
+  const candidates = rawList.filter(
+    (item) =>
+      item.pid !== selfPid &&
+      (selfPpid <= 0 || item.pid !== selfPpid) &&
+      isPathInsideWindowsDir(item.imagePath, appRoot),
+  )
+  const commandLines = opts?.commandLineFn
+    ? opts.commandLineFn(candidates.map((item) => item.pid))
+    : readWindowsProcessCommandLines(candidates.map((item) => item.pid))
+  return candidates
+    .filter((item) => isMiniCodeDaemonCommandLine(commandLines.get(item.pid)))
+    .map(({ pid, imagePath }) => ({
+      pid,
+      imagePath,
+      ...(commandLines.get(pid) ? { commandLine: commandLines.get(pid) } : {}),
+    }))
 }
 
 /**
@@ -134,13 +193,27 @@ export async function listExternalProcessesInAppDir(
 export async function stopAppInstallLockProcesses(opts?: {
   appRoot?: string | null
   waitMs?: number
+  graceMs?: number
   listFn?: (appRoot: string) => Promise<WindowsAppLockProcess[]>
+  gracefulKillFn?: (pid: number) => void
   killFn?: (pid: number) => void
   sleepFn?: (ms: number) => Promise<void>
 }): Promise<{ stoppedPids: number[]; remainingPids: number[] }> {
   const appRoot = opts?.appRoot === undefined ? resolveWindowsAppInstallRoot() : opts.appRoot
   if (!appRoot) return { stoppedPids: [], remainingPids: [] }
   const listFn = opts?.listFn ?? listExternalProcessesInAppDir
+  const gracefulKillFn =
+    opts?.gracefulKillFn ??
+    ((pid: number) => {
+      // Tanpa /F: minta proses menutup diri; daemon yang punya handler bisa flush.
+      try {
+        Bun.spawnSync(["taskkill.exe", "/PID", String(pid)], {
+          stdout: "ignore",
+          stderr: "ignore",
+          windowsHide: true,
+        })
+      } catch {}
+    })
   const killFn =
     opts?.killFn ??
     ((pid: number) => {
@@ -154,13 +227,28 @@ export async function stopAppInstallLockProcesses(opts?: {
     })
   const sleepFn = opts?.sleepFn ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)))
 
+  const waitMs = Math.max(100, opts?.waitMs ?? 1_500)
+  const graceMs = Math.min(Math.max(0, opts?.graceMs ?? 750), Math.max(0, waitMs - 100))
   const stopped = new Set<number>()
-  const deadline = Date.now() + Math.max(100, opts?.waitMs ?? 1_500)
+  const graceful = new Set<number>()
+  const forced = new Set<number>()
+  const deadline = Date.now() + waitMs
+  const graceDeadline = Date.now() + graceMs
   let current = await listFn(appRoot).catch(() => [] as WindowsAppLockProcess[])
 
   while (current.length > 0 && Date.now() < deadline) {
+    const inGrace = Date.now() < graceDeadline
     for (const proc of current) {
-      if (!stopped.has(proc.pid)) {
+      if (inGrace) {
+        if (graceful.has(proc.pid)) continue
+        graceful.add(proc.pid)
+        stopped.add(proc.pid)
+        try {
+          gracefulKillFn(proc.pid)
+        } catch {}
+      } else {
+        if (forced.has(proc.pid)) continue
+        forced.add(proc.pid)
         stopped.add(proc.pid)
         try {
           killFn(proc.pid)

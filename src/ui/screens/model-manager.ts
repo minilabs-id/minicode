@@ -16,6 +16,7 @@ import { cleanUntrusted, sanitizeAnsiLine } from "../render/sanitize.ts"
 import { c, glyphs, stripAnsi } from "../render/theme.ts"
 import { tSystem } from "../render/tool-label.ts"
 import { displayWidth, truncateToWidth, wrapByWidth } from "../render/width.ts"
+import { announceA11y } from "../runtime/a11y.ts"
 import { type AltScreen, openAltScreen } from "../runtime/screen.ts"
 import { boxLeftPad, canRenderModal, dialogBox } from "./dialog.ts"
 import { IDLE_CANCEL_MS, IDLE_WARN_MS, runForm } from "./form.ts"
@@ -207,6 +208,7 @@ export async function runModelManagerView(opts: ModelManagerViewOptions): Promis
 
     // Popup butuh layar mampu; selain itu tolak BERSUARA + batal.
     const screen: AltScreen = openAltScreen()
+    announceA11y(t("a11y.models", { count: rows.length }))
     const useModal =
       screen.ok && canRenderModal(process.stdout.columns || 80, process.stdout.rows || 24)
     if (!useModal) {

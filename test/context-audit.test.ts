@@ -446,6 +446,24 @@ test("Wave 4: repo dengan AGENTS.md & MEMORY.md besar tetap menyisakan # Repo ma
   }
 })
 
+test("P1 lazy prompt: build cepat melewatkan repo map, build penuh memuatnya", async () => {
+  const dir = tmpRoot()
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true })
+    writeFileSync(
+      join(dir, "src", "core.ts"),
+      "export const CORE = 1\nexport function initCore() {}\n",
+    )
+    const fast = await buildSystemPrompt({ cwd: dir, includeRepoMap: false })
+    expect(fast).not.toContain("# Repo map (symbols)")
+    const full = await buildSystemPrompt({ cwd: dir })
+    expect(full).toContain("# Repo map (symbols)")
+    expect(full).toContain("src/core.ts")
+  } finally {
+    await cleanup(dir)
+  }
+})
+
 test("audit: summary bertahan save/load (resume merekonstruksi sama)", async () => {
   const dir = tmpRoot()
   try {

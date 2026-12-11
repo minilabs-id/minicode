@@ -123,6 +123,8 @@ export interface TuiRunResult {
   /** False = layar tak mampu; caller reports the refusal and sets a failing exit code. */
   started: boolean
   frames: number
+  /** Alasan penolakan agar caller bisa memilih pesan yang benar. */
+  reason?: "too-small" | "open-failed"
 }
 
 /**
@@ -309,7 +311,7 @@ interface FrameLayout {
   cursor: { row: number; col: number }
   /** Lebar terminal penuh (footer & popup memakai ini). */
   cols: number
-  /** Lebar area chat — maksimal setengah cols saat ter-centre. */
+  /** Lebar area chat — interpolasi 120→50% saat ter-centre (50% di 200). */
   chatCols: number
   /** Lebar isi setelah dikurangi margin frame 3 (wrap/klik/caret). */
   contentCols: number
@@ -622,13 +624,22 @@ export class TuiApp {
   private autoScrollCol = 0
 
   private initialDraft = ""
+  private readonly onHistory?: (entry: string) => void
 
   constructor(
     private readonly transcript: Transcript,
     private readonly host: TuiHost,
-    opts?: { initialDraft?: string },
+    opts?: {
+      initialDraft?: string
+      initialHistory?: readonly string[]
+      onHistory?: (entry: string) => void
+    },
   ) {
     this.initialDraft = opts?.initialDraft ?? ""
+    // Histori disk dimuat composition root; batasi sama dengan histori sesi.
+    this.history = [...(opts?.initialHistory ?? [])].slice(-200)
+    this.historyPastes = this.history.map(() => undefined)
+    this.onHistory = opts?.onHistory
     // Eviction membuang baris dari KEPALA — geser scrollBack sejumlah baris
     // visual yang hilang supaya anchor pembaca tak lompat. Injeksi lewat field
     // publik (bukan import cli/); callback composition root tetap dipanggil.
@@ -649,15 +660,19 @@ export class TuiApp {
   async run(): Promise<TuiRunResult> {
     // Cek ukuran SEBELUM enter: terminal sempit langsung fallback tanpa
     // flicker masuk-keluar alt-screen (kontrak residual #7).
+    // Non-TTY (pipe) BUKAN "too small": rows/cols undefined → 0; pesan yang
+    // jujur di sana adalah noTty/fullscreen (dipilih caller dari reason).
+    if (!process.stdout.isTTY) return { started: false, frames: 0, reason: "open-failed" }
     const preRows = process.stdout.rows || 0
     const preCols = process.stdout.columns || 0
-    if (preRows < MIN_ROWS || preCols < MIN_COLS) return { started: false, frames: 0 }
+    if (preRows < MIN_ROWS || preCols < MIN_COLS)
+      return { started: false, frames: 0, reason: "too-small" }
     const screen = openAltScreen()
     if (!screen.ok || screen.rows < MIN_ROWS || screen.cols < MIN_COLS) {
       try {
         screen.close()
       } catch {}
-      return { started: false, frames: 0 }
+      return { started: false, frames: 0, reason: "open-failed" }
     }
     const stdin = process.stdin as unknown as RawStdin
     const stdout = process.stdout as unknown as {
@@ -1274,6 +1289,11 @@ export class TuiApp {
   }
 
   private handleKeyCore(key: PromptKey, pasted = false): void {
+    // Ctrl+R interaktif: selama mode cari aktif, karakter/Backspace mengubah
+    // QUERY (bukan menempel ke entri yang tampil), dan ↑/↓ berpindah match.
+    // Ini yang membuat pencarian inkremental; sebelumnya ketikan membatalkan
+    // mode dan panah membuang match (UCLI-5).
+    if (this.historySearchState && this.handleHistorySearchKey(key)) return
     if (
       key.type !== "ctrl-r" &&
       key.type !== "esc" &&
@@ -1492,6 +1512,17 @@ export class TuiApp {
           this.host.abort()
         } catch {}
         this.quit()
+        return
+      }
+      // Ctrl+R aman saat busy (hanya membaca histori, tak memutasi mode).
+      if (key.type === "ctrl-r") {
+        this.historySearch()
+        return
+      }
+      // Tab/Shift+Tab tetap ditahan saat busy, tetapi jangan diam: dulu tombol
+      // terasa rusak tanpa penjelasan (UCLI-6). Beri alasan yang terlihat.
+      if (key.type === "tab" || key.type === "shift-tab") {
+        this.showToast(tSystem("msg.busyModeHint"), 2000)
         return
       }
       if (!BUSY_TYPING_KEYS.has(key.type)) return
@@ -2283,6 +2314,7 @@ export class TuiApp {
     if (this.history[this.history.length - 1] !== line) {
       this.history.push(line)
       this.historyPastes.push(entryPastes)
+      this.onHistory?.(line)
     } else {
       // Baris tampilan sama (mis. sama-sama `{paste text 19 lines}`): simpan
       // payload paste terbaru agar recall mengulang isi yang mutakhir.
@@ -2329,20 +2361,92 @@ export class TuiApp {
     this.setLine(this.history[this.histIdx] ?? "", this.historyPastes[this.histIdx])
   }
 
+  /** Match unik dari terbaru → terlama untuk query tertentu. */
+  private historySearchMatches(query: string): number[] {
+    const qLower = query.toLowerCase()
+    const matches: number[] = []
+    const seen = new Set<string>()
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      const h = this.history[i]!
+      if (seen.has(h)) continue
+      if (!query || h.toLowerCase().includes(qLower)) {
+        seen.add(h)
+        matches.push(i)
+      }
+    }
+    return matches
+  }
+
+  /** Terapkan match aktif ke composer + simpan posisi historisnya. */
+  private applyHistorySearchMatch(): void {
+    const st = this.historySearchState
+    if (!st || st.matches.length === 0) return
+    const idx = st.matches[st.matchPos]!
+    // histIdx ikut match agar ↑/↓ sesudah mode cari berakhir melanjutkan dari
+    // entri ini, bukan melompat ke entri terbaru (UCLI-5).
+    this.histIdx = idx
+    this.setLine(this.history[idx] ?? "", this.historyPastes[idx])
+    this.showToast(
+      tSystem("msg.historySearch", {
+        n: st.matchPos + 1,
+        total: st.matches.length,
+        q: st.query || "*",
+      }),
+      3500,
+    )
+  }
+
+  /** Mode cari aktif: konsumsi karakter/Backspace/↑/↓/Ctrl+R sebelum engine. */
+  private handleHistorySearchKey(key: PromptKey): boolean {
+    const st = this.historySearchState
+    if (!st) return false
+    if (key.type === "ctrl-r" || key.type === "up") {
+      if (st.matches.length > 0) {
+        st.matchPos = (st.matchPos + 1) % st.matches.length
+        this.applyHistorySearchMatch()
+      }
+      return true
+    }
+    if (key.type === "down") {
+      if (st.matches.length > 0) {
+        st.matchPos = (st.matchPos - 1 + st.matches.length) % st.matches.length
+        this.applyHistorySearchMatch()
+      }
+      return true
+    }
+    if (key.type === "char" && key.ch) {
+      this.updateHistorySearch(st.query + key.ch)
+      return true
+    }
+    if (key.type === "backspace" || key.type === "delete") {
+      const chars = toGraphemes(st.query)
+      if (chars.length > 0) {
+        chars.pop()
+        this.updateHistorySearch(chars.join(""))
+      }
+      return true
+    }
+    return false
+  }
+
+  /** Query berubah: hitung ulang match dan tampilkan hasil terbaru. */
+  private updateHistorySearch(query: string): void {
+    const st = this.historySearchState
+    if (!st) return
+    st.query = query
+    st.matches = this.historySearchMatches(query)
+    st.matchPos = 0
+    if (!st.matches.length) {
+      this.showToast(tSystem("msg.historySearchEmpty"))
+      return
+    }
+    this.applyHistorySearchMatch()
+  }
+
   private historySearch(): void {
     if (!this.historySearchState) {
       const query = this.state.line
-      const qLower = query.toLowerCase()
-      const matches: number[] = []
-      const seen = new Set<string>()
-      for (let i = this.history.length - 1; i >= 0; i--) {
-        const h = this.history[i]!
-        if (seen.has(h)) continue
-        if (!query || h.toLowerCase().includes(qLower)) {
-          seen.add(h)
-          matches.push(i)
-        }
-      }
+      const matches = this.historySearchMatches(query)
       if (!matches.length) {
         this.showToast(tSystem("msg.historySearchEmpty"))
         return
@@ -2354,21 +2458,11 @@ export class TuiApp {
         matches,
         matchPos: 0,
       }
-    } else {
+    } else if (this.historySearchState.matches.length > 0) {
       this.historySearchState.matchPos =
         (this.historySearchState.matchPos + 1) % this.historySearchState.matches.length
     }
-    const st = this.historySearchState
-    const idx = st.matches[st.matchPos]!
-    this.setLine(this.history[idx] ?? "", this.historyPastes[idx])
-    this.showToast(
-      tSystem("msg.historySearch", {
-        n: st.matchPos + 1,
-        total: st.matches.length,
-        q: st.query || "*",
-      }),
-      3500,
-    )
+    this.applyHistorySearchMatch()
   }
 
   private setLine(line: string, pastes?: ReadonlyMap<string, string>): void {
@@ -3556,6 +3650,7 @@ export class TuiApp {
     const padLeft = geom.padLeft
     const padRight = geom.padRight
     const prevChatCols = this.lastChatCols
+    const prevViewH = this.lastLayout?.viewH
     this.lastChatCols = contentCols
 
     // v7.29: card prompt DIHAPUS — prompt kini menjadi history biasa di
@@ -3595,15 +3690,16 @@ export class TuiApp {
         ? c.warning(truncateToWidth(tSystem("msg.abortedHint"), width))
         : ""
 
-    // Rebase scroll saat lebar berubah: indeks baris mentah melompat ketika
-    // wrap berubah. Simpan anchor (id, offset) dari baris viewport pertama di
-    // lebar LAMA, lalu cari lagi posisinya di lebar BARU.
-    if (prevChatCols != null && prevChatCols !== contentCols && !this.pinnedToTail) {
-      const oldVp = this.transcript.viewport(
-        prevChatCols,
-        this.lastLayout?.viewH ?? viewH,
-        this.scrollBack,
-      )
+    // Rebase scroll saat lebar ATAU tinggi viewport berubah: `scrollBack`
+    // dihitung dari ekor, jadi compose 1→2 baris menggeser baris atas satu
+    // langkah walau user sedang membaca histori (UCLI-10). Simpan anchor
+    // (id, offset) baris pertama viewport LAMA, lalu cari lagi posisinya.
+    if (
+      prevChatCols != null &&
+      (prevChatCols !== contentCols || (prevViewH != null && prevViewH !== viewH)) &&
+      !this.pinnedToTail
+    ) {
+      const oldVp = this.transcript.viewport(prevChatCols, prevViewH ?? viewH, this.scrollBack)
       const first = oldVp.rows.find((r) => r.selectable && r.sourceId >= 0)
       if (first) this.pendingScrollAnchor = this.transcript.pointAt(first, first.displayStart)
     }

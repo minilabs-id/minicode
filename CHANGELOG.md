@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.81.0] - 2026-12-11
+
+### Added — Daemon-less Desktop session peek, opt-in metrics, update trust pin, & TUI a11y
+- **Daemon-less session peek (`src/session/peek.ts`, `src/session/workspace-files.ts`, `src/session/local-meta.ts`):** Desktop boot and session switching can project saved sessions read-only straight from the session store (`MINICODE_DESKTOP_PEEK=1`) without spawning a workspace daemon; the daemon is only spawned for the first real prompt, and live state still comes from `session.open`.
+- **Opt-in Desktop metrics (`desktop/src/bun/desktop-metrics.ts`):** `MINICODE_DESKTOP_METRICS=1` writes JSONL (`boot_ms`, `peek_ms` breakdown, `spawn_reason`) to `~/.minicode/desktop-metrics.jsonl` to ground future default-flag decisions; every write is fail-soft.
+- **Update trust pin (`desktop/src/bun/update-trust.ts`):** operators can pin the expected SHA-256 of the Desktop update package; a mismatched or missing hash is rejected outright, while an unset pin keeps the documented "trust Electrobun/release account" contract.
+- **TUI accessibility (`src/ui/runtime/a11y.ts`):** `MINICODE_A11Y=1` emits plain-text screen-reader announcements for alt-screen modals (picker/form/model-manager context) and `MINICODE_MOTION=0` drops caret animation to DECSCUSR defaults.
+
+### Changed — TUI interaction contract & repo-map performance
+- **Terminal interaction contract (`docs/TERMINAL_CONTRACT.md`, `src/ui/tui/app.ts`, `src/ui/screens/*`):** incremental Ctrl+R history search living in search state (not the composer), visible two-step Esc for filterable pickers/dirty forms, tab-bed cycling kept alive during busy turns, living footer mode ladder (`full → compact →` icon), progressive chat/composer column interpolation at `cols ≥ 120`, and centralized SIGTERM/SIGHUP terminal restore in `openAltScreen()`.
+- **Safe idle & modal a11y:** approvals no longer auto-deny on idle (warnings stay, decisions wait), and modified forms are never auto-closed.
+- **Repomap delta rebuild (`src/repo/repomap.ts`, `src/repo/dep-graph.ts`):** on-disk per-file extraction cache keyed by `(path, mtimeMs, size)`, a memoized compact-map string that survives disk-cache validation, cheap stat-based invalidation (~8 ms per 1k files instead of full reads), and a two-minute cache window that closes the 30 s remount cliff when bouncing between projects — graph rebuilds now process only changed files instead of re-scanning with `Bun.Transpiler.scan`.
+
+### Fixed — Desktop state & recovery stability (audit 2026-12-07)
+- **Idempotent prompt submission (`cli/commands/daemon-interactive.ts`, `desktop/src/shared/rpc.ts`, `desktop/src/bun/daemon-manager.ts`, `desktop/src/mainview/index.ts`):** `turn.submit` accepts an optional `idempotencyKey` (10-minute dedup window); the Desktop reuses the key when retrying an ambiguous submission (connection dropped after the daemon may have accepted), so a retry can no longer duplicate the turn or its effects.
+- **Prompt recovery on daemon loss (`desktop/src/mainview/index.ts`):** when the daemon dies mid-turn the terminal domain event never arrives, so `daemonStatus` now restores the pending prompt (plus steers/attachments) into the composer with a retry banner instead of silently dropping it.
+- **Pending stop no longer lost (`desktop/src/mainview/index.ts`):** a stop requested while the submit is in flight is retried for up to 15 s until the run becomes visible as `RUNNING`, and the user is warned if the stop could not be delivered.
+- **Reconnect backoff (`desktop/src/bun/daemon-manager.ts`):** automatic stream reconnect now uses 5 attempts with exponential backoff (250 ms ×2, capped at 10 s) and a 10-minute freshness window, and reports `reconnectExhausted` so the UI can offer manual recovery instead of stalling silently.
+
 ## [0.80.2] - 2026-12-09
 
 ### Fixed — Desktop scroll anchoring, multi-step narratives, per-session settings, & daemon lifecycle

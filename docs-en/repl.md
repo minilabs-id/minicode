@@ -89,9 +89,9 @@ latter lost its v0.33 Live-detail exception when the sidebar was removed).
 
 The right sidebar was removed entirely. The chat is a centred middle column in
 the **same `paint()` frame** — never scrollback: with `cols ≥ 120` **and**
-`rows ≥ 20`, `chatCols = floor(cols/2)` (at most 50% of the terminal) with left
-and right padding, and the footer/composer centred with it; below that threshold
-the chat uses the full width. Popups/modals remain full-screen centred on `cols`
+`rows ≥ 20`, `chatCols` stays 120 at 120 cols, narrows gradually to 100 (50%)
+at 200 cols and then follows `floor(cols/2)`, with left and right padding and
+the footer/composer centred with it; below that threshold the chat uses the full width. Popups/modals remain full-screen centred on `cols`
 (I20 unchanged), and one frame / one `stdout.write` (I1) is unchanged.
 
 Tool lines, the `✦` agent aggregate, `finding.detected` events, and the

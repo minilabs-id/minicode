@@ -204,6 +204,24 @@ test("caret bar DECSCUSR `5 q` — satu mekanisme, re-assert saat show", () => {
   s.close()
 })
 
+test("MINICODE_MOTION=0: caret diam `6 q`, bukan bar berkedip", () => {
+  const prev = process.env.MINICODE_MOTION
+  tty = installFakeTty({ columns: 80, rows: 24 })
+  try {
+    process.env.MINICODE_MOTION = "0"
+    const s = openAltScreen()
+    tty.clear()
+    s.paint(["baris"], { row: 1, col: 3 })
+    const out = tty.all()
+    expect(out).toContain("\x1b[6 q")
+    expect(out).not.toContain("\x1b[5 q")
+    s.close()
+  } finally {
+    if (prev === undefined) delete process.env.MINICODE_MOTION
+    else process.env.MINICODE_MOTION = prev
+  }
+})
+
 test("paint(cursor): caret bar `5 q` dikirim dalam satu frame (urutan = moveCursor)", () => {
   tty = installFakeTty({ columns: 40, rows: 5 })
   const s = openAltScreen()

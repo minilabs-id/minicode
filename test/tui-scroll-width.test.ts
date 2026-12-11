@@ -64,8 +64,8 @@ test("fake TTY 120×40: End → scrollBack = wrappedLength(chatCols) − viewH",
   ).lastLayout
   const scrollBack = (app as unknown as { scrollBack: number }).scrollBack
   expect(layout).not.toBeNull()
-  // 120 kolom → kolom tengah aktif → chatCols = floor(120/2) < 120.
-  expect(layout.chatCols).toBeLessThan(120)
+  // 120 kolom → kolom tengah aktif → chatCols = 120 (ambang transisi) ≤ 120.
+  expect(layout.chatCols).toBe(120)
   // v0.43: wrap memakai contentCols = chatCols - margin frame simetris 6 (3 kiri + 3 kanan).
   expect(layout.contentCols).toBe(layout.chatCols - 6)
   expect(scrollBack).toBe(Math.max(0, transcript.wrappedLength(layout.contentCols) - layout.viewH))

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join, resolve } from "node:path"
 import { probeDaemon } from "../../src/daemon/client.ts"
@@ -11,22 +11,28 @@ import {
   DaemonManager,
   discardStagedClipboardImage,
   formatWindowTitle,
+  loadHiddenDesktopProjects,
   loadLastReportedUpdateTxId,
   loadRecentDesktopWorkspaces,
   loadSharedPromptHistory,
   loadWindowFrame,
   readWorkspaceSessionsSnapshotReadOnly,
   recordRecentDesktopCwd,
-  removeRecentDesktopCwd,
   resolveDaemonCommand,
   resolveDefaultDesktopCwd,
   sanitizeWindowFrame,
   saveLastReportedUpdateTxId,
   saveWindowFrame,
+  setDesktopProjectHidden,
   stageClipboardImage,
   stagePromptAttachments,
 } from "../src/bun/daemon-manager.ts"
 import {
+  desktopMetricsPath,
+  readDesktopMetrics,
+} from "../src/bun/desktop-metrics.ts"
+import {
+  isMiniCodeDaemonCommandLine,
   isPathInsideWindowsDir,
   listExternalProcessesInAppDir,
   readPendingDesktopUpdateFailure,
@@ -55,6 +61,7 @@ const ISOLATED_CLEAR_KEYS = [
   "MINICODE_API_KEY",
   "MINICODE_BASE_URL",
   "MINICODE_ALLOW_LOCAL_CONFIG",
+  "MINICODE_DESKTOP_METRICS",
 ] as const
 
 function makeEnv(): { dir: string; home: string } {
@@ -206,6 +213,52 @@ describe("DaemonManager — background daemon lifecycle", () => {
     expect(formatWindowTitle("D:\\Github\\minicode")).toBe("Minicode")
   })
 
+  test("proyek disembunyikan tanpa menghapus sesi dan pulih saat folder dibuka lagi", () => {
+    const { dir, home } = makeEnv()
+    const repoA = join(dir, "repo-alpha")
+    const repoB = join(dir, "repo-beta")
+    mkdirSync(repoA, { recursive: true })
+    mkdirSync(repoB, { recursive: true })
+
+    recordRecentDesktopCwd(repoA)
+    recordRecentDesktopCwd(repoB)
+    recordRecentDesktopCwd(repoA)
+
+    // Simulasikan sesi terakhir repoA yang tersimpan agar pembersihan
+    // lastSessionByCwd saat hide ikut teruji.
+    const statePath = join(home, ".minicode", "desktop-state.json")
+    const before = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>
+    const keyA = resolve(repoA).replace(/[\\/]+$/, "").toLowerCase()
+    writeFileSync(
+      statePath,
+      JSON.stringify({ ...before, lastSessionByCwd: { [keyA]: "sid-a" } }),
+      "utf8",
+    )
+
+    const hidden = setDesktopProjectHidden(repoA, true)
+    expect(hidden.hiddenProjects.map((p) => resolve(p))).toEqual([resolve(repoA)])
+    expect(hidden.recentWorkspaces.map((w) => w.name)).toEqual(["repo-beta"])
+    expect(loadRecentDesktopWorkspaces().map((w) => w.name)).toEqual(["repo-beta"])
+    expect(loadHiddenDesktopProjects().map((p) => resolve(p))).toEqual([resolve(repoA)])
+
+    const afterHide = JSON.parse(readFileSync(statePath, "utf8")) as {
+      lastCwd?: string
+      lastSessionByCwd?: Record<string, string>
+    }
+    expect(afterHide.lastCwd).toBe(resolve(repoB))
+    expect(afterHide.lastSessionByCwd?.[keyA]).toBeUndefined()
+
+    // Membuka folder yang sama meng-unhide otomatis, bukan terkunci permanen.
+    recordRecentDesktopCwd(repoA)
+    expect(loadHiddenDesktopProjects()).toEqual([])
+    expect(loadRecentDesktopWorkspaces().map((w) => w.name)).toEqual(["repo-alpha", "repo-beta"])
+
+    // Unhide eksplisit mengembalikan proyek ke posisi teratas.
+    setDesktopProjectHidden(repoB, true)
+    expect(setDesktopProjectHidden(repoB, false).hiddenProjects).toEqual([])
+    expect(loadRecentDesktopWorkspaces().map((w) => w.name)[0]).toBe("repo-beta")
+  })
+
   test("recentWorkspaces tersimpan terdeduplikasi dan pemanggilan paralel tidak men-spawn daemon ganda", async () => {
     const { dir, home } = makeEnv()
     const repoA = join(dir, "repo-alpha")
@@ -224,7 +277,7 @@ describe("DaemonManager — background daemon lifecycle", () => {
     recordRecentDesktopCwd(repoB)
     recordRecentDesktopCwd(repoA)
     expect(loadRecentDesktopWorkspaces().map((w) => w.name)).toEqual(["repo-alpha", "repo-beta"])
-    expect(removeRecentDesktopCwd(repoB).map((w) => w.name)).toEqual(["repo-alpha"])
+    expect(setDesktopProjectHidden(repoB, true).recentWorkspaces.map((w) => w.name)).toEqual(["repo-alpha"])
 
     const mgr = new DaemonManager(
       {
@@ -595,6 +648,19 @@ describe("DaemonManager — background daemon lifecycle", () => {
       ),
     ).toBe(false)
 
+    // Filter command line: hanya daemon MiniCode, bukan semua proses di folder app.
+    expect(
+      isMiniCodeDaemonCommandLine(
+        '"C:\\app\\bin\\bun.exe" "C:\\app\\Resources\\app\\minicode-core\\cli\\index.ts" daemon --cwd C:\\repo',
+      ),
+    ).toBe(true)
+    expect(
+      isMiniCodeDaemonCommandLine(
+        '"C:\\app\\bin\\bun.exe" "C:\\app\\Resources\\app\\minicode-core\\cli\\index.ts" run',
+      ),
+    ).toBe(false)
+    expect(isMiniCodeDaemonCommandLine('"C:\\app\\bin\\bun.exe" other.ts daemon')).toBe(false)
+
     // Simulasikan penghentian proses pengunci via killFn injeksi.
     let activeLocks = [
       { pid: 41001, imagePath: "C:\\app\\bin\\bun.exe" },
@@ -604,6 +670,7 @@ describe("DaemonManager — background daemon lifecycle", () => {
     const lockStop = await stopAppInstallLockProcesses({
       appRoot: "C:\\app",
       waitMs: 500,
+      graceMs: 0,
       listFn: async () => activeLocks,
       killFn: (pid) => {
         killed.push(pid)
@@ -613,6 +680,26 @@ describe("DaemonManager — background daemon lifecycle", () => {
     })
     expect(killed).toEqual([41001, 41002])
     expect(lockStop).toEqual({ stoppedPids: [41001, 41002], remainingPids: [] })
+
+    // Graceful dulu (taskkill tanpa /F), force hanya setelah grace habis.
+    let graceLocks = [{ pid: 41003, imagePath: "C:\\app\\bin\\bun.exe" }]
+    const graceful: number[] = []
+    const forced: number[] = []
+    const graceStop = await stopAppInstallLockProcesses({
+      appRoot: "C:\\app",
+      waitMs: 400,
+      graceMs: 80,
+      listFn: async () => graceLocks,
+      gracefulKillFn: (pid) => graceful.push(pid),
+      killFn: (pid) => {
+        forced.push(pid)
+        graceLocks = graceLocks.filter((p) => p.pid !== pid)
+      },
+      sleepFn: (ms) => new Promise((r) => setTimeout(r, ms)),
+    })
+    expect(graceful).toEqual([41003])
+    expect(forced).toEqual([41003])
+    expect(graceStop).toEqual({ stoppedPids: [41003], remainingPids: [] })
 
     if (process.platform === "win32") {
       // Pastikan enumerasi FFI kernel32 tidak melempar dan selalu mengecualikan proses saat ini.
@@ -677,6 +764,9 @@ describe("DaemonManager — background daemon lifecycle", () => {
       expect(afterProbe.alive).toBe(false)
       await expect(mgr.openWorkspaceAndSession({ cwd: dir })).rejects.toThrow(/pembaruan/i)
       mgr.cancelAppUpdatePreparation()
+      await mgr.recoverAfterAppUpdateFailure()
+      expect((await probeDaemon(dir, 300)).alive).toBe(true)
+      expect(mgr.activeSid).toBe(boot.live.sid || null)
     } finally {
       try {
         await mgr.stopBackgroundDaemon()
@@ -740,6 +830,211 @@ describe("DaemonManager — background daemon lifecycle", () => {
       } catch {}
       mgr.disconnect()
       provider.close()
+    }
+  })
+})
+
+// P3: boot/pindah sesi stored harus bisa tanpa daemon saat flag peek aktif.
+// Sesi berisi dibuat langsung lewat persistence agar test tidak butuh kernel.
+describe("peek tanpa daemon (MINICODE_DESKTOP_PEEK=1)", () => {
+  test("bootstrap & pindah sesi stored tidak men-spawn daemon", async () => {
+    const { dir } = makeEnv()
+    mkdirSync(join(dir, ".minicode"), { recursive: true })
+    const { saveSession } = await import("../../src/session/persistence.ts")
+    await saveSession("sid-peek-a", dir, "sys", [{ role: "user", content: "halo A" }], {})
+    await Bun.sleep(5)
+    await saveSession("sid-peek-b", dir, "sys", [{ role: "user", content: "halo B" }], {})
+    // Mount kosong tanpa prompt sama sekali: baris DB boleh ada, tapi tidak
+    // boleh bocor ke daftar sesi sidebar (judulnya hanya hex sid).
+    await saveSession("sid-peek-empty", dir, "sys", [], {})
+    const prevFlag = process.env.MINICODE_DESKTOP_PEEK
+    const prevMetrics = process.env.MINICODE_DESKTOP_METRICS
+    process.env.MINICODE_DESKTOP_PEEK = "1"
+    process.env.MINICODE_DESKTOP_METRICS = "1"
+    const mgr = new DaemonManager(
+      {
+        daemonStatus: () => {},
+        streamReset: () => {},
+        streamPhase: () => {},
+        domainEvent: () => {},
+        liveDelta: () => {},
+        approvalRequested: () => {},
+        approvalSettled: () => {},
+        askRequested: () => {},
+        askSettled: () => {},
+        stateChanged: () => {},
+      },
+      dir,
+    )
+    try {
+      const boot = await mgr.openWorkspaceAndSession({ cwd: dir })
+      expect(boot.phase).toBe("peek")
+      expect(boot.metaPartial).toBe(true)
+      expect(boot.live.sid).toBe("sid-peek-b")
+      expect(boot.messages.length).toBeGreaterThan(0)
+      expect(boot.meta?.metaPartial).toBe(true)
+      expect(boot.daemon.connected).toBe(false)
+      expect((await probeDaemon(dir, 200)).alive).toBe(false)
+
+      const switched = await mgr.openWorkspaceAndSession({ cwd: dir, sid: "sid-peek-a" })
+      expect(switched.phase).toBe("peek")
+      expect(switched.live.sid).toBe("sid-peek-a")
+      expect((await probeDaemon(dir, 200)).alive).toBe(false)
+
+      const sessions = await mgr.listSessions()
+      expect(sessions.stored.some((s) => s.sid === "sid-peek-a")).toBe(true)
+      expect(sessions.stored.some((s) => s.sid === "sid-peek-empty")).toBe(false)
+      expect(sessions.stored.every((s) => s.hasContent === true)).toBe(true)
+      expect((await probeDaemon(dir, 200)).alive).toBe(false)
+
+      // Fase 6: boot & dua peek harus tercatat dengan angka dan transisi fase.
+      const metrics = readDesktopMetrics(desktopMetricsPath())
+      expect(metrics.some((m) => m.metric === "boot_ms" && m.phase === "peek")).toBe(true)
+      expect(metrics.filter((m) => m.metric === "peek_ms").length).toBeGreaterThanOrEqual(2)
+      expect(
+        metrics.some(
+          (m) =>
+            m.metric === "phase_transition" &&
+            m.from === "idle" &&
+            m.to === "peek" &&
+            m.reason === "boot",
+        ),
+      ).toBe(true)
+    } finally {
+      mgr.disconnect()
+      if (prevFlag === undefined) delete process.env.MINICODE_DESKTOP_PEEK
+      else process.env.MINICODE_DESKTOP_PEEK = prevFlag
+      if (prevMetrics === undefined) delete process.env.MINICODE_DESKTOP_METRICS
+      else process.env.MINICODE_DESKTOP_METRICS = prevMetrics
+    }
+  })
+})
+
+describe("peek → live (MINICODE_DESKTOP_PEEK=1, daemon nyata)", () => {
+  test("prompt pertama dari peek men-spawn daemon, mount, lalu turn selesai", async () => {
+    const { dir, home } = makeEnv()
+    mkdirSync(join(home, ".minicode"), { recursive: true })
+    const provider = startFakeProvider([
+      { kind: "text", text: "balasan awal" },
+      { kind: "text", text: "balasan setelah peek" },
+    ])
+    writeFileSync(
+      join(home, ".minicode", "config.json"),
+      JSON.stringify({
+        providers: [{ id: "fake", baseUrl: provider.baseUrl, apiKey: "sk-test", models: ["m1"] }],
+      }),
+      "utf8",
+    )
+    const quiet = {
+      daemonStatus: () => {},
+      streamReset: () => {},
+      streamPhase: () => {},
+      liveDelta: () => {},
+      domainEvent: () => {},
+      approvalRequested: () => {},
+      approvalSettled: () => {},
+      askRequested: () => {},
+      askSettled: () => {},
+      stateChanged: () => {},
+    }
+    const prevFlag = process.env.MINICODE_DESKTOP_PEEK
+    delete process.env.MINICODE_DESKTOP_PEEK
+    const seedEvents: Array<{ type?: string }> = []
+    const seed = new DaemonManager(
+      {
+        ...quiet,
+        domainEvent: (p) => seedEvents.push((p as { event?: { type?: string } }).event ?? {}),
+      },
+      dir,
+    )
+    let sid = ""
+    try {
+      // Fase 1: buat sesi stored nyata lewat daemon (jalur lama, flag off).
+      const boot = await seed.openWorkspaceAndSession({ cwd: dir, createNew: true })
+      sid = boot.live.sid
+      expect(sid).toBeTruthy()
+      expect((await seed.submitPrompt({ sid, prompt: "halo awal" })).ok).toBe(true)
+      await waitUntil(() => seedEvents.some((e) => e.type === "turn.completed"), 25_000)
+      await seed.stopBackgroundDaemon()
+      const dead = await probeDaemon(dir, 300)
+      expect(dead.alive).toBe(false)
+    } finally {
+      seed.disconnect()
+    }
+
+    process.env.MINICODE_DESKTOP_PEEK = "1"
+    const prevMetrics = process.env.MINICODE_DESKTOP_METRICS
+    process.env.MINICODE_DESKTOP_METRICS = "1"
+    const events: Array<{ type?: string }> = []
+    let liveText = ""
+    const mgr = new DaemonManager(
+      {
+        ...quiet,
+        domainEvent: (p) => events.push((p as { event?: { type?: string } }).event ?? {}),
+        liveDelta: (p) => {
+          liveText += (p as { textDelta?: string }).textDelta ?? ""
+        },
+      },
+      dir,
+    )
+    try {
+      // Fase 2: boot membaca sesi stored tanpa daemon.
+      const peeked = await mgr.openWorkspaceAndSession({ cwd: dir, sid })
+      expect(peeked.phase).toBe("peek")
+      expect(peeked.live.sid).toBe(sid)
+      expect(peeked.messages.length).toBeGreaterThan(0)
+      expect((await probeDaemon(dir, 200)).alive).toBe(false)
+
+      // Fase 3: prompt pertama = satu-satunya spawn, lalu live.
+      events.length = 0
+      const sub = await mgr.submitPrompt({ sid, prompt: "lanjut setelah peek" })
+      expect(sub.ok).toBe(true)
+      expect(mgr.activeSid).toBe(sid)
+      // Replay subscribe bisa memutar event turn lama; bukti "live" diambil dari
+      // delta teks turn BARU, lalu dari persistensi DB-nya.
+      await waitUntil(() => liveText.includes("balasan setelah peek"), 25_000)
+      const alive = await probeDaemon(dir, 500)
+      expect(alive.alive).toBe(true)
+      expect(Boolean(alive.discovery.endpoint)).toBe(true)
+
+      // State hidup bisa dibaca ulang tanpa kembali ke peek, dan balasan turn
+      // pertama dari peek sudah tersimpan di DB.
+      const liveState = await mgr.openWorkspaceAndSession({ cwd: dir, sid })
+      expect(liveState.phase ?? "live").toBe("live")
+      expect(liveState.daemon.connected).toBe(true)
+      // Histori lama + turn baru harus UTUH: mount dengan `sid` (bukan
+      // `resumeId`) akan membuat ulang sesi dan menimpa 2 pesan awal.
+      const { loadSession } = await import("../../src/session/persistence.ts")
+      await waitUntil(
+        () => (loadSession(sid, dir, { readOnly: true, hydrate: false })?.messages.length ?? 0) >= 4,
+        10_000,
+      )
+      expect(liveState.messages.length).toBeGreaterThanOrEqual(4)
+
+      // Fase 6: boot peek, prompt pertama menyumbang satu spawn "prompt",
+      // lalu transisi peek → live harus terekam.
+      const metrics = readDesktopMetrics(desktopMetricsPath())
+      expect(metrics.some((m) => m.metric === "boot_ms" && m.phase === "peek")).toBe(true)
+      expect(metrics.some((m) => m.metric === "peek_ms" && typeof m.ms === "number")).toBe(true)
+      expect(metrics.some((m) => m.metric === "spawn_reason" && m.reason === "prompt")).toBe(true)
+      expect(
+        metrics.some(
+          (m) =>
+            m.metric === "phase_transition" &&
+            m.from === "peek" &&
+            m.to === "live" &&
+            m.reason === "first-prompt",
+        ),
+      ).toBe(true)
+    } finally {
+      try {
+        await mgr.stopBackgroundDaemon()
+      } catch {}
+      mgr.disconnect()
+      if (prevFlag === undefined) delete process.env.MINICODE_DESKTOP_PEEK
+      else process.env.MINICODE_DESKTOP_PEEK = prevFlag
+      if (prevMetrics === undefined) delete process.env.MINICODE_DESKTOP_METRICS
+      else process.env.MINICODE_DESKTOP_METRICS = prevMetrics
     }
   })
 })

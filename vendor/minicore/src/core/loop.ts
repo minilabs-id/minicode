@@ -215,7 +215,7 @@ export async function executeTurn(
       // user tahu harus mengurangi instruksi/alat atau memilih model berjendela
       // lebih besar — bukan sekadar pesan "context window exceeded" yang
       // menyiratkan "coba lagi".
-      const fixed = contextTokens(s);
+      const fixed = fixedContextTokens(s);
       if (noProgressCompactions > 0) {
         throw new AgentError(
           "budget_exceeded",
@@ -233,7 +233,7 @@ export async function executeTurn(
       throw new AgentError(
         "budget_exceeded",
         `context window exceeded after compaction (${used} > ${contextWindowTokens}); reduce the prompt, tool output, or fixed instructions, or select a model with a larger context window`,
-        { details: { reason: "critical", fixedTokens: used, windowTokens: contextWindowTokens } },
+        { details: { reason: "critical", fixedTokens: fixed, windowTokens: contextWindowTokens } },
       );
     }
 
@@ -352,6 +352,16 @@ export async function executeTurn(
           break;
         }
         case "retry":
+          // Policy recovery bisa diinjeksi. Jangan percayai policy eksternal untuk
+          // selalu maju: batas keras ini mencegah retry tak terbatas walau
+          // `onError` terus mengembalikan `retry`.
+          if (attempt > 32) {
+            throw new AgentError(
+              "provider",
+              `provider retry limit reached after ${attempt} attempts (${errorMessage ?? "unknown error"})`,
+              { cause: providerError ?? action },
+            );
+          }
           await delay(action.delayMs, signal);
           break;
       }

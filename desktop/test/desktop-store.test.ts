@@ -40,16 +40,19 @@ import {
   formatProviderDisplayName,
   groupSidebarSessions,
   groupSubagentHierarchy,
-  isSidebarNarrowViewport,
+  hasSidebarSessionContent,
   listArchivedSidebarSessions,
+  shouldShowHostedSidebarSession,
   summarizeTurnFooter,
   buildTurnDisplayBlocks,
   resolveRunningBannerView,
   resolveSidebarSessionTitle,
+  resolveSidebarAutoOpen,
   selectHiddenFooterIds,
+  sidebarAutoThresholds,
+  sidebarAutoZone,
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MAX_WIDTH,
-  SIDEBAR_NARROW_BREAKPOINT,
   SIDEBAR_MIN_WIDTH,
 } from "../src/mainview/format.ts"
 import {
@@ -94,7 +97,10 @@ describe("Webview markdown renderer (XSS-safe)", () => {
     expect(html).not.toContain('data-external-url="javascript:')
     expect(html).toContain('data-external-url="https://minilabs.id"')
     expect(isAllowedExternalUrl("https://minilabs.id")).toBe(true)
-    expect(isAllowedExternalUrl("http://localhost:3000")).toBe(true)
+    // Link eksternal tidak boleh membuka admin lokal / plaintext.
+    expect(isAllowedExternalUrl("http://localhost:3000")).toBe(false)
+    expect(isAllowedExternalUrl("https://127.0.0.1:8443")).toBe(false)
+    expect(isAllowedExternalUrl("http://example.com")).toBe(false)
     expect(isAllowedExternalUrl("javascript:alert(1)")).toBe(false)
     expect(isAllowedExternalUrl("file:///C:/Windows/System32")).toBe(false)
   })
@@ -539,7 +545,7 @@ describe("Webview store reducer", () => {
     expect(ts).toContain('btn.setAttribute("aria-label", tr("Kirim pesan", "Send message"))')
 
     // Ikon dibundel dari Bootstrap Icons; nama aksesibel tetap di kontrolnya.
-    expect(html).toContain('class="bi bi-chevron-left bi-icon"')
+    expect(html).toContain('class="bi bi-layout-sidebar bi-icon"')
     expect(ts).toContain("function biIcon(")
     for (const oldSym of ["⚙", "✦", "●", "○", "■", "↳"]) {
       expect(html).not.toContain(oldSym)
@@ -590,13 +596,15 @@ describe("Webview store reducer", () => {
     expect(css).toContain(".provider-form-error")
     expect(css).not.toContain(".provider-auth")
     expect(mainTs).toContain('class="provider-form-error" role="alert"')
-    expect(mainTs).toContain("workModeBeforeUnrestricted")
-    expect(
-      mainTs.slice(
-        mainTs.indexOf("async function togglePermissionMode"),
-        mainTs.indexOf("type SettingsTab"),
-      ),
-    ).toContain("workModeBeforeUnrestricted")
+    // PermissionMode tidak boleh menyentuh WorkMode: BUILD tetap aktif saat
+    // unrestricted dimatikan/diubah. Tak ada lagi backup WorkMode lama.
+    expect(mainTs).not.toContain("workModeBeforeUnrestricted")
+    const togglePermissionSource = mainTs.slice(
+      mainTs.indexOf("async function togglePermissionMode"),
+      mainTs.indexOf("type SettingsTab"),
+    )
+    expect(togglePermissionSource).toContain("permissionMode: next")
+    expect(togglePermissionSource).not.toContain("workMode")
 
     // ID provider diturunkan otomatis dari Base URL termasuk localhost/IP.
     expect(deriveProviderIdFromBaseUrl("https://api.openai.com/v1")).toBe("openai")
@@ -844,7 +852,6 @@ describe("Webview store reducer", () => {
     expect(cssText).toContain(".modal-backdrop.closing")
     expect(cssText).toContain(".ctx-menu.closing")
     expect(cssText).toContain(".dropdown.closing")
-    expect(cssText).toContain(".sidebar-backdrop.closing")
     expect(cssText).toContain(".sb-project-sessions.just-expanded")
     const mainTsText = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
     expect(mainTsText).toContain("dismissBootSplash()")
@@ -861,6 +868,30 @@ describe("Webview store reducer", () => {
       existsFn: (p) => p.replace(/\\/g, "/").endsWith("/app/Resources/app.ico"),
     })
     expect(bundledPick?.replace(/\\/g, "/")).toContain("/app/Resources/app.ico")
+  })
+
+  test("DSK-5: navigasi WebView utama dibatasi ke views://mainview/*", () => {
+    const bunTs = readFileSync(resolve(import.meta.dir, "..", "src", "bun", "index.ts"), "utf8")
+    expect(bunTs).toContain('const MAINVIEW_NAVIGATION_RULES = JSON.stringify(["^*", "views://mainview/*"])')
+    expect(bunTs).toContain("navigationRules: MAINVIEW_NAVIGATION_RULES")
+    expect(bunTs).toContain('mainWindow.webview.setNavigationRules(["^*", "views://mainview/*"])')
+    expect(bunTs).toContain('mainWindow.webview.on("will-navigate"')
+  })
+
+  test("UDSK-5/6/7/9/10/11/15: state kirim, fallback footer, tab nyata, dan focus trap", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+    expect(mainTs).toContain("submitPending = true")
+    expect(mainTs).toContain("btn.disabled = disabled")
+    expect(mainTs).toContain('biIcon("hourglass-split")')
+    expect(mainTs).toContain("karakter ditempel sebagai")
+    expect(mainTs).toContain('{ id: "sessions"')
+    expect(mainTs).toContain('{ id: "status"')
+    expect(mainTs).toContain("/^[1-9]$/.test(e.key)")
+    expect(mainTs).toContain('select:not([disabled])')
+    expect(css).toContain(".send-btn:disabled")
+    expect(css).toContain(".footer.f-overflow")
+    expect(css).toMatch(/\.attachments\s*\{[^}]*max-height:\s*78px;/s)
   })
 
   test("formatProviderDisplayName mengambil nama web ringkas dan footer bersembunyi bertahap tanpa wrap", () => {
@@ -948,11 +979,49 @@ describe("Webview store reducer", () => {
     expect(filtered[0]!.items.map((i) => i.sid)).toEqual(["s1"])
   })
 
+  test("sidebar otomatis memakai ambang separuh layar dengan hysteresis dan override per zona", () => {
+    expect(sidebarAutoThresholds(1920)).toEqual({ expandAt: 922, collapseAt: 806 })
+    expect(sidebarAutoThresholds(1366)).toEqual({ expandAt: 720, collapseAt: 640 })
+    expect(sidebarAutoThresholds(2560)).toEqual({ expandAt: 1229, collapseAt: 1075 })
+    expect(sidebarAutoThresholds(0)).toEqual({ expandAt: 720, collapseAt: 640 })
+    expect(sidebarAutoThresholds(Number.NaN)).toEqual({ expandAt: 720, collapseAt: 640 })
+
+    expect(sidebarAutoZone(922, 1920)).toBe("wide")
+    expect(sidebarAutoZone(921, 1920)).toBe("mid")
+    expect(sidebarAutoZone(806, 1920)).toBe("mid")
+    expect(sidebarAutoZone(805, 1920)).toBe("narrow")
+
+    const base = { screenWidth: 1920, currentOpen: true, manualZone: null, lastAutoOpen: true }
+    expect(resolveSidebarAutoOpen({ ...base, windowWidth: 1280 })).toMatchObject({ open: true })
+    expect(resolveSidebarAutoOpen({ ...base, windowWidth: 700 })).toMatchObject({ open: false })
+    // Zona hysteresis mempertahankan state auto terakhir, bukan memilih ulang.
+    expect(resolveSidebarAutoOpen({ ...base, windowWidth: 850 })).toMatchObject({ open: true })
+    expect(
+      resolveSidebarAutoOpen({
+        ...base,
+        windowWidth: 850,
+        currentOpen: false,
+        lastAutoOpen: false,
+      }),
+    ).toMatchObject({ open: false })
+
+    // Manual menang di zona saat toggle, lalu auto mengambil alih saat zona berganti.
+    expect(
+      resolveSidebarAutoOpen({ ...base, windowWidth: 1000, currentOpen: false, manualZone: "wide" }),
+    ).toMatchObject({ open: false, manualZone: "wide" })
+    expect(
+      resolveSidebarAutoOpen({ ...base, windowWidth: 700, currentOpen: false, manualZone: "wide" }),
+    ).toMatchObject({ open: false, manualZone: null })
+    expect(
+      resolveSidebarAutoOpen({ ...base, windowWidth: 700, manualZone: "narrow" }),
+    ).toMatchObject({ open: true, manualZone: "narrow" })
+    expect(
+      resolveSidebarAutoOpen({ ...base, windowWidth: 930, manualZone: "narrow" }),
+    ).toMatchObject({ open: true, manualZone: null })
+  })
+
   test("custom top bar, window controls, dan sidebar resizable mematuhi batas ukuran serta flat style", () => {
     expect(SIDEBAR_DEFAULT_WIDTH).toBe(312)
-    expect(SIDEBAR_NARROW_BREAKPOINT).toBe(780)
-    for (const width of [960, 781, 780]) expect(isSidebarNarrowViewport(width)).toBe(false)
-    for (const width of [779, 680, 560, 420, 360]) expect(isSidebarNarrowViewport(width)).toBe(true)
     expect(clampSidebarWidth(100, 1280)).toBe(SIDEBAR_MIN_WIDTH)
     expect(clampSidebarWidth(600, 1280)).toBe(SIDEBAR_MAX_WIDTH)
     expect(clampSidebarWidth(420, 800)).toBe(384)
@@ -983,7 +1052,7 @@ describe("Webview store reducer", () => {
     expect(html).toContain('id="titlebar"')
     expect(html).toContain('id="sb-toggle"')
     expect(html).not.toContain("left_panel_")
-    expect(mainTs).toContain('expanded ? "bi-chevron-left" : "bi-chevron-right"')
+    expect(mainTs).toContain('bi bi-icon bi-layout-sidebar')
     expect(html).toContain('id="tb-new-session"')
     expect(html).toContain('id="tb-drag"')
     expect(html).toContain('id="win-min"')
@@ -1005,7 +1074,18 @@ describe("Webview store reducer", () => {
     expect(css).toContain(".app-titlebar")
     expect(css).toContain(".tb-win-btn")
     expect(css).toContain(".sidebar-resizer")
-    expect(css).toContain(".app-layout.sidebar-narrow")
+    // Sidebar selalu docked satu layer: default terbuka dan mengecil ke lebar 0,
+    // tanpa mode overlay maupun backdrop.
+    expect(css).toContain(".app-sidebar.collapsed")
+    // Sidebar dan konten fluid: lebar dibatasi 48vw dan resize dikoales per frame.
+    expect(css).toMatch(
+      /\.app-sidebar\s*\{[^}]*width:\s*clamp\(180px,\s*var\(--sidebar-width,\s*312px\),\s*min\(440px,\s*48vw\)\)/s,
+    )
+    expect(mainTs).toContain("scheduleWindowResizeLayout")
+    expect(mainTs).toContain('window.addEventListener("resize", scheduleWindowResizeLayout)')
+    expect(css).not.toContain(".sidebar-narrow")
+    expect(css).not.toContain(".sidebar-backdrop")
+    expect(html).not.toContain('id="sidebar-backdrop"')
     expect(css).toContain("@media (max-width: 680px)")
     expect(css).toContain("@container (max-width: 560px)")
     expect(css).toContain("@container (max-width: 420px)")
@@ -1014,6 +1094,9 @@ describe("Webview store reducer", () => {
 
     expect(mainTs).toContain("STORAGE_SIDEBAR_WIDTH")
     expect(mainTs).toContain("STORAGE_SIDEBAR_OPEN")
+    expect(mainTs).toContain("STORAGE_SIDEBAR_AUTO")
+    expect(mainTs).toContain("syncSidebarAutoLayout")
+    expect(mainTs).toContain("resolveSidebarAutoOpen")
     expect(mainTs).toContain("saveUiPrefs")
     expect(mainTs).toContain("windowAction")
     expect(mainTs).toContain("windowState")
@@ -1336,17 +1419,18 @@ describe("Webview store reducer", () => {
 
     expect(
       resolveSidebarSessionTitle({
-        sid: "s-1",
         title: "Optimasi Performa SQLite",
         preview: "bro tolong audit sql",
       }),
     ).toBe("Optimasi Performa SQLite")
     expect(
       resolveSidebarSessionTitle({
-        sid: "s-2",
         preview: "tolong perbaiki @src/app/session.ts",
       }),
     ).toBe("Perbaiki session.ts")
+    // Tanpa judul/preview: label netral, bukan hex sid ("nama sesi kode").
+    expect(resolveSidebarSessionTitle({})).toBe("Sesi baru")
+    expect(resolveSidebarSessionTitle({ lang: "en" })).toBe("New session")
 
     const now = new Date(2026, 11, 4, 16, 0, 0).getTime()
     const list = [
@@ -1393,6 +1477,79 @@ describe("Webview store reducer", () => {
     })
     expect(searchWithKnown.map((g) => g.label)).toEqual(["project"])
 
+    // Hidden menyaring tampilan default, tetapi pencarian & proyek aktif menembusnya.
+    const hiddenDefault = groupSidebarSessions(list, "", now, {
+      hiddenWorkspaces: ["C:/work/project"],
+    })
+    expect(hiddenDefault).toEqual([])
+    const hiddenSearched = groupSidebarSessions(list, "Tugas", now, {
+      hiddenWorkspaces: ["C:/work/project"],
+    })
+    expect(hiddenSearched.map((g) => g.label)).toEqual(["project"])
+    const hiddenCurrent = groupSidebarSessions(list, "", now, {
+      currentCwd: "C:/work/project",
+      hiddenWorkspaces: ["C:/work/project"],
+    })
+    expect(hiddenCurrent.map((g) => g.label)).toEqual(["project"])
+    const hiddenKnown = groupSidebarSessions(list, "", now, {
+      currentCwd: "C:/work/baru",
+      knownWorkspaces: ["C:/work/baru", "C:/work/kosong-lain"],
+      hiddenWorkspaces: ["C:/work/kosong-lain"],
+    })
+    expect(hiddenKnown.map((g) => g.label)).toEqual(["baru", "project"])
+
+    // Sesi tanpa isi tidak pernah muncul sebagai baris sidebar (hex sid),
+    // baik lewat daftar stored maupun proyek yang baru dikenali.
+    expect(hasSidebarSessionContent({})).toBe(false)
+    expect(hasSidebarSessionContent({ hasContent: true })).toBe(true)
+    expect(hasSidebarSessionContent({ hasContent: false, title: "Legacy" })).toBe(true)
+    expect(hasSidebarSessionContent({ running: true })).toBe(true)
+    const emptyItems = groupSidebarSessions(
+      [
+        { sid: "kosong-1", updatedAt: now, cwd: "C:/work/project" },
+        { sid: "berisi-1", updatedAt: now, cwd: "C:/work/project", preview: "isi" },
+        { sid: "legacy-1", updatedAt: now, cwd: "C:/work/project", hasContent: true },
+      ],
+      "",
+      now,
+    )
+    expect(emptyItems.map((g) => g.items.map((i) => i.sid))).toEqual([
+      ["berisi-1", "legacy-1"],
+    ])
+    const emptyOnlyProject = groupSidebarSessions(
+      [{ sid: "kosong-2", updatedAt: now, cwd: "C:/work/baru" }],
+      "",
+      now,
+      { currentCwd: "C:/work/baru", knownWorkspaces: ["C:/work/baru"] },
+    )
+    expect(emptyOnlyProject.map((g) => [g.label, g.items.length])).toEqual([["baru", 0]])
+    expect(
+      listArchivedSidebarSessions([
+        { sid: "arsip-kosong", updatedAt: now, archived: true },
+        { sid: "arsip-isi", updatedAt: now, archived: true, preview: "isi" },
+      ]).map((s) => s.sid),
+    ).toEqual(["arsip-isi"])
+
+    // Hosted hanya tampil saat run aktif atau sesi aktif sudah punya prompt.
+    expect(
+      shouldShowHostedSidebarSession({ sid: "h1", currentSid: "h1", currentHasPrompt: false }),
+    ).toBe(false)
+    expect(
+      shouldShowHostedSidebarSession({ sid: "h1", currentSid: "h1", currentHasPrompt: true }),
+    ).toBe(true)
+    expect(
+      shouldShowHostedSidebarSession({ sid: "h2", currentSid: "h1", currentHasPrompt: true }),
+    ).toBe(false)
+    expect(shouldShowHostedSidebarSession({ sid: "h2", currentHasPrompt: false })).toBe(false)
+    expect(
+      shouldShowHostedSidebarSession({ sid: "h2", currentHasPrompt: false, runStatus: "RUNNING" }),
+    ).toBe(true)
+    const archivedHidden = listArchivedSidebarSessions(list, {
+      lang: "id",
+      hiddenWorkspaces: ["C:/work/project"],
+    })
+    expect(archivedHidden).toEqual([])
+
     // Sesi arsip dipisahkan tersendiri dengan nama proyeknya.
     const archivedOnly = listArchivedSidebarSessions(list, { lang: "id" })
     expect(archivedOnly.map((s) => [s.sid, s.projectLabel])).toEqual([["a", "project"]])
@@ -1425,7 +1582,8 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain('biIcon("pin-angle-fill", "sb-sess-pin")')
     expect(mainTs).toContain("sb-archived-section")
     expect(mainTs).toContain("sb-archived-list")
-    expect(mainTs).toContain("removeRecentWorkspace")
+    expect(mainTs).toContain("setProjectHidden")
+    expect(mainTs).not.toContain("removeRecentWorkspace")
     expect(mainTs).toContain("minicode.desktop.collapsedProjects")
     expect(mainTs).toContain("openConfirmModal")
     expect(mainTs).not.toContain("window.confirm(")
@@ -1443,7 +1601,8 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain("if (sessions) sessions.hidden = collapsed")
     expect(mainTs).toContain('projectBtn.setAttribute("aria-expanded", String(!collapsed))')
     expect(mainTs).toContain("const currentHasPrompt =")
-    expect(mainTs).toContain("if (!hasPrompt && !cliAlive && !(s.sid === curSid && currentHasPrompt)) continue")
+    expect(mainTs).toContain("if (!hasPrompt && !(s.sid === curSid && currentHasPrompt)) continue")
+    expect(mainTs).toContain("shouldShowHostedSidebarSession({")
     expect(mainTs).not.toContain("Proses berjalan")
     expect(mainTs).not.toContain("Berjalan di latar")
     expect(css).toMatch(/\.sb-settings-btn\s*\{[^}]*background:\s*transparent;/s)

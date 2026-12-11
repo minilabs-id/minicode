@@ -646,7 +646,7 @@ export function subAgentWorkMode(): WorkMode {
   try {
     const store = delegateSessionScopeStore.getStore()
     const v = store ? store.workMode() : subAgentWorkModeFn()
-    return v === undefined ? "EXECUTE" : v === "EXECUTE" ? "EXECUTE" : "DISCUSS"
+    return v === undefined ? "DISCUSS" : v === "EXECUTE" ? "EXECUTE" : "DISCUSS"
   } catch {
     return "DISCUSS"
   }

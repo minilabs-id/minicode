@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self' data: blob:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self';"
+      content="default-src 'self' data: blob:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'; worker-src 'self'; frame-src 'none'; form-action 'none';"
     />
     <title>Minicode</title>
     <link rel="icon" type="image/svg+xml" href="./icons/app-icon.svg" />
@@ -22,7 +22,7 @@
             class="icon-btn tb-btn"
             title="Sembunyikan sidebar (Ctrl+B)"
             aria-label="Sembunyikan sidebar"
-          ><i class="bi bi-chevron-left bi-icon" aria-hidden="true"></i></button>
+          ><i class="bi bi-layout-sidebar bi-icon" aria-hidden="true"></i></button>
           <button
             id="tb-new-session"
             type="button"
@@ -58,8 +58,6 @@
       </header>
 
       <div id="layout" class="app-layout">
-        <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
-
         <aside id="sidebar" class="app-sidebar" aria-label="Sidebar Minicode">
 
         <div class="sidebar-brand" aria-label="MiniLabs">

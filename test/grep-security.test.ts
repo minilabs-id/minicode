@@ -47,6 +47,27 @@ describe("grep subprocess isolation", () => {
     }
   })
 
+  test("fallback JS menandai baris terlalu panjang, bukan diam-diam melewatkannya", async () => {
+    const root = await mkdtemp(join(tmpdir(), "minicode-grep-longline-"))
+    const prevEngine = process.env.MINICODE_GREP_ENGINE
+    try {
+      process.env.MINICODE_GREP_ENGINE = "js"
+      await writeFile(join(root, "a.ts"), "NEEDLE_TOKEN short\n", "utf8")
+      await writeFile(join(root, "b.ts"), `${"x".repeat(100_001)} NEEDLE_TOKEN\n`, "utf8")
+      const out = (await grepTool.execute({ pattern: "NEEDLE_TOKEN", cwd: root, limit: 5 }, {
+        cwd: root,
+        signal: new AbortController().signal,
+      } as never)) as string
+      expect(out).toContain("a.ts:1:")
+      expect(out).toContain("grep incomplete")
+      expect(out).toContain("over 100000 chars")
+    } finally {
+      if (prevEngine === undefined) delete process.env.MINICODE_GREP_ENGINE
+      else process.env.MINICODE_GREP_ENGINE = prevEngine
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test("Wave 4 fallback JS: memprioritaskan src/ di atas CHANGELOG.md/test/ dan menolak symlink keluar", async () => {
     const root = await mkdtemp(join(tmpdir(), "minicode-grep-prio-"))
     const outside = await mkdtemp(join(tmpdir(), "minicode-grep-out-"))

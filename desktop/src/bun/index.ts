@@ -6,7 +6,7 @@
 
 import Electrobun, { BrowserView, BrowserWindow, Utils } from "electrobun/bun"
 import { Updater } from "electrobun/main"
-import { basename } from "node:path"
+import { basename, resolve } from "node:path"
 import desktopPkg from "../../package.json"
 import type { DesktopUpdateStatusDto, MinicodeDesktopRPC } from "../shared/rpc.ts"
 import {
@@ -14,20 +14,26 @@ import {
   formatWindowTitle,
   isAllowedExternalUrl,
   loadLastReportedUpdateTxId,
+  loadRecentDesktopWorkspaces,
   loadWindowFrame,
-  removeRecentDesktopCwd,
   resolveDefaultDesktopCwd,
   saveDesktopUiPrefs,
   saveLastDesktopCwd,
   saveLastReportedUpdateTxId,
   saveWindowFrame,
+  setDesktopProjectHidden,
 } from "./daemon-manager.ts"
 import { applyWindowsAppIdentity, applyWindowsWindowIcon } from "./win-icon.ts"
 import { readPendingDesktopUpdateFailure } from "./win-update-locks.ts"
+import { isHttpsReleaseBase, verifyUpdateTrust } from "./update-trust.ts"
 import { WorkspaceGrantSelections } from "./workspace-grants.ts"
 
 const RPC_MAX_TIME_MS = 120_000
 const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1_000
+// Guard navigasi native: blokir semua, lalu izinkan hanya view utama. RPC tetap
+// aktif (sandbox:false) karena renderer tepercaya butuh typed RPC; aturan ini
+// lapisan kedua agar location.href/drop/tautan liar tidak mengganti app surface.
+const MAINVIEW_NAVIGATION_RULES = JSON.stringify(["^*", "views://mainview/*"])
 const pendingWorkspaceSelections = new WorkspaceGrantSelections()
 
 function loadUnreportedDesktopUpdateFailure(): DesktopUpdateStatusDto["lastFailure"] | undefined {
@@ -74,6 +80,13 @@ async function refreshInstalledDesktopVersion(): Promise<void> {
   }
 }
 
+function assertUpdateChannelTrust(): void {
+  const override = process.env.MINICODE_RELEASE_BASE_URL
+  if (override && !isHttpsReleaseBase(override)) {
+    throw new Error("MINICODE_RELEASE_BASE_URL must be https")
+  }
+}
+
 async function checkForDesktopUpdate(): Promise<DesktopUpdateStatusDto> {
   if (updateInstallPromise) return desktopUpdateStatus
   if (desktopUpdateStatus.state === "updating") return desktopUpdateStatus
@@ -82,8 +95,13 @@ async function checkForDesktopUpdate(): Promise<DesktopUpdateStatusDto> {
   updateCheckPromise = (async () => {
     publishDesktopUpdateStatus({ state: "checking" })
     try {
+      assertUpdateChannelTrust()
       const update = await Updater.checkForUpdate()
       if (update.error) throw new Error(update.error)
+      if (update.updateAvailable) {
+        const trust = verifyUpdateTrust(update)
+        if (!trust.ok) throw new Error(trust.reason ?? "update trust check failed")
+      }
       return publishDesktopUpdateStatus(
         update.updateAvailable
           ? { state: "available", version: update.version }
@@ -112,12 +130,15 @@ async function installDesktopUpdate(): Promise<{ ok: boolean; reason?: "unavaila
       ...(previousVersion ? { version: previousVersion } : {}),
     })
     try {
+      assertUpdateChannelTrust()
       const update = await Updater.checkForUpdate()
       if (update.error) throw new Error(update.error)
       if (!update.updateAvailable) {
         publishDesktopUpdateStatus({ state: "none" })
         return { ok: false, reason: "unavailable" }
       }
+      const trust = verifyUpdateTrust(update)
+      if (!trust.ok) throw new Error(trust.reason ?? "update trust check failed")
 
       publishDesktopUpdateStatus({ state: "updating", phase: "downloading", version: update.version })
       await Updater.downloadUpdate()
@@ -132,6 +153,9 @@ async function installDesktopUpdate(): Promise<{ ok: boolean; reason?: "unavaila
       return { ok: true }
     } catch (error) {
       daemon.cancelAppUpdatePreparation()
+      // applyUpdate() bisa gagal setelah daemon dimatikan; hidupkan lagi workspace
+      // aktif agar UI tidak tertinggal tanpa koneksi sampai restart manual.
+      await daemon.recoverAfterAppUpdateFailure()
       console.error("[MiniCode Desktop] Update installation failed:", error)
       let latest: ReturnType<typeof Updater.updateInfo> | null = null
       try {
@@ -216,7 +240,17 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
       getUpdateStatus: async () => desktopUpdateStatus,
       installUpdate: async () => installDesktopUpdate(),
       bootstrap: async (params) => {
-        const state = await daemon.openWorkspaceAndSession({ cwd: params?.cwd ?? daemon.cwd })
+        // Renderer tidak boleh menentukan cwd sembarang: hanya workspace yang
+        // pernah dipilih lewat dialog native / terdaftar di state host.
+        const requested = typeof params?.cwd === "string" ? resolve(params.cwd) : ""
+        const known =
+          !!requested &&
+          loadRecentDesktopWorkspaces().some(
+            (w) => resolve(w.cwd).toLowerCase() === requested.toLowerCase(),
+          )
+        const state = await daemon.openWorkspaceAndSession({
+          cwd: known ? requested : resolveDefaultDesktopCwd(),
+        })
         try {
           mainWindow.setTitle(formatWindowTitle(state.live.cwd))
         } catch {}
@@ -271,8 +305,15 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
       stageDroppedFiles: async (params) => daemon.stageDroppedFiles(params),
       discardAttachment: async (params) => daemon.discardAttachmentSelection(params.sid, params.selectionId),
       openWorkspace: async (params) => {
+        const requested = resolve(params.cwd)
+        const known = loadRecentDesktopWorkspaces().some(
+          (w) => resolve(w.cwd).toLowerCase() === requested.toLowerCase(),
+        )
+        if (!known) {
+          throw new Error("workspace tidak dikenal — pilih lewat dialog native")
+        }
         const state = await daemon.openWorkspaceAndSession({
-          cwd: params.cwd,
+          cwd: requested,
           ...(params.resumeId ? { resumeId: params.resumeId } : {}),
           ...(params.createNew ? { createNew: params.createNew } : {}),
         })
@@ -298,9 +339,7 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
         return state
       },
       listSessions: async () => daemon.listSessions(),
-      removeRecentWorkspace: async (params) => ({
-        recentWorkspaces: removeRecentDesktopCwd(params.cwd),
-      }),
+      setProjectHidden: async (params) => setDesktopProjectHidden(params.cwd, params.hidden),
       manageSession: async (params) => daemon.manageSession(params),
       submitPrompt: async (params) => daemon.submitPrompt(params),
       steerTurn: async (params) => daemon.steerTurn(params),
@@ -363,7 +402,23 @@ const mainWindow = new BrowserWindow({
   titleBarStyle: "hiddenInset",
   renderer: "native",
   sandbox: false,
+  navigationRules: MAINVIEW_NAVIGATION_RULES,
   rpc,
+})
+
+// Terapkan ulang setelah view dibuat: sebagian versi Electrobun tidak meneruskan
+// opsi constructor ke native, sedangkan method ini langsung memanggil core.
+try {
+  mainWindow.webview.setNavigationRules(["^*", "views://mainview/*"])
+} catch {}
+
+// Aturan native sudah menolak navigasi keluar; handler ini hanya memberi sinyal
+// diagnostik saat ada upaya (mis. location.href dari konten yang dirender).
+mainWindow.webview.on("will-navigate", (event) => {
+  const detail = (event as { data?: { detail?: unknown } }).data?.detail
+  if (typeof detail === "string" && !detail.startsWith("views://mainview/")) {
+    console.warn("[MiniCode Desktop] Navigasi diblokir:", detail)
+  }
 })
 
 const refreshWindowIcon = () => {

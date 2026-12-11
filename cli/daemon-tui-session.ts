@@ -532,6 +532,10 @@ export async function createDaemonTuiSession(
     resolve: () => void
     reject: (err: Error) => void
   } | null = null
+  // Broadcast `session_state` non-RUNNING sebelum `turn.started` tidak boleh
+  // menyelesaikan turn yang baru di-submit. Settle hanya setelah turn benar-benar
+  // dimulai (atau status sebelumnya memang RUNNING).
+  let turnStartedForWaiter = false
 
   // Antrean deduplikasi gema prompt lokal agar `user.message` yang dipantulkan daemon
   // tidak tampil 2× di transkrip, sementara prompt dari klien lain (Desktop) TETAP tampil.
@@ -570,6 +574,7 @@ export async function createDaemonTuiSession(
     bus.emit("turn:completed", { result: {} })
     const w = activeTurnWaiter
     activeTurnWaiter = null
+    turnStartedForWaiter = false
     if (w) {
       if (outcome.kind === "completed") {
         w.resolve()
@@ -673,15 +678,17 @@ export async function createDaemonTuiSession(
                 continue
               }
               if (client.closed) continue
+              let acked = false
               if (decision === "always") {
-                await client
+                acked = await client
                   .interactive("approval.allowAlways", {
                     approvalId: nextApproval.approvalId,
                     sid: nextApproval.sid,
                   })
-                  .catch(() => {})
+                  .then((r) => r.ok)
+                  .catch(() => false)
               } else {
-                await client
+                acked = await client
                   .control(
                     "approval.decide",
                     {
@@ -690,9 +697,14 @@ export async function createDaemonTuiSession(
                     },
                     `tui-apr-${nextApproval.approvalId}-${Date.now()}`,
                   )
-                  .catch(() => {})
+                  .then((r) => r.ok)
+                  .catch(() => false)
+              }
+              if (!acked) {
+                uiHooks?.showToast("Persetujuan gagal dikirim ke daemon — coba lagi")
               }
             } catch {
+              uiHooks?.showToast("Persetujuan gagal dikirim ke daemon — coba lagi")
             } finally {
               openApprovalModals.delete(nextApproval.approvalId)
             }
@@ -714,13 +726,15 @@ export async function createDaemonTuiSession(
               if (ctl.signal.aborted) continue
               if (cancelReason === "idle") continue
               if (client.closed) continue
-              await client
+              const acked = await client
                 .interactive("ask.answer", {
                   askId: nextAsk.askId,
                   sid: nextAsk.sid,
                   answer,
                 })
-                .catch(() => {})
+                .then((r) => r.ok)
+                .catch(() => false)
+              if (!acked) uiHooks?.showToast("Jawaban gagal dikirim ke daemon — coba lagi")
             } catch {
             } finally {
               openAskModals.delete(nextAsk.askId)
@@ -797,6 +811,7 @@ export async function createDaemonTuiSession(
             runId: liveRunState.status === "RUNNING" ? liveRunState.runId : null,
             status: "RUNNING",
           }
+          turnStartedForWaiter = true
         } else if (ev.type === "turn.completed") {
           liveRunState = { runId: liveRunState.runId, status: "COMPLETED" }
         } else if (ev.type === "turn.failed") {
@@ -830,6 +845,7 @@ export async function createDaemonTuiSession(
           runId: liveRunState.status === "RUNNING" ? liveRunState.runId : null,
           status: "RUNNING",
         }
+        turnStartedForWaiter = true
         bus.emit("turn:started", {})
         uiHooks?.repaint()
       } else if (ev.type === "turn.completed") {
@@ -855,6 +871,7 @@ export async function createDaemonTuiSession(
         runId: liveRunState.status === "RUNNING" ? liveRunState.runId : null,
         status: "RUNNING",
       }
+      turnStartedForWaiter = true
       turnStartUsage = { ...liveSessionUsage }
       bus.emit("turn:started", {})
     }
@@ -1018,7 +1035,7 @@ export async function createDaemonTuiSession(
           // (mis. pasca forceStop rebuild yang tidak sempat memancarkan turn.cancelled),
           // lepaskan activeTurnWaiter / UI supaya TUI tidak menggantung selamanya.
           if (
-            (prevStatus === "RUNNING" || activeTurnWaiter !== null) &&
+            (prevStatus === "RUNNING" || (activeTurnWaiter !== null && turnStartedForWaiter)) &&
             liveRunState.status !== "RUNNING"
           ) {
             settleTurnLifecycle({
@@ -1138,7 +1155,11 @@ export async function createDaemonTuiSession(
           }
           // Jika turn sudah selesai atau terputus selama jeda disconnect, segera
           // selesaikan activeTurnWaiter agar TUI tidak terjebak di busy selamanya.
-          if (activeTurnWaiter !== null && liveRunState.status !== "RUNNING") {
+          if (
+            activeTurnWaiter !== null &&
+            turnStartedForWaiter &&
+            liveRunState.status !== "RUNNING"
+          ) {
             settleTurnLifecycle({
               kind:
                 liveRunState.status === "COMPLETED"
@@ -1418,39 +1439,61 @@ export async function createDaemonTuiSession(
   const workModeControl: WorkModeControl = {
     getWorkMode: () => liveWorkMode,
     setWorkMode: (wm) => {
+      const prev = liveWorkMode
       liveWorkMode = wm
-      if (!client.closed) {
-        void client
-          .interactive("mode.set", {
-            sid: currentSid,
-            workMode: wm === "EXECUTE" ? "BUILD" : "DISCUSS",
-          })
-          .then((res) => {
-            if (res.ok && res.result) {
-              applyLiveSummary(res.result as LiveSummaryPayload)
-              uiHooks?.repaint()
-            }
-          })
-          .catch(() => {})
+      if (client.closed) {
+        liveWorkMode = prev
+        return
       }
+      void client
+        .interactive("mode.set", {
+          sid: currentSid,
+          workMode: wm === "EXECUTE" ? "BUILD" : "DISCUSS",
+        })
+        .then((res) => {
+          if (res.ok && res.result) {
+            applyLiveSummary(res.result as LiveSummaryPayload)
+            uiHooks?.repaint()
+          } else {
+            liveWorkMode = prev
+            uiHooks?.showToast("Gagal mengubah WorkMode — daemon menolak perubahan")
+            uiHooks?.repaint()
+          }
+        })
+        .catch(() => {
+          liveWorkMode = prev
+          uiHooks?.showToast("Gagal mengubah WorkMode — koneksi daemon terputus")
+          uiHooks?.repaint()
+        })
     },
   }
 
   const permissions: PermissionControl = {
     getMode: () => livePermMode as ReturnType<PermissionControl["getMode"]>,
     setMode: (pm) => {
+      const prev = livePermMode
       livePermMode = pm
-      if (!client.closed) {
-        void client
-          .interactive("mode.set", { sid: currentSid, permissionMode: pm })
-          .then((res) => {
-            if (res.ok && res.result) {
-              applyLiveSummary(res.result as LiveSummaryPayload)
-              uiHooks?.repaint()
-            }
-          })
-          .catch(() => {})
+      if (client.closed) {
+        livePermMode = prev
+        return
       }
+      void client
+        .interactive("mode.set", { sid: currentSid, permissionMode: pm })
+        .then((res) => {
+          if (res.ok && res.result) {
+            applyLiveSummary(res.result as LiveSummaryPayload)
+            uiHooks?.repaint()
+          } else {
+            livePermMode = prev
+            uiHooks?.showToast("Gagal mengubah PermissionMode — daemon menolak perubahan")
+            uiHooks?.repaint()
+          }
+        })
+        .catch(() => {
+          livePermMode = prev
+          uiHooks?.showToast("Gagal mengubah PermissionMode — koneksi daemon terputus")
+          uiHooks?.repaint()
+        })
     },
     getRestrictBash: () => false,
     getWorkspaceRoots: () => liveWorkspaceRoots,
@@ -1536,6 +1579,7 @@ export async function createDaemonTuiSession(
     runPromptWithVerify: async (prompt: string, signal?: AbortSignal) => {
       if (client.closed) throw new Error("koneksi daemon tertutup")
       bridge.markLocalPromptEcho(prompt)
+      turnStartedForWaiter = false
       let waiterSettled = false
       const turnDone = new Promise<void>((resolve, reject) => {
         activeTurnWaiter = {
@@ -1599,6 +1643,7 @@ export async function createDaemonTuiSession(
       } finally {
         if (signal) signal.removeEventListener("abort", onAbort)
         activeTurnWaiter = null
+        turnStartedForWaiter = false
       }
     },
     runState: () => ({ ...liveRunState }),

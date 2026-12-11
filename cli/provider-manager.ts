@@ -3,7 +3,7 @@
 
 import { reloadProviders } from "../src/app/provider-layer.ts"
 import { loadConfig, type MinicodeConfig } from "../src/config.ts"
-import { detectAndSave, removeProvider } from "../src/providers/provision.ts"
+import { detectAndSave, removeProvider, saveProvider } from "../src/providers/provision.ts"
 import { t } from "../src/ui/i18n/locale.ts"
 import { formatError } from "../src/ui/render/errors.ts"
 import { sanitizeAnsiLine } from "../src/ui/render/sanitize.ts"
@@ -126,12 +126,10 @@ export async function runProviderManager(opts: {
       } catch (e) {
         // Pulihkan konfigurasi lama terlebih dahulu sebelum melapor batal/gagal
         // supaya provider sebelumnya tidak hilang saat user menekan Esc.
-        await detectAndSave(cur.baseUrl, cur.apiKey, cur.id, {
-          global: saveGlobal,
-          cwd: opts.cwd,
-          fallbackModels: cur.models,
-          allowLocal: opts.allowLocalConfig,
-        }).catch(() => {})
+        // Save LANGSUNG (bukan detectAndSave): guard baru "no models" pada
+        // detectAndSave bisa gagal lagi saat jaringan mati — rollback tidak boleh
+        // bergantung pada deteksi, cukup kembalikan entri apa adanya.
+        await saveProvider({ ...cur }, { global: saveGlobal, cwd: opts.cwd }).catch(() => {})
         const warn = await reloadSuffix()
         if (signal?.aborted) return {}
         return { err: `${t("prov.updateFail", { msg: formatError(e) })}${warn}` }

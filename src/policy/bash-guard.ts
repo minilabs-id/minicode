@@ -20,6 +20,8 @@
 
 import { isAbsolute, resolve } from "node:path"
 import {
+  isOwnedCriticalState,
+  isOwnedCriticalStateReal,
   isOwnedHook,
   isOwnedHookReal,
   isOwnedState,
@@ -927,13 +929,17 @@ export function inspectBashCommand(
         isSensitiveReal(abs, containmentRoot!) ||
         isOwnedHook(t) ||
         isOwnedHook(abs) ||
-        isOwnedHookReal(abs, containmentRoot!)
+        isOwnedHookReal(abs, containmentRoot!) ||
+        isOwnedCriticalState(t) ||
+        isOwnedCriticalState(abs) ||
+        isOwnedCriticalStateReal(abs, containmentRoot!)
       )
         return { denied: true, reason: "redirect outside workspace" }
     } else if (
       /(^|[\\/])\.\.(?:[\\/]|$)|\b[a-zA-Z]:[\\/]|^\/(?!dev\/null$)|^~(?:[\\/]|$)/.test(t) ||
       isSensitive(t) ||
-      isOwnedHook(t)
+      isOwnedHook(t) ||
+      isOwnedCriticalState(t)
     ) {
       return { denied: true, reason: "redirect outside workspace" }
     }
@@ -1091,12 +1097,21 @@ export function inspectBashCommand(
       // sengaja daripada membedakan pembaca murni dari penulis di loop ini.
       if (cwd != null) {
         const abs = isAbsolute(t) ? resolve(t) : resolve(cwd, t)
+        // Reason dipisah agar pengujian (dan user) tahu kunci mana yang menahan:
+        // skrip hook (audit 2026-11-12) vs state kritis recovery (kunci 2026-12-10).
         if (isOwnedHook(t) || isOwnedHook(abs) || isOwnedHookReal(abs, containmentRoot!))
           return { denied: true, reason: "hook file write" }
+        if (
+          isOwnedCriticalState(t) ||
+          isOwnedCriticalState(abs) ||
+          isOwnedCriticalStateReal(abs, containmentRoot!)
+        )
+          return { denied: true, reason: "owned critical state write" }
         if (isRealPathOutsideRoot(abs, containmentRoot!))
           return { denied: true, reason: "outside workspace" }
       } else {
         if (isOwnedHook(t)) return { denied: true, reason: "hook file write" }
+        if (isOwnedCriticalState(t)) return { denied: true, reason: "owned critical state write" }
         if (/^\.\.(?:[\\/]|$)|\b[a-zA-Z]:[\\/]|^\/(?!dev\/null$)|^~(?:[\\/]|$)/.test(t)) {
           return { denied: true, reason: "outside workspace" }
         }

@@ -1,9 +1,10 @@
 // P12 S1.3 — lifetime state permission di batas resume/restart (test-only).
 //
 // Tiga state yang TIDAK boleh dikonflasi:
-//   1. mode runtime    — dihitung dari flag invokasi (cli/setup.ts:817) dan
-//      menjadi state per-handler; BUKAN bagian dari state sesi yang
-//      dipersistenkan;
+//   1. mode runtime    — WorkMode DIPERSIST per sesi; PermissionMode DIPERSIST
+//      per sesi KECUALI `unrestricted` yang per-sesi dan tak pernah disimpan.
+//      CLI resume memulihkan PermissionMode tersimpan; `unrestricted` selalu
+//      jatuh kembali ke default flag (auto/ask).
 //   2. grant runtime   — sessionGrants/allowlistCache, closure handler
 //      (src/policy/permission.ts:182-186); mati bersama handler/proses;
 //   3. allowlist lokal — `.minicode/allowlist.json` repo-local: satu-satunya
@@ -139,7 +140,7 @@ async function runIsolated(script: string): Promise<Record<string, unknown>> {
   }
 }
 
-describe("R1 — resume: WorkMode DISCUSS DIPERSIST & dipulihkan; permission auto/ask re-derived", () => {
+describe("R1 — resume: WorkMode DISCUSS dipulihkan; PermissionMode dipulihkan dari sesi (unrestricted dikecualikan)", () => {
   test("sesi DISCUSS → resume memulihkan WorkMode DISCUSS; override --work-mode BUILD membuka kembali", async () => {
     const ws = makeWorkspace()
     const sid = "s-perm-life"
@@ -290,4 +291,24 @@ describe("R2 — grant & mode berumur handler/proses; lintas-proses hanya allowl
       rmSync(root, { recursive: true, force: true })
     }
   }, 30_000)
+})
+
+describe("R3 — persistensi PermissionMode: unrestricted dikecualikan", () => {
+  test("saveSessionPermissionMode melewati unrestricted; loadSessionPermissionMode menolak unrestricted", async () => {
+    const { loadSessionPermissionMode, saveSession, saveSessionPermissionMode } = await import(
+      "../src/session/persistence.ts"
+    )
+    const ws = makeWorkspace()
+    try {
+      await saveSession("s3-perm", ws.dir, undefined, [{ role: "user", content: "x" }], {})
+      saveSessionPermissionMode("s3-perm", "ask", ws.dir)
+      expect(loadSessionPermissionMode("s3-perm", ws.dir)).toBe("ask")
+      saveSessionPermissionMode("s3-perm", "unrestricted", ws.dir)
+      expect(loadSessionPermissionMode("s3-perm", ws.dir)).toBe("ask")
+    } finally {
+      try {
+        rmSync(ws.dir, { recursive: true, force: true })
+      } catch {}
+    }
+  })
 })

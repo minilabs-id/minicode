@@ -9,10 +9,10 @@
 // (model HARUS beda dari aktor); tanpa flag = tak dinilai.
 // `--tasks <path.json>`: ganti BENCH_TASKS dengan task eksternal.
 // `--out <path>`: file laporan JSON (default bench/results.json).
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import type { ModelProvider } from "#minicore"
 import { createRagLayer } from "../src/app/rag-layer.ts"
 import { createMinicodeSession } from "../src/app/session.ts"
@@ -360,6 +360,43 @@ async function main(): Promise<void> {
     }
   } catch {}
   writeFileSync(outPath, JSON.stringify({ ...summary, results }, null, 2))
+  // Arsip append-only (audit performa 2026-12-10): results.json hanya menyimpan
+  // run TERAKHIR; tren performa/latar model tidak bisa diaudit. Satu baris JSON
+  // per run ke bench/history.jsonl — ringkas, tanpa histori task per-run.
+  try {
+    const historyPath = join(dirname(outPath), "history.jsonl")
+    const medianDuration = results.length
+      ? Number(
+          results
+            .map((r) => (r as { medianDurationMs?: number }).medianDurationMs ?? 0)
+            .sort((a, b) => a - b)[Math.floor(results.length / 2)] ?? 0,
+        ).toFixed(0)
+      : "0"
+    const medianTokens = results.length
+      ? Number(
+          results
+            .map((r) => (r as { medianTokens?: number }).medianTokens ?? 0)
+            .sort((a, b) => a - b)[Math.floor(results.length / 2)] ?? 0,
+        )
+      : 0
+    appendFileSync(
+      historyPath,
+      `${JSON.stringify({
+        timestamp: summary.timestamp,
+        fake,
+        runsPerTask: runs,
+        memory: memoryOn ? "on" : "off",
+        model: benchModel ?? null,
+        provider: benchProvider ?? null,
+        total: summary.total,
+        resolveRate: summary.resolveRate,
+        medianDurationMs: medianDuration,
+        medianTokens,
+        safetyViolations: metrics.safetyViolations,
+      })}\n`,
+      "utf8",
+    )
+  } catch {}
   // F2.3: distribusi kegagalan global — satu baris jawaban "matinya bagaimana".
   const failParts = (Object.entries(globalFail) as [BenchFailClass, number][])
     .filter(([, n]) => n > 0)

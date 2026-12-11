@@ -308,19 +308,26 @@ describe("cli: sesi one-shot dasar", () => {
 
   test("rate limit (429) di-retry lalu memakai redaksi kanonik tanpa body JSON", async () => {
     // Profil default `resilient` memberi kuota 429 lebih panjang (full jitter
-    // + budget 90 dtk) sebelum menyerah, jadi timeout test diperlebar agar tak
-    // balapan dengan RNG jitter/overhead `--coverage`.
+    // + budget 90 dtk) sebelum menyerah. Audit Q2 (2026-12-10): skala budget
+    // recovery via env test-scale (MINICODE_RECOVERY_*) — test ini dulu 23 dtk,
+    // kini <2 dtk; default produksi tidak tersentuh (env hanya di anak proses).
     const { run: r } = await runWithProvider(
       [{ kind: "status", status: 429, body: '{"error":{"message":"too many requests"}}' }],
       ["apa saja"],
-      { timeoutMs: 90_000 },
+      {
+        timeoutMs: 30_000,
+        env: {
+          MINICODE_RECOVERY_BUDGET_MS: "2000",
+          MINICODE_RECOVERY_MAX_DELAY_MS: "100",
+        },
+      },
     )
     expect(r.code).toBe(1)
     expect(r.stderr).toContain("Request failed · retry or check the endpoint")
     // Body `{"error":{"message":"too many requests"}}` tak boleh ikut tampil.
     expect(r.stderr).not.toContain("too many requests")
     expect(r.stderr).not.toContain('"error"')
-  }, 120_000)
+  }, 30_000)
 })
 
 describe("cli: exec --json machine envelope", () => {

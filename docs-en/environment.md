@@ -77,6 +77,7 @@ TUI; non-TTY/one-shot/ACP answer "not available" without spawning any updater.
 | `MINICODE_DEBUG_BUS` | `1` -> print one event-bus diagnostic line per turn to stderr (`src/ui/runtime/bus-debug.ts`; diagnostics only, not behaviour) |
 | `MINICODE_DEBUG_STARTUP` | `1` -> print the duration of each session setup stage to stderr (diagnosing slow startup; diagnostics only, not behaviour) |
 | `MINICODE_DEBUG_PERF` | `1` -> enable lightweight timers on compute/persistence paths (`src/lib/perf-debug.ts`): count/p50/p95 via `perfReport()`, diagnostics only; no change to compaction or durability |
+| `MINICODE_DESKTOP_METRICS` | `1`/`true` -> record Desktop metrics (`boot_ms`, `peek_ms` with breakdown, `spawn_reason`, `phase_transition`) as JSONL in `<MINICODE_HOME|~>/.minicode/desktop-metrics.jsonl`; off by default, diagnostics only, does not change the boot path |
 | `MINICODE_MINIMIZE_ANSWER` | `1` -> minimize the model answer section (default: not minimized). Only effective on a TTY and when not `--verbose` |
 | `MINICODE_KEYSTORE_DISABLE` | `1` -> disable the OS keystore entirely (falls back to file storage; for CI/headless without a keychain/DPAPI) |
 | `MINICODE_KEYSTORE_FORCE_DPAPI` | `1`/`true` -> force the DPAPI/Windows path even on non-Windows (portability testing only; not a production setting) |
@@ -127,6 +128,20 @@ TUI; non-TTY/one-shot/ACP answer "not available" without spawning any updater.
 | `MINICODE_AUTO_CONTINUE` | `1` -> on `exec`, when a turn ends with `max_steps_exceeded`, continue the turn in the same session (partial progress is already durable) instead of failing; bounded by `--max-turns` (default 3) |
 | `MINICODE_ALLOW_LOCAL_CONFIG` | `1` -> trust the workspace local config (default: ignored) |
 
+## Context & performance guardrails
+
+Summary of the capabilities that ALREADY exist to keep turn cost and latency under control (2026-12-10 performance audit):
+
+- **85% context soft warning** — once per turn when window utilisation crosses 85% (kernel `context-window` event). A nudge to `/compact`, trim tool output, or switch to a larger-window model BEFORE the next turn gets expensive.
+- **Reactive window escalation** — `max_tokens:1` probe only after a verified overflow; ladder 128K→2M one step per occurrence, budget-limited per model/per process. Disable: `MINICODE_CONTEXT_PROBE=0`.
+- **Microcompact** — trims old tool results (measured -80%…-95% tokens on long sessions) before full compaction; `MINICODE_MICROCOMPACT=0` to disable.
+- **Measurable economy** — per-turn usage (tokens + cost) persists in the session's `turns` table; bench trends archive append-only in `bench/history.jsonl`; `MINICODE_DEBUG_PERF=1` prints p50/p95 for compute/persistence paths when the CLI exits.
+- **Daemon idle** — auto-spawned daemons (CLI/Desktop) are reaped after 20 s idle (saves ~90 MB resident; cost: a cold restart next use). Manual `minicode daemon` lasts 30 min. Tune: `MINICODE_DAEMON_IDLE_MS` or `--idle-timeout-ms` (`0` = disabled).
+- **Repo-map** — disk cache `~/.minicode/repomap-compact-*.json` (content signature, 30-min TTL) + in-process memo + **per-file extraction cache** (`repomap-extract-*.json`, keyed mtime+size): delta rebuilds only process changed files — measured 7.7× faster on 1000+ file repos (158 ms vs 1218 ms); hot path <180 ms.
+- **Per-turn cost guard (opt-in)** — `MINICODE_TURN_COST_WARN_USD=<usd>` → once per turn, warn when the turn's cost delta crosses the threshold (models without pricing stay silent). Default OFF.
+- **Test-scale knobs** — `MINICODE_RECOVERY_BUDGET_MS` / `MINICODE_RECOVERY_MAX_DELAY_MS` override the recovery profile's budget/max-delay for tests (default = network profile; production never sets them). Without these, a real retry-429 test waits ~23 s.
+- **Memory floor** — expect ±80–110 MB RSS per session process (Bun runtime ±45 MB + module graph ±28 MB + session ±8 MB — profiled 2026-12-10). GC reclaims when idle (measured −7 MB over 3 s); the daemon reaper frees per-project memory after idle.
+
 ## Terminal & accessibility
 
 | Variable | Function |
@@ -141,7 +156,7 @@ TUI; non-TTY/one-shot/ACP answer "not available" without spawning any updater.
 | `MINICODE_MOTION` | `0` -> disable status animation (the pulse spark while a turn runs becomes a static glyph) — accessibility/screen recording/slow SSH |
 | `MINICODE_BELL` | `0` -> disable the `\x07` bell on approval (accessibility) |
 | `MINICODE_STATUSLINE` | `rich` -> the turn status line also shows cumulative tokens + session cost (thrifty by default) |
-| `MINICODE_A11Y` | `1` -> live-region approval for screen readers (plain lines without ANSI) |
+| `MINICODE_A11Y` | `1` -> approval plus picker/form/model/provider context for screen readers (plain lines without ANSI) |
 | `MINICODE_SHOW_THINKING` | model reasoning is **hidden by default**; `1` -> show the `+ thinking` marker in the chat (same as `/view thinking` or `--verbose`), `0` -> force hidden. There is no `Ctrl+T` binding; the full reasoning stays in the journal |
 | `MINICODE_MINIMIZE_ACTIVITY` | ON by default in the TUI; `0` -> transparent (one line per tool). Folds per-turn tool activity into one summary in the chat — this fold toggle still applies in v0.34. Tool/`✦`/finding lines themselves returned to the chat (v0.33 routed them to a Live panel + `Ctrl+O`, now revoked), not to `/view expand` |
 | `MINICODE_ACTIVITY_PANEL` | **Legacy/deprecated (D3)** since v0.34: `0`/`1` are still accepted so old configs do not error, but the value no longer changes the display. It used to control the sidebar Activity/Live panel (active when `cols ≥ 100` and `rows ≥ 20`); the sidebar has been removed entirely |

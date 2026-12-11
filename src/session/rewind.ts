@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto"
-import { type FileHandle, mkdir, open, readFile, rename, rm, stat } from "node:fs/promises"
+import {
+  type FileHandle,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises"
 import { hostname, uptime } from "node:os"
 import { join, resolve } from "node:path"
 import { atomicWriteText } from "../lib/atomic-write.ts"
@@ -88,17 +97,20 @@ function recordPath(id: string, cwd: string): string {
 export function listUserTurns(
   sessionId: string,
   cwd?: string,
-  opts?: { includeMessages?: boolean },
+  opts?: { includeMessages?: boolean; readOnly?: boolean },
 ): UserTurn[] {
   const includeMessages = opts?.includeMessages !== false
+  // `readOnly` = jalur peek: loader tidak boleh membuat/menulis DB.
   const ledger = includeMessages
-    ? listSessionTurns(sessionId, cwd)
-    : listSessionTurnMetadata(sessionId, cwd)
+    ? listSessionTurns(sessionId, cwd, { readOnly: opts?.readOnly })
+    : listSessionTurnMetadata(sessionId, cwd, { readOnly: opts?.readOnly })
   // Hindari memuat seluruh `presentation_events` bila `turn_ledger` sudah mencakup sejak awal sesi.
   const legacyCutoff = ledger.length > 0 ? ledger[0]!.beforeEventSeq : Number.MAX_SAFE_INTEGER
   const legacy =
     legacyCutoff > 1
-      ? loadLegacyUserMessageEvents(sessionId, legacyCutoff, cwd).map((event, index) => ({
+      ? loadLegacyUserMessageEvents(sessionId, legacyCutoff, cwd, {
+          readOnly: opts?.readOnly,
+        }).map((event, index) => ({
           ordinal: index + 1,
           turnId: event.turnId,
           prompt: event.text,
@@ -130,7 +142,8 @@ export function listUserTurns(
       }),
     ]
   if (legacy.length) return legacy
-  const messages = loadSession(sessionId, cwd, { hydrate: false })?.messages ?? []
+  const messages =
+    loadSession(sessionId, cwd, { hydrate: false, readOnly: opts?.readOnly })?.messages ?? []
   const result: UserTurn[] = []
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index] as { role?: string; content?: unknown }
@@ -164,6 +177,8 @@ interface RewindLockContent {
   pid: number
   bootId: string
   createdAt: number
+  /** Identitas pemilik lock; mencegah finally menghapus lock penerus. */
+  token?: string
 }
 
 /** Penanda boot yang stabil selama satu sesi boot mesin. */
@@ -274,13 +289,39 @@ async function withOperation<T>(cwd: string, action: () => Promise<T>): Promise<
     pid: process.pid,
     bootId: rewindBootMarker(),
     createdAt: Date.now(),
+    token: randomUUID(),
   }
   await handle.writeFile(JSON.stringify(content))
+  // Operasi rewind besar bisa melewati batas usia lock. Heartbeat menjaga
+  // mtime/createdAt segar supaya proses lain tidak merebut lock yang aktif.
+  const heartbeatMs = Math.min(60_000, Math.max(10, Math.floor(REWIND_LOCK_MAX_AGE_MS / 4)))
+  const heartbeat = setInterval(() => {
+    // Cek kepemilikan dulu: bila lock sempat direklamasi saat proses tertunda,
+    // heartbeat buta akan menimpa lock proses penerus.
+    void (async () => {
+      try {
+        const current = parseRewindLock(await readFile(path, "utf8"))
+        if (!current || current.token !== content.token) return
+        content.createdAt = Date.now()
+        await writeFile(path, JSON.stringify(content))
+      } catch {}
+    })()
+  }, heartbeatMs)
+  heartbeat.unref?.()
   try {
     return await action()
   } finally {
+    clearInterval(heartbeat)
     await handle.close()
-    await rm(path, { force: true })
+    // Hapus hanya bila lock masih milik kita: bila lock sempat direklamasi,
+    // rm buta akan menghapus lock proses penerus dan membuka race baru.
+    try {
+      const current = parseRewindLock(await readFile(path, "utf8"))
+      if (!current || current.token === content.token) await rm(path, { force: true })
+    } catch {
+      // Gagal membaca lock: biarkan saja. Menghapus buta berisiko menghapus
+      // lock proses lain; lock basi tetap bisa direklamasi lewat batas usia.
+    }
   }
 }
 
@@ -541,9 +582,14 @@ export async function recoverRewindWorkspace(
       try {
         await withOperation(cwd, () => rollbackPending(pending!, cwd))
       } catch (error) {
-        await quarantineRewindFile(
-          pendingPath,
-          `pending recovery conflicted (${(error as Error).message})`,
+        // Jangan pindahkan pending: intent harus tetap ada untuk retry berikutnya.
+        // Simpan salinan diagnostik, tetapi biarkan pending.json hidup.
+        await atomicWriteText(
+          `${pendingPath}.conflict-${Date.now()}`,
+          JSON.stringify(pending),
+        ).catch(() => {})
+        process.stderr.write(
+          `[warn] rewind: pending recovery failed (${(error as Error).message}); keeping pending for retry\n`,
         )
       }
     }

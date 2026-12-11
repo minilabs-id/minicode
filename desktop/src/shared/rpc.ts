@@ -81,6 +81,8 @@ export interface DesktopDaemonInfo {
   pid: number | null
   connected: boolean
   reason?: string
+  /** Percobaan reconnect otomatis daemon sudah menyerah; user perlu aksi manual. */
+  reconnectExhausted?: boolean
 }
 
 export interface DesktopTurnRecord {
@@ -129,6 +131,8 @@ export interface DesktopSessionListDto {
     pinned?: boolean
     archived?: boolean
     turnCount?: number
+    /** Ada pesan/turn durable; sesi tanpa isi tidak ditampilkan di sidebar. */
+    hasContent?: boolean
     activeOwner?: DesktopSessionOwnerDto
   }>
 }
@@ -161,6 +165,8 @@ export interface DesktopWorkspaceMetaDto {
   }>
   turns?: DesktopTurnRecord[]
   live: DesktopLiveSummary | null
+  /** true = skills/tasks/live belum tersedia karena kernel belum mount. */
+  metaPartial?: boolean
 }
 
 export interface DesktopUiPrefsDto {
@@ -193,12 +199,23 @@ export interface DesktopSessionStateDto {
   sessions?: DesktopSessionListDto
   meta?: DesktopWorkspaceMetaDto
   recentWorkspaces?: DesktopRecentWorkspaceDto[]
+  /** Path proyek yang disembunyikan dari sidebar; sesi & berkas tetap utuh. */
+  hiddenProjects?: string[]
   /** Versi aplikasi Desktop terpasang untuk ditampilkan di Settings → Umum. */
   appVersion?: string
   /** True bila daemon sehat tetapi belum ada provider AI terkonfigurasi. */
   noProvider?: boolean
   /** True bila permintaan pindah sesi/proyek disalip permintaan lebih baru (latest-wins). */
   superseded?: boolean
+  /**
+   * "peek" = state dibaca lokal tanpa daemon/kernel (daemon belum tentu hidup).
+   * Default "live" agar klien lama tetap menghidrasi seperti biasa.
+   */
+  phase?: "peek" | "live"
+  /** True bila meta tidak memuat state kernel (skills/tasks/live). */
+  metaPartial?: boolean
+  /** True bila sesi ini draft lokal yang belum punya baris DB. */
+  draft?: boolean
   /** Mode pantau baca-saja bila sesi sedang dipegang CLI hidup atau daemon proyek sibuk menjalankan sesi lain. */
   readOnlyWatch?: DesktopReadOnlyWatchDto
   /** Riwayat prompt bersama (`~/.minicode/history`) agar sinkron dengan CLI. */
@@ -271,17 +288,23 @@ export type MinicodeDesktopRPC = {
         params: undefined
         response: DesktopSessionListDto
       }
-      removeRecentWorkspace: {
-        params: { cwd: string }
-        response: { recentWorkspaces: DesktopRecentWorkspaceDto[] }
+      setProjectHidden: {
+        params: { cwd: string; hidden: boolean }
+        response: { recentWorkspaces: DesktopRecentWorkspaceDto[]; hiddenProjects: string[] }
       }
       submitPrompt: {
-        params: { sid: string; prompt: string; attachmentSelectionIds?: string[] }
-        response: { ok: boolean; error?: string; mentionNotes?: string[] }
+        params: {
+          sid: string
+          prompt: string
+          attachmentSelectionIds?: string[]
+          /** Kunci idempotency retry ambigu; daemon menolak duplikat turn. */
+          idempotencyKey?: string
+        }
+        response: { ok: boolean; error?: string; mentionNotes?: string[]; deduplicated?: boolean }
       }
       steerTurn: {
         params: { sid: string; text: string }
-        response: { steered: boolean }
+        response: { steered: boolean; refusal?: string }
       }
       interruptRun: {
         params: { sid: string; runId?: string | null; force?: boolean }
