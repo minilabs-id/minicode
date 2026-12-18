@@ -129,6 +129,7 @@ TUI; non-TTY/one-shot/ACP answer "not available" without spawning any updater.
 | `MINICODE_MAX_TURNS` | Hard cap on the maximum number of turns per session (including carry-forward across `--resume`; integer >= 1) |
 | `MINICODE_AUTO_CONTINUE` | `1` -> on `exec`, when a turn ends with `max_steps_exceeded`, continue the turn in the same session (partial progress is already durable) instead of failing; bounded by `--max-turns` (default 3) |
 | `MINICODE_ALLOW_LOCAL_CONFIG` | `1` -> trust the workspace local config (default: ignored) |
+| `MINICODE_SKILLS_AUTOFETCH` | `0` \| `off` -> disable on-demand auto-install of pinned external skills when invoked via the `skill` tool/delegation (default: enabled) |
 
 ## Context & performance guardrails
 

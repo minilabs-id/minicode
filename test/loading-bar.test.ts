@@ -23,6 +23,7 @@ afterEach(() => {
 
 describe("loading bar", () => {
   test("non-TTY: tidak menghasilkan byte apa pun (no-op)", async () => {
+    tty?.restore()
     tty = installFakeTty({ isTTY: false })
     const bar = createLoadingBar("menyiapkan")
     expect(bar).toBeNull()

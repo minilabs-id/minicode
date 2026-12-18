@@ -166,6 +166,24 @@ export interface FakeTty {
 // polos gagal. Restore ke nilai pristine menutup kebocoran lintas-instance ini.
 const PRISTINE_STDOUT_IS_TTY = process.stdout.isTTY
 const PRISTINE_STDERR_IS_TTY = process.stderr.isTTY
+// Sama alasannya untuk stdin/columns/rows/writer/console/env: `restore()`
+// beberapa fake berturut-turut tanpa restore di antaranya (mis. beforeEach +
+// install di dalam test) tak boleh meninggalkan state fake pertama.
+const PRISTINE_STDIN = process.stdin
+const PRISTINE_STDOUT_COLUMNS = process.stdout.columns
+const PRISTINE_STDOUT_ROWS = process.stdout.rows
+const PRISTINE_STDOUT_WRITE = process.stdout.write
+const PRISTINE_STDERR_WRITE = process.stderr.write
+const PRISTINE_CONSOLE_LOG = console.log
+const PRISTINE_CONSOLE_ERROR = console.error
+const PRISTINE_STDOUT_ON = process.stdout.on.bind(process.stdout)
+const PRISTINE_STDOUT_OFF = process.stdout.off.bind(process.stdout)
+const PRISTINE_STDOUT_REMOVE_LISTENER = process.stdout.removeListener.bind(process.stdout)
+const PRISTINE_COLORTERM = process.env.COLORTERM
+const PRISTINE_NO_COLOR = process.env.NO_COLOR
+const PRISTINE_TERM = process.env.TERM
+const PRISTINE_WT_SESSION = process.env.WT_SESSION
+const PRISTINE_ASCII = process.env.MINICODE_ASCII
 
 export function installFakeTty(opts: FakeTtyOptions = {}): FakeTty {
   let columns = opts.columns ?? 100
@@ -185,28 +203,10 @@ export function installFakeTty(opts: FakeTtyOptions = {}): FakeTty {
   let listenerEpoch = 0
   let rawMode = false
 
-  const origStdin = process.stdin
-  // [P12 Stage 3] Simpan REFERENCE writer, bukan `.bind(process.stderr)`.
+  // [P12 Stage 3] Writer dipulihkan ke reference pristine (lihat PRISTINE_*):
   // `.bind` membungkus writer yang SAAT INI terpasang — bisa jadi wrapper
   // statusline (`ourWrite`) — sehingga restore menghidupkan rantai writer yang
-  // menumpuk (wrapper lama bertahan hidup setelah statusline di-reset). Dengan
-  // reference, yang dipulihkan persis fungsi yang terpasang sebelumnya, dan
-  // konteks `this` (process.stderr) tetap terjaga saat dipanggil sebagai
-  // method — syarat Bun Windows (`this[kWriteMonkeyPatchDefense]`).
-  const origWrite = process.stdout.write
-  const origErrWrite = process.stderr.write
-  const origLog = console.log
-  const origError = console.error
-  const origColumns = process.stdout.columns
-  const origRows = process.stdout.rows
-  const origColorterm = process.env.COLORTERM
-  const origNoColor = process.env.NO_COLOR
-  const origTerm = process.env.TERM
-  const origWtSession = process.env.WT_SESSION
-  const origAscii = process.env.MINICODE_ASCII
-  const origStdoutOn = process.stdout.on.bind(process.stdout)
-  const origStdoutOff = process.stdout.off.bind(process.stdout)
-  const origStdoutRemove = process.stdout.removeListener.bind(process.stdout)
+  // menumpuk (wrapper lama bertahan hidup setelah statusline di-reset).
 
   const onFailure = (e: unknown) => {
     const err = e as { message?: string } | undefined
@@ -347,7 +347,7 @@ export function installFakeTty(opts: FakeTtyOptions = {}): FakeTty {
       resizeListeners.push(fn)
       return process.stdout
     }
-    return origStdoutOn(event as never, fn as never)
+    return PRISTINE_STDOUT_ON(event as never, fn as never)
   }
   const dropResize = (event: string, fn: () => void) => {
     if (event === "resize") {
@@ -355,7 +355,7 @@ export function installFakeTty(opts: FakeTtyOptions = {}): FakeTty {
       if (i >= 0) resizeListeners.splice(i, 1)
       return process.stdout
     }
-    return origStdoutOff(event as never, fn as never)
+    return PRISTINE_STDOUT_OFF(event as never, fn as never)
   }
   ;(process.stdout as unknown as { off: unknown }).off = dropResize
   ;(process.stdout as unknown as { removeListener: unknown }).removeListener = dropResize
@@ -469,12 +469,15 @@ export function installFakeTty(opts: FakeTtyOptions = {}): FakeTty {
     restore() {
       process.off("unhandledRejection", onFailure)
       process.off("uncaughtException", onFailure)
-      Object.defineProperty(process, "stdin", { value: origStdin, configurable: true })
+      Object.defineProperty(process, "stdin", { value: PRISTINE_STDIN, configurable: true })
       Object.defineProperty(process.stdout, "columns", {
-        value: origColumns,
+        value: PRISTINE_STDOUT_COLUMNS,
         configurable: true,
       })
-      Object.defineProperty(process.stdout, "rows", { value: origRows, configurable: true })
+      Object.defineProperty(process.stdout, "rows", {
+        value: PRISTINE_STDOUT_ROWS,
+        configurable: true,
+      })
       Object.defineProperty(process.stdout, "isTTY", {
         value: PRISTINE_STDOUT_IS_TTY,
         configurable: true,
@@ -483,23 +486,24 @@ export function installFakeTty(opts: FakeTtyOptions = {}): FakeTty {
         value: PRISTINE_STDERR_IS_TTY,
         configurable: true,
       })
-      if (origColorterm == null) delete process.env.COLORTERM
-      else process.env.COLORTERM = origColorterm
-      if (origNoColor == null) delete process.env.NO_COLOR
-      else process.env.NO_COLOR = origNoColor
-      if (origTerm == null) delete process.env.TERM
-      else process.env.TERM = origTerm
-      if (origWtSession == null) delete process.env.WT_SESSION
-      else process.env.WT_SESSION = origWtSession
-      if (origAscii == null) delete process.env.MINICODE_ASCII
-      else process.env.MINICODE_ASCII = origAscii
-      ;(process.stdout as unknown as { write: unknown }).write = origWrite
-      ;(process.stderr as unknown as { write: unknown }).write = origErrWrite
-      console.log = origLog
-      console.error = origError
-      ;(process.stdout as unknown as { on: unknown }).on = origStdoutOn
-      ;(process.stdout as unknown as { off: unknown }).off = origStdoutOff
-      ;(process.stdout as unknown as { removeListener: unknown }).removeListener = origStdoutRemove
+      if (PRISTINE_COLORTERM == null) delete process.env.COLORTERM
+      else process.env.COLORTERM = PRISTINE_COLORTERM
+      if (PRISTINE_NO_COLOR == null) delete process.env.NO_COLOR
+      else process.env.NO_COLOR = PRISTINE_NO_COLOR
+      if (PRISTINE_TERM == null) delete process.env.TERM
+      else process.env.TERM = PRISTINE_TERM
+      if (PRISTINE_WT_SESSION == null) delete process.env.WT_SESSION
+      else process.env.WT_SESSION = PRISTINE_WT_SESSION
+      if (PRISTINE_ASCII == null) delete process.env.MINICODE_ASCII
+      else process.env.MINICODE_ASCII = PRISTINE_ASCII
+      ;(process.stdout as unknown as { write: unknown }).write = PRISTINE_STDOUT_WRITE
+      ;(process.stderr as unknown as { write: unknown }).write = PRISTINE_STDERR_WRITE
+      console.log = PRISTINE_CONSOLE_LOG
+      console.error = PRISTINE_CONSOLE_ERROR
+      ;(process.stdout as unknown as { on: unknown }).on = PRISTINE_STDOUT_ON
+      ;(process.stdout as unknown as { off: unknown }).off = PRISTINE_STDOUT_OFF
+      ;(process.stdout as unknown as { removeListener: unknown }).removeListener =
+        PRISTINE_STDOUT_REMOVE_LISTENER
       dataListeners.length = 0
       resizeListeners.length = 0
       listenerEpoch = 0

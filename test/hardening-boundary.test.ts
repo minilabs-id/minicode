@@ -214,6 +214,10 @@ test("check dengan sinyal aborted selalu deny (semua mode)", async () => {
 
 test("late approval setelah abort = deny (tak ada eksekusi susulan)", async () => {
   const root = tmpRoot()
+  // Prompt elevated di ASK mensyaratkan TTY (fail-closed saat headless);
+  // stub eksplisit agar test tak bergantung pada stdin ambient/CI.
+  const prevTty = process.stdin.isTTY
+  Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true })
   try {
     let asked = false
     const h = createPermissionHandler({
@@ -241,6 +245,7 @@ test("late approval setelah abort = deny (tak ada eksekusi susulan)", async () =
     expect(await p).toBe("deny")
     expect(asked).toBe(true)
   } finally {
+    Object.defineProperty(process.stdin, "isTTY", { value: prevTty, configurable: true })
     rmSync(root, { recursive: true, force: true })
   }
 })
