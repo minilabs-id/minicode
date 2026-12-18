@@ -1,0 +1,84 @@
+name: Eval nightly (real model)
+
+# Gate REGRESI berpasangan: membandingkan hasil hari ini dengan baseline
+# ber-protokol sama. Angka n=1 tidak dikutip; minimum 2 run per task.
+#
+# Kenapa tidak jalan di CI per-commit: butuh API key + biaya nyata. Workflow ini
+# sengaja fail-open saat secret belum diisi (skip dengan notice), dan fail-closed
+# untuk perbandingan yang memang dijalankan.
+#
+# Yang dibutuhkan agar benar-benar berjalan:
+#   secret MINICODE_EVAL_CONFIG = isi file .minicode/config.json (provider+model)
+#   var    MINICODE_EVAL_MODEL  = "provider::model" (mis. "openai::gpt-4o-mini")
+#   file   bench/baseline.json  = artifact hasil run nyata yang disepakati
+
+on:
+  schedule:
+    - cron: "30 19 * * *" # 02:30 WIB
+  workflow_dispatch:
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Skip notice when eval is not configured
+        id: guard
+        run: |
+          if [ -z "${{ secrets.MINICODE_EVAL_CONFIG }}" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "[eval-nightly] MINICODE_EVAL_CONFIG belum diisi — dilewati (bukan gagal)."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write provider config from secret
+        if: steps.guard.outputs.configured == 'true'
+        env:
+          MINICODE_EVAL_CONFIG: ${{ secrets.MINICODE_EVAL_CONFIG }}
+        run: |
+          mkdir -p .minicode
+          printf '%s' "$MINICODE_EVAL_CONFIG" > .minicode/config.json
+
+      - name: Run subset eval (n=2, dibatasi biaya)
+        if: steps.guard.outputs.configured == 'true'
+        env:
+          MINICODE_EVAL_MODEL: ${{ vars.MINICODE_EVAL_MODEL }}
+        run: |
+          bun bench/runner.ts \
+            --model "${MINICODE_EVAL_MODEL}" \
+            --provider "${MINICODE_EVAL_MODEL%%::*}" \
+            --runs 2 --max-steps 40 --timeout 300000 \
+            --only create-function,fix-bug,write-test,rename-symbol,config-type,debug-inspect \
+            --out bench/results.json
+
+      - name: Upload artifact
+        if: steps.guard.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: |
+            bench/results.json
+            bench/history.jsonl
+          if-no-files-found: warn
+
+      - name: Regression gate vs committed baseline
+        if: steps.guard.outputs.configured == 'true' && hashFiles('bench/baseline.json') != ''
+        run: >-
+          bun bench/eval-gate.ts
+          --results bench/results.json
+          --baseline bench/baseline.json
+          --max-rate-drop 0.1
+          --min-runs 2
+
+      - name: Explain missing baseline
+        if: steps.guard.outputs.configured == 'true' && hashFiles('bench/baseline.json') == ''
+        run: echo "[eval-nightly] bench/baseline.json belum ada — gate regresi dilewati."
