@@ -330,17 +330,22 @@ const [
 const verbose = hasFlag(args, "--verbose")
 const allowAll = hasFlag(args, "--allow-all") || hasFlag(args, "-y")
 const ask = hasFlag(args, "--ask")
+const auto = hasFlag(args, "--auto")
+if (ask && auto) {
+  console.error("[error] --ask and --auto are mutually exclusive")
+  process.exit(1)
+}
 const interactive = hasFlag(args, "--interactive")
 const allowlist = hasFlag(args, "--allowlist") || process.env.MINICODE_PERMISSION === "allowlist"
 // [mode-architecture] Deprecation notice utk profil warisan — jangan dihapus
 // diam-diam; peta kompatibilitas di MODE_ARCHITECTURE_MIGRATION_REPORT.
 if (allowAll)
   process.stderr.write(
-    `[deprecated] --allow-all is a privileged access profile (hard jail/guard still apply); treat it as an explicit override, not ordinary AUTO\n`,
+    `[deprecated] --allow-all is a legacy access profile; ASK/AUTO already use the full-access base (hard-denies still apply)\n`,
   )
 if (allowlist)
   process.stderr.write(
-    `[deprecated] --allowlist is a bash/tool access policy; the persistent approval grants remain in ~/.minicode/allowlist.json (unrenamed)\n`,
+    `[deprecated] --allowlist sets the legacy bash allowlist policy (restrictBash); in ASK an allowlist miss asks approval, in AUTO it runs directly\n`,
   )
 const verify = hasFlag(args, "--verify")
 const cwdRaw = getArg("--cwd")
@@ -444,7 +449,7 @@ if (keepTurnsRaw && keepRecentTurns === undefined)
 // nyata dan user belum memilih mode permission sendiri, default diturunkan ke
 // `allowlist` — lebih baik membatasi perintah daripada menjalankan apa pun
 // sambil menampilkan label aman. Lihat src/policy/sandbox-policy.ts.
-const explicitPermission = allowAll || ask || allowlist
+const explicitPermission = allowAll || ask || auto || allowlist
 const requestedSandbox = getArg("--sandbox") ?? process.env.MINICODE_SANDBOX
 // F-03: permintaan sandbox EKSPLISIT tanpa backend = tolak sebelum jalan
 // (fail-closed). resolveSandbox di bawah tetap menghitung downgrade allowlist
@@ -498,7 +503,20 @@ try {
     const spaceIdx = prompt.indexOf(" ")
     const skillName = spaceIdx === -1 ? prompt.slice(1) : prompt.slice(1, spaceIdx)
     const skillArgs = spaceIdx === -1 ? "" : prompt.slice(spaceIdx + 1)
-    const skill = await findSkill(skillName, cwd, { allowLocal })
+    let skill = await findSkill(skillName, cwd, { allowLocal })
+    if (!skill) {
+      // Auto-install on-demand untuk skill eksternal ber-pin (tanpa wajib CLI).
+      // Dapat dimatikan lewat MINICODE_SKILLS_AUTOFETCH=0; kegagalan jaringan
+      // membuat /nama jatuh ke prompt biasa (perilaku lama).
+      try {
+        const { autoInstallExternalSkill } = await import("../src/skills/installer.ts")
+        if (await autoInstallExternalSkill(skillName)) {
+          const { invalidateSkillCache } = await import("../src/skills/loader.ts")
+          invalidateSkillCache()
+          skill = await findSkill(skillName, cwd, { allowLocal })
+        }
+      } catch {}
+    }
     if (skill) {
       effectivePrompt = await renderSkill(skill, skillArgs)
       console.error(cErr.dim(`[loaded skill /${skill.name}]`))
@@ -514,9 +532,11 @@ try {
 }
 
 // -- build session --
-const { createDaemonTuiSession, resolveDaemonTuiEligibility } = await import(
-  "./daemon-tui-session.ts"
-)
+const {
+  createDaemonTuiSession,
+  resolveDaemonTuiEligibility,
+  shouldFallbackStandaloneOnNoProvider,
+} = await import("./daemon-tui-session.ts")
 const daemonEligibility = resolveDaemonTuiEligibility({
   enterRepl,
   standaloneFlag: standalone,
@@ -582,6 +602,7 @@ async function createStandaloneSession() {
     verbose,
     allowAll,
     ask,
+    auto,
     allowlist: effectiveAllowlist,
     verify,
     allowLocalConfig: allowLocal,
@@ -622,9 +643,11 @@ try {
       const explicitPermMode = explicitPermission
         ? ask
           ? "ask"
-          : allowAll
-            ? "allow-all"
-            : "allowlist"
+          : auto
+            ? "auto"
+            : allowAll
+              ? "allow-all"
+              : "allowlist"
         : undefined
       daemonCtx = await createDaemonTuiSession({
         cwd,
@@ -641,15 +664,25 @@ try {
         onPhase: startupProgress.onPhase,
       })
     } catch (daemonErr) {
-      if (daemonErr instanceof NoProviderError) throw daemonErr
-      const dCode = (daemonErr as { code?: unknown } | null)?.code
-      if (dCode === "RUN_TERMINAL" || dCode === "LEASE_LOST") {
-        warnStderr(`${(daemonErr as Error).message}\n`)
-        process.exit(1)
+      if (daemonErr instanceof NoProviderError) {
+        if (shouldFallbackStandaloneOnNoProvider(daemonErr, { enterRepl, prompt })) {
+          // Provider belum dikonfigurasi: wizard setup hanya berjalan lewat jalur
+          // standalone (enterRepl/prompt). Fallback ke sana alih-alih menyuruh
+          // user menjalankan `minicode` lagi (loop error yang sama).
+          daemonFallbackNotice = `[daemon] provider belum dikonfigurasi → mode standalone untuk setup`
+        } else {
+          throw daemonErr
+        }
+      } else {
+        const dCode = (daemonErr as { code?: unknown } | null)?.code
+        if (dCode === "RUN_TERMINAL" || dCode === "LEASE_LOST") {
+          warnStderr(`${(daemonErr as Error).message}\n`)
+          process.exit(1)
+        }
+        // Fail-soft: bila daemon tidak bisa di-spawn/dihubungi di lingkungan terbatas,
+        // fallback ke standalone agar user tidak pernah terkunci keluar dari CLI.
+        daemonFallbackNotice = `[daemon] fallback standalone: ${(daemonErr as Error).message || String(daemonErr)}`
       }
-      // Fail-soft: bila daemon tidak bisa di-spawn/dihubungi di lingkungan terbatas,
-      // fallback ke standalone agar user tidak pernah terkunci keluar dari CLI.
-      daemonFallbackNotice = `[daemon] fallback standalone: ${(daemonErr as Error).message || String(daemonErr)}`
     }
   }
 

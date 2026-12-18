@@ -19,10 +19,11 @@ Variabel yang paling menentukan perilaku (sisanya referensi di bawah):
 | `MINICODE_AUTO_UPDATE` | `0`/`false`/`off` → nonaktifkan pemeriksaan dan pemasangan pembaruan otomatis; nilai lain = aktif |
 | `CI` | `1` → perlakukan sebagai CI: auto-update fail-closed (tanpa pemasangan, tanpa spawn updater) — lihat v0.41 |
 | `MINICODE_AUTO_UPDATE_DONE` | Guard internal: `1` ditetapkan pada proses restart hasil `/update` agar tidak memicu pemeriksaan/install berulang (loop). Jangan diset manual |
-| `MINICODE_PERMISSION` | `allowlist` → tool-access policy bash (profil warisan) |
+| `MINICODE_PERMISSION` | `allowlist` → aktifkan kebijakan bash allowlist warisan (`restrictBash`); bukan mode persetujuan (PermissionMode tetap ASK/AUTO) |
 | `MINICODE_TOOL_SCOPE` | `explore` → subset read-only 17 tool (sama `--tool-scope explore`) |
 | `MINICODE_WORK_MODE` | `DISCUSS` \| `BUILD` → operating mode (sama `--work-mode`; default `DISCUSS`; `BUILD` dipetakan ke `EXECUTE` internal; flag menang atas env; nilai tak dikenal gagal ke `DISCUSS` dengan peringatan) |
-| `MINICODE_HOOKS` | `1` → jalankan hook `pre/post-run` dari `~/.minicode/hooks/*.js` & `.minicode/hooks/*.js` (konteks di env `MINICODE_HOOK_CTX`; env hook disanitasi tanpa secret; dilewati bila sesi dibatalkan) |
+| `MINICODE_HOOKS` | `1` → jalankan hook `pre/post-run` dari `~/.minicode/hooks/*.js` & `.minicode/hooks/*.js` (konteks di env `MINICODE_HOOK_CTX`; env hook disanitasi tanpa secret; dilewati bila sesi dibatalkan). Sejak I6 juga menjalankan hook **per-tool** `tool-pre-<tool>.js`/`tool-post-<tool>.js` atau `-all` (payload JSON di stdin: `tool_name`/`tool_input`/`result`; exit 2 = blokir untuk pre, tambah alasan untuk post; timeout 10 dtk; hanya WorkMode `EXECUTE`) |
+| `MINICODE_HOOKS_FAIL_CLOSED` | `1`/`true`/`yes` → timeout atau gagal-start hook `tool-pre` memblokir **tool call itu saja** (alasan sampai ke model; turn tetap lanjut, model bisa memakai cara lain). Default: fail-open + notice `[hooks] ... timeout (fail-open, non-blocking)` |
 | `MINICODE_SESSION_TTL_DAYS` | TTL sesi (default 30; `0` = selamanya) |
 | `MINICODE_REWIND_DRAFT` | Internal handoff `/undo`: `1` → TUI memuat prompt target dari record rewind ke composer cabang |
 | `MINICODE_REWIND_NOTICE` | Internal handoff `/undo`/`/redo`: notice base64 yang ditampilkan sekali di transkrip sesi anak |
@@ -49,6 +50,7 @@ Variabel yang paling menentukan perilaku (sisanya referensi di bawah):
 | `MINICODE_LOOP_GUARD_OFF` | `1` → lewati pra-cek LOOP_GUARD untuk polling sah yang memang berulang. Guard lain (permission, verifikasi) tetap aktif |
 | `MINICODE_DAEMON_TUI` | `0` → paksa CLI TUI berjalan standalone tanpa terhubung ke daemon ter-host (opt-out sementara arsitektur single-engine) |
 | `MINICODE_DAEMON_IDLE_MS` | Override timeout idle (ms) proses `minicode daemon start` sebelum auto-reap saat 0 klien & 0 turn; `0` menonaktifkan auto-reap (default spawn otomatis: 900000 / 15 menit; manual: 1800000 / 30 menit) |
+| `MINICODE_DAEMON_WORK_IDLE_MS` | Rilis language server berbasis kerja (ms) di daemon yang tetap hidup: setelah tidak ada turn/background job/scheduler/approval selama nilai ini, proses LSP dilepas (spawn ulang otomatis saat berkas berikutnya disentuh). Default 120000 (2 menit); `0` menonaktifkan. Flag setara: `--work-idle-ms` |
 | `MINICODE_CLI_ENTRY` | Path eksplisit entrypoint CLI (`cli/index.ts`) untuk spawn proses `minicode daemon start` oleh launcher CLI maupun Desktop (diutamakan di atas resolusi repositori/bundle/`PATH`) |
 
 ## Auto-update (v0.41)
@@ -117,6 +119,7 @@ Runner menjalankan `bun` langsung tanpa shell dengan timeout 60 dtk (`bun update
 | `TAVILY_API_KEY` | API key untuk Tavily web_search (fallback keyless Firecrawl/Mwmbl/Marginalia bila kosong) |
 | `BRAVE_API_KEY` | API key Brave Search (fallback kedua setelah Tavily) |
 | `MINICODE_ALLOW_DDG` | `1` → aktifkan fallback DDG HTML. Default mati karena DuckDuckGo diblokir di Indonesia |
+| `MINICODE_ALLOW_FIRECRAWL_KEYLESS` | `1` → aktifkan fallback Firecrawl keyless (opt-in; default mati karena sering 403/429 untuk IP datacenter/VPN) |
 
 ## Budget & config
 

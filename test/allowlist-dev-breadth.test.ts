@@ -62,8 +62,8 @@ test("narrow (--allowlist): package manager JS lain ikut (bun/pnpm/yarn)", async
   }
 })
 
-test("guard: verba rilis-registry ditolak (semua mode), tanpa over-block", async () => {
-  const h = dev()
+test("guard: verba rilis-registry ditolak di profil legacy; AUTO modern meloloskannya tanpa over-block", async () => {
+  const h = narrow()
   const deny = [
     "npm publish",
     "cargo publish",
@@ -81,14 +81,15 @@ test("guard: verba rilis-registry ditolak (semua mode), tanpa over-block", async
   for (const cmd of deny) {
     expect({ cmd, d: await decide(h, cmd) }).toEqual({ cmd, d: "deny" })
   }
-  // Over-block dijaga: script bernama "deploy" & subcommand biasa tetap lolos.
+  // Over-block dijaga (profil developer): script bernama "deploy" & subcommand biasa tetap lolos.
+  const devH = dev()
   for (const cmd of ["npm run deploy", "docker compose up", "mvn package", "gradle build"]) {
-    expect({ cmd, d: await decide(h, cmd) }).toEqual({ cmd, d: "allow" })
+    expect({ cmd, d: await decide(devH, cmd) }).toEqual({ cmd, d: "allow" })
   }
 })
 
-test("guard: eval-inline interpreter baru tetap ditolak", async () => {
-  const h = dev()
+test("guard: eval-inline interpreter baru tetap ditolak di profil legacy", async () => {
+  const h = narrow()
   for (const cmd of [
     "lua -e 'os.exit()'",
     "julia -e 'run(`id`)'",

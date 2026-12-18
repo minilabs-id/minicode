@@ -40,9 +40,7 @@ export async function saveProvider(
   entry: ProviderEntry,
   opts: { global?: boolean; cwd?: string } = {},
 ) {
-  // Provider OAuth sengaja TIDAK butuh apiKey: tokennya hidup di auth.json.
-  const needsKey = entry.auth !== "oauth"
-  if (!entry.id || !entry.baseUrl || (needsKey && !entry.apiKey))
+  if (!entry.id || !entry.baseUrl || !entry.apiKey)
     throw new Error("provider id/baseUrl/apiKey required")
   // Config lokal berada DI DALAM repo dan bisa ikut ter-commit. Jangan pernah
   // menulis secret mentah ke sana: simpan ke keystore dan tulis referensi.
@@ -50,7 +48,7 @@ export async function saveProvider(
   let stored = entry
   const alreadyStored =
     entry.apiKey.startsWith("keystore:") || entry.apiKey.startsWith("local-keystore:")
-  if (opts.global !== true && needsKey && !alreadyStored) {
+  if (opts.global !== true && !alreadyStored) {
     // Token acak, bukan nama provider: config repo hanya bisa menunjuk secret
     // yang dibuat untuknya, sehingga tidak bisa meminjam credential global
     // lain lewat tebakan `keystore:<nama>`. buildProviderList/rag hanya
@@ -270,7 +268,6 @@ export async function detectAndSave(
     apiKey,
     models: detected.models,
     providerHint: detected.providerHint,
-    ...(previous?.auth ? { auth: previous.auth } : {}),
     ...(previous?.contextWindows ? { contextWindows: previous.contextWindows } : {}),
     ...(previous?.contextWindowSources
       ? { contextWindowSources: previous.contextWindowSources }

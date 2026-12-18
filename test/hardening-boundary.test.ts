@@ -226,8 +226,13 @@ test("late approval setelah abort = deny (tak ada eksekusi susulan)", async () =
       },
     })
     const c = new AbortController()
+    // Elevated (path luar workspace) memicu prompt di ASK; abort saat prompt
+    // terbuka harus menolak, bukan menunggu jawaban yang datang belakangan.
     const p = h.check(
-      { name: "write_file", args: { path: "a", content: "x" } } as never,
+      {
+        name: "write_file",
+        args: { path: join(root, "..", "mc-late-approval-out.txt"), content: "x" },
+      } as never,
       {
         signal: c.signal,
       } as never,

@@ -24,6 +24,19 @@ export type DesktopMetricEntry =
     }
   | { metric: "spawn_reason"; reason: string; ms?: number }
   | { metric: "phase_transition"; from: DesktopPhase; to: DesktopPhase; reason: string }
+  | {
+      /** Pindah sesi lewat sidebar (bukan boot): pecahan biaya per tahap. */
+      metric: "switch_ms"
+      ms: number
+      sid: string
+      /** `session.open` (resume/mount kernel; 0 bila sesi sudah ter-mount). */
+      openMs: number
+      /** `session.history` + meta + daftar sesi (paralel). */
+      stateMs: number
+      /** Jumlah pesan/turn yang ikut dikirim ke renderer (indikasi volume). */
+      messages: number
+      turns: number
+    }
 
 const MAX_BYTES = 1_000_000
 const ROTATE_CHECK_EVERY = 64

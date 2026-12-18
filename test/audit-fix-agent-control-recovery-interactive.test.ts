@@ -103,8 +103,8 @@ describe("AGENT-CONTROL-1 — envelope recovery pada kegagalan turn interaktif",
   })
 })
 
-describe("AGENT-CONTROL-2 — broker non-TTY tak membuka gated tool", () => {
-  test("delegate_task deny walau permissionAsk permissive + allowNonTtyAsk", async () => {
+describe("AGENT-CONTROL-2 — broker non-TTY: gated langsung boleh, elevated lewat broker", () => {
+  test("delegate_task langsung allow di ASK tanpa prompt (walau broker permissive)", async () => {
     const dir = ws()
     let asks = 0
     await withTty(false, async () => {
@@ -121,16 +121,14 @@ describe("AGENT-CONTROL-2 — broker non-TTY tak membuka gated tool", () => {
         { id: "ac2-delegate", name: "delegate_task", args: { prompt: "x" } } as never,
         depsFor(dir),
       )
-      expect(d).toBe("deny")
-      // Fail-closed sebelum prompt: broker tak pernah dipanggil untuk delegasi.
+      expect(d).toBe("allow")
+      // Capability gated tidak memakai jalur approval broker.
       expect(asks).toBe(0)
-      expect(handler.describeDenial?.({ id: "ac2-delegate" } as never)).toBe(
-        "gated approval unavailable",
-      )
+      expect(handler.describeDenial?.({ id: "ac2-delegate" } as never)).toBeUndefined()
     })
   })
 
-  test("kontrol: tool non-gated tetap lewat broker di non-TTY", async () => {
+  test("kontrol: aksi elevated non-gated tetap lewat broker di non-TTY", async () => {
     const dir = ws()
     let asks = 0
     await withTty(false, async () => {
@@ -147,7 +145,7 @@ describe("AGENT-CONTROL-2 — broker non-TTY tak membuka gated tool", () => {
         {
           id: "ac2-write",
           name: "write_file",
-          args: { path: join(dir, "a.txt"), content: "x" },
+          args: { path: join(dir, "..", "mc-ac2-elevated-out.txt"), content: "x" },
         } as never,
         depsFor(dir),
       )
@@ -167,7 +165,7 @@ describe("AGENT-CONTROL-4 — Always tidak reusable untuk delegate_task", () => 
     ).toBe(true)
   })
 
-  test("dua delegasi identik tetap butuh dua approval; view tak pernah ditawari Always", async () => {
+  test("delegasi gated berulang langsung boleh tanpa approval; tak pernah menawarkan Always", async () => {
     const dir = ws()
     const seenCanAlways: boolean[] = []
     let asks = 0
@@ -188,10 +186,9 @@ describe("AGENT-CONTROL-4 — Always tidak reusable untuk delegate_task", () => 
       } as never
       expect(await handler.check(call, depsFor(dir))).toBe("allow")
       expect(await handler.check(call, depsFor(dir))).toBe("allow")
-      // Non-vakum: dua approval nyata diperlukan (tak ada grant reuse), dan
-      // opsi "Always" memang disembunyikan di kedua kartu persetujuan.
-      expect(asks).toBe(2)
-      expect(seenCanAlways).toEqual([false, false])
+      // Capability gated tak meminta approval sama sekali; Always tak relevan.
+      expect(asks).toBe(0)
+      expect(seenCanAlways).toEqual([])
     })
   })
 })

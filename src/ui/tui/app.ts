@@ -8,7 +8,7 @@
 // Batas lapisan: semua yang berbau sesi/model/turn datang via TuiHost yang
 // di-inject dari cli/ (composition root). src/ui TAK BOLEH impor cli/.
 import type { UiBus, UiPresentationActivity } from "../contract.ts"
-import { type FooterStatus, renderFooter, type TimerHighlight } from "../footer.ts"
+import { type FooterStatus, renderFooterWithRegions, type TimerHighlight } from "../footer.ts"
 import { t } from "../i18n/locale.ts"
 import {
   applyKey,
@@ -333,6 +333,10 @@ interface FrameLayout {
    * = indeks hint pertama yang tampil (dipakai pemetaan klik mouse).
    */
   menuRegion: { top: number; count: number; firstIndex: number } | null
+  /** Baris layar 1-based footer (baris terakhir frame). */
+  footerTop: number
+  /** Region label WorkMode di footer (kolom layar 1-based, inklusif); null bila footer tidak tampil. */
+  workModeRegion: { left: number; right: number } | null
 }
 
 /** Detail satu baris visual composer agar layout, klik mouse, dan panah atas/bawah memakai geometri yang sama. */
@@ -1345,14 +1349,9 @@ export class TuiApp {
     // 5000 baris ≈ 125 halaman, PgUp 125× bukan navigasi. Home = kepala, End = ekor.
     // Baris berisi = tombol editing; dropdown = navigasi menu (jalur engine).
     if ((key.type === "home" || key.type === "end") && !this.state.menuOpen && !this.state.line) {
-      const logical = key.type === "home"
-      if (logical || this.scrollBack !== 0) {
-        this.jumpEdge(logical)
-        return
-      }
-      // End saat sudah di ekor: biarkan ke engine (kebiasaan editing —
-      // tidak ada yang berubah, action "none").
-      this.applyEngine(key)
+      // scrollBack = 0 berarti KEPALA (bukan ekor); End harus selalu melompat
+      // ke ekor walau baru saja Home, selama prompt kosong & dropdown tertutup.
+      this.jumpEdge(key.type === "home")
       return
     }
     // Ctrl+A (key `selectAll` dari decoder) = SELECT-ALL teks composer bila draft
@@ -1550,8 +1549,8 @@ export class TuiApp {
           return
         }
       }
-      // Draft berisi: Tab tidak memutar WorkMode (Shift+Tab tetap memutar PermissionMode).
-      if (this.state.line.length > 0) return
+      // Draft berisi tetap boleh memutar WorkMode (Shift+Tab tetap memutar
+      // PermissionMode); draft tidak disentuh.
       this.host.cycleWorkMode(1)
       // Pembaruan WorkMode langsung mengubah label di bar footer tanpa
       // menutup footer dengan toast sementara.
@@ -3333,6 +3332,7 @@ export class TuiApp {
   private handleMouse(key: Extract<PromptKey, { type: "mouse" }>): void {
     if (key.action === "move") return
     if (key.button !== 0 && !(key.action === "release" && key.button === null)) return
+    if (this.suspended > 0) return
     const layout = this.lastLayout
     if (!layout) return
     // Satu translasi x layar → x kolom isi chat, dipakai kelima situs mouse.
@@ -3347,6 +3347,24 @@ export class TuiApp {
     const menuHit =
       menu !== null && !inPadding && key.y >= menu.top && key.y < menu.top + menu.count
     if (key.action === "press") {
+      // Klik kiri label WorkMode di footer = tombol mode (sama seperti Tab):
+      // draft/kursor/seleksi tidak disentuh; busy tetap ditolak dengan alasan.
+      const wm = layout.workModeRegion
+      if (
+        wm &&
+        key.button === 0 &&
+        key.y === layout.footerTop &&
+        key.x >= wm.left &&
+        key.x <= wm.right
+      ) {
+        if (this.isBusy()) {
+          this.showToast(tSystem("msg.busyModeHint"), 2000)
+          return
+        }
+        this.host.cycleWorkMode(1)
+        this.paintCurrent()
+        return
+      }
       if (menuHit && menu) {
         this.composerSelection = null
         if (!this.isBusy() && this.state.menuOpen) {
@@ -3868,27 +3886,27 @@ export class TuiApp {
     const elapsed = now - started
     const timer = busy ? formatTimer(elapsed) : TIMER_TEXT
     const runningExtra = busy ? this.transcript.runningExtraCount(viewH) : 0
-    const footer =
-      renderFooter(
-        {
-          ...snap.footer,
-          runningExtra,
-          ...(retryBadge ? { retryBadge } : {}),
-          ...(scrollBadge ? { scrollBadge } : {}),
-          sparkFrame,
-          streamIntervalMs: this.streamIntervalMs,
-          timer,
-          timerActive: busy,
-          timerHighlight: timerHighlight(elapsed),
-          // Frame badge dihitung dari clock badge sendiri (waitingStartedAt),
-          // bukan dari turn: job background berputar juga saat idle.
-          backgroundFrame:
-            backgroundJobs >= 1 && !motionReduced()
-              ? Math.floor((now - (this.waitingStartedAt || now)) / WAITING_INTERVAL_MS)
-              : 0,
-        },
-        chatCols,
-      )[0] ?? ""
+    const footerRender = renderFooterWithRegions(
+      {
+        ...snap.footer,
+        runningExtra,
+        ...(retryBadge ? { retryBadge } : {}),
+        ...(scrollBadge ? { scrollBadge } : {}),
+        sparkFrame,
+        streamIntervalMs: this.streamIntervalMs,
+        timer,
+        timerActive: busy,
+        timerHighlight: timerHighlight(elapsed),
+        // Frame badge dihitung dari clock badge sendiri (waitingStartedAt),
+        // bukan dari turn: job background berputar juga saat idle.
+        backgroundFrame:
+          backgroundJobs >= 1 && !motionReduced()
+            ? Math.floor((now - (this.waitingStartedAt || now)) / WAITING_INTERVAL_MS)
+            : 0,
+      },
+      chatCols,
+    )
+    const footer = footerRender.line
     // Dropdown = OVERLAY: timpa baris transkrip PALING BAWAH di frame yang
     // SAMA (bukan paintRegion / write terpisah). Baris transkrip lain tetap
     // di posisinya → tidak bergeser saat menu muncul. Transkrip pendek di-pad
@@ -3934,6 +3952,11 @@ export class TuiApp {
         padToWidth(truncateToWidth(out[r] ?? "", rowWidth), rowWidth) +
         " ".repeat(rightPad)
     }
+    const wm = footerRender.workMode
+    const wmLeft = wm ? padLeft + wm.start + 1 : 0
+    const wmRight = wm ? Math.min(padLeft + chatCols, padLeft + wm.start + wm.width) : 0
+    const workModeRegion =
+      !indicatorLine && wm && wmRight >= wmLeft ? { left: wmLeft, right: wmRight } : null
     return {
       frame: out,
       cursor: {
@@ -3960,6 +3983,9 @@ export class TuiApp {
         overlay > 0
           ? { top: topPad - crop + overlayStart + 1, count: overlay, firstIndex: menuView.start }
           : null,
+      // Baris footer = baris terakhir frame yang dilukis (1-based).
+      footerTop: out.length,
+      workModeRegion,
     }
   }
 

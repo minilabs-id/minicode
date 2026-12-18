@@ -10,6 +10,7 @@ import {
   safeReadFile,
 } from "../lib/safe-open.ts"
 import { isCwdOutsideRoot, isPathOutsideRoot, isSensitive } from "../policy/jail.ts"
+import { isFullAccessPermissionMode } from "../policy/permission.ts"
 import { appendLspDiagnostics } from "../policy/verifier.ts"
 
 export interface ToolWorkspaceRoot {
@@ -34,19 +35,24 @@ export function requireToolCwd(context: unknown): string {
 }
 
 /**
- * True hanya di mode `unrestricted`. Sumber: `ToolContext.permissionMode`,
- * di-resolve LIVE per-turn oleh kernel — `/unrestric` saat runtime langsung
- * tercermin tanpa patch vendor. Fail-closed: selain string "unrestricted"
- * (termasuk undefined pada pemanggil library/test) = false.
+ * True di mode akses penuh (ASK/AUTO modern dan profil warisan `unrestricted`).
+ * Executor menurunkan mode ini menjadi `readonly` saat WorkMode DISCUSS, jadi
+ * ceiling read-only + jail tetap berlaku dan `contextUnrestricted` menjadi
+ * false. Fail-closed: mode tak dikenal/undefined = false.
+ *
+ * Nama historis dipertahankan karena dipakai lintas tool (bash, file, search,
+ * git, LSP); maknanya kini "akses dasar penuh", bukan hanya `/unrestric`.
  */
 export function contextUnrestricted(context: unknown): boolean {
-  return (context as { permissionMode?: unknown } | null)?.permissionMode === "unrestricted"
+  return isFullAccessPermissionMode(
+    (context as { permissionMode?: unknown } | null)?.permissionMode as string | undefined,
+  )
 }
 
 /**
- * Resolusi path tool file. Dalam UNRESTRICTED, absolute path dan traversal
- * relatif boleh menunjuk repo/folder mana pun; alias root tambahan tetap
- * tersedia untuk path yang memang ingin dipanggil lewat `@id/path`.
+ * Resolusi path tool file. Dalam mode akses penuh (ASK/AUTO/unrestricted),
+ * absolute path dan traversal relatif boleh menunjuk repo/folder mana pun;
+ * alias root tambahan tetap tersedia untuk path `@id/path`.
  */
 export function resolveToolPath(rawPath: string, context: unknown): ResolvedToolPath {
   const primaryRoot = requireToolCwd(context)
@@ -140,7 +146,10 @@ export async function readSafeTextForEdit(rawPath: string, ctx: unknown) {
     throw formatReadPathError(rawPath, e)
   }
   if (st.size > LIMITS.READ_FILE_MAX_BYTES)
-    throw new Error(`file too large: ${rawPath} (${st.size})`)
+    throw new Error(
+      `file too large: ${rawPath} (${st.size} bytes; max ${LIMITS.READ_FILE_MAX_BYTES}). ` +
+        `Rewrite with write_file (up to ${LIMITS.WRITE_FILE_MAX_CHARS} chars) or split the file.`,
+    )
   let content: string
   try {
     content = await safeReadFile(abs, root, relaxed)
@@ -163,7 +172,7 @@ export async function commitSafeTextEdit(
   return await appendLspDiagnostics(realAbs, content, message, undefined, root)
 }
 
-/** Resolve `cwd`; unrestricted dapat memakai root pencarian di luar workspace utama. */
+/** Resolve `cwd`; mode akses penuh dapat memakai root pencarian di luar workspace utama. */
 export function resolveSearchRoot(
   cwdArg: unknown,
   ctx: unknown,

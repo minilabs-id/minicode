@@ -728,7 +728,7 @@ async function loadSubAgentProvidersCached(cfgOpts?: {
       cfgOpts?.cwd,
       cfgOpts?.allowLocalConfig ? { allowLocal: true } : undefined,
     )
-    // Async: sub-agent juga harus bisa memakai provider OAuth milik parent.
+    // Async: sub-agent harus membangun provider yang sama dengan parent.
     const providers = await buildProviderListAsync(cfg)
     return { cfg, providers }
   })()
@@ -791,7 +791,7 @@ export const delegateTaskTool: Tool = {
   // v7.33 (wire contract): tag SUBAGENT; batasan izin anak dipertahankan
   // ringkas supaya model tak mendelegasikan kerja yang memang miliknya.
   description:
-    "SUBAGENT: Delegate an isolated explore/plan sub-task; returns a bounded summary. Children cannot write memory/todos or commit. Runs on parent model & shared rate limit. EVALUATE reports before relying on them: findings are hypotheses — verify yourself and report cleanly without raw [FINDING]/[EVALUATE] pipes.",
+    "SUBAGENT: Delegate an isolated explore/plan sub-task; returns a bounded summary. explore is read-only; plan may write workspace files and run bash once the parent WorkMode is EXECUTE. Children never write memory/todos, never commit/push, and never nest. Runs on parent model & shared rate limit. EVALUATE reports before relying on them: findings are hypotheses — verify yourself and report cleanly without raw [FINDING]/[EVALUATE] pipes.",
   parameters: {
     type: "object",
     properties: {
@@ -800,7 +800,7 @@ export const delegateTaskTool: Tool = {
         type: "string",
         enum: ["explore", "plan"],
         description:
-          "explore=read-only; plan=read-only/bounded analysis (forced explore in parent plan/readonly)",
+          "explore=read-only tools only; plan=analysis that may include workspace writes and bash when the parent WorkMode is EXECUTE (forced to explore in parent plan/readonly/ask)",
       },
       maxSteps: {
         type: "number",
@@ -820,11 +820,16 @@ export const delegateTaskTool: Tool = {
         type: "string",
         description: "short role label (e.g. 'Auth Explorer', omit 'Subagent' prefix)",
       },
+      role: {
+        type: "string",
+        description:
+          'optional agent role from the Available sub-agent roles list (e.g. "reviewer", "security-auditor", "writer"). Applies the role ceiling (mode/tools/steps), prompt, and its skills. Role narrows only — it never adds tools or widens mode.',
+      },
     },
     required: ["prompt"],
     additionalProperties: false,
   },
-  async execute({ prompt, mode, maxSteps, timeoutMs, name, scope }, ctx) {
+  async execute({ prompt, mode, maxSteps, timeoutMs, name, scope, role }, ctx) {
     const rawCwd =
       typeof (ctx as { cwd?: unknown }).cwd === "string" ? (ctx as { cwd: string }).cwd : ""
     const rawSid =
@@ -849,21 +854,45 @@ export const delegateTaskTool: Tool = {
     // Parent plan/readonly memaksa sub-agen read-only agar tidak jadi celah
     // izin (paksa explore). Mode live diambil dari ToolContext.permissionMode
     // yang diteruskan kernel per turn, bukan dari teks prompt.
-    // F-07: parent `ask` ikut dipaksa explore. Tanpa ini delegasi dari sesi
-    // ask melahirkan anak `auto` yang menulis file + shell TANPA prompt —
-    // eskalasi terhadap niat operator (satu approval delegate_task menjadi
-    // N aksi tak-disetujui). Anak ask-parent tetap berguna untuk recon
-    // (explore), sementara tulis/eksekusi kembali ke parent yang di-approve.
+    // ASK/AUTO modern sama-sama akses penuh dan tool gated (termasuk
+    // delegate_task) langsung diizinkan; jadi anak yang diminta mode eksekusi
+    // tidak lagi dipaksa `explore` dari parent ASK. Profil legacy yang lebih
+    // ketat (`plan`/`readonly`/`allowlist`) dan nilai tak dikenal tetap
+    // fail-closed dipaksa `explore`.
     const parentMode = (ctx as unknown as { permissionMode?: string }).permissionMode
-    // Fail-closed: selain mode eksekusi yang dikenal (`auto`/`unrestricted`/`allow-all`/`allowlist`),
-    // termasuk `plan`/`readonly`/`ask` maupun nilai tak dikenal, paksa anak ke `explore`.
     const forcedExplore =
       parentMode !== undefined &&
       parentMode !== "auto" &&
+      parentMode !== "ask" &&
       parentMode !== "unrestricted" &&
-      parentMode !== "allow-all" &&
-      parentMode !== "allowlist"
-    const m = forcedExplore ? "explore" : ((mode as string) ?? "explore")
+      parentMode !== "allow-all"
+    // Phase B — Agent Profile: parameter `role` opsional. Role hanya
+    // mempersempit (mode/tool/langkah/timeout); tanpa role = perilaku lama persis.
+    const { loadRoles, roleByName, unknownRoleError, applyRoleCeilings } = await import(
+      "../agents/roles.ts"
+    )
+    const roles = await loadRoles({
+      cwd: rawCwd,
+      allowLocal: subAgentGovernance().allowLocalConfig === true,
+    })
+    const activeRole = typeof role === "string" && role.trim() ? roleByName(roles, role) : undefined
+    if (typeof role === "string" && role.trim() && !activeRole) {
+      throw new Error(unknownRoleError(role, roles))
+    }
+    const requestedMode = forcedExplore ? "explore" : ((mode as string) ?? "explore")
+    const roleCeilings = activeRole
+      ? applyRoleCeilings(activeRole, {
+          mode: requestedMode,
+          forcedExplore,
+          ...(Number.isFinite(Number(maxSteps)) && Number(maxSteps) > 0
+            ? { maxSteps: Number(maxSteps) }
+            : {}),
+          ...(Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+            ? { timeoutMs: Number(timeoutMs) }
+            : {}),
+        })
+      : undefined
+    const m = roleCeilings?.mode ?? requestedMode
 
     // v7.34 — kunci "bentuk" delegasi + waktu mulai. `scopeSession` memastikan
     // kunci per-sesi tetap konsisten baik dengan maupun tanpa `ctx.sessionId`,
@@ -895,7 +924,7 @@ export const delegateTaskTool: Tool = {
     // "sukses cepat" di policy tadinya MATI (tak ada yang mengisi `prior`), sehingga
     // anak yang sudah terbukti ringan tetap meminta pagu penuh. Caller eksplisit
     // tetap menang di dalam policy (explicitMs diprioritaskan), jadi aman.
-    const resolvedTimeout = resolveSubAgentTimeout({
+    const baseTimeout = resolveSubAgentTimeout({
       promptLength: String(prompt).length,
       ...(typeof timeoutMs === "number" ? { explicitMs: timeoutMs } : {}),
       ...(priorEntry
@@ -908,10 +937,16 @@ export const delegateTaskTool: Tool = {
           }
         : {}),
     })
+    const resolvedTimeout =
+      roleCeilings?.timeoutMs !== undefined
+        ? Math.min(baseTimeout, roleCeilings.timeoutMs)
+        : baseTimeout
     // Nama manusiawi: kwitansi/model boleh memberi `name`, tapi jangan pernah
     // tampilkan `run_<8>`/`sub_<8>` mentah bila ada label yang lebih bermakna.
     const childLabel =
-      normalizeChildLabel(typeof name === "string" ? name : "") || nextChildLabel(m)
+      normalizeChildLabel(typeof name === "string" ? name : "") ||
+      (activeRole ? normalizeChildLabel(activeRole.name) : "") ||
+      nextChildLabel(m)
     // P12 S2.2 — anak mewarisi WorkMode induk (intent layer, di-inject dari
     // composition root via subAgentWorkMode). ToolContext.permissionMode hanya
     // membawa PM (bukan WorkMode) dan vendor tak boleh diubah — jadi WorkMode
@@ -943,9 +978,13 @@ export const delegateTaskTool: Tool = {
       raised = undefined
     }
     const derivedBudget = budgetForScope(resolvedScope, m === "plan" ? "plan" : "explore")
-    const cap =
+    const computedCap =
       explicitCap ??
       (raised === undefined ? derivedBudget : Math.min(raised, LIMITS.SUB_AGENT_MAX_STEPS))
+    const cap =
+      roleCeilings?.maxSteps !== undefined
+        ? Math.min(computedCap, roleCeilings.maxSteps)
+        : computedCap
 
     const { allTools } = await import("./index.ts")
     // Sub-agent tidak boleh menulis state milik parent: memory (persisten) dan
@@ -966,8 +1005,13 @@ export const delegateTaskTool: Tool = {
           "submit_result",
         ].includes(t.name),
     )
-    const subTools =
+    const baseSubTools =
       m === "explore" ? base.filter((t) => EXPLORE_TOOL_NAMES.includes(t.name)) : base
+    // Role hanya boleh MEMPERSEMPIT toolset: interseksi dengan daftar role.
+    const roleToolsAllow = activeRole?.tools ? new Set(activeRole.tools) : undefined
+    const subTools = roleToolsAllow
+      ? baseSubTools.filter((t) => roleToolsAllow.has(t.name))
+      : baseSubTools
     // P12 S2.2 — visibilitas tool anak mengikuti WorkMode (INV-WM1). Untuk
     // child non-EXECUTE, tool tulis/eksekusi disembunyikan dari daftar agar
     // model tidak buang langkah mencoba yang pasti ditolak ceiling (mis.
@@ -1250,6 +1294,60 @@ export const delegateTaskTool: Tool = {
             const pm = (ctx as unknown as { state?: { model?: unknown } })?.state?.model
             if (typeof pm === "string" && pm) titleModel = pm
           } catch {}
+          // Phase B — prompt peran + skill per peran (ber-cap). Tanpa role,
+          // blok ini kosong sehingga systemExtra anak byte-identik perilaku lama.
+          let rolePromptBlock = ""
+          if (activeRole) {
+            try {
+              const roleMod = await import("../agents/roles.ts")
+              const loaderMod = await import("../skills/loader.ts")
+              const roleSkills = await loaderMod
+                .loadSkills(parentCwd, { allowLocal: gov.allowLocalConfig === true })
+                .catch(() => [])
+              let catalog = loaderMod.roleSkillsCatalog(roleSkills, activeRole)
+              // Skill peran yang ada di registry ber-pin tapi belum terpasang:
+              // cantumkan baris hint agar anak tahu bisa memanggil `skill`
+              // (auto-install on-demand via resolver composition root).
+              try {
+                const installedNames = new Set(roleSkills.map((s) => s.name))
+                const registryMod = await import("../skills/external-registry.ts")
+                const wantedRoleSkills = [
+                  ...(activeRole.autoSkills ?? []),
+                  ...(activeRole.optionalSkills ?? []),
+                ]
+                const hintLines: string[] = []
+                for (const n of wantedRoleSkills) {
+                  if (installedNames.has(n)) continue
+                  const entry = registryMod.findExternalEntry(n)
+                  if (!entry) continue
+                  hintLines.push(
+                    `- /${entry.id}: ${loaderMod.normalizeDescription(entry.description).slice(0, 140)} (external pinned — call the skill tool to install and load on demand)`,
+                  )
+                }
+                if (
+                  hintLines.length > 0 &&
+                  catalog.split("\n").filter((l) => l.startsWith("- ")).length < 5
+                ) {
+                  const head = catalog
+                    ? catalog
+                    : "\n# Skills for this role (load with the `skill` tool)"
+                  catalog = `${head}\n${hintLines.slice(0, 5).join("\n")}`
+                }
+              } catch {}
+              const preload = roleMod.preloadRoleSkills(roleSkills, activeRole)
+              rolePromptBlock = [
+                `ROLE: ${activeRole.name} — ${activeRole.description}`,
+                activeRole.prompt,
+                roleMod.outputContract(activeRole.output, activeRole.name),
+                catalog,
+                preload
+                  ? `\n# Preloaded role skills (instructions bounded by the active permission mode)\n${preload}`
+                  : "",
+              ]
+                .filter(Boolean)
+                .join("\n\n")
+            } catch {}
+          }
           const session = await factory({
             provider,
             tools: verifiedSubTools,
@@ -1278,6 +1376,7 @@ export const delegateTaskTool: Tool = {
             ...(titleModel ? { model: titleModel } : {}),
             systemExtra: [
               `You are a sub-agent (${m}) with a budget of up to ${cap} steps. Be concise, batch 4–8 independent read-only tool calls per step, and stop broad searching 2 steps before hitting the limit so you always synthesize a complete summary. Do not use write_memory, forget_memory, or todo_write (isolated - those belong to the parent).`,
+              ...(rolePromptBlock ? [rolePromptBlock] : []),
               // v7.35: protokol laporan inkremental. KIRIM temuan PERTAMA lebih
               // awal (sebelum baca banyak file), lalu satu baris per temuan
               // berikutnya. Tanpa ini, child yang timeout menyisakan kalimat

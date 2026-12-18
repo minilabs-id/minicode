@@ -8,12 +8,15 @@ import {
   appendPresentationEvents,
   branchSession,
   deleteSession,
+  getSessionTitleMeta,
   hasExplicitFileMutationAtOrAfter,
+  listSessionSummaries,
   loadPresentationEvents,
   loadSession,
   resolveUserTurnBoundary,
   resolveUserTurnBoundaryByOrdinal,
   saveSession,
+  setSessionTitle,
 } from "../src/session/persistence.ts"
 import {
   listUserTurns,
@@ -175,6 +178,34 @@ test("rewind: berkas + percakapan dipulihkan, sesi sumber tetap utuh", async () 
   const restored = await restoreRewindTarget(record!, cwd)
   expect(restored.length).toBeGreaterThan(0)
   expect(await readFile(join(cwd, "a.txt"), "utf8")).toBe("after")
+})
+
+test("rewind: cabang mewarisi judul & arsip sumber dibalik oleh redo", async () => {
+  const cwd = await makeCwd()
+  const id = makeId()
+  await saveSession(id, cwd, "sys", twoTurns, { turns: 2 })
+  const base = Date.now() + 10_000
+  await appendPresentationEvents(id, cwd, [
+    userEvent(id, 0, 0, base, "turn satu"),
+    userEvent(id, 1, 1, base + 10, "turn dua"),
+  ])
+  expect(setSessionTitle(id, "Audit konsistensi UI", cwd, { source: "model" })).toBe(true)
+  const target = listUserTurns(id, cwd)[1]!
+  const result = await rewindToTurn({ sourceSessionId: id, target, cwd, beforeSeq: 2 })
+  expect(getSessionTitleMeta(result.branchId, cwd)).toEqual({
+    title: "Audit konsistensi UI",
+    source: "inherited",
+  })
+  const afterUndo = listSessionSummaries(cwd)
+  expect(afterUndo.find((s) => s.id === id)?.archived).toBe(true)
+  expect(afterUndo.find((s) => s.id === result.branchId)?.archived).toBeUndefined()
+
+  const record = await readRewindRecord(result.branchId, cwd)
+  expect(record).not.toBeNull()
+  await restoreRewindTarget(record!, cwd)
+  const afterRedo = listSessionSummaries(cwd)
+  expect(afterRedo.find((s) => s.id === id)?.archived).toBeUndefined()
+  expect(afterRedo.find((s) => s.id === result.branchId)?.archived).toBe(true)
 })
 
 test("rewind: perubahan berkas tanpa checkpoint ditolak", async () => {

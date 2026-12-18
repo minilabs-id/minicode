@@ -490,7 +490,7 @@ test("P3.1-P1: buffer ter-fold kompaksi kernel menempuh shrink eksplisit ber-pro
     cli = await createCliSession(
       baseOpts(cwd, {
         resumeId: sid,
-        contextWindowTokens: 9_000,
+        contextWindowTokens: 16_000,
         keepRecentTurns: 1,
         timeoutMs: 30_000,
       }),

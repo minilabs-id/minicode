@@ -24,6 +24,32 @@ test("apply_patch: replaces single block", async () => {
   await rm(tmp, { recursive: true, force: true })
 })
 
+test("apply_patch: patch no-op DITOLAK (bukan sukses senyap)", async () => {
+  await mkdir(tmp, { recursive: true })
+  await writeFile(`${tmp}/noop.ts`, "const x = 1;\n")
+  await expect(
+    applyPatchTool.execute(
+      { path: `${tmp}/noop.ts`, patches: [{ search: "const x = 1;", replace: "const x = 1;" }] },
+      ctx,
+    ),
+  ).rejects.toThrow(/identical \(no-op\)/)
+  // Tidak ada tulisan parsial meski ada patch lain yang valid.
+  await expect(
+    applyPatchTool.execute(
+      {
+        path: `${tmp}/noop.ts`,
+        patches: [
+          { search: "const x = 1;", replace: "const x = 2;" },
+          { search: "const x = 1;", replace: "const x = 1;" },
+        ],
+      },
+      ctx,
+    ),
+  ).rejects.toThrow(/patch\[1\]/)
+  expect(await readFile(`${tmp}/noop.ts`, "utf8")).toBe("const x = 1;\n")
+  await rm(tmp, { recursive: true, force: true })
+})
+
 test("apply_patch: multiple patches", async () => {
   await mkdir(tmp, { recursive: true })
   await writeFile(`${tmp}/b.ts`, "function a() { return 1; }\nfunction b() { return 2; }\n")

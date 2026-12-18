@@ -37,7 +37,9 @@ export interface FormField {
   initial?: string | number | boolean
   /** Pilihan untuk select (min 1). Confirm memakai Ya/Tidak bawaan. */
   options?: string[]
-  /** Validasi: pesan error Indonesia atau null bila sah. */
+  /** Label tampil per opsi (opsional; nilai `options` tetap dipakai untuk hasil). */
+  optionLabels?: string[]
+  /** Validasi: pesan error atau null bila sah. */
   validate?: (value: string) => string | null
 }
 
@@ -102,7 +104,7 @@ function defaultExtraHints(st: FieldState | undefined, multiField: boolean): Hin
   if (st?.def.kind === "confirm") {
     return [
       ...moveHint,
-      { key: `${glyphs.leftRight}/y/n`, label: t("hint.select") },
+      { key: glyphs.leftRight, label: t("hint.confirm") },
       { key: "Enter", label: t("hint.save") },
     ]
   }
@@ -184,6 +186,11 @@ export const IDLE_CANCEL_MS = 10_000
 export async function runForm(spec: FormSpec, screen: AltScreen): Promise<FormResult> {
   if (!spec.fields.length) return { cancelled: true }
   if (!screen.ok || !canRenderModal(screen.cols || 80, screen.rows || 24)) {
+    // Jangan batal diam-diam: satu baris pesan ke scrollback memberi tahu
+    // pengguna terminal terlalu kecil untuk jendela ini.
+    try {
+      console.log(`⚠ ${t("gate.tuiPicker", { title: spec.title })}`)
+    } catch {}
     return { cancelled: true }
   }
   return new Promise<FormResult>((resolve) => {
@@ -303,7 +310,9 @@ export async function runForm(spec: FormSpec, screen: AltScreen): Promise<FormRe
           activeRow = active ? body.length - 1 : activeRow
         } else if (st.def.kind === "select") {
           const opts = st.def.options ?? []
-          const cur = sanitizeAnsiLine(opts[st.selectIdx] ?? "")
+          const cur = sanitizeAnsiLine(
+            st.def.optionLabels?.[st.selectIdx] ?? opts[st.selectIdx] ?? "",
+          )
           const ctrl = `${dim(glyphs.chevronLeft)} ${cur} ${dim(glyphs.chevronRight)}`
           const inline = `${marker} ${cleanLabel}: ${ctrl}`
           if (active) activeCol = -1 // select tanpa kursor ketik
@@ -434,12 +443,12 @@ export async function runForm(spec: FormSpec, screen: AltScreen): Promise<FormRe
       let firstBad = -1
       fields.forEach((st, fi) => {
         st.error = null
-        if (st.def.kind === "text" || st.def.kind === "secret") {
-          const err = st.def.validate?.(st.text) ?? null
-          if (err) {
-            st.error = err
-            if (firstBad < 0) firstBad = fi
-          }
+        // Validasi berlaku untuk SEMUA jenis field (text/secret/select/confirm);
+        // dulu hanya text/secret sehingga validate select di /mode dead code.
+        const err = st.def.validate?.(fieldValue(st)) ?? null
+        if (err) {
+          st.error = err
+          if (firstBad < 0) firstBad = fi
         }
       })
       if (firstBad >= 0) {

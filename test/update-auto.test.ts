@@ -21,6 +21,7 @@ import {
   UPDATE_GUARD_ENV,
   verifyInstalledVersion,
 } from "../src/policy/update-check.ts"
+import { t } from "../src/ui/i18n/locale.ts"
 
 const BASE_ENV = {
   PATH: "/usr/bin",
@@ -156,6 +157,13 @@ describe("classifyInstallSource & dukungan package manager", () => {
     expect(formatUpdateMessage("0.50.0", "0.51.0", "bun-global")).toContain(
       "bun update -g minicode-ai --latest",
     )
+  })
+
+  test("pesan auto-start tidak menyuruh update manual (proses sudah otomatis)", () => {
+    const msg = t("update.autoStart", { from: "0.50.0", to: "0.51.0" })
+    expect(msg).toContain("0.50.0")
+    expect(msg).toContain("0.51.0")
+    expect(msg.toLowerCase()).not.toContain("bun update")
   })
 })
 

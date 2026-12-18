@@ -98,7 +98,6 @@ describe("cli: help kontekstual + exit code", () => {
     [["skills", "--help"], "minicode skills"],
     [["sessions", "--help"], "minicode sessions"],
     [["pricing", "--help"], "minicode pricing"],
-    [["auth"], "minicode auth"],
   ]
   for (const [args, expected] of contextual) {
     test(`${args.join(" ")} -> help spesifik, exit 0`, () => {
@@ -120,7 +119,6 @@ describe("cli: help kontekstual + exit code", () => {
     ["skills", "bogus"],
     ["sessions", "bogus"],
     ["pricing", "bogus"],
-    ["auth", "bogus"],
   ]
   for (const args of unknown) {
     test(`${args.join(" ")} -> exit 2 + mentions unknown subcommand`, () => {

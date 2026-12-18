@@ -48,7 +48,7 @@ total batas langkah yang disediakan. Nilai ini berasal dari `usage.steps` saat
 run selesai, atau event `step:started` jika run berakhir dengan error; batas
 konfigurasi tidak lagi dipakai sebagai pengganti langkah aktual.
 
-Metrik: resolve rate, steps, token, cost, durasi, memoryHits + delta vs run sebelumnya. Hasil `bench/results.json` (`--out` untuk path lain). Tiap run gagal membawa kelas (`VERIFY_FAIL`/`MAX_STEPS`/`NO_PROGRESS`/`ABORT`) + distribusi global di akhir run; kartu metodologi + log observasi di `bench/HARNESS-CARD.md`.
+Metrik: resolve rate, steps, token, cost (`medianCostUsd`; null bila harga model tak dikenal), durasi, memoryHits + delta vs run sebelumnya. Hasil `bench/results.json` (`--out` untuk path lain) membawa blok `protocol` (sha harness, model, provider, max-steps, `tasksHash`) sehingga dua artifact hanya sebanding bila protokolnya cocok; `--only` memilih subset task, `--suite planning` menjalankan 3 task jalur planning, dan `bench/eval-gate.ts --baseline` menjadi gate regresi berpasangan. Tiap run gagal membawa kelas (`VERIFY_FAIL`/`MAX_STEPS`/`NO_PROGRESS`/`ABORT`) + distribusi global di akhir run; kartu metodologi + log observasi di `bench/HARNESS-CARD.md`.
 
 Setiap run memakai `MINICODE_HOME` hermetic sendiri (DB/memory/sesi global tak bocor antar run dan tak menyentuh `~/.minicode` operator). Task boleh membawa `seedMemory`: fakta yang di-seed ke memory run itu — task `follow-convention` hanya lolos bila agen membaca fakta tersebut, sehingga `bun bench/runner.ts --memory on` vs `--memory off` mengukur nilai memory secara diferensial (bukan klaim).
 
@@ -70,5 +70,5 @@ SWE-bench Lite: `bench/swebench.ts` + `bench/swebench_lite_20.jsonl` (20 instanc
 Eksperimen adversarial (terpisah dari gate default):
 
 ```bash
-bun experiments/bash-bypass-probe.ts  # postur denylist (0 bypass = lulus)
+bun experiments/bash-bypass-probe.ts  # postur penuh (default ask; 0 bypass hard-deny = lulus)
 ```

@@ -23,7 +23,7 @@
 // arrow, atau getter — bukan saat import.
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
 const repoRoot = process.cwd()
@@ -149,11 +149,15 @@ export function findFrozenRuntimeValues(file: string, source: string): Offense[]
 function trackedFiles(): string[] {
   const r = spawnSync("git", ["ls-files"], { cwd: repoRoot, encoding: "utf8", timeout: 30_000 })
   if (r.status !== 0) return []
-  return r.stdout
-    .split("\n")
-    .map((s) => s.trim())
-    .filter((s) => s.endsWith(".ts"))
-    .filter((s) => s.startsWith("src/ui/") || s.startsWith("cli/"))
+  return (
+    r.stdout
+      .split("\n")
+      .map((s) => s.trim())
+      .filter((s) => s.endsWith(".ts"))
+      .filter((s) => s.startsWith("src/ui/") || s.startsWith("cli/"))
+      // Berkas terhapus yang masih di index dilewati.
+      .filter((s) => existsSync(join(repoRoot, s)))
+  )
 }
 
 describe("detektor nilai beku (unit)", () => {

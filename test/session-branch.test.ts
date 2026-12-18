@@ -8,9 +8,11 @@ import { join } from "node:path"
 import {
   branchSession,
   deleteSession,
+  getSessionTitleMeta,
   listSessions,
   loadSession,
   saveSession,
+  setSessionTitle,
 } from "../src/session/persistence.ts"
 
 async function makeCwd(): Promise<string> {
@@ -44,6 +46,21 @@ test("branch: menyalin messages + turns, sumber utuh", async () => {
     await deleteSession("dst-1", cwd)
     expect(loadSession("dst-1", cwd)).toBeNull()
     expect(loadSession("src-1", cwd)?.messages.length).toBe(2)
+  } finally {
+    await rm(cwd, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+test("branch: mewarisi judul & sumber judul dari sesi sumber", async () => {
+  const cwd = await makeCwd()
+  try {
+    await saveSession("src-title", cwd, "sys", msgs, { turns: 1 })
+    expect(setSessionTitle("src-title", "Audit UI desktop", cwd, { source: "model" })).toBe(true)
+    await branchSession("src-title", "dst-title", cwd)
+    expect(getSessionTitleMeta("dst-title", cwd)).toEqual({
+      title: "Audit UI desktop",
+      source: "model",
+    })
   } finally {
     await rm(cwd, { recursive: true, force: true }).catch(() => {})
   }

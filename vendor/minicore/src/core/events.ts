@@ -6,6 +6,7 @@ export type AgentEvent =
   | { type: "turn:started"; turn: number }
   | { type: "turn:completed"; result: TurnResult }
   | { type: "turn:interrupted" }
+  | { type: "turn:failed"; error?: { kind?: string; message?: string } }
   | { type: "step:started"; step: Step }
   | { type: "step:completed"; step: Step }
   | { type: "execution:started"; execution: Execution }

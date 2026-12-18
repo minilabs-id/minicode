@@ -7,8 +7,8 @@ import { type ChildProcess, spawn } from "node:child_process"
 import {
   checkForUpdateFresh,
   classifyInstallSource,
+  errorMessage,
   formatUpdateError,
-  formatUpdateMessage,
   getLastUpdateFailure,
   type InstallResult,
   installUpdate,
@@ -23,16 +23,6 @@ import { c } from "../src/ui/render/theme.ts"
 /** Tulis satu baris status progres saat alt-screen dilepas (dipakai /update). */
 export function writeUpdateStatusLine(line: string): void {
   process.stderr.write(`${line.replace(/[\r\n]+/g, " ").trim()}\n`)
-}
-
-function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message
-  if (typeof err === "string") return err
-  try {
-    return String(err)
-  } catch {
-    return "unknown"
-  }
 }
 
 /**
@@ -104,7 +94,7 @@ export async function maybeAutoUpdate(
     opts?.onLongOp?.()
   } catch {}
   opts?.onPhase?.("install")
-  opts?.onNotice?.(`${c.yellow(formatUpdateMessage(version, latest))}\n`)
+  opts?.onNotice?.(`${c.yellow(t("update.autoStart", { from: version, to: latest }))}\n`)
   opts?.onNotice?.(c.dim(`${t("update.installing")}\n`))
   let ok = false
   let thrown: unknown

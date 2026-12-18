@@ -215,7 +215,7 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
           yield { type: "tool_call", id: callId, name: acc.name, args };
         }
       };
-      const sseState = { sawDone: false };
+      const sseState: { sawDone: boolean; sawMalformed: boolean } = { sawDone: false, sawMalformed: false };
       for await (const chunk of sse(response.body, signal, sseState)) {
         if (chunk.error && (typeof chunk.error === "object" || typeof chunk.error === "string")) {
           const e = typeof chunk.error === "object" ? (chunk.error as Record<string, unknown>) : { message: String(chunk.error) };
@@ -327,6 +327,11 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
           }
         }
         if (!finished && first.finish_reason) {
+          // Payload SSE yang gagal di-decode berarti sebagian teks/finish_reason
+          // hilang: jangan diterima sebagai jawaban sukses parsial.
+          if (sseState.sawMalformed) {
+            throw new ProviderError("network", "OpenAI-compat SSE stream contained malformed JSON payload");
+          }
           finished = true;
           yield* flushCalls();
           // P6: content_filter (OpenAI safety filter) must not be invisible as
@@ -344,6 +349,11 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
       if (!finished) {
         if (!sseState.sawDone) {
           throw new ProviderError("network", "OpenAI-compat SSE stream ended without finish reason or [DONE]");
+        }
+        // Stream yang memuat payload rusak tidak boleh ditutup sebagai stop
+        // sintetis (jawaban parsial tampak sukses).
+        if (sseState.sawMalformed) {
+          throw new ProviderError("network", "OpenAI-compat SSE stream contained malformed JSON payload");
         }
         const hasCalls = order.some((index) => Boolean(calls.get(index)?.name));
         yield* flushCalls();
@@ -539,10 +549,20 @@ function toTools(tools: readonly ToolSchema[]): unknown[] {
   }));
 }
 
-function mapFinishReason(reason: string): "stop" | "tool_calls" | "length" {
+function mapFinishReason(reason: string): "stop" | "tool_calls" | "length" | "error" {
   if (reason === "tool_calls" || reason === "function_call") return "tool_calls";
-  if (reason === "length") return "length";
-  return "stop";
+  if (reason === "length" || reason === "max_tokens") return "length";
+  if (
+    reason === "stop" ||
+    reason === "end_turn" ||
+    reason === "stop_sequence" ||
+    reason === "content_filter"
+  ) {
+    return "stop";
+  }
+  // Alasan tak dikenal (mis. "error", "malformed_function_call") tidak boleh
+  // menyamar sebagai stop yang sukses; kernel menangani "error" sebagai gagal.
+  return "error";
 }
 
 async function fetchOrThrow(url: string, headers: Record<string, string>, body: string, signal: AbortSignal): Promise<Response> {
@@ -605,7 +625,7 @@ function utf8ByteLength(s: string): number {
 async function* sse(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
-  state?: { sawDone: boolean },
+  state?: { sawDone: boolean; sawMalformed: boolean },
 ): AsyncGenerator<Record<string, unknown>> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -664,7 +684,10 @@ async function* sse(
           try {
             yield JSON.parse(payload) as Record<string, unknown>;
           } catch {
-            // Skip malformed SSE payloads; the next chunk may complete them.
+            // Baris SSE lengkap per newline: payload rusak tidak akan
+            // "diselesaikan" chunk berikutnya. Tandai agar stream tidak
+            // ditutup sebagai sukses sintetis di akhir.
+            if (state) state.sawMalformed = true;
           }
         }
       }

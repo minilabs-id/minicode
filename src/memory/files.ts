@@ -23,8 +23,12 @@ const CLAUDE_MEM = "CLAUDE.md"
 
 export async function loadMemoryFiles(
   cwd = process.cwd(),
-  opts: { allowLocalRules?: boolean } = {},
+  opts: { allowLocalRules?: boolean; maxBytesPerFile?: number } = {},
 ): Promise<string> {
+  // Prompt memakai 6.000 byte agar ringkas; tool read_memory meminta batas
+  // lebih besar (LIMITS.MEMORY_FILE_MAX_BYTES) supaya fakta di ekor file tetap
+  // bisa ditemukan lewat query, bukan hanya 6 KB pertama.
+  const perFile = opts.maxBytesPerFile ?? 6000
   const parts: string[] = []
   const globalMem = globalMemPath()
   // Hierarchy: global → local → root → CLAUDE compat → rules/
@@ -43,11 +47,11 @@ export async function loadMemoryFiles(
       const { text, truncated } = await safeReadFileCapped(
         p,
         p === globalMem ? dirname(p) : cwd,
-        6000,
+        perFile,
       )
       if (text.trim())
         parts.push(
-          `# ${tildePath(p)}\n${scrubSecrets(text)}${truncated ? "\n… [truncated: showing first 6000 bytes]" : ""}`,
+          `# ${tildePath(p)}\n${scrubSecrets(text)}${truncated ? `\n… [truncated: showing first ${perFile} bytes]` : ""}`,
         )
     } catch {}
   }
@@ -175,8 +179,11 @@ export async function appendMemory(
   return withMemLock(path, () => appendMemoryUnlocked(text, cwd, tags))
 }
 
-export async function readMemoryFile(cwd = process.cwd()): Promise<string> {
-  return await loadMemoryFiles(cwd)
+export async function readMemoryFile(
+  cwd = process.cwd(),
+  opts: { maxBytesPerFile?: number } = {},
+): Promise<string> {
+  return await loadMemoryFiles(cwd, opts)
 }
 
 /** Parser baris MEMORY.md terpusat (dipakai files.ts & vector.ts). */

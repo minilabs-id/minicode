@@ -38,9 +38,10 @@ export const LIMITS = {
    * push jaringan tak boleh mati oleh timeout pendek; `timeoutMs` tetap menang. */
   UNRESTRICTED_BASH_TIMEOUT_MS: 1_800_000,
   /** Batas diam (tanpa output stdout/stderr) untuk bash bertimeout panjang
-   * (mode unrestricted 30 menit). Perintah yang terus mengalirkan output tetap
-   * boleh jalan sampai batas total; yang macet sunyi diputus lebih cepat. */
-  BASH_IDLE_TIMEOUT_MS: 120_000,
+   * (ASK/AUTO full access 30 menit). Perintah yang terus mengalirkan output tetap
+   * boleh jalan sampai batas total; yang macet sunyi diputus lebih cepat, tetapi
+   * 10 menit agar kompilasi/program panjang yang hening tidak salah dibunuh. */
+  BASH_IDLE_TIMEOUT_MS: 600_000,
   /** bash background: proses hidup melewati batas turn, dipanggil via bash_output */
   BASH_BACKGROUND_MAX_JOBS: 8,
   BASH_BACKGROUND_MAX_LIFETIME_MS: 3_600_000,
@@ -274,8 +275,7 @@ export const LIMITS = {
   DETECT_GLOBAL_TIMEOUT_MS: 6_000,
   DETECT_ATTEMPT_TIMEOUT_MS: 2_500,
   MCP_HANDSHAKE_TIMEOUT_MS: 15_000,
-  /** OAuth device flow: request pendek, tapi poll bisa berlangsung menit. */
-  OAUTH_REQUEST_TIMEOUT_MS: 15_000,
+  /** Timeout request HTTP umum; device-flow OAuth sudah tidak ada. */
   /** Pricing dari models.dev — cache agar tidak menembak jaringan tiap run. */
   PRICING_FETCH_TIMEOUT_MS: 5_000,
   /** Katalog models.dev asli ~4,4 MB; batasi baca stream pada 12 MiB agar tak OOM maupun terpotong di tengah JSON. */
@@ -289,6 +289,12 @@ export const LIMITS = {
   LSP_RENAME_MAX_NAME_CHARS: 200,
   LSP_RENAME_MAX_EDITS: 500,
   VERIFY_DEFAULT_TIMEOUT_MS: 30_000,
+  /** Deadline total rangkaian verify multi-perintah (10 menit). */
+  VERIFY_TOTAL_TIMEOUT_MS: 600_000,
+  /** Batas jumlah perintah verify yang dijalankan berurutan. */
+  VERIFY_MAX_COMMANDS: 8,
+  /** Pagu keluaran gabungan yang dikirim ke prompt self-heal. */
+  VERIFY_OUTPUT_MAX_CHARS: 16_000,
   WEB_FETCH_BODY_HARD_CAP_CHARS: 2_000_000,
   WEB_RESPONSE_BODY_HARD_CAP_BYTES: 2_000_000,
   WEB_FETCH_MAX_REDIRECTS: 5,

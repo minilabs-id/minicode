@@ -3,8 +3,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import type { Tool } from "#minicore"
 import { LIMITS, LSP_SYMBOL_KINDS } from "../constants.ts"
 import { sanitizeIncoming } from "../daemon/sanitize.ts"
-import { atomicWriteText } from "../lib/atomic-write.ts"
-import { assertSafeWriteTarget, resolveSafePath, safeReadFile } from "../lib/safe-open.ts"
+import { safeReadFile } from "../lib/safe-open.ts"
 import {
   findSymbolPosition,
   getConfiguredExts,
@@ -12,17 +11,32 @@ import {
   lspDiagnostics,
   workspaceSymbols,
 } from "../lsp/client.ts"
-import {
-  isOwnedState,
-  isOwnedStateReal,
-  isPathOutsideRoot,
-  isRealPathOutsideRoot,
-  isSensitive,
-} from "../policy/jail.ts"
-import { scrubSecrets } from "../policy/scrub.ts"
+import { isPathOutsideRoot, isRealPathOutsideRoot, isSensitive } from "../policy/jail.ts"
+import { fenceUntrustedToolOutput, isAlreadyFenced, scrubSecrets } from "../policy/scrub.ts"
 import { contextUnrestricted, requireToolCwd } from "./context.ts"
+import {
+  applyBatchText,
+  applyPreparedBatches,
+  applyWorkspaceEdit,
+  collectWorkspaceEditMap,
+  prepareWorkspaceEditBatches,
+  type WorkspaceTextEdit,
+} from "./lsp-edit.ts"
 
 const SEVERITY = ["Error", "Warn", "Info", "Hint"]
+
+/**
+ * Pagar data tak-terpercaya untuk output LSP berupa TEKS BEBAS.
+ *
+ * Server LSP adalah proses eksternal (binary bisa berasal dari config repo
+ * bila `--allow-local-config` aktif). `hover` mengembalikan markdown dan
+ * `diagnostics` mengembalikan pesan server — keduanya bisa memuat instruksi
+ * yang mencoba menimpa policy. Kontrak data tidak berubah; hanya ditandai
+ * sebagai DATA tak-terpercaya, sama seperti `web_fetch`/`mcp_call`.
+ */
+function fenceLspOutput(tool: string, content: string): string {
+  return isAlreadyFenced(content) ? content : fenceUntrustedToolOutput(tool, content)
+}
 
 /**
  * v7.33 (wire contract): satu kalimat posisi untuk definition/references/hover.
@@ -203,7 +217,7 @@ function posTool(
         )
         if (!result || (Array.isArray(result) && result.length === 0)) return "(not found)"
         if (method === "textDocument/hover")
-          return scrubSecrets(sanitizeIncoming(formatHover(result)))
+          return fenceLspOutput("lsp_hover", scrubSecrets(sanitizeIncoming(formatHover(result))))
         if (Array.isArray(result))
           return scrubSecrets(
             capLocations(
@@ -266,7 +280,7 @@ export const lspDiagnosticsTool: Tool = {
       })
       // M3: cap seperti def/refs — daftar diagnostik raksasa tak boleh
       // tampak utuh (kontrak cap #02). 50 sejajar batas definitions.
-      return scrubSecrets(capLocations(lines, 50))
+      return fenceLspOutput("lsp_diagnostics", scrubSecrets(capLocations(lines, 50)))
     } catch (e) {
       // v7.32: error wajib isError; jangan kembali sebagai string sukses.
       ctx.signal.throwIfAborted()
@@ -424,41 +438,6 @@ export const lspWorkspaceSymbolsTool: Tool = {
 }
 
 /**
- * v7.38: offset LSP (line/character 0-based, UTF-16) → offset string JS.
- * `\r` dari CRLF ikut terhitung karena tiap baris dipecah hanya pada `\n`.
- */
-function renameOffset(text: string, line: number, character: number): number {
-  const lines = text.split("\n")
-  if (line < 0 || line >= lines.length)
-    throw new Error(`lsp_rename: edit line ${line} di luar jangkauan`)
-  if (character < 0 || character > lines[line]!.length)
-    throw new Error(`lsp_rename: edit character ${character} di luar jangkauan`)
-  let off = 0
-  for (let i = 0; i < line; i++) off += lines[i]!.length + 1
-  return off + character
-}
-
-// Audit deep: WorkspaceEdit berasal dari server LSP = input tak terpercaya.
-// `newName` pengguna sudah dibatasi 200 char, tapi `newText` per edit bisa
-// disuntik sampai ~5MB oleh server. Batasi per edit SEBELUM apply; total per
-// file memakai pagu tulis yang sama dengan pemeriksaan hasil akhir.
-const RENAME_MAX_EDIT_NEWTEXT = LIMITS.LSP_RENAME_MAX_NAME_CHARS * 4
-
-interface RenameTextEdit {
-  range?: {
-    start?: { line?: number; character?: number }
-    end?: { line?: number; character?: number }
-  }
-  newText?: string
-}
-
-interface RenameBatch {
-  real: string
-  text: string
-  edits: { start: number; end: number; newText: string }[]
-}
-
-/**
  * v7.38: `lsp_rename` = SATU-SATUNYA tool LSP yang menulis workspace.
  * Klien TIDAK pernah mengklaim kapabilitas rename secara statis: ia memanggil
  * `textDocument/rename`, lalu hanya menulis bila server benar-benar mengirim
@@ -528,121 +507,236 @@ export const lspRenameTool: Tool = {
       // simbol ini. Jangan mengarang kapabilitas atau mengembalikan sukses.
       if (!result || typeof result !== "object")
         throw new Error("lsp_rename: server returned no WorkspaceEdit (rename not supported)")
-      const we = result as {
-        changes?: Record<string, RenameTextEdit[]>
-        documentChanges?: {
-          kind?: string
-          textDocument?: { uri?: string }
-          edits?: RenameTextEdit[]
-        }[]
-      }
-      const byUri = new Map<string, RenameTextEdit[]>()
-      if (we.changes && typeof we.changes === "object") {
-        for (const [uri, edits] of Object.entries(we.changes)) {
-          if (Array.isArray(edits)) byUri.set(uri, edits)
-        }
-      }
-      for (const dc of Array.isArray(we.documentChanges) ? we.documentChanges : []) {
-        // create/delete/move file di luar authority tool — tolak, jangan
-        // diam-diam mengabaikan (itu akan menyisakan workspace setengah rename).
-        if (dc?.kind !== undefined && dc.kind !== "edit")
-          throw new Error(`lsp_rename: unsupported WorkspaceEdit operation '${dc.kind}'`)
-        const uri = dc?.textDocument?.uri
-        if (uri && Array.isArray(dc.edits)) byUri.set(uri, [...(byUri.get(uri) ?? []), ...dc.edits])
-      }
+      const byUri = collectWorkspaceEditMap(result, "lsp_rename")
       if (byUri.size === 0)
         throw new Error("lsp_rename: empty WorkspaceEdit (rename not supported for this symbol)")
 
-      const batches: RenameBatch[] = []
-      let totalEdits = 0
-      for (const [uri, edits] of byUri) {
-        ctx.signal.throwIfAborted()
-        if (!uri.startsWith("file:")) throw new Error(`lsp_rename: unsupported URI '${uri}'`)
-        const absTarget = fileURLToPath(uri)
-        // WorkspaceEdit berasal dari server (input tak terpercaya): setiap
-        // target WAJIB lolos jail path/logis sebelum boleh ditulis.
-        const { real } = await resolveSafePath(absTarget, cwd, relaxed)
-        if (!relaxed && (isOwnedState(absTarget) || isOwnedStateReal(absTarget, cwd)))
-          throw new Error(`lsp_rename: blocked owned state: ${absTarget}`)
-        // Audit deep: validasi target tulis di FASE PERSIAPAN untuk SEMUA file.
-        // Dulu pengecekan ini ada di loop tulis, sehingga file sebelumnya
-        // sudah tertimpa saat file berikutnya ternyata tak bisa ditulis.
-        await assertSafeWriteTarget(real, cwd, relaxed)
-        const current = await safeReadFile(real, cwd, relaxed)
-        const prepared: RenameBatch["edits"] = []
-        let fileNewTextTotal = 0
-        for (const e of edits) {
-          const s = e?.range?.start
-          const en = e?.range?.end
-          if (!s || !en) throw new Error("lsp_rename: edit tanpa range ditolak")
-          const start = renameOffset(current, Number(s.line), Number(s.character))
-          const end = renameOffset(current, Number(en.line), Number(en.character))
-          if (end < start) throw new Error("lsp_rename: range terbalik")
-          // Audit deep: server bisa mengirim newText sebesar apa pun. Batasi
-          // per edit dan akumulasi per file SEBELUM ada satu pun tulisan.
-          const newText = typeof e.newText === "string" ? e.newText : ""
-          if (newText.length > RENAME_MAX_EDIT_NEWTEXT)
-            throw new Error(
-              `lsp_rename: newText terlalu panjang (max ${RENAME_MAX_EDIT_NEWTEXT}) per edit`,
-            )
-          fileNewTextTotal += newText.length
-          if (fileNewTextTotal > LIMITS.WRITE_FILE_MAX_CHARS)
-            throw new Error("lsp_rename: total newText per file terlalu besar")
-          prepared.push({ start, end, newText })
-        }
-        // Terapkan dari belakang supaya offset awal tak bergeser; tolak overlap.
-        prepared.sort((a, b) => b.start - a.start || b.end - a.end)
-        let lastStart = Number.POSITIVE_INFINITY
-        for (const e of prepared) {
-          if (e.end > lastStart) throw new Error("lsp_rename: edit saling overlap — ditolak")
-          lastStart = e.start
-        }
-        totalEdits += prepared.length
-        if (totalEdits > LIMITS.LSP_RENAME_MAX_EDITS)
-          throw new Error(`lsp_rename: terlalu banyak edit (max ${LIMITS.LSP_RENAME_MAX_EDITS})`)
-        batches.push({ real, text: current, edits: prepared })
-      }
-      // Audit deep: tulis file satu per satu, tapi bila ada yang gagal
-      // kembalikan file yang sudah tertulis ke isi semula. Rename setengah
-      // jadi (sebagian file berubah) lebih berbahaya daripada tak berubah
-      // sama sekali — model mengira operasi atomik padahal tidak.
-      const written: { real: string; text: string }[] = []
-      try {
-        for (const b of batches) {
-          ctx.signal.throwIfAborted()
-          let out = b.text
-          for (const e of b.edits) out = out.slice(0, e.start) + e.newText + out.slice(e.end)
-          if (out.length > LIMITS.WRITE_FILE_MAX_CHARS)
-            throw new Error("lsp_rename: hasil rename terlalu besar")
-          await atomicWriteText(b.real, out)
-          written.push({ real: b.real, text: b.text })
-        }
-      } catch (e) {
-        // Rollback best-effort, tapi kegagalannya HARUS terlihat: workspace
-        // setengah-rename tidak boleh dilaporkan seolah pulih sepenuhnya.
-        const rollbackFailures: string[] = []
-        for (const w of written) {
-          try {
-            await atomicWriteText(w.real, w.text)
-          } catch (rollbackError) {
-            rollbackFailures.push(
-              `${w.real}: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
-            )
-          }
-        }
-        if (rollbackFailures.length > 0) {
-          const detail = e instanceof Error ? e.message : String(e)
-          throw new Error(
-            `${detail}\n\n[rollback gagal] file berikut mungkin masih berisi rename parsial; pulihkan manual:\n${rollbackFailures.join("\n")}`,
-          )
-        }
-        throw e
-      }
-      return `renamed ${String(symbol ?? "symbol")} -> ${next} in ${batches.length} file(s), ${totalEdits} edit(s)`
+      const applied = await applyWorkspaceEdit(byUri, {
+        cwd,
+        relaxed,
+        label: "lsp_rename",
+        signal: ctx.signal,
+      })
+      return `renamed ${String(symbol ?? "symbol")} -> ${next} in ${applied.files} file(s), ${applied.edits} edit(s)`
     } catch (e) {
       // v7.32: error wajib isError; abort di tengah tak boleh jadi sukses.
       ctx.signal.throwIfAborted()
       throw e
     }
+  },
+}
+
+/**
+ * `lsp_format` — format satu berkas/range lewat server LSP.
+ *
+ * Default `apply:true` karena format satu berkas adalah operasi rutin dan murah
+ * (setara `write_file`); `apply:false` memberi ringkasan dry-run tanpa menulis.
+ * "Tidak ada perubahan" = SUKSES (berbeda dari rename, yang kosong berarti
+ * kapabilitas tak didukung). Semua validasi target memakai jalur bersama
+ * `lsp-edit.ts`, jadi jail/owned-state/limit identik dengan rename.
+ */
+export const lspFormatTool: Tool = {
+  name: "lsp_format",
+  description:
+    "LSP: WRITE — Format a file (or a range) via textDocument/formatting and apply the returned edits. `apply:false` returns a dry-run summary instead of writing. No changes is a success; a missing server/capability fails instead of faking a format.",
+  parameters: {
+    type: "object",
+    properties: {
+      path: {
+        type: "string",
+        description: "file path in the workspace; unrestricted also accepts absolute paths and ../",
+      },
+      apply: {
+        type: "boolean",
+        description: "apply the edits (default true); false = dry-run summary",
+      },
+      startLine: { type: "number", description: "0-based start line for range formatting" },
+      startCharacter: { type: "number", description: "0-based start column (default 0)" },
+      endLine: { type: "number", description: "0-based end line for range formatting" },
+      endCharacter: { type: "number", description: "0-based end column (default 0)" },
+      tabSize: { type: "number", description: "tab size passed to the formatter (default 2)" },
+      insertSpaces: { type: "boolean", description: "use spaces instead of tabs (default true)" },
+    },
+    required: ["path"],
+    additionalProperties: false,
+  },
+  async execute(
+    { path, apply, startLine, startCharacter, endLine, endCharacter, tabSize, insertSpaces },
+    ctx,
+  ) {
+    ctx.signal.throwIfAborted()
+    const cwd = requireToolCwd(ctx)
+    const relaxed = contextUnrestricted(ctx)
+    if (getConfiguredExts().length === 0)
+      throw new Error("lsp_format: no LSP servers configured — add via minicode config lsp add")
+    const target = String(path ?? "")
+    const withRange = startLine != null && endLine != null
+    const options = {
+      tabSize: Number.isFinite(Number(tabSize)) ? Number(tabSize) : 2,
+      insertSpaces: insertSpaces !== false,
+    }
+    const { abs, text } = await readTarget(target, cwd, relaxed)
+    const params = withRange
+      ? {
+          textDocument: { uri: toUri(abs) },
+          range: {
+            start: { line: Number(startLine), character: Number(startCharacter ?? 0) },
+            end: { line: Number(endLine), character: Number(endCharacter ?? 0) },
+          },
+          options,
+        }
+      : { textDocument: { uri: toUri(abs) }, options }
+    const result = await raceAbort(
+      lspCall(
+        abs,
+        text,
+        withRange ? "textDocument/rangeFormatting" : "textDocument/formatting",
+        params,
+        cwd,
+      ),
+      ctx.signal,
+    )
+    const edits = Array.isArray(result) ? (result as WorkspaceTextEdit[]) : []
+    if (edits.length === 0) return `lsp_format: no changes for ${target}`
+    const byUri = new Map<string, WorkspaceTextEdit[]>([[toUri(abs), edits]])
+    const batches = await prepareWorkspaceEditBatches(byUri, { cwd, relaxed, label: "lsp_format" })
+    if (apply === false) {
+      const batch = batches[0]!
+      const after = applyBatchText(batch)
+      return `lsp_format (dry-run) ${target}: ${batch.edits.length} edit(s), ${batch.text.length} -> ${after.length} chars`
+    }
+    const applied = await applyPreparedBatches(batches, { signal: ctx.signal, label: "lsp_format" })
+    return `lsp_format: ${target} — ${applied.edits} edit(s) in ${applied.files} file(s)`
+  },
+}
+
+interface CodeActionLike {
+  title?: string
+  kind?: string
+  isPreferred?: boolean
+  disabled?: { reason?: string }
+  edit?: unknown
+  command?: unknown
+}
+
+/**
+ * `lsp_code_action` — daftar quickfix/refactor di satu range, lalu terapkan
+ * SATU action berdasarkan `title` persis.
+ *
+ * Default dry-run: daftar action murah dan tidak mengubah apa pun. `apply:true`
+ * di-gate seperti `git_commit` (satu action bisa menyentuh banyak berkas).
+ * Action berbasis `command` (tanpa WorkspaceEdit) DITOLAK, bukan dieksekusi
+ * buta: menjalankan command server sembarang di luar authority tool ini terlalu
+ * luas.
+ */
+export const lspCodeActionTool: Tool = {
+  name: "lsp_code_action",
+  description:
+    "LSP: WRITE — List code actions (quickfix/refactor) at a range and optionally apply ONE by exact `title`. Default is dry-run (`apply:false`). Gated like git_commit because one action may edit many files; command-only actions are rejected.",
+  parameters: {
+    type: "object",
+    properties: {
+      path: {
+        type: "string",
+        description: "file path in the workspace; unrestricted also accepts absolute paths and ../",
+      },
+      line: { type: "number", description: "0-based line of the range start" },
+      character: { type: "number", description: "0-based column of the range start (default 0)" },
+      endLine: { type: "number", description: "0-based end line (default: line)" },
+      endCharacter: { type: "number", description: "0-based end column (default: character)" },
+      kinds: {
+        type: "array",
+        items: { type: "string" },
+        description: "restrict to these kinds, e.g. quickfix or source.organizeImports",
+      },
+      title: {
+        type: "string",
+        description: "exact action title to apply (required with apply:true)",
+      },
+      apply: {
+        type: "boolean",
+        description: "apply the chosen action (default false = list only)",
+      },
+    },
+    required: ["path", "line"],
+    additionalProperties: false,
+  },
+  async execute({ path, line, character, endLine, endCharacter, kinds, title, apply }, ctx) {
+    ctx.signal.throwIfAborted()
+    const cwd = requireToolCwd(ctx)
+    const relaxed = contextUnrestricted(ctx)
+    if (getConfiguredExts().length === 0)
+      throw new Error(
+        "lsp_code_action: no LSP servers configured — add via minicode config lsp add",
+      )
+    const target = String(path ?? "")
+    const startLine = Number(line)
+    if (!Number.isFinite(startLine) || startLine < 0)
+      throw new Error("lsp_code_action: line harus >= 0")
+    const startChar = Number.isFinite(Number(character)) ? Number(character ?? 0) : 0
+    const finishLine = endLine != null ? Number(endLine) : startLine
+    const finishChar = endCharacter != null ? Number(endCharacter) : startChar
+    const { abs, text } = await readTarget(target, cwd, relaxed)
+    const only = Array.isArray(kinds)
+      ? kinds.map((k) => String(k).trim()).filter((k) => k.length > 0)
+      : []
+    const result = await raceAbort(
+      lspCall(
+        abs,
+        text,
+        "textDocument/codeAction",
+        {
+          textDocument: { uri: toUri(abs) },
+          range: {
+            start: { line: startLine, character: startChar },
+            end: { line: finishLine, character: finishChar },
+          },
+          context: { diagnostics: [], ...(only.length > 0 ? { only } : {}) },
+        },
+        cwd,
+      ),
+      ctx.signal,
+    )
+    const actions = (Array.isArray(result) ? result : []).filter(
+      (a): a is CodeActionLike => Boolean(a) && typeof a === "object",
+    )
+    if (apply !== true) {
+      if (actions.length === 0)
+        return `lsp_code_action: no actions available at ${target}:${startLine + 1}`
+      const lines = actions.slice(0, 20).map((a, i) => {
+        const kind = a.kind ? ` [${a.kind}]` : ""
+        const preferred = a.isPreferred ? " (preferred)" : ""
+        const edit = a.edit ? "" : " (no edit)"
+        return `${i + 1}. ${a.title ?? "(untitled)"}${kind}${preferred}${edit}`
+      })
+      return fenceLspOutput(
+        "lsp_code_action",
+        `lsp_code_action: ${actions.length} action(s) at ${target}:${startLine + 1} (dry-run; pass title + apply:true to apply)\n${lines.join("\n")}`,
+      )
+    }
+    const wanted = String(title ?? "").trim()
+    if (!wanted) throw new Error("lsp_code_action: `title` wajib saat apply:true")
+    const chosen = actions.find((a) => String(a.title ?? "") === wanted)
+    if (!chosen) {
+      const available = actions
+        .map((a) => String(a.title ?? "(untitled)"))
+        .slice(0, 10)
+        .join(", ")
+      throw new Error(`lsp_code_action: action '${wanted}' tidak ada. Tersedia: ${available}`)
+    }
+    if (!chosen.edit)
+      throw new Error(
+        "lsp_code_action: action tanpa WorkspaceEdit (command-only) tidak didukung — jalankan lewat tool lain bila perlu",
+      )
+    const byUri = collectWorkspaceEditMap(chosen.edit, "lsp_code_action")
+    if (byUri.size === 0)
+      throw new Error("lsp_code_action: WorkspaceEdit kosong — tidak ada yang diterapkan")
+    const applied = await applyWorkspaceEdit(byUri, {
+      cwd,
+      relaxed,
+      label: "lsp_code_action",
+      signal: ctx.signal,
+    })
+    return `lsp_code_action: applied '${wanted}' in ${applied.files} file(s), ${applied.edits} edit(s)`
   },
 }

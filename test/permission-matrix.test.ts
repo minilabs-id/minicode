@@ -25,6 +25,7 @@ const READONLY = new Set([
   "web_fetch",
   "web_search",
   "read_memory",
+  "skill",
   "todo_read",
   "mcp_list",
   "lsp_diagnostics",
@@ -44,6 +45,8 @@ const FILE_WRITE = new Set([
   "git_restore",
   "git_checkout",
   "lsp_rename",
+  "lsp_format",
+  "lsp_code_action",
 ])
 const INTERNAL_WRITE = new Set([
   "write_memory",
@@ -64,8 +67,8 @@ const GATED = new Set([
   "git_restore",
   "git_checkout",
   "lsp_rename",
+  "lsp_code_action",
 ])
-const NO_PROMPT = new Set(["todo_write", "submit_result", "bash_output", "bash_kill"])
 
 // Argumen benign di dalam root (check hanya baca field ini, tak mengeksekusi).
 const ARGS: Record<string, Record<string, unknown>> = {
@@ -96,11 +99,14 @@ const ARGS: Record<string, Record<string, unknown>> = {
   lsp_symbols: { path: "a.ts" },
   lsp_workspace_symbols: { query: "x" },
   lsp_rename: { path: "a.ts", symbol: "x", newName: "y" },
+  lsp_format: { path: "a.ts" },
+  lsp_code_action: { path: "a.ts", line: 0 },
   mcp_list: {},
   mcp_call: { server: "s", tool: "t" },
   mcp_read: { server: "s", uri: "u" },
   mcp_prompt: { server: "s", name: "n" },
   read_memory: { query: "x" },
+  skill: { name: "x" },
   write_memory: { text: "x" },
   forget_memory: { query: "x" },
   todo_write: { todos: [] },
@@ -115,9 +121,9 @@ const ARGS: Record<string, Record<string, unknown>> = {
 
 const NAMES = Object.keys(ARGS).sort()
 
-test("registry allTools tepat 42 nama yang dicakup matriks", () => {
+test("registry allTools tepat 45 nama yang dicakup matriks", () => {
   expect(allTools.map((t) => t.name).sort()).toEqual(NAMES)
-  expect(NAMES).toHaveLength(42)
+  expect(NAMES).toHaveLength(45)
 })
 
 type Ask = (call: { name: string; args?: unknown }) => Promise<"allow" | "deny" | "always">
@@ -165,11 +171,14 @@ function expected(mode: PermissionMode, ask: boolean, name: string): "allow" | "
     return READONLY.has(name) ? "allow" : "deny" // sisa = code_run → deny
   }
   if (mode === "ask") {
-    if (READONLY.has(name) || NO_PROMPT.has(name)) return "allow"
-    if (name === "code_run") return "deny" // tanpa MINICODE_SANDBOX: fail-closed sebelum prompt
-    if (name === "bash") return ask ? "allow" : "deny" // "echo hi" lolos guard
-    if (GATED.has(name)) return ask && TTY ? "allow" : "deny" // promptAskOr butuh TTY
-    return ask ? "allow" : "deny" // file/internal perlu prompt
+    // ASK modern: aksi normal/gated langsung boleh tanpa prompt; hanya aksi
+    // elevated yang bertanya (argumen benign di sini tidak elevated).
+    if (READONLY.has(name)) return "allow"
+    if (name === "code_run") return "deny" // tanpa MINICODE_SANDBOX: fail-closed
+    if (name === "ask_user") return ask && TTY ? "allow" : "deny"
+    if (GATED.has(name) || FILE_WRITE.has(name) || INTERNAL_WRITE.has(name)) return "allow"
+    if (name === "bash") return "allow" // "echo hi" lolos guard
+    return "deny"
   }
   // auto = AUTO (otonomi penuh) headless, tanpa MINICODE_SANDBOX.
   // [mode-architecture] `gatedByDefault` TIDAK lagi berarti "auto prompt":
@@ -217,11 +226,12 @@ test("matriks ask + auto dengan ask=allow (TTY tersimulasikan)", async () => {
       const gotAsk = await decide("ask", root, name, allow)
       if (gotAsk !== expected("ask", true, name))
         throw new Error(`ask+allow × ${name}: got ${gotAsk}`)
-      // auto = otonomi penuh: capability gated authorized JALAN tanpa prompt
-      // (kecuali ask_user yang deterministic-blocked di AUTO).
+      // auto = otonomi penuh: capability gated authorized JALAN tanpa prompt.
+      // ask_user di AUTO hanya diizinkan bila ada operator interaktif (TTY +
+      // ask callback); headless tetap deterministik deny → needs_input.
       if (GATED.has(name)) {
         const gotAuto = await decide("auto", root, name, allow)
-        const wantAuto = name === "ask_user" ? "deny" : "allow"
+        const wantAuto = name === "ask_user" ? (TTY ? "allow" : "deny") : "allow"
         if (gotAuto !== wantAuto) throw new Error(`auto+allow × ${name}: got ${gotAuto}`)
       }
     }
@@ -258,25 +268,26 @@ test("code_run di auto mengikuti MINICODE_SANDBOX", async () => {
 // (allow-all/allowlist/auto/readonly untuk tool baca), bukan sekadar deny
 // bawaan mode ketat. Hermetik: root/outside tmp per test, tanpa eksekusi tool.
 
-test("matriks jail: operasi keluar root ditolak di semua mode", async () => {
+test("matriks jail: operasi keluar root ditolak di semua mode kecuali AUTO modern", async () => {
   const root = mkdtempSync(join(tmpdir(), "mc-matrix-jail-"))
   const outside = mkdtempSync(join(tmpdir(), "mc-matrix-out-"))
   try {
     const outsideFile = join(outside, "x.txt")
     for (const mode of MODES) {
-      // Tulis ke luar root: allow-all/allowlist akan allow tanpa jail.
+      // AUTO modern = akses dasar full-unrestricted (path luar elevated/allowed);
+      // ASK headless menolak saat elevated tanpa view; profil legacy tetap jail.
+      const want = mode === "auto" ? "allow" : "deny"
       expect(await decideArgs(mode, root, "write_file", { path: outsideFile, content: "x" })).toBe(
-        "deny",
+        want,
       )
-      // Baca ke luar root: mode baca (auto/readonly/plan/ask) akan allow.
-      expect(await decideArgs(mode, root, "read_file", { path: outsideFile })).toBe("deny")
-      // move_file punya DUA ujung (path+destination): keduanya harus dijail.
+      expect(await decideArgs(mode, root, "read_file", { path: outsideFile })).toBe(want)
+      // move_file punya DUA ujung (path+destination): kejailan mengikuti mode.
       expect(
         await decideArgs(mode, root, "move_file", { path: outsideFile, destination: "b.txt" }),
-      ).toBe("deny")
+      ).toBe(want)
       expect(
         await decideArgs(mode, root, "move_file", { path: "a.txt", destination: outsideFile }),
-      ).toBe("deny")
+      ).toBe(want)
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -356,11 +367,13 @@ test("matriks jail: cwd di luar root ditolak untuk bash/glob/grep/git_*", async 
   const outside = mkdtempSync(join(tmpdir(), "mc-matrix-cwd-out-"))
   try {
     for (const mode of ["auto", "allow-all", "allowlist"] as const) {
-      expect(await decideArgs(mode, root, "bash", { cmd: "echo hi", cwd: outside })).toBe("deny")
-      expect(await decideArgs(mode, root, "glob", { pattern: "*.ts", cwd: outside })).toBe("deny")
-      expect(await decideArgs(mode, root, "grep", { pattern: "x", cwd: outside })).toBe("deny")
-      expect(await decideArgs(mode, root, "git_status", { cwd: outside })).toBe("deny")
-      expect(await decideArgs(mode, root, "git_diff", { cwd: outside })).toBe("deny")
+      // AUTO modern full-access boleh cwd luar (elevated); profil legacy tetap jail.
+      const want = mode === "auto" ? "allow" : "deny"
+      expect(await decideArgs(mode, root, "bash", { cmd: "echo hi", cwd: outside })).toBe(want)
+      expect(await decideArgs(mode, root, "glob", { pattern: "*.ts", cwd: outside })).toBe(want)
+      expect(await decideArgs(mode, root, "grep", { pattern: "x", cwd: outside })).toBe(want)
+      expect(await decideArgs(mode, root, "git_status", { cwd: outside })).toBe(want)
+      expect(await decideArgs(mode, root, "git_diff", { cwd: outside })).toBe(want)
     }
   } finally {
     rmSync(root, { recursive: true, force: true })

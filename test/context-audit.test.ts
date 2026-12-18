@@ -464,6 +464,37 @@ test("P1 lazy prompt: build cepat melewatkan repo map, build penuh memuatnya", a
   }
 })
 
+test("anggaran prompt proporsional jendela: AGENTS.md tidak terpotong jadi ratusan char", async () => {
+  const dir = tmpRoot()
+  try {
+    mkdirSync(join(dir, ".minicode"), { recursive: true })
+    mkdirSync(join(dir, "src"), { recursive: true })
+    const agentsBody = `# Rules\n${"Panduan proyek penting.\n".repeat(400)}`
+    writeFileSync(join(dir, "AGENTS.md"), agentsBody)
+    writeFileSync(join(dir, ".minicode", "MEMORY.md"), `fakta ${"detail ".repeat(900)}\n`)
+    writeFileSync(join(dir, "src", "core.ts"), "export const CORE = 1\n")
+
+    // Jendela besar (mis. 200k) → cap 16k char: data sections dapat ruang nyata.
+    const wide = await buildSystemPrompt({
+      cwd: dir,
+      reserveForLiveHints: 1600,
+      maxChars: 16_000,
+    })
+    expect(wide.length).toBeLessThanOrEqual(16_000)
+    expect(wide.split("Panduan proyek penting.").length - 1).toBeGreaterThan(30)
+    expect(wide.split("detail ").length - 1).toBeGreaterThan(20)
+
+    // Default (model kecil) tetap tunduk kontrak 8.000 char.
+    const narrow = await buildSystemPrompt({ cwd: dir, reserveForLiveHints: 1600 })
+    expect(narrow.length).toBeLessThanOrEqual(8_000)
+    expect(narrow.split("Panduan proyek penting.").length - 1).toBeLessThan(
+      wide.split("Panduan proyek penting.").length - 1,
+    )
+  } finally {
+    await cleanup(dir)
+  }
+})
+
 test("audit: summary bertahan save/load (resume merekonstruksi sama)", async () => {
   const dir = tmpRoot()
   try {

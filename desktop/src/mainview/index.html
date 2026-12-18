@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="id" class="is-booting">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -27,7 +27,7 @@
             id="tb-new-session"
             type="button"
             class="icon-btn tb-btn hidden"
-            title="Mulai sesi baru (/new)"
+            title="Mulai sesi baru"
             aria-label="Sesi baru"
           ><i class="bi bi-plus-lg bi-icon" aria-hidden="true"></i></button>
         </div>
@@ -97,6 +97,14 @@
             </div>
           </div>
 
+          <section id="sb-live" class="sb-live hidden" aria-label="Sesi berjalan">
+            <div class="sb-live-head">
+              <span class="sb-group-title">Berjalan</span>
+              <span id="sb-live-count" class="sb-live-count"></span>
+            </div>
+            <div id="sb-live-list" class="sb-live-list" role="list"></div>
+          </section>
+
           <div id="sb-sessions" class="sidebar-sessions" role="list" aria-label="Proyek"></div>
         </div>
 
@@ -112,9 +120,9 @@
             id="sb-settings"
             type="button"
             class="sb-settings-btn"
-            title="Settings (Ctrl+,)"
-            aria-label="Settings"
-          ><i class="bi bi-gear bi-icon" aria-hidden="true"></i><span>Settings</span></button>
+            title="Pengaturan (Ctrl+,)"
+            aria-label="Pengaturan"
+          ><i class="bi bi-gear bi-icon" aria-hidden="true"></i><span>Pengaturan</span></button>
         </div>
         <div
           id="sb-resizer"
@@ -141,14 +149,15 @@
           aria-atomic="true"
         ></div>
 
+        <button
+          id="btn-scroll-bottom"
+          type="button"
+          class="scroll-bottom-btn hidden"
+          title="Gulir ke pesan terbaru"
+          aria-label="Gulir ke pesan terbaru"
+        ><i class="bi bi-arrow-down bi-icon" aria-hidden="true"></i></button>
+
         <section class="dock">
-          <button
-            id="btn-scroll-bottom"
-            type="button"
-            class="scroll-bottom-btn hidden"
-            title="Gulir ke pesan terbaru"
-            aria-label="Gulir ke pesan terbaru"
-          ><i class="bi bi-arrow-down bi-icon" aria-hidden="true"></i></button>
           <div id="dropdown" class="dropdown hidden" role="listbox"></div>
           <div id="outage-banner" class="outage-banner hidden" aria-live="polite"></div>
           <div id="failure-banner" class="failure-banner hidden" role="alert" aria-live="polite"></div>
@@ -165,42 +174,43 @@
                 spellcheck="false"
                 placeholder="Ketik pesan atau @file..."
               ></textarea>
-              <div class="composer-actions">
-                <button
-                  id="btn-attach"
-                  type="button"
-                  class="icon-btn"
-                  title="Lampirkan file (atau Ctrl+V screenshot)"
-                ><i class="bi bi-plus-lg bi-icon" aria-hidden="true"></i></button>
-                <button
-                  id="btn-send-stop"
-                  type="button"
-                  class="send-btn"
-                  title="Kirim pesan (Enter)"
-              ><i class="bi bi-play-fill bi-icon" aria-hidden="true"></i></button>
-              </div>
             </div>
+            <!-- Footer tinggal DI DALAM komposer: mode kerja, model, konteks,
+                 dan tombol aksi dalam satu baris. -->
+            <footer id="footer" class="footer">
+              <div class="footer-left">
+                <span id="f-timer" class="f-timer hidden"><span class="timer-value">00:00:00</span></span>
+                <button id="f-workmode" type="button" class="f-btn f-workmode" title="Ganti mode kerja (Tab)"><i class="bi bi-chat-right bi-icon" aria-hidden="true"></i><span>Diskusi</span></button>
+                <button id="f-model" type="button" class="f-btn f-model" title="Pilih Model"><i class="bi bi-robot bi-icon" aria-hidden="true"></i><span class="f-btn-label">—</span></button>
+              </div>
+              <div class="footer-right">
+                <button id="f-bg" type="button" class="f-btn f-bg hidden" title="Buka sesi yang sedang berjalan di latar belakang"><span id="f-bg-count" class="f-bg-count">0</span><i class="bi bi-arrow-repeat bi-icon" aria-hidden="true"></i></button>
+                <span id="f-context" class="f-meta f-ctx">0</span>
+                <button id="f-permmode" type="button" class="f-btn f-permmode" title="Ganti mode akses alat (Shift+Tab)">Otomatis</button>
+                <div class="composer-actions">
+                  <button
+                    id="btn-attach"
+                    type="button"
+                    class="icon-btn"
+                    title="Lampirkan file (atau Ctrl+V screenshot)"
+                  ><i class="bi bi-plus-lg bi-icon" aria-hidden="true"></i></button>
+                  <button
+                    id="btn-send-stop"
+                    type="button"
+                    class="send-btn"
+                    title="Kirim pesan (Enter)"
+                ><i class="bi bi-play-fill bi-icon" aria-hidden="true"></i></button>
+                </div>
+              </div>
+            </footer>
             <div id="composer-drop-overlay" class="composer-drop-overlay" aria-hidden="true"></div>
           </div>
-
-          <footer id="footer" class="footer">
-            <div class="footer-left">
-              <span id="f-timer" class="f-timer hidden"><span class="timer-value">00:00:00</span></span>
-              <button id="f-workmode" type="button" class="f-btn f-workmode" title="Ganti mode kerja (Tab)"><i class="bi bi-chat-right bi-icon" aria-hidden="true"></i><span>Diskusi</span></button>
-              <button id="f-model" type="button" class="f-btn f-model" title="Pilih Model"><i class="bi bi-robot bi-icon" aria-hidden="true"></i><span class="f-btn-label">—</span></button>
-            </div>
-            <div class="footer-right">
-              <button id="f-bg" type="button" class="f-btn f-bg hidden" title="Buka sesi yang sedang berjalan di latar belakang"><i class="bi bi-arrow-repeat bi-icon spin" aria-hidden="true"></i><span id="f-bg-label">Proses berjalan</span></button>
-              <span id="f-context" class="f-meta f-ctx">0</span>
-              <button id="f-permmode" type="button" class="f-btn f-permmode" title="Ganti mode akses alat (Shift+Tab)">Otomatis</button>
-            </div>
-          </footer>
         </section>
       </div>
       </div>
     </div>
 
-    <div id="boot-splash" class="boot-splash" role="status" aria-live="polite" aria-label="Memuat MiniCode Desktop">
+    <div id="boot-splash" class="boot-splash">
       <div class="boot-splash-inner">
         <div class="boot-logo-float" aria-hidden="true">
           <svg class="boot-logo-svg" viewBox="0 0 14 9" width="84" height="54" shape-rendering="geometricPrecision">
@@ -278,14 +288,15 @@
         </div>
         <div class="boot-splash-copy">
           <div class="boot-splash-wordmark">minicode</div>
-          <div id="boot-splash-status" class="boot-splash-status">Memulai MiniCode…</div>
+          <div id="boot-splash-status" class="boot-splash-status" role="status" aria-live="polite" aria-atomic="true">Memulai MiniCode…</div>
+          <button type="button" id="boot-splash-retry" class="boot-retry hidden" aria-label="Coba lagi menghubungkan">Coba lagi</button>
         </div>
       </div>
     </div>
 
     <div id="modal-backdrop" class="modal-backdrop hidden"></div>
     <div id="runtime-backdrop" class="modal-backdrop runtime hidden"></div>
-    <div id="confirm-backdrop" class="modal-backdrop confirm hidden"></div>
+    <div id="toast-layer" class="toast-layer hidden" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="app-context-menu" class="ctx-menu hidden" role="menu" tabindex="-1"></div>
     <script type="module" src="./index.js"></script>
   </body>

@@ -7,7 +7,13 @@ import type {
   SideEffectTierDisplay,
 } from "../presentation/events.ts"
 import { isMcpToolName } from "../presentation/label.ts"
-import { loadAllowlist, matchAllowlist, saveAllowlist } from "./allowlist.ts"
+import {
+  isPathGrantTool,
+  loadAllowlist,
+  matchAllowlist,
+  pathGrantKeys,
+  saveAllowlist,
+} from "./allowlist.ts"
 // [Area B · PROMPT 06] Binding persetujuan ↔ operasi yang dieksekusi.
 import {
   type ApprovalBinding,
@@ -48,11 +54,15 @@ import {
 /**
  * Approval policy — DUA nilai yang berhadapan dengan pengguna.
  *
- * `auto` (AUTO) = eksekusi otonom penuh: selama capability & scope diizinkan,
- *     aksi berjalan TANPA henti persetujuan rutin. Bukan "izinkan semuanya" —
- *     hard-deny (jail/owned-state/bash-guard) tetap berlaku di atasnya.
- * `ask` (ASK)  = pengawasan manusia: aksi yang dicakup kebijakan persetujuan
- *     meminta izin sebelum jalan. Hard-deny tetap tak bisa di-override.
+ * Keduanya berjalan di atas akses dasar full-unrestricted (padanan perilaku
+ * `unrestricted` sebelumnya): path luar workspace/extra root, bash-guard
+ * non-hard-deny, dan allowlist bukan lagi pagar diam-diam.
+ *
+ * `auto` (AUTO) = eksekusi otonom penuh: aksi normal dan elevated berjalan
+ *     TANPA henti persetujuan rutin. Hard-deny §2 tetap berlaku di atasnya.
+ * `ask` (ASK)  = pengawasan manusia: aksi normal/gated langsung boleh; HANYA
+ *     aksi elevated (dulu hanya bisa di mode unrestricted) yang meminta izin.
+ *     Hard-deny tetap tak bisa di-override.
  *
  * Ejaan lowercase dipertahankan sebagai identitas internal/kompatibilitas
  * untuk AUTO/ASK (persistence & ToolContext memakai nilai ini).
@@ -62,19 +72,21 @@ export type ApprovalMode = "auto" | "ask"
 /**
  * Union kompatibilitas selama migrasi arsitektur mode.
  *
- * HANYA `"auto"`/`"ask"` adalah kebijakan persetujuan. Sisanya adalah profil
- * capability WARISAN yang kini menjadi tanggung jawab Tool Access Policy:
+ * Permukaan user-facing kini HANYA `"auto"`/`"ask"` di atas akses dasar
+ * full-unrestricted (padanan perilaku `unrestricted` sebelumnya). Aksi yang dulu
+ * hanya bisa diakses mode unrestricted (path luar workspace/extra root,
+ * bash-guard non-hard-deny, allowlist) di-approve di ASK dan otomatis allow di
+ * AUTO; hard-deny sensitif/hooks/state kritis/`code_run` sandbox tetap. Profil
+ * lama di bawah adalah WARISAN untuk jalur internal/otonomi dan dinormalisasi
+ * di batas UI/CLI:
  *   - `"readonly"`   → capability read-only internal (bukan permukaan; batas
  *                      scheduler adalah injected AutonomousPermissionHandler,
  *                      BUKAN nilai ini).
  *   - `"plan"`       → ceiling WorkMode PLAN (perencanaan user-facing = PLAN).
  *   - `"allowlist"`  → kebijakan akses bash/tool (flag warisan --allowlist).
  *   - `"allow-all"`  → profil akses privileged (flag warisan --allow-all).
- *   - `"unrestricted"` → akses host untuk shell dan path luar workspace
- *     (tanpa jail/bash-guard/allowlist; code_run tetap mewajibkan sandbox).
- *     Diaktifkan EKSPLISIT oleh operator
- *     via perintah `/unrestric` (per-sesi, tak pernah persist). Bukan default —
- *     satu-satunya gerbangnya adalah kepercayaan operator kepada model.
+ *   - `"unrestricted"` → profil akses host penuh warisan untuk jalur lama/tes;
+ *     tidak lagi diekspos di UI/CLI (ASK/AUTO kini memakai akses dasar yang sama).
  */
 export type PermissionMode =
   | ApprovalMode
@@ -83,6 +95,27 @@ export type PermissionMode =
   | "allow-all"
   | "allowlist"
   | "unrestricted"
+
+/** Permukaan user-facing kini hanya ASK/AUTO; mode lama dinormalisasi saat dimuat. */
+export function normalizePermissionMode(mode: string | undefined | null): ApprovalMode {
+  const m = typeof mode === "string" ? mode.trim().toLowerCase() : ""
+  // Default permukaan adalah ASK; AUTO hanya dipilih eksplisit (atau lewat
+  // profil privileged warisan yang memang berarti akses otonom penuh).
+  if (m === "auto" || m === "unrestricted" || m === "allow-all") return "auto"
+  return "ask"
+}
+
+/**
+ * Mode yang berjalan di atas akses dasar full-unrestricted: ASK/AUTO modern
+ * serta profil warisan `unrestricted` (dipakai jalur lama/tes). Dipakai satu
+ * sumber oleh permission layer, executor, session, dan tool context agar
+ * batas akses tidak drift. WorkMode DISCUSS tetap menurunkan mode ini menjadi
+ * ceiling read-only + jail.
+ */
+export function isFullAccessPermissionMode(mode: string | undefined | null): boolean {
+  const m = typeof mode === "string" ? mode.trim().toLowerCase() : ""
+  return m === "auto" || m === "ask" || m === "unrestricted"
+}
 
 /**
  * View persetujuan yang di-inject dari composition root (cli/setup.ts memakai
@@ -109,6 +142,8 @@ export type PermissionAsk = (call: {
 
 /** Batas args yang boleh dipersist sebagai grant `always` (fail-closed). */
 const MAX_ALWAYS_ARGS_JSON = 2000
+/** Anti-banjir: maksimum `ask_user` per turn di mode AUTO interaktif. */
+const MAX_AUTO_ASK_PER_TURN = 5
 
 /** P1.2: satu sumber kebenaran untuk ketersediaan opsi `always`. */
 export function canPersistAlways(args: unknown): boolean {
@@ -127,7 +162,10 @@ export function canPersistAlways(args: unknown): boolean {
  * return "always", jadi `saveAlways` dan `matchAllowlist` ikut memblokir (fail-closed).
  */
 export function canAlwaysForCall(call: ToolCall): boolean {
-  return call.name !== "delegate_task" && canPersistAlways(call.args)
+  if (call.name === "delegate_task") return false
+  // Tool file-write: "Always" diikat ke path target (bukan isi args), jadi
+  // tetap tersedia meski args > 2 KB (mis. write_file 1 MB).
+  return isPathGrantTool(call.name) || canPersistAlways(call.args)
 }
 
 // `READONLY_TOOLS` diturunkan dari registry (`allowedInReadonly`), bukan daftar
@@ -142,7 +180,9 @@ const READONLY_TOOLS: ReadonlySet<string> = READONLY_TOOL_NAMES
 // dimulai agent sendiri, jadi tidak menambah permukaan serangan.
 const INTERNAL_WRITE_TOOLS: ReadonlySet<string> = INTERNAL_WRITE_TOOL_NAMES
 
-// Tool tulis workspace (path-serialized) yang dijail path-nya & auto-allowed.
+// Tool tulis workspace (path-serialized). Di ASK/AUTO basis aksesnya penuh,
+// jadi tool ini langsung allowed (hard-deny sensitif/hooks/state kritis tetap
+// dicek lebih dulu di check()).
 const FILE_WRITE_TOOLS: ReadonlySet<string> = FILE_WRITE_TOOL_NAMES
 const ADDITIONAL_ROOT_FILE_TOOLS = new Set([
   "read_file",
@@ -156,11 +196,14 @@ const ADDITIONAL_ROOT_FILE_TOOLS = new Set([
 // dikecualikan (MEMORY.md persist lintas sesi); `submit_result` termasuk (tanpa efek samping).
 const NO_PROMPT_TOOLS: ReadonlySet<string> = NO_PROMPT_TOOL_NAMES
 
-// Tool yang memperbesar serangan / menembus dunia luar: tidak auto-allowed.
+// Tool yang memperbesar serangan / menembus dunia luar: capability gated.
 //
-// `git_commit` ada di sini karena commit mengubah riwayat yang dibagikan —
-// bukan sekadar file kerja. Di mode `auto` ia meminta persetujuan sekali
-// (jawab `[a] Always` untuk persist), dan ditolak di readonly/plan/allowlist.
+// Keputusan pemilik (2026-12-17): di ASK maupun AUTO, tool gated berjalan
+// langsung tanpa prompt selama terotorisasi Tool Access Policy — termasuk
+// `git_commit`, `git_push`, `git_restore`, `git_checkout`, `lsp_rename`,
+// `lsp_code_action`, `delegate_task`, dan `mcp_call`/`mcp_read`/`mcp_prompt`
+// yang terdaftar. Profil warisan readonly/plan/allowlist tetap menolak. Hard-deny
+// (sensitif/hooks/state kritis, code_run tanpa sandbox) berlaku di semua mode.
 //
 // `mcp_read`/`mcp_prompt` juga di-gate meski read-only: keduanya menarik konten
 // dari server pihak ketiga langsung ke konteks model, yang merupakan jalur
@@ -937,7 +980,7 @@ export function createPermissionHandler(
     platform?: NodeJS.Platform
   } = {},
 ): PermissionHandler {
-  const state = { mode: (opts.mode ?? "auto") as PermissionMode }
+  const state = { mode: (opts.mode ?? "ask") as PermissionMode }
   const targetPlatform = opts.platform ?? process.platform
   const restrictBash = opts.restrictBash === true
   const allowNonTtyAsk = opts.allowNonTtyAsk === true
@@ -1214,23 +1257,39 @@ export function createPermissionHandler(
   // Counter id persetujuan per handler (= per sesi): deterministik dan
   // test-friendly (tak perlu randomUUID untuk observability).
   let approvalCounter = 0
+  // AUTO × ask_user: hanya bila ada manusia terhubung (broker tanya daemon
+  // atau TTY + prompt tanya). Dibatasi per turn agar model tidak mengubah AUTO
+  // menjadi wawancara panjang. Headless tetap diarahkan ke needs_input.
+  const autoAskHumanAvailable = (): boolean =>
+    allowNonTtyAsk || Boolean(process.stdin.isTTY && askUser)
+  let autoAskSignal: AbortSignal | undefined
+  let autoAskCount = 0
 
   function saveAlways(call: ToolCall): Promise<void> {
     // [AGENT-CONTROL-4] Satu ASK = satu delegasi. Broker yang di-inject bisa
     // mengembalikan "always" walau view tak menawarkannya; menyimpannya akan
     // membuat delegasi identik berikutnya lolos tanpa izin baru. Jadi no-op.
     if (call.name === "delegate_task") return Promise.resolve()
-    // Simpan kunci PENUH (tanpa slice) agar simetris dengan matchAllowlist.
-    // Arg raksasa (>2KB JSON, mis. write_file 1MB) tidak disimpan sama sekali
-    // (fail-closed, minta persetujuan tiap kali) — kalau tidak allowlist.json
-    // membengkak dan "always" menjadi blanket-allow untuk konten apa pun.
-    if (!canPersistAlways(call.args)) return Promise.resolve()
-    const argsJson = JSON.stringify(call.args)
-    const rawKey = `${call.name}:${argsJson}`
-    // Bila argumen mengandung `*`, bungkus dengan prefix `exact:` agar
-    // matchAllowlist tidak mengompilasi `*` menjadi wildcard regex `.*`.
-    const key = rawKey.includes("*") ? `exact:${rawKey}` : rawKey
-    if (!sessionGrants.includes(key)) sessionGrants.push(key)
+    // Tool file-write: kunci grant = tool + path target (bukan isi args), jadi
+    // edit/write besar (>2 KB) tetap bisa "Always" untuk path itu tanpa
+    // membuat blanket-allow untuk konten apa pun. Di luar root → fallback ke
+    // aturan args penuh (fail-closed bila args terlalu besar).
+    const targetKeys = pathGrantKeys(call, root)
+    let keys: string[]
+    if (targetKeys.length > 0) {
+      keys = targetKeys.map((k) => `path:${k}`)
+    } else {
+      // Simpan kunci PENUH (tanpa slice) agar simetris dengan matchAllowlist.
+      // Arg raksasa (>2KB JSON, mis. write_file 1MB) untuk tool non-path tidak
+      // disimpan sama sekali (fail-closed, minta persetujuan tiap kali).
+      if (!canPersistAlways(call.args)) return Promise.resolve()
+      const argsJson = JSON.stringify(call.args)
+      const rawKey = `${call.name}:${argsJson}`
+      // Bila argumen mengandung `*`, bungkus dengan prefix `exact:` agar
+      // matchAllowlist tidak mengompilasi `*` menjadi wildcard regex `.*`.
+      keys = [rawKey.includes("*") ? `exact:${rawKey}` : rawKey]
+    }
+    for (const key of keys) if (!sessionGrants.includes(key)) sessionGrants.push(key)
     allowlistCache = null
     // [AUDIT-FIX #2] Grant "always" untuk TOOL GATED tinggal di memori sesi
     // (sessionGrants), TIDAK dipersist ke allowlist. Allowlist — baik global
@@ -1245,18 +1304,24 @@ export function createPermissionHandler(
     if (isGated(call.name)) return Promise.resolve()
     // Eksplisit `allowLocalConfig === false` (sesi runtime tanpa opt-in) menyimpan Always ke global
     // agar tidak mengotori repo, sementara pemanggil langsung tanpa flag mempertahankan K-1 lokal.
-    return saveAllowlist(
-      key,
-      root,
-      opts.allowLocalConfig === false ? { global: true } : undefined,
-    ).catch(() => {})
+    return Promise.all(
+      keys.map((key) =>
+        saveAllowlist(key, root, opts.allowLocalConfig === false ? { global: true } : undefined),
+      ),
+    ).then(
+      () => {},
+      () => {},
+    )
   }
 
-  // data-driven: tiap mode = satu fungsi keputusan (tanpa cabang saling tumpang tindih).
-  // Param ketiga = signal turn (opsional): prompt yang belum terjawab saat
-  // sesi dibatalkan harus kalah oleh abort (deny), bukan menunggu jawaban.
+  // data-driven: hanya mode warisan yang benar-benar mencapai tabel ini.
+  // Mode modern `ask`/`auto` ditangani `modernCheck()`; `unrestricted` dan
+  // `allow-all` sudah short-circuit di check() sebelum lookup. Param ketiga =
+  // signal turn: prompt yang belum terjawab saat sesi dibatalkan harus kalah
+  // oleh abort (deny), bukan menunggu jawaban.
+  type TablePermissionMode = "readonly" | "plan" | "allowlist"
   const handlers: Record<
-    PermissionMode,
+    TablePermissionMode,
     (
       call: ToolCall,
       args: Record<string, unknown> | null,
@@ -1264,11 +1329,6 @@ export function createPermissionHandler(
       enforceJail?: boolean,
     ) => Promise<"allow" | "deny">
   > = {
-    "allow-all": async () => "allow",
-    // "unrestricted" ditangani di awal check() (short-circuit sebelum jail),
-    // jadi entry ini tak pernah ter-capai saat runtime — ada demi kelengkapan
-    // Record<PermissionMode, …> (TS exhaustiveness).
-    unrestricted: async () => "allow",
     readonly: async (call, _args, signal, enforceJail) => {
       const gated = await gateNetworkRead(call, signal, enforceJail === true)
       if (gated !== null) return gated
@@ -1313,108 +1373,137 @@ export function createPermissionHandler(
       if (INTERNAL_WRITE_TOOLS.has(call.name)) return "allow"
       return READONLY_TOOLS.has(call.name) ? "allow" : deny(call, "allowlist: not allowed here")
     },
-    ask: async (call, args, signal) => {
-      if (READONLY_TOOLS.has(call.name)) return "allow"
-      // Bookkeeping internal tidak menyentuh workspace: todo list dan kontrol
-      // job yang izinnya sudah diberikan saat `bash` dijalankan. Meminta
-      // konfirmasi untuk ini hanya melelahkan tanpa menambah keamanan.
-      if (NO_PROMPT_TOOLS.has(call.name)) return "allow"
-      // Hard-deny (sandbox requirement & bash-guard) WAJIB berjalan SEBELUM
-      // allowlist agar entri allowlist / grant "always" tidak pernah mem-bypass
-      // zirah bash-guard atau persyaratan sandbox code_run.
-      if (call.name === "code_run" && codeRunMissingSandbox()) {
-        // Tolak sebelum prompt [y/n] agar operator tidak diminta menyetujui
-        // tool yang langsung gagal karena MINICODE_SANDBOX belum aktif.
-        return deny(call, "code_run needs sandbox (os|docker)")
+  }
+
+  // Alasan bash-guard yang melindungi rahasia/hook/state kritis tetap hard-deny
+  // di mode ask/auto (tidak bisa di-approve). Alasan lain (mis. destructive rm,
+  // path luar workspace, allowlist) adalah aksi elevated: prompt di ASK, lolos di AUTO.
+  function isHardDenyBashReason(reason: string): boolean {
+    const r = reason.trim().toLowerCase()
+    return (
+      r === "sensitive file access" ||
+      r === "link to sensitive file" ||
+      r === "link to owned state" ||
+      r === "reader command substitution" ||
+      r.startsWith("reader target with env expansion") ||
+      r.startsWith("reader wildcard") ||
+      r === "hook file write" ||
+      r === "owned critical state write" ||
+      r.startsWith("redirect target with ") ||
+      r === "environment dump" ||
+      r === "credential env reference" ||
+      r === "registry hive export" ||
+      r === "shadow copy credential access" ||
+      r === "directory services tool" ||
+      r === "file upload to network" ||
+      r === "variable data upload to network" ||
+      r.startsWith("missing required argument") ||
+      r.startsWith("bash-guard internal error")
+    )
+  }
+
+  async function promptElevated(
+    call: ToolCall,
+    signal: AbortSignal | undefined,
+    reason: string,
+  ): Promise<"allow" | "deny"> {
+    if (!askUser) return deny(call, `gated approval unavailable: ${reason}`)
+    // Elevated butuh view manusia: TTY atau broker non-TTY opt-in
+    // (`allowNonTtyAsk`, dipakai daemon/Desktop). Non-TTY tanpa broker =
+    // fail-closed deny tanpa memanggil view (docs/exec.md).
+    const ans = await gatedPrompt(call, signal, askUser, true)
+    if (ans === "headless") return deny(call, `gated approval unavailable: ${reason}`)
+    if (ans === "idle") return deny(call, "cancelled automatically due to idle timeout")
+    if (ans === "stale") return "deny"
+    if (ans === "always") {
+      await saveAlways(call)
+      return "allow"
+    }
+    return ans === "allow" ? "allow" : deny(call, "declined by user")
+  }
+
+  async function modernCheck(
+    call: ToolCall,
+    args: Record<string, unknown> | null,
+    signal: AbortSignal | undefined,
+    elevatedReasons: string[],
+  ): Promise<"allow" | "deny"> {
+    const finish = async (): Promise<"allow" | "deny"> => {
+      if (state.mode !== "ask" || elevatedReasons.length === 0) return "allow"
+      // Grant "always"/allowlist operator yang sudah tersimpan boleh men-short-circuit
+      // elevated prompt; delegate_task tetap tidak pernah di-grant lintas-call.
+      if (call.name !== "delegate_task") {
+        const list = await getAllowlist()
+        if (matchAllowlist(call, list, { root })) return "allow"
       }
-      if (call.name === "bash") {
-        const cmd = bashCommandFrom(args)
-        const br = bashDenyReason(cmd, bashEffectiveCwd(args), args)
-        if (br) return deny(call, `bash-guard: ${br}`)
+      return promptElevated(call, signal, elevatedReasons.join("; "))
+    }
+
+    if (READONLY_TOOLS.has(call.name)) return finish()
+    if (call.name === "ask_user") {
+      // Kanal pertanyaan operator terpisah dari approval izin eksekusi.
+      if (!autoAskHumanAvailable()) {
+        return deny(
+          call,
+          "ask_user is unavailable without an interactive operator. To ask the operator, call submit_result with result.blocked_on_user={question, options?, context?}; the turn then ends as needs_input.",
+        )
       }
-      const list = await getAllowlist()
-      // [AGENT-CONTROL-4] Grant "always" untuk delegate_task TIDAK boleh
-      // dipakai ulang — meski broker menyuntik jawaban always (lihat saveAlways).
-      if (call.name !== "delegate_task" && matchAllowlist(call, list)) return "allow"
-      if (call.name !== "bash" && isGated(call.name)) {
-        return await promptAskOr(call, () => deny(call, "gated approval unavailable"), signal)
+      if (signal !== autoAskSignal) {
+        autoAskSignal = signal
+        autoAskCount = 0
       }
-      const ans = await gatedPrompt(call, signal, askUser, false)
-      if (ans === "headless") return "deny"
-      if (ans === "idle") return deny(call, "cancelled automatically due to idle timeout")
-      // [Area B] "stale" = target berubah saat prompt → deny; alasan sudah
-      // dicatat di `deny()` (jangan timpa dengan "declined by user").
-      if (ans === "stale") return "deny"
-      if (ans === "always") {
-        await saveAlways(call)
-        return "allow"
+      if (autoAskCount >= MAX_AUTO_ASK_PER_TURN) {
+        return deny(
+          call,
+          `ask_user limit reached for this turn (max ${MAX_AUTO_ASK_PER_TURN}); continue with reasonable assumptions or finish with submit_result.blocked_on_user.`,
+        )
       }
-      return ans === "allow" ? "allow" : "deny"
-    },
-    // AUTO = otonomi penuh. Selama tool diotorisasi oleh Tool Access Policy dan
-    // scope mengizinkan, jalankan TANPA prompt persetujuan rutin. Ini berbeda
-    // dari `ask` (di bawah) yang menahan tulis/eksekusi untuk izin manusia.
-    //
-    // Keputusan desain (mode-architecture recon): `gatedByDefault` TIDAK lagi
-    // berarti "auto wajib prompt". Tool gated (git_commit, delegate_task,
-    // mcp_call/read/prompt) adalah capability yang WAJIB Otorisasi — di ASK
-    // mereka butuh izin manusia, tetapi di AUTO mereka jalan bila authorized.
-    // Hard-deny (jail/owned-state/bash-guard) tetap berlaku di semua jalur.
-    auto: async (call, args, _signal) => {
-      if (READONLY_TOOLS.has(call.name)) return "allow"
-      // ask_user = interaksi-user, bukan eksekusi. Di AUTO dilarang deterministik
-      // (BLOCKED) supaya model memakai asumsi default sendiri — jangan biarkan
-      // pergantian tanya-jawab rutin mengubah AUTO jadi ASK.
-      if (call.name === "ask_user")
-        return deny(call, "ask_user unavailable in AUTO (autonomous mode)")
-      // Tool MCP bertitik: hanya diotorisasi bila terdaftar di sesi (server
-      // terkonfigurasi). Tak dikenal/tak terkonfigurasi = deny, bukan prompt
-      // (AUTO tak boleh bertanya sebagai jalan pintas hard-restriction).
-      if (isMcpToolName(call.name)) {
-        // v7.33: utamakan predikat LIVE (berasal dari array tool yang dimutasi
-        // tool-layer saat Shift+Tab). Fallback ke set statis untuk kompatibilitas
-        // pemanggil lama; keduanya absen = fail-closed deny.
-        const authorized = hasAuthorizedTool
-          ? hasAuthorizedTool(call.name)
-          : (authorizedTools?.has(call.name) ?? false)
-        if (authorized) return "allow"
-        return deny(call, "MCP tool not configured/authorized")
+      autoAskCount++
+      return "allow"
+    }
+    if (isMcpToolName(call.name)) {
+      const authorized = hasAuthorizedTool
+        ? hasAuthorizedTool(call.name)
+        : (authorizedTools?.has(call.name) ?? false)
+      return authorized ? finish() : deny(call, "MCP tool not configured/authorized")
+    }
+    if (
+      GATED_TOOLS.has(call.name) ||
+      FILE_WRITE_TOOLS.has(call.name) ||
+      INTERNAL_WRITE_TOOLS.has(call.name)
+    ) {
+      return finish()
+    }
+    if (call.name === "code_run") {
+      if (codeRunMissingSandbox()) return deny(call, "code_run needs sandbox (os|docker)")
+      return finish()
+    }
+    if (call.name === "bash") {
+      const cmd = bashCommandFrom(args)
+      const br = bashDenyReason(cmd, bashEffectiveCwd(args), args)
+      if (br) {
+        if (isHardDenyBashReason(br)) return deny(call, `bash-guard: ${br}`)
+        if (state.mode === "ask") elevatedReasons.push(`bash-guard: ${br}`)
       }
-      // Capability gated (git_commit, delegate_task, mcp_call/read/prompt):
-      // otonom di AUTO bila authorized. Scope dijaga tool-nya sendiri + jail
-      // (git_commit: path/staged dijail; delegate: anak ter-ceiling WorkMode).
-      if (GATED_TOOLS.has(call.name)) return "allow"
-      if (FILE_WRITE_TOOLS.has(call.name)) return "allow"
-      if (INTERNAL_WRITE_TOOLS.has(call.name)) return "allow"
-      if (call.name === "code_run") {
-        if (codeRunMissingSandbox()) return deny(call, "code_run needs sandbox (os|docker)")
-        return "allow"
+      // Install agent-browser dulu di-gate di semua mode selain unrestricted;
+      // di ASK ia elevated (prompt), di AUTO langsung allow.
+      if (state.mode === "ask" && isAgentBrowserInstall(cmd)) {
+        elevatedReasons.push("agent-browser install (downloads/installs browser)")
       }
-      if (call.name === "bash") {
-        const cmd = bashCommandFrom(args)
-        const br = bashDenyReason(cmd, bashEffectiveCwd(args), args)
-        if (br) return deny(call, `bash-guard: ${br}`)
-        // restrictBash: bash hanya boleh pola allow-list (fallback no-sandbox).
-        // Pakai daftar DEVELOPER (lebih luas) — sesi trusted di mesin sendiri,
-        // bukan task tak-terpercaya (yang memakai daftar narrow via --allowlist).
-        if (restrictBash) {
-          const decision = decideBashCommand(cmd, devBashAllowlist, root, targetPlatform)
-          if (!decision.ok) {
-            if (decision.reason === "no matching pattern")
-              // [AUDIT-FIX #3] Sama seperti cabang allowlist: secret di command
-              // tak boleh bocor lewat alasan deny ke model/log (fail-closed).
-              // [AUDIT-FIX / adaptive] Penanda + segmen; saran dirakit di deny().
-              return deny(
-                call,
-                `allowlist: no matching pattern for "${scrubSecrets(decision.command).slice(0, 80)}"`,
-              )
-            return deny(call, `allowlist: ${decision.reason}`)
-          }
+      if (cmd.trim() && restrictBash) {
+        const decision = decideBashCommand(cmd, devBashAllowlist, root, targetPlatform)
+        if (!decision.ok) {
+          const r =
+            decision.reason === "no matching pattern"
+              ? `allowlist: no matching pattern for "${scrubSecrets(decision.command).slice(0, 80)}"`
+              : `allowlist: ${decision.reason}`
+          if (state.mode === "ask") elevatedReasons.push(r)
         }
-        return "allow"
       }
-      return deny(call, "not authorized in AUTO mode")
-    },
+      return finish()
+    }
+    if (NO_PROMPT_TOOLS.has(call.name)) return finish()
+    return deny(call, "not authorized in AUTO mode")
   }
 
   const returned = {
@@ -1431,7 +1520,12 @@ export function createPermissionHandler(
       // sebelum mengizinkan operasi baca di dalam workspace (INV-WM1).
       const enforceJail =
         (_deps as { enforceJail?: boolean } | null | undefined)?.enforceJail === true
-      const unrestricted = state.mode === "unrestricted" && !enforceJail
+      const modernMode = state.mode === "ask" || state.mode === "auto"
+      const elevatedReasons: string[] = []
+      const noteElevated = (reason: string) => {
+        if (state.mode === "ask" && !elevatedReasons.includes(reason)) elevatedReasons.push(reason)
+      }
+      const unrestricted = (state.mode === "unrestricted" || modernMode) && !enforceJail
       const activeWorkspaceRoots = unrestricted ? workspaceRoots() : []
 
       // Jail groups dari TOOL_CONTRACTS (tool tulis baru otomatis masuk, tak fail-open).
@@ -1461,8 +1555,12 @@ export function createPermissionHandler(
           if (extra && (!alias?.[2] || alias[2].split(/[\\/]/).some((part) => part === ".."))) {
             return deny(call, "jail: invalid additional workspace path")
           }
-          if (!unrestricted && isRealPathOutsideRoot(targetPath, targetRoot)) {
-            return deny(call, "jail: outside workspace")
+          if (extra && modernMode) noteElevated(`additional workspace root @${alias![1]}`)
+          if (modernMode || !unrestricted) {
+            if (isRealPathOutsideRoot(targetPath, targetRoot)) {
+              if (!unrestricted) return deny(call, "jail: outside workspace")
+              noteElevated(`outside workspace: ${targetPath}`)
+            }
           }
           if (isSensitive(targetPath) || isSensitiveReal(targetPath, targetRoot)) {
             return deny(call, "jail: sensitive file")
@@ -1484,10 +1582,15 @@ export function createPermissionHandler(
             : undefined
         if (cwdAlias && !graphExtra)
           return deny(call, "jail: unknown or unavailable workspace alias")
+        if (graphExtra && modernMode) noteElevated(`additional workspace root @${cwdAlias![1]}`)
         const pathRoot = graphExtra ? resolve(graphExtra.path, cwdAlias?.[2] ?? ".") : root
         const target = f && !isAbsolute(f) && graphExtra ? resolve(pathRoot, f) : f
-        if (f && !unrestricted && isRealPathOutsideRoot(target, pathRoot))
-          return deny(call, "jail: outside workspace")
+        if (f && (modernMode || !unrestricted)) {
+          if (isRealPathOutsideRoot(target, pathRoot)) {
+            if (!unrestricted) return deny(call, "jail: outside workspace")
+            noteElevated(`outside workspace: ${target}`)
+          }
+        }
         if (f && (isSensitive(target) || isSensitiveReal(target, pathRoot))) {
           return deny(call, "jail: sensitive file")
         }
@@ -1501,15 +1604,17 @@ export function createPermissionHandler(
             ? activeWorkspaceRoots.find((candidate) => candidate.id === alias[1])
             : undefined
         if (alias && !extra) return deny(call, "jail: unknown or unavailable workspace alias")
+        if (extra && modernMode) noteElevated(`additional workspace root @${alias![1]}`)
         const directory = extra ? resolve(extra.path, alias?.[2] ?? ".") : resolve(root, cwdArg)
         if (extra && alias?.[2]?.split(/[\\/]/).some((part) => part === "..")) {
           return deny(call, "jail: invalid additional workspace path")
         }
         if (
-          !unrestricted &&
+          (modernMode || !unrestricted) &&
           (isCwdOutsideRoot(cwdArg, root) || isRealPathOutsideRoot(directory, root))
         ) {
-          return deny(call, "jail: cwd outside workspace")
+          if (!unrestricted) return deny(call, "jail: cwd outside workspace")
+          noteElevated(`cwd outside workspace: ${cwdArg}`)
         }
         const directoryRoot = extra?.path ?? root
         if (isSensitive(directory) || isSensitiveReal(directory, directoryRoot)) {
@@ -1520,8 +1625,10 @@ export function createPermissionHandler(
       if (call.name === "git_commit" && Array.isArray(earlyArgs?.paths)) {
         for (const p of earlyArgs.paths as unknown[]) {
           if (typeof p !== "string") continue
-          if (!unrestricted && isRealPathOutsideRoot(p, root))
-            return deny(call, "jail: outside workspace")
+          if ((modernMode || !unrestricted) && isRealPathOutsideRoot(p, root)) {
+            if (!unrestricted) return deny(call, "jail: outside workspace")
+            noteElevated(`outside workspace: ${p}`)
+          }
           if (isSensitive(p) || isSensitiveReal(p, root)) return deny(call, "jail: sensitive file")
         }
       }
@@ -1568,6 +1675,9 @@ export function createPermissionHandler(
       }
 
       const mode = state.mode
+      if (modernMode) {
+        return await modernCheck(call, earlyArgs, signal, elevatedReasons)
+      }
       if (mode === "unrestricted") return "allow"
       // [AGENT-BROWSER-INSTALL-GATE] Jalan SEBELUM cabang mode (termasuk AUTO
       // yang bash-nya hanya lewat deny-list) supaya install selalu butuh
@@ -1592,7 +1702,7 @@ export function createPermissionHandler(
         return "allow"
       }
 
-      return handlers[state.mode](call, earlyArgs, signal, enforceJail)
+      return handlers[mode as TablePermissionMode](call, earlyArgs, signal, enforceJail)
     },
     // Kontrol mode runtime (Shift+Tab TUI). Kedua method dulu hanya di type-cast,
     // sehingga pemanggil no-op/TypeError dan mode tak pernah berubah.
@@ -1839,7 +1949,7 @@ export function createPermissionHandler(
     const list = await getAllowlist()
     // [AGENT-CONTROL-4] Sama dengan handler `ask`: allowlist tak boleh
     // men-short-circuit delegasi, atau "always" sekali klik berlaku selamanya.
-    if (call.name !== "delegate_task" && matchAllowlist(call, list)) return "allow"
+    if (call.name !== "delegate_task" && matchAllowlist(call, list, { root })) return "allow"
     const ans = await gatedPrompt(call, signal, askUser, true)
     if (ans === "headless") return noTty()
     if (ans === "aborted") return "deny"

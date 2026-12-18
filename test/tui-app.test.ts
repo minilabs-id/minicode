@@ -1703,13 +1703,13 @@ describe("TuiApp", () => {
     expect(calls).toEqual([])
     // v0.43: teks lengkap tampil di dalam bingkai kotak composer setelah pelengkapan slash.
     expect(screenText()).toContain("   │ /model ")
-    // Draft berisi + menu tertutup -> Tab tidak memutar WorkMode.
-    await tty!.send(KEY.tab)
-    expect(cycles).toBe(0)
-    // Setelah draft dikosongkan, Tab memutar WorkMode.
-    await tty!.send(KEY.ctrlC)
+    // Draft berisi + menu tertutup -> Tab tetap memutar WorkMode.
     await tty!.send(KEY.tab)
     expect(cycles).toBe(1)
+    // Setelah draft dikosongkan, Tab tetap memutar WorkMode.
+    await tty!.send(KEY.ctrlC)
+    await tty!.send(KEY.tab)
+    expect(cycles).toBe(2)
     await tty!.send(KEY.ctrlD)
     await runP
   })
@@ -1799,6 +1799,96 @@ describe("TuiApp", () => {
     expect(footerRow()).toContain("test-model")
     expect(footerRow()).not.toContain("mode:")
 
+    await tty!.send(KEY.ctrlD)
+    await runP
+  })
+
+  test("klik kiri label WorkMode di footer memutar mode tanpa menyentuh draft", async () => {
+    let workMode: string = "DISCUSS"
+    const { app, screenText } = setup({
+      columns: 60,
+      rows: 14,
+      getStatus: () => ({
+        footer: { workMode, mode: "auto", model: "test-model", cwd: "/kerja", context: "1k" },
+        busy: false,
+      }),
+      cycleWorkMode: () => {
+        workMode = workMode === "DISCUSS" ? "EXECUTE" : "DISCUSS"
+      },
+    })
+    const runP = app.run()
+    await tty!.ready()
+    await tty!.waitForOutput((o) => o.includes("00.00.00"))
+    const footerRow = () => tty!.screen()[tty!.screen().length - 1] ?? ""
+    await tty!.send("draft penting")
+    const x = footerRow().indexOf("Discuss") + 1
+    expect(x).toBeGreaterThan(0)
+    const y = tty!.screen().length
+    await tty!.send(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`)
+    expect(workMode).toBe("EXECUTE")
+    expect(footerRow()).toContain("Build")
+    expect(screenText()).toContain("draft penting")
+    // Klik di luar region (label model) tidak memutar mode.
+    const modelX = footerRow().indexOf("test-model") + 1
+    await tty!.send(`\x1b[<0;${modelX};${y}M\x1b[<0;${modelX};${y}m`)
+    expect(workMode).toBe("EXECUTE")
+    await tty!.send(KEY.ctrlC)
+    await tty!.send(KEY.ctrlD)
+    await runP
+  })
+
+  test("klik kiri label WorkMode di footer tetap akurat saat chat terpusat (padLeft > 0)", async () => {
+    let workMode: string = "DISCUSS"
+    const { app } = setup({
+      columns: 200,
+      rows: 30,
+      getStatus: () => ({
+        footer: { workMode, mode: "auto", model: "test-model", cwd: "/kerja", context: "1k" },
+        busy: false,
+      }),
+      cycleWorkMode: () => {
+        workMode = workMode === "DISCUSS" ? "EXECUTE" : "DISCUSS"
+      },
+    })
+    const runP = app.run()
+    await tty!.ready()
+    await tty!.waitForOutput((o) => o.includes("00.00.00"))
+    await tty!.send("draft")
+    const rows = tty!.screen()
+    const footer = rows[rows.length - 1] ?? ""
+    const x = footer.indexOf("Discuss") + 1
+    expect(x).toBeGreaterThan(40) // terpusat: padLeft menggeser label ke kanan
+    await tty!.send(`\x1b[<0;${x};${rows.length}M\x1b[<0;${x};${rows.length}m`)
+    expect(workMode).toBe("EXECUTE")
+    await tty!.send(KEY.ctrlC)
+    await tty!.send(KEY.ctrlD)
+    await runP
+  })
+
+  test("klik footer WorkMode saat busy hanya memberi alasan, mode tidak berubah", async () => {
+    let cycles = 0
+    const { app, calls, releaseSlow, screenText } = setup({
+      columns: 60,
+      rows: 14,
+      cycleWorkMode: () => {
+        cycles++
+      },
+    })
+    const runP = app.run()
+    await tty!.ready()
+    await tty!.waitForOutput((o) => o.includes("00.00.00"))
+    await tty!.send("/slow")
+    await tty!.send(KEY.enter)
+    await waitForCall(calls, "/slow")
+    const rows = tty!.screen()
+    const footer = rows[rows.length - 1] ?? ""
+    const x = footer.indexOf("Discuss") + 1
+    expect(x).toBeGreaterThan(0)
+    await tty!.send(`\x1b[<0;${x};${rows.length}M\x1b[<0;${x};${rows.length}m`)
+    await new Promise((r) => setTimeout(r, 60))
+    expect(cycles).toBe(0)
+    expect(screenText()).toContain(tSystem("msg.busyModeHint"))
+    await releaseSlow()
     await tty!.send(KEY.ctrlD)
     await runP
   })

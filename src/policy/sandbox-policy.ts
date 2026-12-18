@@ -7,8 +7,9 @@
 //
 // Sekarang: bila OS sandbox tersedia (bubblewrap di Linux, seatbelt di macOS),
 // pakai secara default. Bila tidak — termasuk SEMUA Windows, di mana keduanya
-// tidak ada — jangan berpura-pura terisolasi: turunkan permission default ke
-// mode `allowlist` dan katakan alasannya sekali.
+// tidak ada — jangan berpura-pura terisolasi: tandai `fallbackPermission`
+// (dipakai sebagai `restrictBash`, detektor elevated di ASK / lolos di AUTO;
+// bukan lagi mode permission `allowlist`) dan katakan alasannya sekali.
 //
 // Prinsip: jangan pernah menjanjikan isolasi yang tidak bisa dipenuhi. Lebih
 // baik membatasi perintah (allowlist) daripada menjalankan apa pun sambil
@@ -24,7 +25,7 @@ export interface SandboxResolution {
   mode: SandboxMode
   /** true bila user menyebut --sandbox / MINICODE_SANDBOX secara eksplisit. */
   explicit: boolean
-  /** Downgrade permission yang disarankan bila tak ada isolasi nyata. */
+  /** Penanda guard bash fallback (`restrictBash`) bila tak ada isolasi nyata. */
   fallbackPermission?: "allowlist"
   /** Pesan sekali-jalan untuk stderr; kosong = tak perlu bicara. */
   notice?: string
@@ -60,7 +61,9 @@ export function resolveSandbox(
       fallbackPermission: explicitPermission ? undefined : "allowlist",
       notice:
         "[sandbox] docker requested but the daemon is unavailable — running without isolation" +
-        (explicitPermission ? "" : "; permission lowered to allowlist"),
+        (explicitPermission
+          ? ""
+          : "; restrictBash allowlist guard active (ASK asks on miss, AUTO allows)"),
     }
   }
   if (req === "os" || req === "bwrap" || req === "seatbelt") {
@@ -74,7 +77,7 @@ export function resolveSandbox(
         (platform === "win32" ? " (bubblewrap/seatbelt are Linux/macOS only)" : "") +
         (explicitPermission
           ? " — running without isolation"
-          : " — permission diturunkan ke allowlist"),
+          : " — restrictBash allowlist guard active (ASK asks on miss, AUTO allows)"),
     }
   }
   if (req === "none" || req === "off" || req === "0") {
@@ -88,7 +91,9 @@ export function resolveSandbox(
       fallbackPermission: explicitPermission ? undefined : "allowlist",
       notice:
         `[sandbox] unknown mode "${requested}" — use docker|os|none` +
-        (explicitPermission ? "" : "; permission lowered to allowlist"),
+        (explicitPermission
+          ? ""
+          : "; restrictBash allowlist guard active (ASK asks on miss, AUTO allows)"),
     }
   }
 
@@ -108,8 +113,8 @@ export function resolveSandbox(
     fallbackPermission: explicitPermission ? undefined : "allowlist",
     notice: explicitPermission
       ? undefined
-      : `[sandbox] no OS sandbox on ${platform} — default permission = allowlist. ` +
-        "Use --allow-all / --ask to choose yourself, or --sandbox docker for isolation.",
+      : `[sandbox] no OS sandbox on ${platform} — bash runs on host with restrictBash allowlist guard ` +
+        "(ASK asks on miss, AUTO allows). Use --ask or --sandbox docker for review/isolation.",
   }
 }
 

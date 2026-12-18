@@ -14,7 +14,7 @@ export interface ToolArgumentBounds {
 
 const STREAM_ACTIVITY_SYMBOL = Symbol.for("minicode.streamActivity")
 
-function notifyStreamActivity(signal: AbortSignal): void {
+export function notifyStreamActivity(signal: AbortSignal): void {
   try {
     const fn = (signal as unknown as Record<symbol, unknown>)[STREAM_ACTIVITY_SYMBOL]
     if (typeof fn === "function") (fn as () => void)()

@@ -193,11 +193,19 @@ describe("app handler reasons", () => {
     }
   })
 
-  test("gated headless (ASK) → alasan approval, bukan deny buta", async () => {
+  test("elevated headless (ASK) → alasan approval, bukan deny buta", async () => {
     const h = handler("ask")
-    const { decision, reason } = await reasoned(h, "delegate_task", { prompt: "x" })
+    const { decision, reason } = await reasoned(h, "read_file", {
+      path: join(tmpdir(), "mc-outside-ask.txt"),
+    })
     expect(decision).toBe("deny")
-    expect(reason).toBe("gated approval unavailable")
+    expect(reason).toContain("gated approval unavailable")
+  })
+
+  test("bash elevated headless (ASK) juga menyebut alasan approval", async () => {
+    const { decision, reason } = await reasoned(handler("ask"), "bash", { cmd: "rm -rf /" })
+    expect(decision).toBe("deny")
+    expect(reason).toContain("gated approval unavailable")
   })
 
   test("mode readonly/plan/allowlist menyebut modenya", async () => {
@@ -233,7 +241,7 @@ describe("app handler reasons", () => {
       root,
       ask: async () => "deny",
     }) as unknown as PermissionHandler & { describeDenial(c: ToolCall): string | undefined }
-    const c = call("delegate_task", { prompt: "x" })
+    const c = call("bash", { cmd: "rm -rf /" })
     expect(await h.check(c, {} as never)).toBe("deny")
     expect(h.describeDenial(c)).toBe("declined by user")
   })

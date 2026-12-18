@@ -2,12 +2,12 @@
 
 ## Memory dua lapis
 
-1. `MEMORY.md` hierarki (global → lokal → root → `CLAUDE.md` → `.minicode/rules/*.md`) selalu dimuat ke system prompt.
+1. `MEMORY.md` hierarki (global → lokal → root → `CLAUDE.md` → `.minicode/rules/*.md`) selalu dimuat ke system prompt. `.minicode/rules/*.md` repo-lokal (seperti skill dan hook lokal) hanya dimuat bila `--allow-local-config` aktif; tanpa itu diabaikan.
 2. Index vektor hybrid (`vector.db`, cosine 0.7 + keyword 0.3) di-inject sebagai `# Relevant memory` bila skor ≥ ambang (0.20 hybrid / 0.25 keyword-only). Ranking MMR (λ 0.7) + dedup cosine >0.92 agar prompt tidak penuh parafrase. Entri >2000 char dipecah chunk overlap 200.
 
 Kategori: `fact|decision|preference|snippet|summary` + `tags`. Default `fact`; boost `decision` +0.1 bila query match. `write_memory {category?, tags?}`.
 
-Scope baca: `cwd` (default) | `global` | `all` (gabung, tanpa silent shadowing). Atur via `MINICODE_MEMORY_SCOPE`.
+Scope baca: `cwd` (default) | `global` | `all` (gabung, tanpa silent shadowing). Atur via `MINICODE_MEMORY_SCOPE`. Nilai tak dikenal memberi peringatan sekali lalu jatuh ke `cwd`.
 
 Retensi hierarkis per kategori: `fact`/`decision`/`preference` 180 hari, `summary` 90 hari, `snippet` 14 hari; maks 5000 baris, prune + `VACUUM` periodik tiap tulis. `access_count` per row.
 
@@ -17,8 +17,9 @@ minicode memory reconcile [--json] [--cwd PATH]   # samakan vector.db <-> MEMORY
 ```
 
 `reconcile` mengadopsi entri vector-only ke `MEMORY.md` dan menambah baris file-only
-ke index (tidak menghapus fakta); jalankan bila `write_memory` melaporkan
-"vector index unavailable".
+ke index. Entri superseded/parsial yang cocok dengan vector store dihapus dari
+`MEMORY.md` (backup `.bak` ditulis sebelum menulis ulang); fakta lain
+dipertahankan. Jalankan bila `write_memory` melaporkan "vector index unavailable".
 
 Auto-simpan: summary persist + snippet verify sukses. Opt-out `MINICODE_AUTO_MEMORY=0`.
 
@@ -40,7 +41,7 @@ Batas: snapshot memakai `git add -A`, jadi file ber-`.gitignore` tidak ikut (dis
 
 **Non-repo (fallback).** Snapshot isi file dengan cap `WORKSPACE_SNAPSHOT_LIMIT`.
 
-`/undo [n|list]` memulihkan berkas DAN percakapan sebagai satu operasi: berkas dikembalikan dari checkpoint pertama pada/sejak batas turn, lalu sesi cabang dibuat dari prefix sebelum prompt target; sesi asli tetap utuh dan prompt target dibuka sebagai draft composer. `/redo` mengembalikan workspace ke snapshot pra-undo dan membuka sesi asli; redo ditolak bila cabang sudah punya turn baru. Edit berkas manual di luar turn tidak dideteksi — redo memulihkan snapshot pra-undo. Manifest `.minicode/checkpoints/` cap 20 terbaru. Checkpoint direkam untuk turn sukses, gagal, maupun di-cancel; prompt yang gagal tetap durable sebagai event presentasi (kernel membuang input tanpa progres dari messages) agar bisa di-undo. Turn tanpa perubahan tidak membuat checkpoint. Pointer dari marker jurnal (bukan kebenaran mutlak) — crash di tengah diadopsi dari marker valid berikutnya. Restore bersifat fail-closed: baca diff yang gagal melempar error (bukan menganggap berkas "identical"), dan `rm` yang gagal ditandai `skipped: remove failed: <code>` (bukan `(removed)`) — jangan mengira berkas benar-benar terhapus.
+`/undo [n|list]` memulihkan berkas DAN percakapan sebagai satu operasi: berkas dikembalikan dari checkpoint pertama pada/sejak batas turn, lalu sesi cabang dibuat dari prefix sebelum prompt target; sesi asli tetap utuh tetapi diarsipkan otomatis (tidak tampil ganda di daftar sesi), cabang mewarisi judul sumber sebagai judul terkunci (`inherited`), dan prompt target dibuka sebagai draft composer. `/redo` mengembalikan workspace ke snapshot pra-undo, membuka sesi asli sebagai sesi aktif, dan mengarsipkan cabang; redo ditolak bila cabang sudah punya turn baru. Edit berkas manual di luar turn tidak dideteksi — redo memulihkan snapshot pra-undo. Manifest `.minicode/checkpoints/` cap 20 terbaru. Checkpoint direkam untuk turn sukses, gagal, maupun di-cancel; prompt yang gagal tetap durable sebagai event presentasi (kernel membuang input tanpa progres dari messages) agar bisa di-undo. Turn tanpa perubahan tidak membuat checkpoint. Pointer dari marker jurnal (bukan kebenaran mutlak) — crash di tengah diadopsi dari marker valid berikutnya. Restore bersifat fail-closed: baca diff yang gagal melempar error (bukan menganggap berkas "identical"), dan `rm` yang gagal ditandai `skipped: remove failed: <code>` (bukan `(removed)`) — jangan mengira berkas benar-benar terhapus. Bila turn target sudah dipadatkan/dipangkas, cabang direkonstruksi dari prefix tersimpan dan UI menampilkan peringatan.
 
 ## Recovery journal
 
@@ -56,7 +57,7 @@ Jurnal bukan transaksi atomik; `pending` = ambigu (efek mungkin sudah terjadi). 
 
 Model hanya melihat jendela riwayat terbatas (**konteks**). Saat percakapan menekan jendela itu, Minicode **memadatkan** (compaction): turn lama diganti satu ringkasan, turn terbaru dipertahankan utuh. Anda melihatnya sebagai baris `… compacted: <reason>` (atau `… dipadatkan: <reason>` pada locale id) di output. Variasi reason: `nothing evictable`, `target unreachable with only N messages left`, dan `LLM summary failed (…), using mechanical summary`.
 
-Batas konteks dibaca per model dari `providers[].contextWindows` (exact model ID, lalu `"*"`); `--context-window` mengalahkan config untuk sesi itu. Bila metadata tidak ada, model tak dikenal diberi fallback 32.000 token (diberi peringatan), alias router (`auto`/`best`/...) mendapat default konservatif 128K supaya kompaksi tak prematur. Estimator kini **sadar densitas** — kode/JSON dihitung ~2.4 chars/token dan CJK/emoji ~1 — serta dikalibrasi per provider/model setelah usage aktual; model open (deepseek/qwen/mistral/gemma/phi) bisa memakai **tokenizer presisi on-demand** dari HuggingFace.
+Batas konteks dibaca per model dari `providers[].contextWindows` (exact model ID, lalu `"*"`); `--context-window` mengalahkan config untuk sesi itu. Bila metadata tidak ada, model tak dikenal diberi fallback 131.072 token (128K), alias router (`auto`/`best`/...) mendapat default konservatif 128K supaya kompaksi tak prematur. Estimator kini **sadar densitas** — kode/JSON dihitung ~2.4 chars/token dan CJK/emoji ~1 — serta dikalibrasi per provider/model setelah usage aktual; model open (deepseek/qwen/mistral/gemma/phi) bisa memakai **tokenizer presisi on-demand** dari HuggingFace.
 
 - **Kapan terjadi:** otomatis saat tekanan konteks, sebelum request dikirim. Resume membatasi proyeksi dan histori; kernel menghitung prompt sistem serta skema tool sebelum admission. Output model dihentikan saat anggaran tersisa habis. Bila current prompt/instruksi sendiri tak muat, run gagal dengan alasan dan langkah lanjut.
 - **Yang dipertahankan:** ringkasan fakta — path file, signature, snippet penting, hasil tool, error, next steps. Ringkasan lama dan baru dibatasi ukuran; jika summary projection terlalu besar, bagian lama dipotong eksplisit atau selector memilih ekor histori yang muat.

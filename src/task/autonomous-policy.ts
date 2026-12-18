@@ -227,6 +227,14 @@ export const TOOL_CAPABILITIES: readonly ToolClassification[] = [
     autonomous: true,
     evidence: "VERIFIED: reads stored memory.",
   },
+  // Skill memuat body instruksi (level 2) — hanya membaca berkas skill, sama
+  // seperti read_file; eksekusi aset tetap milik tool lain.
+  {
+    name: "skill",
+    capability: "READ_ONLY",
+    autonomous: true,
+    evidence: "VERIFIED: reads a skill body and its asset list; never executes assets.",
+  },
   {
     name: "write_memory",
     capability: "MUTATING",
@@ -355,6 +363,20 @@ export const TOOL_CAPABILITIES: readonly ToolClassification[] = [
     autonomous: false,
     evidence:
       "VERIFIED: applies LSP WorkspaceEdit to workspace files; gated WORKSPACE_MUTATION with per-file jail, fails closed without a server/edit.",
+  },
+  {
+    name: "lsp_format",
+    capability: "MUTATING",
+    autonomous: false,
+    evidence:
+      "VERIFIED: applies LSP textDocument/formatting edits to workspace files (default apply:true); gated WORKSPACE_MUTATION with per-file jail.",
+  },
+  {
+    name: "lsp_code_action",
+    capability: "MUTATING",
+    autonomous: false,
+    evidence:
+      "VERIFIED: lists quickfix/refactor actions and applies one WorkspaceEdit when apply:true; command-only actions rejected, gated WORKSPACE_MUTATION.",
   },
 
   // ── human interaction ──

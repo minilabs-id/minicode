@@ -23,7 +23,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { matchAllowlist } from "../src/policy/allowlist.ts"
-import { createPermissionHandler } from "../src/policy/permission.ts"
+import { canAlwaysForCall, createPermissionHandler } from "../src/policy/permission.ts"
 import type { ToolCall } from "../vendor/minicore/src/core/types.ts"
 import { type FakeTty, installFakeTty } from "./helpers/tui-harness.ts"
 
@@ -91,20 +91,14 @@ describe("contract A — approval tak tersedia & abort", () => {
     tty = installFakeTty({ isTTY: false })
     const root = tmpRoot("a1")
     try {
-      let prompts = 0
       const h = reasoned({
-        // [mode-architecture] delegate_task tetap gated di ASK (bukan AUTO).
+        // [mode-architecture] ASK modern: aksi elevated (path luar root) butuh
+        // view approval; tanpa ask di non-TTY = fail-closed deny.
         mode: "ask",
         root,
-        ask: async () => {
-          prompts++
-          return "allow"
-        },
       })
-      const c = call("a1", "delegate_task", { prompt: "x" })
+      const c = call("a1", "read_file", { path: join(tmpdir(), "mc-contract-outside-a1.txt") })
       expect(await h.check(c, {} as never)).toBe("deny")
-      // Bukti tanpa prompt: ask capable-allow pun nol panggilan.
-      expect(prompts).toBe(0)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -218,7 +212,8 @@ describe("contract D — K-1 always: persistensi repo-lokal & scope kunci", () =
   test("D1/D2 always = grant sesi + tulis <root>/.minicode/allowlist.json", async () => {
     const root = tmpRoot("d12")
     try {
-      const args = { path: "p12-always.txt", content: "x" }
+      // Aksi elevated di ASK (bash-guard non-hard-deny): selalu minta izin.
+      const args = { cmd: "rm -rf /" }
       const script = `
         const { createPermissionHandler } = await import(${permissionModule})
         const { existsSync, readFileSync } = await import("node:fs")
@@ -226,14 +221,14 @@ describe("contract D — K-1 always: persistensi repo-lokal & scope kunci", () =
         const root = ${JSON.stringify(root)}
         const args = ${JSON.stringify(args)}
         let asks = 0
-        const h = createPermissionHandler({ mode: "ask", root, ask: async () => { asks++; return "always" } })
-        const first = await h.check({ id: "d1-1", name: "write_file", args }, {})
+        const h = createPermissionHandler({ mode: "ask", root, allowNonTtyAsk: true, ask: async () => { asks++; return "always" } })
+        const first = await h.check({ id: "d1-1", name: "bash", args }, {})
         const asksAfterFirst = asks
-        const second = await h.check({ id: "d1-2", name: "write_file", args }, {})
+        const second = await h.check({ id: "d1-2", name: "bash", args }, {})
         const asksAfterSecond = asks
         const file = join(root, ".minicode", "allowlist.json")
         const allowed = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).allowed : null
-        console.log(JSON.stringify({ first, second, asksAfterFirst, asksAfterSecond, allowed, key: "write_file:" + JSON.stringify(args) }))
+        console.log(JSON.stringify({ first, second, asksAfterFirst, asksAfterSecond, allowed, key: "bash:" + JSON.stringify(args) }))
       `
       const r = await runIsolated(script)
       expect(r.first).toBe("allow")
@@ -241,8 +236,8 @@ describe("contract D — K-1 always: persistensi repo-lokal & scope kunci", () =
       // Grant sesi in-memory: call berikutnya dengan kunci sama tidak ditanya.
       expect(r.second).toBe("allow")
       expect(r.asksAfterSecond).toBe(1)
-      // K-1/M4: tujuan tulis = repo-lokal di bawah root temp (bukan global).
-      expect(r.allowed).toEqual([r.key])
+      // K-1/M4: persistensi tetap repo-lokal di bawah root temp (bukan global).
+      expect(r.allowed).toEqual([`bash:${JSON.stringify(args)}`])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -251,22 +246,22 @@ describe("contract D — K-1 always: persistensi repo-lokal & scope kunci", () =
   test("D3/D4 entri lokal inert default; aktif dengan allowLocalConfig opt-in", async () => {
     const root = tmpRoot("d34")
     try {
-      const args = { path: "p12-local.txt", content: "x" }
+      const args = { cmd: "rm -rf /" }
       const script = `
         const { createPermissionHandler } = await import(${permissionModule})
         const { mkdirSync, writeFileSync } = await import("node:fs")
         const { join } = await import("node:path")
         const root = ${JSON.stringify(root)}
         const args = ${JSON.stringify(args)}
-        const key = "write_file:" + JSON.stringify(args)
+        const key = "bash:" + JSON.stringify(args)
         mkdirSync(join(root, ".minicode"), { recursive: true })
         writeFileSync(join(root, ".minicode", "allowlist.json"), JSON.stringify({ allowed: [key] }))
         let askedDefault = 0
-        const hDefault = createPermissionHandler({ mode: "ask", root, ask: async () => { askedDefault++; return "deny" } })
-        const dDefault = await hDefault.check({ id: "d3", name: "write_file", args }, {})
+        const hDefault = createPermissionHandler({ mode: "ask", root, allowNonTtyAsk: true, ask: async () => { askedDefault++; return "deny" } })
+        const dDefault = await hDefault.check({ id: "d3", name: "bash", args }, {})
         let askedOptIn = 0
-        const hOptIn = createPermissionHandler({ mode: "ask", root, allowLocalConfig: true, ask: async () => { askedOptIn++; return "deny" } })
-        const dOptIn = await hOptIn.check({ id: "d4", name: "write_file", args }, {})
+        const hOptIn = createPermissionHandler({ mode: "ask", root, allowLocalConfig: true, allowNonTtyAsk: true, ask: async () => { askedOptIn++; return "deny" } })
+        const dOptIn = await hOptIn.check({ id: "d4", name: "bash", args }, {})
         console.log(JSON.stringify({ dDefault, askedDefault, dOptIn, askedOptIn }))
       `
       const r = await runIsolated(script)
@@ -288,17 +283,16 @@ describe("contract D — K-1 always: persistensi repo-lokal & scope kunci", () =
       // identik, ekor berbeda. Matching lama (slice 0,200) menganggapnya
       // kunci yang sama → entri jinak me-allow perintah jahat.
       const pad = "A".repeat(260)
-      const storedArgs = { path: "p12-prefix.txt", content: `${pad}benign` }
-      const callArgs = { path: "p12-prefix.txt", content: `${pad}evil` }
-      const storedKey = `write_file:${JSON.stringify(storedArgs)}`
-      const callKey = `write_file:${JSON.stringify(callArgs)}`
+      const prefix = `npx agent-browser install ${pad}`
+      const storedArgs = { cmd: `${prefix}benign` }
+      const callArgs = { cmd: `${prefix}evil` }
+      const storedKey = `bash:${JSON.stringify(storedArgs)}`
+      const callKey = `bash:${JSON.stringify(callArgs)}`
       // Prasyarat fixture: prefix 200 char memang identik (kalau tidak,
       // test tak membuktikan apa-apa soal truncation).
       expect(storedKey.slice(0, 200)).toBe(callKey.slice(0, 200))
       // Unit-level: matchAllowlist penuh-kunci menolak kunci prefix ini.
-      expect(matchAllowlist({ name: "write_file", args: callArgs } as never, [storedKey])).toBe(
-        false,
-      )
+      expect(matchAllowlist({ name: "bash", args: callArgs } as never, [storedKey])).toBe(false)
       const script = `
         const { createPermissionHandler } = await import(${permissionModule})
         const { mkdirSync, writeFileSync } = await import("node:fs")
@@ -308,8 +302,8 @@ describe("contract D — K-1 always: persistensi repo-lokal & scope kunci", () =
         mkdirSync(join(root, ".minicode"), { recursive: true })
         writeFileSync(join(root, ".minicode", "allowlist.json"), JSON.stringify({ allowed: [${JSON.stringify(storedKey)}] }))
         let asked = 0
-        const h = createPermissionHandler({ mode: "ask", root, allowLocalConfig: true, ask: async () => { asked++; return "deny" } })
-        const decision = await h.check({ id: "d5", name: "write_file", args: callArgs }, {})
+        const h = createPermissionHandler({ mode: "ask", root, allowLocalConfig: true, allowNonTtyAsk: true, ask: async () => { asked++; return "deny" } })
+        const decision = await h.check({ id: "d5", name: "bash", args: callArgs }, {})
         console.log(JSON.stringify({ decision, asked }))
       `
       const r = await runIsolated(script)
@@ -320,37 +314,39 @@ describe("contract D — K-1 always: persistensi repo-lokal & scope kunci", () =
     }
   })
 
-  test("D6 arg >2 KB tidak dipersistenkan (bukan juga grant sesi)", async () => {
+  test("D6 arg >2 KB: 'Always' fail-closed untuk aksi elevated (ditanya ulang)", async () => {
     const root = tmpRoot("d6")
     try {
-      const bigArgs = { path: "p12-big.txt", content: "A".repeat(2500) }
+      const outside = join(tmpdir(), `mc-contract-d6-${Date.now()}.txt`)
+      const bigArgs = { path: outside, content: "A".repeat(2500) }
       const script = `
         const { createPermissionHandler } = await import(${permissionModule})
-        const { existsSync, readFileSync } = await import("node:fs")
-        const { join } = await import("node:path")
         const root = ${JSON.stringify(root)}
         const args = ${JSON.stringify(bigArgs)}
         let asks = 0
-        const h = createPermissionHandler({ mode: "ask", root, ask: async () => { asks++; return "always" } })
+        const h = createPermissionHandler({ mode: "ask", root, allowNonTtyAsk: true, ask: async () => { asks++; return "always" } })
         const first = await h.check({ id: "d6-1", name: "write_file", args }, {})
-        const asksAfterFirst = asks
-        const second = await h.check({ id: "d6-2", name: "write_file", args }, {})
-        const asksAfterSecond = asks
-        const file = join(root, ".minicode", "allowlist.json")
-        const allowed = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).allowed : []
-        console.log(JSON.stringify({ argsLength: JSON.stringify(args).length, first, second, asksAfterFirst, asksAfterSecond, stored: allowed.includes("write_file:" + JSON.stringify(args)) }))
+        const second = await h.check({ id: "d6-2", name: "write_file", args: { ...args, content: "B".repeat(2600) } }, {})
+        const other = await h.check({ id: "d6-3", name: "write_file", args: { path: ${JSON.stringify(join(tmpdir(), `mc-contract-d6-other-${Date.now()}.txt`))}, content: "x" } }, {})
+        let bashAsks = 0
+        const hb = createPermissionHandler({ mode: "ask", root, allowNonTtyAsk: true, ask: async () => { bashAsks++; return "always" } })
+        const bashArgs = { cmd: "rm -rf /", padding: "x".repeat(2500) }
+        const b1 = await hb.check({ id: "d6-b1", name: "bash", args: bashArgs }, {})
+        const b2 = await hb.check({ id: "d6-b2", name: "bash", args: bashArgs }, {})
+        console.log(JSON.stringify({ argsLength: JSON.stringify(args).length, first, second, other, totalWriteAsks: asks, bashAsks, b1, b2 }))
       `
       const r = await runIsolated(script)
-      // Prasyarat fixture: arg memang melewati cap.
       expect(r.argsLength as number).toBeGreaterThan(2000)
-      // "always" tetap mengizinkan operasi saat itu...
       expect(r.first).toBe("allow")
-      expect(r.asksAfterFirst).toBe(1)
-      // ...tapi tak jadi grant sesi maupun entri persisten (implementasi kini:
-      // early-return sebelum sessionGrants) → call berikutnya ditanya lagi.
       expect(r.second).toBe("allow")
-      expect(r.asksAfterSecond).toBe(2)
-      expect(r.stored).toBe(false)
+      expect(r.other).toBe("allow")
+      // Path di luar root tidak punya grant path-scoped dan args >2 KB tak
+      // bisa dipersistenkan → fail-closed: setiap call elevated ditanya ulang.
+      expect(r.totalWriteAsks).toBe(3)
+      // Tool non-path (bash) dengan args >2 KB juga fail-closed: ditanya dua kali.
+      expect(r.b1).toBe("allow")
+      expect(r.b2).toBe("allow")
+      expect(r.bashAsks).toBe(2)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -412,7 +408,7 @@ describe("audit deep-mode — network read butuh approval di plan/readonly (EXEC
 })
 
 describe("audit deep-mode — AGENT-CONTROL-4: 'Always' tak berlaku ulang untuk delegate_task", () => {
-  test("ask=always dua delegasi identik → ask tetap dipanggil dua kali", async () => {
+  test("delegate_task gated langsung boleh di ASK; tak ada grant 'always' tersimpan", async () => {
     tty = installFakeTty({ isTTY: true })
     const root = tmpRoot("dlg-always")
     try {
@@ -428,9 +424,10 @@ describe("audit deep-mode — AGENT-CONTROL-4: 'Always' tak berlaku ulang untuk 
       const args = { prompt: "delegasi yang sama persis" }
       expect(await h.check(call("da-1", "delegate_task", args), {} as never)).toBe("allow")
       expect(await h.check(call("da-2", "delegate_task", args), {} as never)).toBe("allow")
-      // Sebelum fix: saveAlways menyimpan grant sesi → matchAllowlist menjawab
-      // "allow" tanpa ask pada delegasi kedua (asks === 1).
-      expect(asks).toBe(2)
+      // ASK modern: tool gated berjalan tanpa prompt; 'always' tetap tak boleh
+      // berlaku untuk delegate_task (canAlwaysForCall false, tak ada grant).
+      expect(asks).toBe(0)
+      expect(canAlwaysForCall(call("da-3", "delegate_task", args))).toBe(false)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

@@ -70,6 +70,13 @@ export interface NoProgressOptions {
   readonly gateDenialWindowSize?: number
   /** Maksimum siklus kembali ke hash file lama tanpa verifikasi hijau (default 2). */
   readonly maxOscillations?: number
+  /**
+   * Lama latch OSCILLATION bertahan sebelum dilepas otomatis (default 120 dtk).
+   * Latch sengaja tidak permanen: guard ini penjaga anti-macet, bukan ban
+   * seumur sesi. Tanpa TTL, satu file sementara (mis. log test) yang sempat
+   * bolak-balik bisa memblokir tool selamanya walau masalahnya sudah hilang.
+   */
+  readonly oscillationLatchMs?: number
   /** Maksimum panggilan PURE_READ berturut-turut di postur aktif (default 30). */
   readonly maxConsecutiveReadCalls?: number
   /** Postur sesi saat ini; non-"active" menonaktifkan detektor read-only thrashing. */
@@ -199,6 +206,8 @@ interface FileHashTracker {
   history: (string | null)[]
   visits: Map<string, number>
   oscillationMessage: string | null
+  /** Epoch ms saat latch dipasang; dipakai TTL pelepasan otomatis. */
+  latchedAt?: number
 }
 
 const HASH_NULL_SENTINEL = "__ABSENT__"
@@ -302,6 +311,14 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
     options.maxOscillations >= 1
       ? Math.floor(options.maxOscillations)
       : 2
+  // TTL latch OSCILLATION (default 2 menit). Nilai 0 = latch langsung boleh
+  // diuji ulang (dipakai test), bukan berarti nonaktif.
+  const oscillationLatchMs =
+    typeof options.oscillationLatchMs === "number" &&
+    Number.isFinite(options.oscillationLatchMs) &&
+    options.oscillationLatchMs >= 0
+      ? Math.floor(options.oscillationLatchMs)
+      : 120_000
   const maxConsecutiveReadCalls =
     typeof options.maxConsecutiveReadCalls === "number" &&
     Number.isFinite(options.maxConsecutiveReadCalls) &&
@@ -337,13 +354,26 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
   // ada bukti baru — sukses yang tidak relevan tidak boleh membuka jalan
   // mengulang perintah yang sama secara buta.
   let activeBlock: { fingerprint: string; actionKey: string; streak: number } | null = null
-  let activeHeadlineBlock: { headlineKey: string; tool: string; streak: number } | null = null
+  let activeHeadlineBlock: {
+    headlineKey: string
+    tool: string
+    streak: number
+    /** Diisi untuk headline generik (mis. bash `exit N`): blok hanya aksi yang sama. */
+    actionKey?: string
+  } | null = null
   // [Audit 2026-12-01] Jendela denial gate: menangkap pola “deny → sukses →
   // deny” yang selalu mereset headlineErrorStreak. Hanya kegagalan gate
   // (permission/invalid-args) yang dihitung; error tool biasa tetap memakai
   // streak berturut-turut agar tidak memblokir debugging yang sah.
-  const recentGateDenials: { key: string; tool: string }[] = []
-  let activeWindowBlock: { key: string; tool: string; count: number } | null = null
+  // Simpan actionKey (nama + args) per denial agar blokir jendela hanya
+  // mengunci aksi yang benar-benar ditolak, bukan seluruh tool (mis. semua `bash`).
+  const recentGateDenials: { key: string; tool: string; actionKey: string }[] = []
+  let activeWindowBlock: {
+    key: string
+    tool: string
+    count: number
+    actionKeys: Set<string>
+  } | null = null
   let newEvidenceAfterBlock = false
   let justifiedRetries = 0
   // Sidik jari observasi baca `(tool + canonicalArgs + hash(content))` berbatas
@@ -365,6 +395,20 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
   let lastTodoArgsHash: string | null = null
 
   const fileTrackers = new Map<string, FileHashTracker>()
+  /**
+   * Tracker dengan latch OSCILLATION aktif, atau `null` bila belum/telah lepas.
+   * TTL: latch yang lebih tua dari `oscillationLatchMs` dihapus supaya guard ini
+   * tidak berubah jadi ban permanen ketika masalahnya sudah tidak ada.
+   */
+  const activeOscillationTracker = (key: string): FileHashTracker | null => {
+    const tracker = fileTrackers.get(key)
+    if (!tracker?.oscillationMessage) return null
+    if (Date.now() - (tracker.latchedAt ?? 0) >= oscillationLatchMs) {
+      fileTrackers.delete(key)
+      return null
+    }
+    return tracker
+  }
   const inflightPreHash = new Map<string, { relPath: string; preHash: string | null }>()
   const inflightExecPreHashes = new Map<string, { relPath: string; preHash: string | null }[]>()
   const pendingPost = new Set<Promise<unknown>>()
@@ -372,10 +416,9 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
   /** Ekstrak kandidat path relatif yang sudah terlacak atau disebut pada cmd/code bash. */
   function shellCandidatePaths(call: { args?: unknown }, workspaceRoot: string): string[] {
     const candidates = new Set<string>()
-    for (const tracked of fileTrackers.keys()) {
-      if (candidates.size >= 32) break
-      candidates.add(tracked)
-    }
+    // Sengaja TIDAK menambahkan seluruh path yang pernah dilacak: dulu itu
+    // membuat satu file yang berosilasi memblokir SETIAP perintah shell (termasuk
+    // `echo ok`). Kandidat hanya diambil dari path yang benar-benar disebut.
     const addWorkspaceCandidate = (tok: string): boolean => {
       if (!tok || tok.startsWith("-") || tok.startsWith("&") || tok.includes("://")) return false
       const abs = isAbsolute(tok) ? resolve(tok) : resolve(workspaceRoot, tok)
@@ -449,14 +492,19 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
         reason: "REPEATED_ACTION_ERROR",
         message:
           `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${activeBlock.streak}] ` +
-          `Identical tool call failed ${activeBlock.streak} times consecutively with the same error. ` +
-          `Read fresh diagnostic evidence or change your approach before retrying.`,
+          `Same call failed ${activeBlock.streak}x; change approach; temporary, no restart needed.`,
       }
     }
 
     // Sinyal 1a-sim [Wave 5 / G4]: tool yang sama gagal berulang dengan headline
     // error sama meski argumen sedikit bervariasi (mis. offset baris / flag kecil).
-    if (activeHeadlineBlock !== null && name === activeHeadlineBlock.tool) {
+    // Headline generik (bash `exit N` tanpa pesan) hanya memblokir aksi yang sama
+    // agar `git status` tidak ikut ditolak setelah perintah lain gagal exit 1.
+    if (
+      activeHeadlineBlock !== null &&
+      name === activeHeadlineBlock.tool &&
+      (activeHeadlineBlock.actionKey === undefined || activeHeadlineBlock.actionKey === actionKey)
+    ) {
       if (newEvidenceAfterBlock && justifiedRetries < maxNewEvidenceRetries) {
         justifiedRetries += 1
         newEvidenceAfterBlock = false
@@ -474,8 +522,7 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
         reason: "REPEATED_ACTION_ERROR",
         message:
           `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${activeHeadlineBlock.streak}] ` +
-          `Tool '${name}' failed ${activeHeadlineBlock.streak} times consecutively with the same error headline. ` +
-          `Inspect fresh diagnostic evidence or change your approach before retrying.`,
+          `Tool failed ${activeHeadlineBlock.streak}x with same error; change tool/approach; temporary, no restart needed.`,
       }
     }
 
@@ -497,8 +544,7 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
         reason: "REPEATED_ACTION_ERROR",
         message:
           `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${repeatedErrorStreak}] ` +
-          `Identical tool call failed ${repeatedErrorStreak} times consecutively with the same error. ` +
-          `Stop repeating this command and revise your approach.`,
+          `Same call failed ${repeatedErrorStreak}x; change approach; temporary, no restart needed.`,
       }
     }
 
@@ -520,8 +566,7 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
         reason: "REPEATED_ACTION_ERROR",
         message:
           `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${headlineErrorStreak}] ` +
-          `Tool '${name}' failed ${headlineErrorStreak} times consecutively with the same error headline. ` +
-          `Inspect fresh diagnostic evidence or change your approach before retrying.`,
+          `Tool failed ${headlineErrorStreak}x with same error; change tool/approach; temporary, no restart needed.`,
       }
     }
 
@@ -529,7 +574,11 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
     // membuka retry lewat newEvidence: gate failure tidak sampai ke
     // beforeToolEffectCheck, jadi unlock tak akan pernah dikonsumsi dan loop
     // bisa lolos kembali. Model harus memperbaiki argumen / berhenti.
-    if (activeWindowBlock !== null && name === activeWindowBlock.tool) {
+    if (
+      activeWindowBlock !== null &&
+      name === activeWindowBlock.tool &&
+      activeWindowBlock.actionKeys.has(actionKey)
+    ) {
       emitGuard({
         kind: "NO_PROGRESS",
         reason: "REPEATED_ACTION_ERROR",
@@ -542,8 +591,7 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
         reason: "REPEATED_ACTION_ERROR",
         message:
           `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${activeWindowBlock.count} window=${gateDenialWindowSize}] ` +
-          `Tool '${name}' failed ${activeWindowBlock.count} times within the last ${gateDenialWindowSize} tool outcomes with the same gate error. ` +
-          `Stop probing this path and change your approach.`,
+          `Same call denied ${activeWindowBlock.count}x; change args/tool; temporary, no restart needed.`,
       }
     }
 
@@ -564,7 +612,8 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
       if (rawPath) {
         const rel = workspaceRoot ? targetRelPathForTool(name, call.args, workspaceRoot) : null
         const key = normalizeTrackPath(rel ?? rawPath)
-        const tracker = fileTrackers.get(key) ?? fileTrackers.get(normalizeTrackPath(rawPath))
+        const tracker =
+          activeOscillationTracker(key) ?? activeOscillationTracker(normalizeTrackPath(rawPath))
         if (tracker?.oscillationMessage) {
           emitGuard({
             kind: "OSCILLATION",
@@ -582,7 +631,7 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
       }
     } else if ((name === "bash" || name === "code_run") && workspaceRoot) {
       for (const cand of shellCandidatePaths(call, workspaceRoot)) {
-        const tracker = fileTrackers.get(cand)
+        const tracker = activeOscillationTracker(cand)
         if (tracker?.oscillationMessage) {
           emitGuard({
             kind: "OSCILLATION",
@@ -635,7 +684,8 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
             reason: "READ_ONLY_THRASHING",
             message:
               `[LOOP_GUARD kind=NO_PROGRESS reason=READ_ONLY_THRASHING count=${observedCount}] ` +
-              `Exceeded ${maxConsecutiveReadCalls} consecutive read-only tool calls ${guidance}`,
+              `Exceeded ${maxConsecutiveReadCalls} consecutive read-only tool calls ${guidance} ` +
+              `Temporary, no restart needed; the counter resets after this block.`,
           }
         }
         consecutiveReadCalls += 1
@@ -675,8 +725,7 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
         reason: "REPEATED_ACTION_ERROR",
         message:
           `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${activeBlock.streak}] ` +
-          `Identical tool call failed ${activeBlock.streak} times consecutively with the same error. ` +
-          `Read fresh diagnostic evidence or change your approach before retrying.`,
+          `Same call failed ${activeBlock.streak}x; change approach; temporary, no restart needed.`,
       }
     }
     if (activeHeadlineBlock !== null && name === activeHeadlineBlock.tool) {
@@ -688,19 +737,21 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
         reason: "REPEATED_ACTION_ERROR",
         message:
           `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${activeHeadlineBlock.streak}] ` +
-          `Tool '${name}' failed ${activeHeadlineBlock.streak} times consecutively with the same error headline. ` +
-          `Inspect fresh diagnostic evidence or change your approach before retrying.`,
+          `Tool failed ${activeHeadlineBlock.streak}x with same error; change tool/approach; temporary, no restart needed.`,
       }
     }
-    if (activeWindowBlock !== null && name === activeWindowBlock.tool) {
+    if (
+      activeWindowBlock !== null &&
+      name === activeWindowBlock.tool &&
+      activeWindowBlock.actionKeys.has(actionKey)
+    ) {
       return {
         allowed: false,
         kind: "NO_PROGRESS",
         reason: "REPEATED_ACTION_ERROR",
         message:
           `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${activeWindowBlock.count} window=${gateDenialWindowSize}] ` +
-          `Tool '${name}' failed ${activeWindowBlock.count} times within the last ${gateDenialWindowSize} tool outcomes with the same gate error. ` +
-          `Stop probing this path and change your approach.`,
+          `Same call denied ${activeWindowBlock.count}x; change args/tool; temporary, no restart needed.`,
       }
     }
     return { allowed: true }
@@ -741,8 +792,11 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
     if (revertCycles >= maxOscillations) {
       const msg =
         `[LOOP_GUARD kind=OSCILLATION reason=WORKSPACE_REVERT_CYCLE path=${key}] ` +
-        `File state is oscillating between identical versions without progress.`
+        `File state is oscillating between identical versions without progress. ` +
+        `Change the file's content (not just back-and-forth) or wait; the latch lifts ` +
+        `automatically after ${Math.round(oscillationLatchMs / 1000)}s (temporary, no restart needed).`
       tracker.oscillationMessage = msg
+      tracker.latchedAt = Date.now()
       return {
         allowed: false,
         kind: "OSCILLATION",
@@ -817,17 +871,35 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
         const headline = normalizeErrorHeadline(content)
         const fp = computeActionErrorFingerprint(name, input.args, content)
         const actionKey = `${name}\0${canonicalArgsHash(input.args)}`
-        const headlineKey = `${name}\0${headline}`
+        // Bash yang gagal diawali baris `exit N` (formatBashResult). Exit code
+        // saja bukan headline yang informatif: perintah berbeda dengan exit sama
+        // tidak boleh disamakan, jadi sertakan actionKey pada kunci headline.
+        const bashExitHeadline =
+          name === "bash" &&
+          /^exit(?:\s+(?:\d+|unknown))?$/i.test(
+            (content.trimStart().split(/\r?\n/, 1)[0] ?? "").trim(),
+          )
+        const headlineKey = bashExitHeadline
+          ? `${name}\0${headline}\0${actionKey}`
+          : `${name}\0${headline}`
         // [Audit 2026-12-01] Hitung denial gate dalam jendela outcome. Sukses
         // tidak menghapus entri (justru pola interleaved yang ingin ditangkap);
         // sukses pada tool yang sama menghapus entri tool itu di bawah.
         let windowedGateCount = 0
         if (gateDenialWindowSize > 0 && isGateFailure(content)) {
-          recentGateDenials.push({ key: headlineKey, tool: name })
+          recentGateDenials.push({ key: headlineKey, tool: name, actionKey })
           if (recentGateDenials.length > gateDenialWindowSize) recentGateDenials.shift()
-          windowedGateCount = recentGateDenials.filter((entry) => entry.key === headlineKey).length
+          const matching = recentGateDenials.filter(
+            (entry) => entry.key === headlineKey && entry.tool === name,
+          )
+          windowedGateCount = matching.length
           if (windowedGateCount >= maxWindowedGateDenials) {
-            activeWindowBlock = { key: headlineKey, tool: name, count: windowedGateCount }
+            activeWindowBlock = {
+              key: headlineKey,
+              tool: name,
+              count: windowedGateCount,
+              actionKeys: new Set(matching.map((entry) => entry.actionKey)),
+            }
           }
         }
         if (fp === lastErrorFingerprint && actionKey === lastErrorActionKey) {
@@ -867,13 +939,17 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
             reason: "REPEATED_ACTION_ERROR",
             message:
               `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${repeatedErrorStreak}] ` +
-              `Identical tool call failed ${repeatedErrorStreak} times consecutively with the same error. ` +
-              `Stop repeating this command and revise your approach.`,
+              `Same call failed ${repeatedErrorStreak}x; change approach; temporary, no restart needed.`,
           }
         }
         if (headlineErrorStreak >= maxSimilarErrors) {
           if (activeHeadlineBlock === null || activeHeadlineBlock.headlineKey !== headlineKey) {
-            activeHeadlineBlock = { headlineKey, tool: name, streak: headlineErrorStreak }
+            activeHeadlineBlock = {
+              headlineKey,
+              tool: name,
+              streak: headlineErrorStreak,
+              ...(bashExitHeadline ? { actionKey } : {}),
+            }
             justifiedRetries = 0
           } else {
             activeHeadlineBlock = { ...activeHeadlineBlock, streak: headlineErrorStreak }
@@ -885,11 +961,14 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
             reason: "REPEATED_ACTION_ERROR",
             message:
               `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${headlineErrorStreak}] ` +
-              `Tool '${name}' failed ${headlineErrorStreak} times consecutively with the same error headline. ` +
-              `Inspect fresh diagnostic evidence or change your approach before retrying.`,
+              `Tool failed ${headlineErrorStreak}x with same error; change tool/approach; temporary, no restart needed.`,
           }
         }
-        if (activeWindowBlock !== null && activeWindowBlock.key === headlineKey) {
+        if (
+          activeWindowBlock !== null &&
+          activeWindowBlock.key === headlineKey &&
+          activeWindowBlock.tool === name
+        ) {
           newEvidenceAfterBlock = false
           return {
             allowed: false,
@@ -897,8 +976,7 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
             reason: "REPEATED_ACTION_ERROR",
             message:
               `[LOOP_GUARD kind=NO_PROGRESS reason=REPEATED_ACTION_ERROR count=${activeWindowBlock.count} window=${gateDenialWindowSize}] ` +
-              `Tool '${name}' failed ${activeWindowBlock.count} times within the last ${gateDenialWindowSize} tool outcomes with the same gate error. ` +
-              `Stop probing this path and change your approach.`,
+              `Same call denied ${activeWindowBlock.count}x; change args/tool; temporary, no restart needed.`,
           }
         }
         return { allowed: true }
@@ -1017,6 +1095,7 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
         tracker.history = [latest]
         tracker.visits = visits
         tracker.oscillationMessage = null
+        tracker.latchedAt = undefined
       }
       // [Fase 6A / ACE-04] Verifikasi hijau adalah kemajuan nyata: blokir
       // repeated-error tidak lagi relevan.
@@ -1043,6 +1122,11 @@ export function createNoProgressDetector(options: NoProgressOptions = {}): NoPro
       // panggilan pertama turn berikutnya.
       recentGateDenials.length = 0
       activeWindowBlock = null
+      // Blok headline error adalah sinyal dalam satu intent turn. Prompt user
+      // baru tidak boleh langsung diblokir oleh kegagalan turn sebelumnya.
+      activeHeadlineBlock = null
+      lastErrorHeadlineKey = null
+      headlineErrorStreak = 0
     },
     reset() {
       lastErrorFingerprint = null

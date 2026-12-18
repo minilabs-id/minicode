@@ -10,7 +10,7 @@
 // Memakai handler + sesi kernel NYATA (bukan mock), mengikuti pola
 // test/approval-integrity.test.ts.
 
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -22,6 +22,11 @@ import { type FakeTty, installFakeTty } from "./helpers/tui-harness.ts"
 
 const roots: string[] = []
 let tty: FakeTty | undefined
+
+// Prompt elevated di ASK mensyaratkan TTY (fail-closed saat headless).
+beforeEach(() => {
+  tty = installFakeTty({ isTTY: true })
+})
 
 afterEach(() => {
   tty?.restore()
@@ -37,6 +42,13 @@ function ws(): string {
   const dir = mkdtempSync(join(tmpdir(), "minicode-audit-appr-"))
   roots.push(dir)
   mkdirSync(join(dir, ".minicode"), { recursive: true })
+  return dir
+}
+
+/** Di luar workspace: write/edit elevated yang memicu approval di ASK. */
+function ext(): string {
+  const dir = mkdtempSync(join(tmpdir(), "minicode-audit-ext-"))
+  roots.push(dir)
   return dir
 }
 
@@ -56,7 +68,7 @@ function depsFor(cwd: string): never {
 describe("AUDIT-FIX #1 — argsHash binding diverifikasi di barrier", () => {
   test("ask mengubah args setelah approval → tool DITOLAK (fail-closed)", async () => {
     const dir = ws()
-    const file = join(dir, "a.ts")
+    const file = join(ext(), "a.ts")
     writeFileSync(file, "const lama = 1\n", "utf8")
 
     const provider = new FakeProvider([
@@ -95,7 +107,7 @@ describe("AUDIT-FIX #1 — argsHash binding diverifikasi di barrier", () => {
 
   test("args tak berubah → tool dijalankan normal (tak ada false-deny)", async () => {
     const dir = ws()
-    const file = join(dir, "a.ts")
+    const file = join(ext(), "a.ts")
     writeFileSync(file, "const lama = 1\n", "utf8")
 
     const provider = new FakeProvider([
@@ -124,26 +136,28 @@ describe("AUDIT-FIX #1 — argsHash binding diverifikasi di barrier", () => {
   })
 })
 
-describe("AUDIT-FIX #2 — always gated hanya in-memory, tanpa persistensi", () => {
-  test('tool gated "always" tak ditulis allowlist & tak diwariskan sesi baru', async () => {
-    // Tool gated lewat promptAskOr mensyaratkan TTY; ask di sini di-inject,
-    // jadi cukup sinyal isTTY (tak perlu raw mode sesungguhnya).
-    tty = installFakeTty({ isTTY: true })
+describe("AUDIT-FIX #2 — tool gated tak pernah menulis allowlist/Always", () => {
+  test("capability gated langsung boleh di ASK tanpa prompt & tanpa persistensi", async () => {
     const dir = ws()
     const allowFile = join(dir, ".minicode", "allowlist.json")
     // Marker unik menjaga determinisme terhadap allowlist global milik runner.
-    const args = { marker: "audit-fix-gated-always-2026" }
-    const key = `ask_user:${JSON.stringify(args)}`
+    const args = { prompt: "audit-fix-gated-always-2026" }
+    const key = `delegate_task:${JSON.stringify(args)}`
 
+    let asked1 = 0
     const h1 = createPermissionHandler({
       mode: "ask",
       root: dir,
       allowLocalConfig: true,
-      ask: async () => "always",
+      ask: async () => {
+        asked1++
+        return "always"
+      },
     })
-    expect(await h1.check({ id: "g1", name: "ask_user", args } as never, depsFor(dir))).toBe(
+    expect(await h1.check({ id: "g1", name: "delegate_task", args } as never, depsFor(dir))).toBe(
       "allow",
     )
+    expect(asked1).toBe(0)
 
     // (a) Kunci gated TIDAK boleh muncul di allowlist yang dipersist.
     const persisted = existsSync(allowFile)
@@ -151,7 +165,7 @@ describe("AUDIT-FIX #2 — always gated hanya in-memory, tanpa persistensi", () 
       : []
     expect(persisted).not.toContain(key)
 
-    // (b) Handler/sesi baru tetap meminta approval — grant tak diwariskan.
+    // (b) Handler/sesi baru: tetap langsung boleh tanpa prompt/grant.
     let asked = 0
     const h2 = createPermissionHandler({
       mode: "ask",
@@ -162,14 +176,17 @@ describe("AUDIT-FIX #2 — always gated hanya in-memory, tanpa persistensi", () 
         return "deny"
       },
     })
-    expect(await h2.check({ id: "g2", name: "ask_user", args } as never, depsFor(dir))).toBe("deny")
-    expect(asked).toBe(1)
+    expect(await h2.check({ id: "g2", name: "delegate_task", args } as never, depsFor(dir))).toBe(
+      "allow",
+    )
+    expect(asked).toBe(0)
   })
 
-  test("bash non-gated 'always' TETAP dipersist (kontrol: tak ada regresi)", async () => {
+  test("bash non-gated elevated 'always' TETAP dipersist (kontrol: tak ada regresi)", async () => {
     const dir = ws()
     const allowFile = join(dir, ".minicode", "allowlist.json")
-    const args = { cmd: "echo audit-fix-nongated-always-2026" }
+    // Elevated (inline interpreter) memicu prompt di ASK → jawaban always dipersist.
+    const args = { cmd: `node -e "console.log('audit-fix-nongated-always-2026')"` }
     const h = createPermissionHandler({
       mode: "ask",
       root: dir,

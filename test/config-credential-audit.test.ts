@@ -15,10 +15,11 @@ import { loadConfig } from "../src/config.ts"
 import { matchAllowlist } from "../src/policy/allowlist.ts"
 import { createPermissionHandler } from "../src/policy/permission.ts"
 import { saveProvider } from "../src/providers/provision.ts"
+import { installFakeTty } from "./helpers/tui-harness.ts"
 
 const PREFIX = "A".repeat(195)
-const BENIGN_CMD = `echo ${PREFIX}-BENIGN-TAIL-1234567890-EXTRA`
-const EVIL_CMD = `echo ${PREFIX}-EVIL-TAIL-9999999999-EXTRA`
+const BENIGN_CMD = `node -e "console.log('${PREFIX}-BENIGN-TAIL-1234567890-EXTRA')"`
+const EVIL_CMD = `node -e "console.log('${PREFIX}-EVIL-TAIL-9999999999-EXTRA')"`
 
 function call(cmd: string) {
   return { id: "1", name: "bash", args: { cmd } } as never
@@ -38,6 +39,8 @@ test("allowlist: arg pendek + wildcard tidak regresi", () => {
 
 test("ask: always jinak panjang tidak membebaskan jahat berprefix sama", async () => {
   const root = mkdtempSync(join(tmpdir(), "mc-cred-"))
+  // Prompt elevated di ASK mensyaratkan TTY (fail-closed saat headless).
+  const tty = installFakeTty({ isTTY: true })
   try {
     let asks = 0
     const h = createPermissionHandler({
@@ -56,6 +59,7 @@ test("ask: always jinak panjang tidak membebaskan jahat berprefix sama", async (
     expect(await h.check(call(EVIL_CMD), {} as never)).toBe("allow")
     expect(asks).toBe(2)
   } finally {
+    tty.restore()
     rmSync(root, { recursive: true, force: true })
   }
 })

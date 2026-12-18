@@ -49,8 +49,15 @@ export async function createRagLayer(opts: {
   allowLocalConfig?: boolean
   // false = retrieval RAG jangan menulis access_count (mode readonly/plan).
   trackAccess?: boolean
-}): Promise<{ systemExtra?: string; skills: Skill[]; memoryHits: number }> {
+}): Promise<{
+  systemExtra?: string
+  /** Katalog skill (lapisan catalog, boleh dipangkas) — pisah dari data memori. */
+  skillCatalog?: string
+  skills: Skill[]
+  memoryHits: number
+}> {
   let systemExtra: string | undefined
+  let skillCatalog: string | undefined
   let memoryHits = 0
   // P2.1: cantumkan skor + tanggal agar model bisa menimbang kesegaran memori.
   const fmtDate = (ts: number): string => {
@@ -144,8 +151,16 @@ export async function createRagLayer(opts: {
   const skills = await loadSkills(opts.cwd, { allowLocal: opts.allowLocalConfig === true })
   try {
     const skillPrompt = skillsToSystemPrompt(skills)
-    if (skillPrompt) systemExtra = (systemExtra ?? "") + skillPrompt
+    // Katalog skill TIDAK digabung ke `systemExtra` (data memori): ia lapisan
+    // `catalog` yang boleh dipangkas, sedangkan memori adalah `data`.
+    if (skillPrompt) skillCatalog = skillPrompt
+  } catch {}
+  // Katalog role sub-agent (Phase B): 1 baris per role, ikut lapisan catalog.
+  try {
+    const { loadRoles, rolesToSystemPrompt } = await import("../agents/roles.ts")
+    const rolesPrompt = rolesToSystemPrompt(await loadRoles({ cwd: opts.cwd, allowLocal: false }))
+    if (rolesPrompt) skillCatalog = (skillCatalog ?? "") + rolesPrompt
   } catch {}
 
-  return { systemExtra, skills, memoryHits }
+  return { systemExtra, ...(skillCatalog ? { skillCatalog } : {}), skills, memoryHits }
 }

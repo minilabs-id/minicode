@@ -42,6 +42,12 @@ export interface ApprovalRequestInput {
   argsHash?: string | null
   /** Identitas pemanggilan (tool call id) yang di-approve. */
   invocationId?: string | null
+  /**
+   * Hasil `canAlwaysForCall` dari policy: `false` = jangan tawarkan Always.
+   * Tak dipersist ke DB; hanya hidup di memori broker selama approval terbuka
+   * (setelah restart nilainya unknown → fail-closed).
+   */
+  canAlways?: boolean
   /** Sinyal pembatalan caller (mis. Ctrl+C/timeout); abort → settle "deny". */
   signal?: AbortSignal
 }
@@ -78,8 +84,8 @@ export function verifyApprovalBinding(
   return { ok: true }
 }
 
-function toView(row: ApprovalRow): ApprovalView {
-  return {
+function toView(row: ApprovalRow, canAlways?: boolean): ApprovalView {
+  const view: ApprovalView = {
     approvalId: row.approvalId,
     sid: row.sid,
     state: row.state,
@@ -89,6 +95,8 @@ function toView(row: ApprovalRow): ApprovalView {
     expiresAt: row.expiresAt,
     decidedAt: row.decidedAt,
   }
+  if (typeof canAlways === "boolean") view.canAlways = canAlways
+  return view
 }
 
 export interface ApprovalBrokerDeps {
@@ -107,6 +115,8 @@ export class ApprovalBroker {
   readonly #deps: ApprovalBrokerDeps
   readonly #waiters = new Map<string, Waiter>()
   readonly #alwaysIds = new Set<string>()
+  /** canAlways hasil policy per approval aktif — memori saja, bukan skema DB. */
+  readonly #canAlways = new Map<string, boolean>()
 
   constructor(deps: ApprovalBrokerDeps) {
     this.#deps = deps
@@ -151,7 +161,10 @@ export class ApprovalBroker {
         },
         this.#deps.cwd,
       )
-      view = toView(row)
+      if (typeof input.canAlways === "boolean") {
+        this.#canAlways.set(approvalId, input.canAlways)
+      }
+      view = toView(row, input.canAlways)
     } catch (e) {
       // Gagal mencatat = tak ada bukti yang bisa diaudit. Tolak, jangan lanjut
       // seolah ada yang menyetujui.
@@ -299,6 +312,7 @@ export class ApprovalBroker {
       }
     }
     this.#settleWaiter(approvalId, decision === "accept" ? "allow" : "deny")
+    this.#canAlways.delete(approvalId)
     try {
       this.#deps.onSettled?.(toView(updated))
     } catch {}
@@ -307,6 +321,7 @@ export class ApprovalBroker {
 
   /** Selesaikan waiter dengan hasil tertentu tanpa mengubah state DB. */
   #settleWaiter(approvalId: string, decision: ApprovalDecision): void {
+    this.#canAlways.delete(approvalId)
     const w = this.#waiters.get(approvalId)
     if (!w) return
     this.#waiters.delete(approvalId)
@@ -340,7 +355,9 @@ export class ApprovalBroker {
 
   list(sid: string): ApprovalView[] {
     try {
-      return listApprovals(sid, this.#deps.cwd).map(toView)
+      return listApprovals(sid, this.#deps.cwd).map((row) =>
+        toView(row, this.#canAlways.get(row.approvalId)),
+      )
     } catch {
       return []
     }
@@ -348,7 +365,9 @@ export class ApprovalBroker {
 
   listOpen(sid: string): ApprovalView[] {
     try {
-      return listOpenApprovals(sid, this.#deps.cwd).map(toView)
+      return listOpenApprovals(sid, this.#deps.cwd).map((row) =>
+        toView(row, this.#canAlways.get(row.approvalId)),
+      )
     } catch {
       return []
     }
@@ -368,6 +387,17 @@ export class ApprovalBroker {
     approvalId: string,
     now = Date.now(),
   ): { ok: true; row: ApprovalRow } | { ok: false; refusal: RefusalBody } {
+    // Otoritas policy: bila ASK asal sudah menyatakan args tak bisa dipersist
+    // (mis. >2KB) atau tool tak boleh selalu, jangan tawarkan janji palsu.
+    if (this.#canAlways.get(approvalId) === false) {
+      return {
+        ok: false,
+        refusal: {
+          code: "SCOPE_DENIED",
+          message: `approval ${approvalId} tidak mendukung allow-always`,
+        },
+      }
+    }
     this.#alwaysIds.add(approvalId)
     const r = this.decide(approvalId, "accept", now)
     if (!r.ok) this.#alwaysIds.delete(approvalId)
@@ -384,6 +414,11 @@ export class ApprovalBroker {
       n++
     }
     return n
+  }
+
+  /** Jumlah approval yang masih menunggu keputusan (gate watchdog kerja). */
+  get pendingCount(): number {
+    return this.#waiters.size
   }
 
   /** Tutup semua waiter (daemon shutdown): keputusan tak pernah = izin. */
@@ -417,10 +452,16 @@ export class ApprovalBroker {
         // [Fase 2 / LOOP-INV-08] Ikat keputusan ke argumen kanonis + id call.
         argsHash: hashArgs(call?.args ?? {}),
         invocationId: typeof call?.id === "string" && call.id !== "" ? call.id : null,
+        // Teruskan HANYA bila policy benar-benar memberi sinyal. `undefined`
+        // (pemanggil lama/direct) berarti unknown → broker tak mengikat nilai.
+        ...(typeof call?.canAlways === "boolean" ? { canAlways: call.canAlways } : {}),
         ...(sig ? { signal: sig } : {}),
       })
       if (decision !== "allow") {
-        if (approvalId) this.#alwaysIds.delete(approvalId)
+        if (approvalId) {
+          this.#alwaysIds.delete(approvalId)
+          this.#canAlways.delete(approvalId)
+        }
         return "deny"
       }
       if (approvalId && this.#alwaysIds.delete(approvalId)) return "always"

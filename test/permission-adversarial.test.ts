@@ -35,7 +35,7 @@ function check(
   const h = createPermissionHandler({
     mode,
     root,
-    ...(ask ? { ask } : {}),
+    ...(ask ? { ask, allowNonTtyAsk: true } : {}),
     allowLocalConfig: allowLocal,
   })
   return h.check({ name, args } as never, {} as never) as Promise<string>
@@ -209,15 +209,18 @@ test("allowlist bash DOKUMENTASI: npx/bun-run lolos pola = eksekusi arbitrer", a
 test("ask always: scope per tool+args, persist per-proyek, tanpa leakage", async () => {
   // Persist per-proyek = allowlist LOKAL → butuh opt-in (aturan audit #07);
   // tanpa flag, repo tak bisa memberi dirinya always (lihat
-  // test/local-config-optin.test.ts).
+  // test/local-config-optin.test.ts). Aksi elevated di ASK: bash-guard
+  // non-hard-deny + path luar root.
   const root = tmpRoot()
+  const outside = tmpRoot()
   try {
     let calls = 0
     const ask = async () => {
       calls++
       return "always" as const
     }
-    expect(await check("ask", root, "bash", { cmd: "echo hi" }, ask, true)).toBe("allow")
+    const elevatedCmd = { cmd: "rm -rf /" }
+    expect(await check("ask", root, "bash", elevatedCmd, ask, true)).toBe("allow")
     expect(calls).toBe(1)
     // Panggilan kedua sama persis: cocok allowlist tersimpan, tanpa tanya lagi.
     let asked2 = false
@@ -225,7 +228,7 @@ test("ask always: scope per tool+args, persist per-proyek, tanpa leakage", async
       asked2 = true
       return "deny" as const
     }
-    expect(await check("ask", root, "bash", { cmd: "echo hi" }, ask2, true)).toBe("allow")
+    expect(await check("ask", root, "bash", elevatedCmd, ask2, true)).toBe("allow")
     expect(asked2).toBe(false)
     // Arg BERBEDA tidak ikut lolos (scope = name + full arg, bukan "*").
     let asked3 = false
@@ -233,14 +236,17 @@ test("ask always: scope per tool+args, persist per-proyek, tanpa leakage", async
       asked3 = true
       return "deny" as const
     }
-    expect(await check("ask", root, "bash", { cmd: "echo lain" }, ask3, true)).toBe("deny")
+    expect(await check("ask", root, "bash", { cmd: "rm -rf .." }, ask3, true)).toBe("deny")
     expect(asked3).toBe(true)
-    // Tool BERBEDA tidak ikut lolos.
-    expect(await check("ask", root, "write_file", { path: "a", content: "x" }, ask2, true)).toBe(
-      "deny",
-    )
+    // Path luar BERBEDA (elevated) tidak ikut grant bash, tetap ditanya.
+    const outsidePath = join(outside, "a.txt")
+    expect(
+      await check("ask", root, "write_file", { path: outsidePath, content: "x" }, ask2, true),
+    ).toBe("deny")
+    expect(asked2).toBe(true)
   } finally {
     rmSync(root, { recursive: true, force: true })
+    rmSync(outside, { recursive: true, force: true })
   }
 })
 
@@ -411,22 +417,26 @@ test("web_search sinyal aborted menolak sebelum network", async () => {
 
 // ── jail argumen per-tool: git paths, lsp file, bash cwd ──
 
-test("jail argumen: git paths, lsp file, bash cwd di luar root ditolak", async () => {
+test("jail argumen: profil legacy tetap jail; AUTO modern full-access", async () => {
   const root = tmpRoot()
   try {
+    // AUTO modern: path/cwd luar adalah elevated yang langsung boleh.
     expect(await check("auto", root, "git_commit", { message: "m", paths: ["/etc/passwd"] })).toBe(
-      "deny",
+      "allow",
     )
-    // git_commit authorized di AUTO → allow (otonomi penuh, tanpa gate approval).
-    // Path di luar root tetap dijail (baris di atas). Ini membuktikan dua
-    // gerbang independen: jail (deny) vs authorization (allow di AUTO).
     const allowAsk = async () => "allow" as const
     expect(
       await check("auto", root, "git_commit", { message: "m", paths: ["a.txt"] }, allowAsk),
     ).toBe("allow")
-    expect(await check("auto", root, "lsp_definition", { path: "/etc/passwd" })).toBe("deny")
-    expect(await check("auto", root, "bash", { cmd: "echo hi", cwd: "/.." })).toBe("deny")
-    expect(await check("auto", root, "glob", { pattern: "*.ts", cwd: "/.." })).toBe("deny")
+    expect(await check("auto", root, "lsp_definition", { path: "/etc/passwd" })).toBe("allow")
+    expect(await check("auto", root, "bash", { cmd: "echo hi", cwd: "/.." })).toBe("allow")
+    expect(await check("auto", root, "glob", { pattern: "*.ts", cwd: "/.." })).toBe("allow")
+    // Profil legacy (allowlist/plan) tetap menjail argumen di luar root.
+    for (const mode of ["allowlist", "plan"] as const) {
+      expect(await check(mode, root, "lsp_definition", { path: "/etc/passwd" })).toBe("deny")
+      expect(await check(mode, root, "bash", { cmd: "echo hi", cwd: "/.." })).toBe("deny")
+      expect(await check(mode, root, "glob", { pattern: "*.ts", cwd: "/.." })).toBe("deny")
+    }
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

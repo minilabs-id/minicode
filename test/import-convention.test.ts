@@ -12,7 +12,7 @@
 // Test ini menjaga keduanya, plus memastikan tak ada sisa spesifier lama.
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -22,10 +22,15 @@ const repoRoot = process.cwd()
 function trackedFiles(pattern: RegExp): string[] {
   const r = spawnSync("git", ["ls-files"], { cwd: repoRoot, encoding: "utf8", timeout: 30_000 })
   if (r.status !== 0) return []
-  return r.stdout
-    .split("\n")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0 && pattern.test(s) && !s.startsWith("vendor/"))
+  return (
+    r.stdout
+      .split("\n")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && pattern.test(s) && !s.startsWith("vendor/"))
+      // Berkas yang sudah dihapus di working tree tetapi masih tercatat di index
+      // tidak punya isi untuk dipindai — lewati, bukan crash ENOENT.
+      .filter((s) => existsSync(join(repoRoot, s)))
+  )
 }
 
 const tsFiles = trackedFiles(/\.ts$/)

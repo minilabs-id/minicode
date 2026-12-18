@@ -44,7 +44,10 @@ import {
   messageHead,
   presentationHead,
   readWriterEpoch,
+  setSessionFlags,
+  setSessionTitle,
 } from "./persistence.ts"
+import { deriveFallbackSessionTitle } from "./title.ts"
 
 export interface UserTurn {
   ordinal: number
@@ -85,6 +88,8 @@ export interface RewindResult {
   branchId: string
   restoredFiles: string[]
   checkpointTurn: number | null
+  /** true bila prefix turn sudah dipadatkan/dipangkas → cabang direkonstruksi. */
+  reconstructed?: boolean
 }
 
 function directory(cwd: string): string {
@@ -92,6 +97,17 @@ function directory(cwd: string): string {
 }
 function recordPath(id: string, cwd: string): string {
   return join(directory(cwd), `${sanitizeSessionPart(id)}.json`)
+}
+
+function firstUserPromptFromMessages(messages: readonly unknown[]): string {
+  for (const message of messages) {
+    if (!message || typeof message !== "object") continue
+    const m = message as { role?: unknown; content?: unknown }
+    if (m.role === "user" && typeof m.content === "string" && m.content.trim()) {
+      return m.content.trim()
+    }
+  }
+  return ""
 }
 
 export function listUserTurns(
@@ -549,9 +565,15 @@ async function rollbackPending(pending: PendingOperation, cwd: string): Promise<
     direction === "undo" ? record.sourceSessionId : record.branchSessionId,
     cwd,
   )
-  await rm(join(directory(cwd), "pending.json"), { force: true })
-  if (direction === "undo" && loadSession(record.branchSessionId, cwd))
-    await deleteSession(record.branchSessionId, cwd)
+  if (direction === "undo") {
+    setSessionFlags(record.sourceSessionId, { archived: false }, cwd)
+    await rm(join(directory(cwd), "pending.json"), { force: true })
+    if (loadSession(record.branchSessionId, cwd)) await deleteSession(record.branchSessionId, cwd)
+  } else {
+    setSessionFlags(record.sourceSessionId, { archived: true }, cwd)
+    setSessionFlags(record.branchSessionId, { archived: false }, cwd)
+    await rm(join(directory(cwd), "pending.json"), { force: true })
+  }
 }
 
 export async function recoverRewindWorkspace(
@@ -706,6 +728,15 @@ export async function rewindToTurn(opts: {
           ? { beforeEventSeq: target.eventSeq, beforeTurnTs: target.ts }
           : { beforeTurnId: target.turnId }),
       })
+      // Cabang rewind adalah kelanjutan sesi yang sama bagi user: warisi judul
+      // sumber (atau fallback stabil dari prompt pertama) lalu kunci sebagai
+      // "inherited" agar auto-title tidak menamai ulang cabang.
+      const inheritedTitle =
+        (typeof source.title === "string" && source.title.trim()) ||
+        deriveFallbackSessionTitle(firstUserPromptFromMessages(source.messages))
+      if (inheritedTitle) {
+        setSessionTitle(branchId, inheritedTitle, cwd, { source: "inherited" })
+      }
       const previous = await loadCheckpointManifest(sourceSessionId, cwd)
       const ids = new Set(
         listSessionTurns(sourceSessionId, cwd)
@@ -739,8 +770,16 @@ export async function rewindToTurn(opts: {
       record.state = "applied"
       await atomicWriteText(recordPath(branchId, cwd), JSON.stringify(record))
       await writeActive(sourceSessionId, branchId, cwd)
+      // Sumber tetap utuh untuk /redo tetapi diarsipkan agar daftar sesi tidak
+      // menampilkan dua entri kembar setelah undo.
+      setSessionFlags(sourceSessionId, { archived: true }, cwd)
       await rm(join(directory(cwd), "pending.json"))
-      return { branchId, restoredFiles, checkpointTurn: files.checkpointTurn }
+      return {
+        branchId,
+        restoredFiles,
+        checkpointTurn: files.checkpointTurn,
+        ...(prunedOrMissing ? { reconstructed: true } : {}),
+      }
     } catch (error) {
       try {
         await rollbackPending(pending, cwd)
@@ -847,6 +886,10 @@ export async function restoreRewindTarget(record: RewindRecord, cwd: string): Pr
       await writeActive(record.sourceSessionId, record.sourceSessionId, cwd)
       record.state = "redone"
       await atomicWriteText(recordPath(record.branchSessionId, cwd), JSON.stringify(record))
+      // Redo mengembalikan sesi sumber sebagai sesi aktif; cabang diarsipkan agar
+      // daftar sesi tetap satu entri yang sama.
+      setSessionFlags(record.sourceSessionId, { archived: false }, cwd)
+      setSessionFlags(record.branchSessionId, { archived: true }, cwd)
       await rm(join(directory(cwd), "pending.json"))
       return paths
     } catch (error) {

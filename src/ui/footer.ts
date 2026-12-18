@@ -20,6 +20,9 @@ export interface FooterStatus {
   strictBash?: boolean
   /** WorkMode aktif sesi; identitas internal EXECUTE ditampilkan sebagai Build. */
   workMode?: string
+  /** Label lokal opsional (dari i18n pemanggil); fallback ke label bawaan. */
+  workModeLabel?: string
+  permissionLabel?: string
   model: string
   cwd: string
   /** Jumlah konteks polos (mis. "14.2k"). Kosong = tak ditampilkan. */
@@ -79,7 +82,9 @@ function titleCaseMode(value: string, fallback: string): string {
     })
 }
 
-function workModeValue(workMode?: string): string {
+function workModeValue(workMode?: string, label?: string): string {
+  const custom = typeof label === "string" ? sanitizeAnsiLine(label).trim() : ""
+  if (custom) return custom
   const normalized = (workMode || "DISCUSS").toUpperCase()
   if (normalized === "EXECUTE" || normalized === "BUILD") return "Build"
   if (normalized === "DISCUSS") return "Discuss"
@@ -90,8 +95,12 @@ type ModeLabelStyle = "full" | "compact" | "value"
 
 /** Work Mode memakai warna semantik; label menyusut bertahap agar model/CWD
  * bertahan lebih lama (tangga kompaksi UCLI-9): full → compact → value. */
-export function paintWorkMode(workMode?: string, style: ModeLabelStyle = "full"): string {
-  const full = workModeValue(workMode)
+export function paintWorkMode(
+  workMode?: string,
+  style: ModeLabelStyle = "full",
+  label?: string,
+): string {
+  const full = workModeValue(workMode, label)
   const value =
     style === "value"
       ? full === "Discuss"
@@ -104,7 +113,7 @@ export function paintWorkMode(workMode?: string, style: ModeLabelStyle = "full")
           ? "Disc"
           : full === "Build"
             ? "Bld"
-            : full
+            : full.slice(0, 4)
         : full
   const normalized = sanitizeAnsiLine(workMode || "DISCUSS").toUpperCase()
   const labelWidth = displayWidth(sanitizeAnsiLine(value))
@@ -117,9 +126,22 @@ export function paintWorkMode(workMode?: string, style: ModeLabelStyle = "full")
 /** Permission Mode selalu cyan agar terpisah dari Work Mode. `unrestricted`:
  * label disembunyikan — cukup titik terbuka ○ (lihat paintBashStrict).
  * Gaya compact/value ikut menyingkat label pada terminal sempit. */
-export function paintPermissionMode(mode: string, style: ModeLabelStyle = "full"): string {
-  if (mode === "unrestricted") return ""
-  const full = titleCaseMode(mode, "Auto")
+export function paintPermissionMode(
+  mode: string,
+  style: ModeLabelStyle = "full",
+  label?: string,
+): string {
+  const clean = sanitizeAnsiLine(mode).toLowerCase()
+  const custom = typeof label === "string" ? sanitizeAnsiLine(label).trim() : ""
+  // unrestricted TIDAK dikosongkan labelnya: status keamanan harus terbaca
+  // walau warna/glif hilang (NO_COLOR). Label default "Unrestricted" merah.
+  if (clean === "unrestricted") {
+    const full = custom || "Unrestricted"
+    const value =
+      style === "value" ? full.slice(0, 2) : style === "compact" ? full.slice(0, 3) : full
+    return c.red(value)
+  }
+  const full = custom || titleCaseMode(mode, "Auto")
   const value =
     style === "value"
       ? full === "Ask"
@@ -202,7 +224,19 @@ export function shortenPath(p: string, maxSegments = 2): string {
  * berubah. Satu entri cukup: perubahan beruntun (mis. timer busy) memang selalu
  * miss, dan entri lama tak berguna lagi.
  */
-let footerCache: { key: string; line: string } | null = null
+export interface FooterWorkModeRegion {
+  /** Offset kolom display (0-based) awal label WorkMode di dalam baris footer. */
+  start: number
+  /** Lebar display label WorkMode (termasuk padding kolom tetap). */
+  width: number
+}
+
+export interface FooterRender {
+  line: string
+  workMode: FooterWorkModeRegion | null
+}
+
+let footerCache: { key: string; line: string; workMode: FooterWorkModeRegion | null } | null = null
 
 function footerCacheKey(s: FooterStatus, cols: number): string {
   // JSON.stringify = pemisah tak ambigu; nilai model/cwd bisa memuat karakter
@@ -238,18 +272,32 @@ function footerCacheKey(s: FooterStatus, cols: number): string {
  * Non-TTY/dimati diputuskan pemanggil (mekanisme), bukan di sini.
  */
 export function renderFooter(s: FooterStatus, columns: number): string[] {
+  return [renderFooterWithRegions(s, columns).line]
+}
+
+/** Seperti renderFooter(), tetapi juga mengembalikan offset label WorkMode untuk hit-test mouse. */
+export function renderFooterWithRegions(s: FooterStatus, columns: number): FooterRender {
   const cols = Math.max(10, Math.floor(columns) || 80)
   const key = footerCacheKey(s, cols)
   const cached = footerCache
-  // Kembalikan array BARU tiap panggilan: pemanggil bebas memutasi hasilnya
-  // tanpa merusak cache.
-  if (cached && cached.key === key) return [cached.line]
-  const line = buildFooterLine(s, cols)
-  footerCache = { key, line }
-  return [line]
+  if (cached && cached.key === key)
+    return { line: cached.line, workMode: cached.workMode ? { ...cached.workMode } : null }
+  const built = buildFooterLine(s, cols)
+  footerCache = { key, line: built.line, workMode: built.workMode }
+  // Objek baru tiap panggilan supaya pemanggil tak bisa merusak cache.
+  return { line: built.line, workMode: built.workMode ? { ...built.workMode } : null }
 }
 
-function buildFooterLine(s: FooterStatus, cols: number): string {
+function buildFooterLine(s: FooterStatus, cols: number): FooterRender {
+  const finish = (line: string, start: number, width: number): FooterRender => {
+    const limit = displayWidth(line)
+    const clampedStart = Math.max(0, Math.min(start, limit))
+    const clampedWidth = Math.max(0, Math.min(width, limit - clampedStart))
+    return {
+      line,
+      workMode: clampedWidth > 0 ? { start: clampedStart, width: clampedWidth } : null,
+    }
+  }
   const spark = sparkGlyph(s.sparkFrame ?? 0)
   const badge =
     s.backgroundJobs != null && s.backgroundJobs >= 1
@@ -260,6 +308,7 @@ function buildFooterLine(s: FooterStatus, cols: number): string {
     ? `${paintTimer(timerText, s.timerActive === true, s.timerHighlight)}  `
     : ""
   const lead = `${spark}  ${badge}${timer}`
+  const leadWidth = displayWidth(lead)
   const fieldGap = "  "
   // Satu-baris: cwd/model bisa berisi newline (nama dir) — sanitizeAnsiLine
   // agar \n tak memecah frame lengket ke scrollback (displayWidth menghitung
@@ -280,7 +329,7 @@ function buildFooterLine(s: FooterStatus, cols: number): string {
     ...[ctx, metrics].filter(Boolean).map((part) => c.gray(part)),
   ]
   const leftWithCwdFor = (style: ModeLabelStyle): string[] => {
-    const work = paintWorkMode(s.workMode, style)
+    const work = paintWorkMode(s.workMode, style, s.workModeLabel)
     return [
       `${lead}${work}${fieldGap}${model}${fieldGap}${cwdTxt}`,
       ...(shortCwdTxt !== cwdTxt
@@ -289,16 +338,16 @@ function buildFooterLine(s: FooterStatus, cols: number): string {
     ]
   }
   const leftWithoutCwdFor = (style: ModeLabelStyle): string[] => {
-    const work = paintWorkMode(s.workMode, style)
+    const work = paintWorkMode(s.workMode, style, s.workModeLabel)
     return [`${lead}${work}${fieldGap}${model}`]
   }
   const leftModeOnlyFor = (style: ModeLabelStyle): string => {
-    return `${lead}${paintWorkMode(s.workMode, style)}`
+    return `${lead}${paintWorkMode(s.workMode, style, s.workModeLabel)}`
   }
   const rightFor = (style: ModeLabelStyle): string =>
     [
       ...contextParts,
-      paintPermissionMode(s.mode, style),
+      paintPermissionMode(s.mode, style, s.permissionLabel),
       paintBashStrict(s.strictBash, s.mode === "unrestricted"),
     ]
       .filter(Boolean)
@@ -339,7 +388,12 @@ function buildFooterLine(s: FooterStatus, cols: number): string {
       for (const [workStyle, permissionStyle] of pairGroup) {
         for (const left of leftCandidates(workStyle)) {
           const line = align(left, rightFor(permissionStyle))
-          if (line && displayWidth(line) <= target) return line
+          if (line && displayWidth(line) <= target)
+            return finish(
+              line,
+              leadWidth,
+              displayWidth(paintWorkMode(s.workMode, workStyle, s.workModeLabel)),
+            )
         }
       }
     }
@@ -347,20 +401,27 @@ function buildFooterLine(s: FooterStatus, cols: number): string {
   for (const pairGroup of labelPairGroups) {
     for (const [workStyle, permissionStyle] of pairGroup) {
       const line = align(leftModeOnlyFor(workStyle), rightFor(permissionStyle))
-      if (line && displayWidth(line) <= target) return line
+      if (line && displayWidth(line) <= target)
+        return finish(
+          line,
+          leadWidth,
+          displayWidth(paintWorkMode(s.workMode, workStyle, s.workModeLabel)),
+        )
     }
   }
 
   // Terminal sangat sempit: pertahankan spark dan dua nilai mode, hilangkan
   // timer/model/CWD/label sebelum status operasional & konteks (U3).
-  const workValue = paintWorkMode(s.workMode, "value")
-  const permissionValue = paintPermissionMode(s.mode, "value")
+  const workValue = paintWorkMode(s.workMode, "value", s.workModeLabel)
+  const permissionValue = paintPermissionMode(s.mode, "value", s.permissionLabel)
   const strictValue = paintBashStrict(s.strictBash, s.mode === "unrestricted")
   const shortWorkValue = workValue.trimEnd()
   const rightTail = [permissionValue, strictValue].filter(Boolean).join(" ")
   const modeOnly = rightTail
     ? `${spark} ${shortWorkValue} ${rightTail}`
     : `${spark} ${shortWorkValue}`
+  const narrowWorkStart = displayWidth(spark) + 1
+  const narrowWorkWidth = displayWidth(shortWorkValue)
   if (extraParts.length > 0 || ctx || metrics) {
     const budget =
       target -
@@ -387,10 +448,15 @@ function buildFooterLine(s: FooterStatus, cols: number): string {
       if (picked.length > 0) {
         const mid = picked.join(" ")
         const withMid = `${spark} ${shortWorkValue} ${mid}${rightTail ? ` ${rightTail}` : ""}`
-        if (displayWidth(withMid) <= target) return withMid
+        if (displayWidth(withMid) <= target)
+          return finish(withMid, narrowWorkStart, narrowWorkWidth)
       }
     }
   }
-  if (displayWidth(modeOnly) <= target) return modeOnly
-  return truncateToWidth(modeOnly, target, glyphs.ellipsis)
+  if (displayWidth(modeOnly) <= target) return finish(modeOnly, narrowWorkStart, narrowWorkWidth)
+  return finish(
+    truncateToWidth(modeOnly, target, glyphs.ellipsis),
+    narrowWorkStart,
+    narrowWorkWidth,
+  )
 }

@@ -21,10 +21,14 @@ const readPersistenceBundle = (): string =>
 function tracked(pattern: RegExp): string[] {
   const r = spawnSync("git", ["ls-files"], { cwd: repoRoot, encoding: "utf8", timeout: 30_000 })
   if (r.status !== 0) return []
-  return r.stdout
-    .split("\n")
-    .map((s) => s.trim())
-    .filter((s) => pattern.test(s))
+  return (
+    r.stdout
+      .split("\n")
+      .map((s) => s.trim())
+      .filter((s) => pattern.test(s))
+      // Berkas yang sudah dihapus di working tree (masih di index) dilewati.
+      .filter((s) => existsSync(join(repoRoot, s)))
+  )
 }
 
 function specsOf(src: string): string[] {

@@ -31,6 +31,7 @@ export interface InteractiveActions {
   listAllSessions(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   sessionHistory(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   sessionContext?(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
+  sessionMcpStatus?(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   manageSession?(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   submitTurn(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
   steerTurn(args: Record<string, unknown>): Promise<InteractiveHandlerResult>
@@ -125,6 +126,19 @@ export async function dispatchInteractive(
   if (op === "ask.list") {
     return { ok: true, result: deps.asks.listOpen(sid) }
   }
+  // Satu op untuk merekonsiliasi dialog tertunda setelah RPC keputusan gagal
+  // atau setelah desktop reconnect: event approval/ask bersifat ephemeral,
+  // jadi snapshot ulang inilah jalur pemulihan yang deterministik.
+  if (op === "runtime.pending") {
+    if (!sid) return refuse("PROTOCOL_ERROR", "args.sid wajib diisi")
+    return {
+      ok: true,
+      result: {
+        approvals: deps.approvals.listOpen(sid),
+        asks: deps.asks.listOpen(sid),
+      },
+    }
+  }
   if (op === "ask.answer") {
     const askId = typeof args.askId === "string" ? args.askId : ""
     if (!askId) return refuse("PROTOCOL_ERROR", "args.askId wajib diisi")
@@ -166,6 +180,11 @@ export async function dispatchInteractive(
       outcome = deps.actions.sessionContext
         ? toOutcome(await deps.actions.sessionContext(args))
         : refuse("PROTOCOL_ERROR", "host belum mendukung session.context")
+      break
+    case "session.mcpStatus":
+      outcome = deps.actions.sessionMcpStatus
+        ? toOutcome(await deps.actions.sessionMcpStatus(args))
+        : refuse("PROTOCOL_ERROR", "host belum mendukung session.mcpStatus")
       break
     case "session.manage":
       outcome = deps.actions.manageSession

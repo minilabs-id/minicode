@@ -18,12 +18,27 @@ ketiganya.
 ```bash
 bun bench/runner.ts --fake --runs 2 --out bench/results.json   # asap, CI-safe
 bun bench/runner.ts --provider <id> --model <provider::model> --runs 2 --max-steps 50 --timeout 600000 --out bench/results.json
+bun bench/runner.ts --provider <id> --model <provider::model> --runs 2 --only fix-bug,write-test --out bench/results.json   # subset murah (nightly)
+bun bench/runner.ts --provider <id> --model <provider::model> --runs 2 --suite planning --out bench/results.json             # planning/paralel/stagnasi
 bun bench/eval-gate.ts --results bench/results.json --min-rate 1 --max-median-tokens 0 --observe-tokens   # observasi: token tak menggagalkan
 bun bench/eval-gate.ts --results bench/results.json --min-rate 1 --max-median-tokens <N>                  # penegakan: setelah ambang dikunci
+bun bench/eval-gate.ts --results bench/results.json --baseline bench/baseline.json --max-rate-drop 0.1 --min-runs 2   # regresi berpasangan
 ```
 
-Aturan: ambang token (`maxMedianTokens` per tugas) dikunci SETELAH 2–3 run
-observasi stabil — tidak sebelumnya. Angka n=1 tidak dikutip sebagai peringkat.
+Aturan kutip: ambang token (`maxMedianTokens` per tugas) dikunci SETELAH 2–3 run
+observasi stabil — tidak sebelumnya. Angka n=1 tidak dikutip sebagai peringkat;
+`--runs 2` berarti "lolos = semua run lolos" (rate = p²), dan gate regresi
+menolak artifact dengan `runsPerTask < 2`.
+
+## Protokol & perbandingan
+
+Artifact `results.json` menyimpan blok `protocol`
+(`bench/protocol.ts`): `harnessSha`, `model`, `provider`, `maxSteps`,
+`timeoutMs`, `runsPerTask`, `tasksHash`, `tasksCount`, `fake`, `startedAt`.
+Dua artifact hanya boleh dibandingkan bila `tasksHash` + `model` sama dan
+keduanya bukan `--fake`; `bench/eval-gate.ts --baseline` menolak kombinasi lain
+sebelum menghitung regresi. `medianCostUsd` = null bila model tak punya harga
+(bukan 0), dan `median()` kini rata-rata dua nilai tengah untuk n genap.
 
 ## Tugas beku (13)
 

@@ -28,14 +28,16 @@ below. Narration and model answers still use the user's language (`/lang`).
 | `/provider [sync]` | Manage providers: popup — add (`a`, direct Base URL/API key/scope form), delete (`d`, states how many models are lost), edit (`e`). `sync` refreshes the model list of every provider (only says restart when there really are new models) |
 | `/model [search]` | Popup of all `provider::model` (argument = initial filter; type inside to search live, Ctrl+U clears, Esc leaves the filter). Del = delete (confirm). Enter = select + set thinking effort (`default/low/medium/high`, stored on the provider, applies to the next session; Esc = cancel entirely). Non-default effort shows a `[low\|medium\|high]` badge |
 | `/context [value]` | Table of the effective context window per model plus where each value came from (`manual`/`endpoint`/`catalog`/`models.dev`/`flag`/`safe default`). With an argument: set it for the active model (`128k`, `1m`, `1024x1024`, `auto`) — effective on the next turn. Details in [Configuration](config.md) |
-| `/undo [n\|list]` | Undo conversation **and** files back to before turn `n` (no argument: newest-first picker; `last`: the last turn). `Esc Esc` with an empty composer opens the picker. The original session stays intact; the target prompt opens as a draft in the branch session. `list` shows turn numbers. In DISCUSS, undo that touches files is refused; conversation-only undo remains allowed |
-| `/redo` | Return to the source session after `/undo` and restore the workspace to its pre-undo state; refused if a new turn already exists in the branch |
-| `/sessions [id\|history\|branches]` | With no argument = resume picker popup; `<id>` = resume directly; `history` = the last 20 prompt entries; `branches` = undo branch list |
+| `/undo [n\|list]` | Undo conversation **and** files back to before turn `n` (no argument: newest-first picker; `last`: the last turn). The original session stays intact but is archived automatically so it is not shown twice; the branch inherits the source title and the target prompt opens as a draft in the branch session. `list` shows turn numbers. In DISCUSS, undo that touches files is refused; conversation-only undo remains allowed. If the target turns were already compacted/pruned, the branch is reconstructed from the stored prefix and the UI shows a warning |
+| `/redo` | Return to the source session as the active session after `/undo` (the branch is archived) and restore the workspace to its pre-undo state; refused if a new turn already exists in the branch |
+| `/sessions [id\|history\|branches\|archived\|all]` | With no argument = resume picker popup; `<id>` = resume directly; `history` = the last 20 prompt entries; `branches` = undo branch list; `archived` = list archived sessions only; `all` = include archived sessions |
 | `/logs` | View active session runtime & turn error logs in a popup |
+| `/mcp` | Connection status of configured MCP servers (connected + tool count, failed + reason, or not connected yet) — explains why an MCP tool is missing |
 | `/status` | Runtime + **cumulative session** usage & cost |
-| `/mode [discuss\|build\|auto\|ask]` | With no argument = two-axis popup: WorkMode (`discuss`/`build`) + PermissionMode (`auto`/`ask`). WorkMode bounds how the agent works: `DISCUSS` is read-only investigation/planning, `BUILD` adds no ceiling (internal identity `EXECUTE`). An invalid value is rejected and the active mode is unchanged. Tab/Shift+Tab remain quick shortcuts. |
+| `/mode [discuss\|build\|auto\|ask]` | With no argument = two-axis popup: WorkMode (`discuss`/`build`) + PermissionMode (`ask` default / `auto`). WorkMode bounds how the agent works: `DISCUSS` is read-only investigation/planning + jail, `BUILD` adds no ceiling (internal identity `EXECUTE`). `AUTO`/`ASK` run on the full-access base: `ASK` asks only for elevated actions (outside paths/extra roots, bash-guard/allowlist, browser install); `AUTO` is autonomous; sensitive/hooks/critical-state/`code_run`-without-sandbox hard denies remain. An invalid value is rejected and the active mode is unchanged. Tab/Shift+Tab remain quick shortcuts. |
 | `/lang [en\|id]` | UI language; with no argument it shows the active one |
 | `/init` | Create `AGENTS.md` for this project |
+| `/shell` | Open an interactive shell (PTY handoff); returns to the TUI on exit. Requires an interactive TTY (non-TTY is rejected) |
 | `/copy [n]` | Copy the last `n` turns (default `1`, maximum `10`) via OSC 52 |
 | `/clear` | Clear the transcript (the viewport goes empty) |
 | `/view [thinking]` | Only `thinking` is accepted (shows/hides the `+ thinking` marker in the chat); with no argument = a single-action picker. The old `compact`/`minimize`/`fold`/`expand` actions are **rejected** — full reasoning stays in the journal, not in a sidebar pane |
@@ -45,7 +47,7 @@ below. Narration and model answers still use the user's language (`/lang`).
 
 Aliases (work, not advertised in `/help`): `/models` -> `/model`, `/providers` -> `/provider`, `/usage` & `/cost` -> `/status`, `/resume [id]` -> `/sessions [id]`, `/quit`. The old names `/sync`, `/work-mode`, `/history`, `/compact`, `/thinking`, `/expand`, `/minimize`, and `/fold` are retired (no alias) — `/help` and did-you-mean point to their replacements.
 
-Hidden commands (deliberately absent from `/help`/the dropdown, per session): `/unrestric` — the out-of-workspace jail + bash-guard + allowlist bridge is opened, narrow git credentials are forwarded, but sensitive files (`.env`/`auth.json`/daemon credentials) and `.minicode/hooks/**` remain denied — `.minicode/` state itself is writable since 2026-11-23; the gate is operator trust (toggle; the footer shows a red `o`). Details in [Security](security.md).
+Hidden commands (compatibility alias, deliberately absent from `/help`/the dropdown): `/unrestric [on|off]` is **no longer a special mode** — the full-access base is already the ASK/AUTO baseline. `on` selects `AUTO` (elevated actions run directly), `off` selects `ASK` (elevated actions ask approval); no argument means `on`. Sensitive/hooks/critical-state/`code_run`-without-sandbox hard denies still apply in both modes. Details in [Policy & Sandbox](policy-sandbox.md#full-access-in-askauto-and-additional-workspace-roots).
 
 Did-you-mean: the typo `/sessoons` yields `Did you mean /sessions?` (distance <= 2).
 
@@ -55,7 +57,7 @@ Did-you-mean: the typo `/sessoons` yields `Did you mean /sessions?` (distance <=
 |---|---|
 | `enter` | Send the prompt (in a picker/form: select/save; empty = cancel in a picker) |
 | `tab` | Toggle WorkMode (`DISCUSS` ↔ `BUILD`); the legacy `PLAN` value normalises to `DISCUSS` |
-| `shift+tab` | Toggle PermissionMode (`AUTO` <-> `ASK`) |
+| `shift+tab` | Toggle PermissionMode (`ASK` default <-> `AUTO`) |
 | `Up` / `Down` | Prompt history, or item navigation in a picker/manager/form. In a long/multiline draft: move between visual rows using `composerWidth()` (sliding window, correct at terminals ≥120 columns), then to history at the first/last row |
 | `pgup` / `pgdn` | Scroll the chat one page; with `shift`: half a page (in pickers/managers: scroll the list) |
 | `alt+pgup` / `alt+pgdn` | Removed in v0.34 (used to scroll two sidebar panes); unbound |
@@ -70,8 +72,12 @@ Did-you-mean: the typo `/sessoons` yields `Did you mean /sessions?` (distance <=
 | `ctrl+j` / `ctrl+enter` | New line (multiline; Enter still submits) |
 | `ctrl+w` | Delete one word before the cursor |
 | `ctrl+u` | Clear the line (in a filter: clear the query) |
+| `ctrl+z` | Undo draft edits |
+| `ctrl+y` | Yank: paste back the last killed text |
+| `shift+left` / `shift+right` | Extend the composer text selection |
+| `shift+home` / `shift+end` | Extend selection to line start/end |
 | `ctrl+o` | Removed in v0.34 (used to open the sidebar Live detail modal); unbound |
-| `esc` | Close a dropdown/picker; two-stage in a form (press 1 clears the field, press 2 cancels); while busy = cancel the turn; idle with an empty composer: two Esc within 500 ms opens the `/undo` picker |
+| `esc` | Close a dropdown/picker or clear the active selection; two-stage in a form (press 1 clears the field, press 2 cancels); while busy = cancel the turn (a second Esc within 1.5 s after a stalled abort quits); with a draft, a second Esc within 1 s saves it to history and clears the composer (restorable with Ctrl+Z); on an empty prompt it is a no-op |
 | `ctrl+c` | Copy the selection (TUI), **including while a drag is still active** — the drag is finalised into a selection first (not a no-op/abort, since v0.37); with no selection it is a no-op. Abort a turn with `Esc` (double `Esc` within 1.5 s, or `Ctrl+D` on an empty line, when the abort stalls) |
 | `paste` (multiline) | Bracketed paste is on since v0.37: `?2004h` on entry, `?2004l` on exit — in the TUI, `askLine`/`askSecret`, and the output window. The sequences are written **outside the frame** (I1: one `write` per frame still holds). A CR inside a paste is read as a draft newline, **not a submit** — no stacked submissions |
 | `ctrl+d` | Quit on an empty line; while busy on an empty line = abort the turn then quit |

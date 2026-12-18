@@ -121,7 +121,17 @@ export function classifyToolOutcome(name: string, content: unknown, isError: boo
   if (name === "grep" && /^no matches for\b/i.test(text)) {
     return { status: "empty", code: "no_match" }
   }
-  if (name === "grep" && /\b(?:timed out|timeout)\b/i.test(text)) {
+  // JANGAN memindai seluruh teks hasil grep: baris hasil yang kebetulan memuat
+  // kata "timeout"/"timed out" (sangat umum di repo ini) dulu membuat hasil
+  // SUKSES ditandai isError=true — dan itu memicu streak NO_PROGRESS palsu.
+  // Hanya penanda timeout milik tool yang dihitung:
+  //   - match parsial: "… [truncated: ripgrep timeout <ms>ms]" di awal baris
+  //   - nol match:     "ripgrep timed out after <ms>ms ..."
+  if (
+    name === "grep" &&
+    (/(?:^|\n)… \[truncated: ripgrep timeout \d+ms\]/.test(text) ||
+      /^ripgrep timed out after \d+ms/i.test(text))
+  ) {
     return { status: "failure", code: "search_timeout" }
   }
   if (name === "glob" && /^no files match\b/i.test(text)) {

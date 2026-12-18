@@ -65,7 +65,7 @@ export type ContextWindowSource =
 export interface ProviderEntry {
   id: string
   baseUrl: string
-  /** API key. Kosong bila provider memakai OAuth (`auth: "oauth"`). */
+  /** API key. Wajib: provider tanpa kunci tidak dibangun saat runtime. */
   apiKey: string
   models: string[]
   /** Context window tokens by exact model id; `*` is a provider-wide fallback.
@@ -92,11 +92,6 @@ export interface ProviderEntry {
   reasoningEffort?: "low" | "medium" | "high"
   /** Override reasoning effort per model; nilai lama `reasoningEffort` menjadi fallback. */
   reasoningEfforts?: Record<string, "low" | "medium" | "high">
-  /**
-   * Sumber kredensial. `oauth` = ambil access token dari `~/.minicode/auth.json`
-   * saat runtime, jangan simpan di config (config bisa ikut ter-commit).
-   */
-  auth?: "apikey" | "oauth"
 }
 
 export interface McpServerEntry {
@@ -125,6 +120,14 @@ export interface MinicodeConfig {
   mcpServers?: McpServerEntry[]
   lspServers?: LspServerEntry[]
   verifyCommand?: string
+  /**
+   * Rangkaian perintah verify (aditif). Bentuk: `string[]` atau
+   * `{id, run, timeoutMs?, parser?}[]`. Dinormalisasi di cli/setup.ts agar
+   * config tetap murni IO.
+   */
+  verifyCommands?: unknown
+  /** `fail-fast` (default): berhenti di kegagalan pertama; `always`: jalankan semua. */
+  verifyMode?: string
   bashAllowlist?: string[]
   /** Profil ketahanan jaringan (`standard` | `resilient` | `patient`). */
   networkProfile?: "standard" | "resilient" | "patient"
@@ -299,6 +302,9 @@ export function normalizeConfig(raw: unknown): MinicodeConfig {
     : undefined
   const verifyCommand =
     typeof cfg?.verifyCommand === "string" ? (cfg.verifyCommand as string) : undefined
+  const verifyCommands = (cfg as { verifyCommands?: unknown } | null | undefined)?.verifyCommands
+  const rawVerifyMode = (cfg as { verifyMode?: unknown } | null | undefined)?.verifyMode
+  const verifyMode = typeof rawVerifyMode === "string" ? rawVerifyMode : undefined
   const bashAllowlist = Array.isArray(cfg?.bashAllowlist)
     ? (cfg.bashAllowlist as string[]).filter((s) => typeof s === "string")
     : undefined
@@ -312,6 +318,8 @@ export function normalizeConfig(raw: unknown): MinicodeConfig {
     ...(mcpServers ? { mcpServers } : {}),
     ...(lspServers ? { lspServers } : {}),
     ...(verifyCommand ? { verifyCommand } : {}),
+    ...(verifyCommands !== undefined ? { verifyCommands } : {}),
+    ...(verifyMode ? { verifyMode } : {}),
     ...(bashAllowlist ? { bashAllowlist } : {}),
     ...(networkProfile ? { networkProfile } : {}),
   }
@@ -353,7 +361,7 @@ export async function hasProviderInLocalConfig(
 
 // Provenance in-memory untuk provider yang berasal dari `.minicode/config.json`
 // repo lokal. Dipakai buildProviderListAsync untuk menolak peminjaman keystore
-// OS global / token OAuth global oleh baseUrl yang ditentukan repo.
+// OS global oleh baseUrl yang ditentukan repo.
 const localConfigProviders = new WeakSet<ProviderEntry>()
 
 export function isLocalConfigProvider(p: ProviderEntry): boolean {
@@ -416,6 +424,12 @@ export async function loadConfig(
     lspServers: mergedLsp,
     ...((localCfg.verifyCommand ?? globalCfg.verifyCommand)
       ? { verifyCommand: localCfg.verifyCommand ?? globalCfg.verifyCommand }
+      : {}),
+    ...((localCfg.verifyCommands ?? globalCfg.verifyCommands) !== undefined
+      ? { verifyCommands: localCfg.verifyCommands ?? globalCfg.verifyCommands }
+      : {}),
+    ...((localCfg.verifyMode ?? globalCfg.verifyMode)
+      ? { verifyMode: localCfg.verifyMode ?? globalCfg.verifyMode }
       : {}),
     ...((localCfg.bashAllowlist ?? globalCfg.bashAllowlist)
       ? { bashAllowlist: localCfg.bashAllowlist ?? globalCfg.bashAllowlist }

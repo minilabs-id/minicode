@@ -340,6 +340,24 @@ export function createSession(config: SessionConfig): Session {
         if (safe.length > store.messages.length) {
           store.replace(0, store.messages.length, safe);
           events.emit({ type: "turn:interrupted" });
+        } else {
+          // Gagal/abort sebelum ada kemajuan aman: tetap pancarkan event
+          // terminal agar listener (adapter/sub-agent/UI) membuang resource
+          // dan tidak menunggu turn:completed yang tak akan pernah datang.
+          const rec = error as { kind?: unknown; message?: unknown } | null;
+          const hasKind = typeof rec?.kind === "string";
+          const hasMessage = typeof rec?.message === "string";
+          events.emit({
+            type: "turn:failed",
+            ...(hasKind || hasMessage
+              ? {
+                  error: {
+                    ...(hasKind ? { kind: rec!.kind as string } : {}),
+                    ...(hasMessage ? { message: rec!.message as string } : {}),
+                  },
+                }
+              : {}),
+          });
         }
         throw error;
       } finally {

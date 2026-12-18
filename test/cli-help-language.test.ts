@@ -65,7 +65,7 @@ describe("/help: kelengkapan & ukuran", () => {
       expect(teks, cmd).toContain(cmd)
     for (const cmd of ["/undo", "/redo", "/clear", "/copy", "/mode", "/view"])
       expect(teks, cmd).toContain(cmd)
-    expect(teks).toContain("[id|history|branches]")
+    expect(teks).toContain("[id|history|branches|archived|all]")
     // v0.33: /view hanya menerima `thinking` — expand/compact/minimize/fold
     // dihapus; detail di jurnal/chat, rekap footer sejak v0.35. Jangan mengunci permukaan lama.
     expect(teks).toContain("thinking")
@@ -187,7 +187,7 @@ describe("konsistensi bahasa keluaran", () => {
     expect(teks).toContain("(allow/deny authority)")
     // Nilai memakai bentuk produk title case, sama seperti footer.
     expect(teks).toContain("WorkMode: Discuss")
-    expect(teks).toContain("Permission: Auto")
+    expect(teks).toContain("Permission: Ask")
   })
 
   test("/status Provider = efektif, lalu pin, terakhir hint wire", async () => {

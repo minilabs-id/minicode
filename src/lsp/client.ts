@@ -5,6 +5,7 @@ import { dirname, extname, isAbsolute, relative, resolve as resolvePath } from "
 import { pathToFileURL } from "node:url"
 import { LIMITS } from "../constants.ts"
 import { sanitizeIncoming } from "../daemon/sanitize.ts"
+import { ChunkBuffer } from "../lib/chunk-buffer.ts"
 import { killWindowsPidTreeAsync } from "../lib/process-tree.ts"
 import { resolveSpawnTarget } from "../lib/trusted-exec.ts"
 import { sanitizeSpawnEnv } from "../policy/scrub.ts"
@@ -84,36 +85,28 @@ function sleep(ms: number): Promise<void> {
  */
 const LSP_MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 const LSP_MAX_HEADER_BYTES = 16 * 1024
-const EMPTY_BUFFER = Buffer.alloc(0)
 
 export class LspFrameAssembler {
-  #chunks: Buffer[] = []
-  #head = 0
-  #buffered = 0
+  #buf = new ChunkBuffer()
 
   get pendingBytes(): number {
-    return this.#buffered
+    return this.#buf.length
   }
 
   reset(): void {
-    this.#chunks.length = 0
-    this.#head = 0
-    this.#buffered = 0
+    this.#buf.reset()
   }
 
   push(chunk: Buffer): unknown[] {
-    if (chunk.length > 0) {
-      this.#chunks.push(chunk)
-      this.#buffered += chunk.length
-    }
+    this.#buf.push(chunk)
     const out: unknown[] = []
     for (;;) {
-      const window = Math.min(this.#buffered, LSP_MAX_HEADER_BYTES)
+      const window = Math.min(this.#buf.length, LSP_MAX_HEADER_BYTES)
       if (window === 0) break
-      const head = this.#peek(window)
+      const head = this.#buf.peek(window)
       const sep = head.indexOf("\r\n\r\n")
       if (sep === -1) {
-        if (this.#buffered >= LSP_MAX_HEADER_BYTES) {
+        if (this.#buf.length >= LSP_MAX_HEADER_BYTES) {
           // Header tak wajar besar (atau koneksi mengirim sampah) → buang state
           // daripada menahan memori tak terbatas.
           this.reset()
@@ -123,7 +116,7 @@ export class LspFrameAssembler {
       const header = head.subarray(0, sep).toString("utf8")
       const m = /Content-Length:\s*(\d+)/i.exec(header)
       if (!m) {
-        this.#consume(sep + 4)
+        this.#buf.consume(sep + 4)
         continue
       }
       const len = Number(m[1])
@@ -135,8 +128,8 @@ export class LspFrameAssembler {
         break
       }
       const total = sep + 4 + len
-      if (this.#buffered < total) break
-      const frame = this.#consume(total)
+      if (this.#buf.length < total) break
+      const frame = this.#buf.consume(total)
       const body = frame.subarray(sep + 4).toString("utf8")
       try {
         out.push(JSON.parse(body))
@@ -145,47 +138,6 @@ export class LspFrameAssembler {
       }
     }
     return out
-  }
-
-  #peek(n: number): Buffer {
-    const first = this.#chunks[this.#head]!
-    if (first.length >= n) return first.subarray(0, n)
-    const out = Buffer.allocUnsafe(n)
-    let off = 0
-    for (let i = this.#head; i < this.#chunks.length && off < n; i++) {
-      const c = this.#chunks[i]!
-      const take = Math.min(c.length, n - off)
-      c.copy(out, off, 0, take)
-      off += take
-    }
-    return out
-  }
-
-  #consume(n: number): Buffer {
-    const parts: Buffer[] = []
-    let remaining = n
-    while (remaining > 0) {
-      const c = this.#chunks[this.#head]!
-      if (c.length <= remaining) {
-        parts.push(c)
-        this.#chunks[this.#head] = EMPTY_BUFFER
-        this.#head++
-        remaining -= c.length
-      } else {
-        parts.push(c.subarray(0, remaining))
-        this.#chunks[this.#head] = c.subarray(remaining)
-        remaining = 0
-      }
-    }
-    this.#buffered -= n
-    if (this.#head >= this.#chunks.length) {
-      this.#chunks.length = 0
-      this.#head = 0
-    } else if (this.#head > 32 && this.#head * 2 > this.#chunks.length) {
-      this.#chunks.splice(0, this.#head)
-      this.#head = 0
-    }
-    return parts.length === 1 ? parts[0]! : Buffer.concat(parts, n)
   }
 }
 
@@ -320,6 +272,18 @@ class LspConnection {
               definition: {},
               references: {},
               documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+              // Deklarasi aditif: server yang tidak mendukung cukup mengabaikan.
+              // Tanpa ini, beberapa server menolak request formatting/codeAction
+              // karena klien dianggap tidak siap (bukan karena tak didukung).
+              formatting: { dynamicRegistration: false },
+              rangeFormatting: { dynamicRegistration: false },
+              codeAction: {
+                codeActionLiteralSupport: {
+                  codeActionKind: {
+                    valueSet: ["quickfix", "refactor", "source.organizeImports"],
+                  },
+                },
+              },
             },
           },
         },

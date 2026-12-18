@@ -1094,7 +1094,7 @@ export function attachSimpleLogger(bus: UiBus, opts: SimpleOptions = {}): () => 
           .join("\n")
         const more =
           lines.length > maxPreview
-            ? c.muted(`\n    … (${lines.length - maxPreview} more lines)`)
+            ? c.muted(t("one.moreLines", { n: lines.length - maxPreview }))
             : ""
         const label = sanitizeAnsiLine(target ?? formatArgsPreview(args))
         wErr(

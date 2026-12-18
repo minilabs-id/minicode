@@ -12,6 +12,7 @@ import { mkdir, open, readFile, stat } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { atomicWriteText } from "../lib/atomic-write.ts"
 import { sanitizeSessionPart } from "../lib/session-id.ts"
+import { canonicalArgsHash } from "../policy/no-progress.ts"
 import { scrubSecrets } from "../policy/scrub.ts"
 import { classifyContractTool } from "../policy/tool-contract.ts"
 import { isMcpToolName } from "../presentation/label.ts"
@@ -218,18 +219,7 @@ const NO_AUTO_JOURNAL: ReadonlySet<string> = new Set(["delegate_task"])
 
 // ── Hash & paths (tanpa rahasia di jurnal) ──
 
-function canonicalize(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null"
-  if (Array.isArray(value)) return `[${value.map(canonicalize).join(",")}]`
-  const keys = Object.keys(value as Record<string, unknown>).sort()
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalize((value as Record<string, unknown>)[k])}`).join(",")}}`
-}
-
-export function hashArgs(args: unknown): string {
-  return createHash("sha256")
-    .update(canonicalize(args ?? {}))
-    .digest("hex")
-}
+export const hashArgs = canonicalArgsHash
 
 // ── Tag hasil tool ambigu ──
 // ToolOutcome bertipe adalah jalur kanonik di event kernel. Parser ini tetap
@@ -1870,7 +1860,7 @@ export function attachMutationJournal(
       ...(base === "code_run" ? { backend: process.env.MINICODE_SANDBOX || "none" } : {}),
       cwd: root,
       paths: verifyPaths(base, args, root),
-      argsHash: hashArgs(args),
+      argsHash: canonicalArgsHash(args),
       ...(hashes.preTargetHash !== undefined ? { preTargetHash: hashes.preTargetHash } : {}),
       ...(hashes.postTargetHash !== undefined ? { postTargetHash: hashes.postTargetHash } : {}),
     }

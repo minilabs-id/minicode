@@ -19,6 +19,8 @@ import type {
   DesktopTurnRecord,
 } from "../shared/rpc.ts"
 
+export type { DesktopLiveSummary } from "../shared/rpc.ts"
+
 export type ActivityStatus =
   | "running"
   | "completed"
@@ -115,9 +117,49 @@ export interface RetryToastState {
 
 const MAX_LOG_ENTRIES = 300
 
-function pushStoreLog(state: DesktopStoreState, line: string): void {
-  if (!line) return
-  state.logs.push(line)
+/** Jam lokal untuk prefix log; dipisah agar UI bisa memecah waktu dan pesan. */
+export function formatLogClock(at: number): string {
+  const d = new Date(at)
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+const LOG_CLOCK_PREFIX = /^\[\d{2}:\d{2}:\d{2}\] /
+
+/** Pisahkan jam dari isi baris; baris lama tanpa jam tetap terbaca apa adanya. */
+export function parseLogLine(line: string): { time: string; text: string } {
+  if (!LOG_CLOCK_PREFIX.test(line)) return { time: "", text: line }
+  return { time: line.slice(1, 9), text: line.replace(LOG_CLOCK_PREFIX, "") }
+}
+
+/** Penghitung pengulangan di ujung pesan log, mis. " (x3)". */
+const LOG_REPEAT_SUFFIX = /\s*\(\u00D7(\d+)\)$/
+
+/** Isi pesan log tanpa jam dan tanpa penghitung pengulangan. */
+export function logTextOf(line: string): string {
+  return parseLogLine(line).text.replace(LOG_REPEAT_SUFFIX, "")
+}
+
+function pushStoreLog(state: DesktopStoreState, text: string): void {
+  if (!text) return
+  // Pesan identik berurutan dilipat menjadi satu baris berpenghitung. Tanpa ini,
+  // kegagalan provider yang datang beruntun memenuhi seluruh panel dan baris
+  // lain yang penting justru tergeser keluar.
+  const last = state.logs[state.logs.length - 1]
+  if (last) {
+    const lastText = parseLogLine(last).text
+    const repeat = LOG_REPEAT_SUFFIX.exec(lastText)
+    const base = lastText.replace(LOG_REPEAT_SUFFIX, "")
+    if (base === text) {
+      const count = (repeat ? Number(repeat[1]) : 1) + 1
+      const clock = last.slice(0, last.length - lastText.length)
+      state.logs[state.logs.length - 1] = `${clock}${base} (\u00D7${count})`
+      return
+    }
+  }
+  // Jam disematkan saat kejadian, bukan saat render: log yang di-render ulang
+  // belakangan tidak boleh tampak terjadi "sekarang".
+  state.logs.push(`[${formatLogClock(Date.now())}] ${text}`)
   if (state.logs.length > MAX_LOG_ENTRIES) {
     state.logs.splice(0, state.logs.length - MAX_LOG_ENTRIES)
   }
@@ -142,6 +184,13 @@ export interface DesktopStoreState {
   logs: string[]
   pendingApprovals: DesktopApprovalDto[]
   pendingAsks: DesktopAskDto[]
+  /**
+   * Antrean dialog tertunda per sesi (termasuk sesi non-aktif) untuk badge
+   * sidebar. Event approval/ask disiarkan ke semua konsumen, jadi membuang
+   * event sesi lain membuat pertanyaan bisa kedaluwarsa tanpa terlihat.
+   */
+  runtimeApprovalsBySid: Record<string, DesktopApprovalDto[]>
+  runtimeAsksBySid: Record<string, DesktopAskDto[]>
   retryToast: RetryToastState | null
   failureBanner: FailureBannerState | null
   lastSeq: number
@@ -152,6 +201,11 @@ export interface DesktopStoreState {
    * (karena `model.delta` bersifat non-durable).
    */
   hydratedTurnsSnapshot: DesktopTurnView[]
+  /**
+   * true = snapshot berasal dari proyeksi lokal (peek) atau kernel belum mount
+   * (`metaPartial`): angka konteks/pemakaian BELUM diketahui — bukan nol.
+   */
+  kernelPartial: boolean
 }
 
 let segCounter = 0
@@ -173,11 +227,14 @@ export function createInitialDesktopStore(): DesktopStoreState {
     logs: [],
     pendingApprovals: [],
     pendingAsks: [],
+    runtimeApprovalsBySid: {},
+    runtimeAsksBySid: {},
     retryToast: null,
     failureBanner: null,
     lastSeq: -1,
     seenEventSeqs: new Set(),
     hydratedTurnsSnapshot: [],
+    kernelPartial: false,
   }
 }
 
@@ -468,6 +525,12 @@ function lastActiveTurn(state: DesktopStoreState, turnId?: number): DesktopTurnV
   return state.turns.length > 0 ? state.turns[state.turns.length - 1]! : null
 }
 
+/** Turn yang masih berjalan saja — delta telat tidak boleh mengubah turn final (H5). */
+function lastRunningTurn(state: DesktopStoreState, turnId?: number): DesktopTurnView | null {
+  const turn = lastActiveTurn(state, turnId)
+  return turn && turn.status === "running" ? turn : null
+}
+
 function lastToolsIndex(turn: DesktopTurnView): number {
   for (let i = turn.segments.length - 1; i >= 0; i--) {
     if (turn.segments[i]!.kind === "tools") return i
@@ -540,6 +603,10 @@ function appendToolToTurn(turn: DesktopTurnView, item: DesktopActivityItem): voi
   turn.activities.push(item)
   idx.byId.set(item.toolCallId, item)
   idx.count++
+  // Anak subagent bisa tiba sebelum induknya; hitung ulang agar childCount benar.
+  for (const child of turn.childActivities) {
+    if (child.parentToolCallId === item.toolCallId) item.childCount++
+  }
   const last = turn.segments[turn.segments.length - 1]
   if (last?.kind === "tools") {
     last.items.push(item)
@@ -580,7 +647,11 @@ function extractContentPartsText(content: unknown): string {
 /** Tambahkan placeholder turn optimistik segera saat user menekan Enter. */
 export function pushOptimisticUserTurn(state: DesktopStoreState, prompt: string): DesktopTurnView {
   const last = state.turns[state.turns.length - 1]
-  const existing = last?.optimistic ? last : state.turns.find((t) => t.optimistic)
+  // Hanya placeholder optimistik TERAKHIR dengan prompt identik yang boleh
+  // dipakai ulang. Placeholder lama yang tertinggal (mis. retry ambigu) tidak
+  // boleh ditimpa: prompt pengguna sebelumnya akan hilang dari transkrip.
+  const existing =
+    last?.optimistic && last.userPrompt.trim() === prompt.trim() ? last : undefined
   if (existing) {
     existing.userPrompt = prompt
     existing.revision++
@@ -617,6 +688,29 @@ export function dropOptimisticUserTurn(state: DesktopStoreState): void {
       runState: { runId: null, status: null },
     }
   }
+}
+
+/**
+ * Pertahankan turn optimistik lokal saat `state.turns` diganti snapshot penuh
+ * (hydrate / replay). Prompt yang baru dikirim sudah diterima RPC tetapi belum
+ * ada di `messages`/batch replay; mengganti daftar mentah-mentah membuat
+ * gelembung prompt pengguna hilang sampai event `user.message` datang lagi.
+ * Dedup memakai prompt ternormalisasi supaya snapshot yang SUDAH memuat turn
+ * itu tidak menghasilkan gelembung ganda.
+ */
+export function preserveLocalOptimisticTurns(
+  state: DesktopStoreState,
+  nextTurns: DesktopTurnView[],
+): DesktopTurnView[] {
+  const optimistic = state.turns.filter((t) => t.optimistic)
+  if (optimistic.length === 0) return nextTurns
+  const prompts = new Set(nextTurns.map((t) => t.userPrompt.trim()))
+  const merged = [...nextTurns]
+  for (const turn of optimistic) {
+    if (prompts.has(turn.userPrompt.trim())) continue
+    merged.push(turn)
+  }
+  return merged
 }
 
 /** True bila turn sudah menghasilkan kerja nyata (narasi, thinking, atau tool) yang patut dipertahankan. */
@@ -938,6 +1032,15 @@ function mergeHydratedSegmentsIntoTurns(state: DesktopStoreState): void {
     replayed.segments = merged
     syncTurnDerived(replayed)
   }
+  // Turn optimistik yang hanya ada lokal (prompt baru; batch replay belum
+  // memuatnya) tidak punya pasangan replay — jangan dibuang, cukup diletakkan
+  // di akhir sampai `user.message` mengadopsinya.
+  for (const meta of hydratedMeta) {
+    if (meta.consumed || !meta.turn.optimistic) continue
+    const prompt = meta.turn.userPrompt.trim()
+    if (prompt && state.turns.some((t) => t.userPrompt.trim() === prompt)) continue
+    state.turns.push(meta.turn)
+  }
   state.hydratedTurnsSnapshot = []
 }
 
@@ -970,6 +1073,10 @@ export function hydrateFromSessionState(state: DesktopStoreState, dto: DesktopSe
   const replayInProgressSameSid = state.streamPhase === "replay" && samePendingSid
 
   state.daemon = dto.daemon
+  // Peek/meta parsial: kernel tidak memproyeksikan angka konteks & pemakaian
+  // (daemon sengaja mengisi 0). Tanpa flag ini halaman Status akan melaporkan
+  // "0 token" untuk sesi yang sebenarnya sedang berjalan.
+  state.kernelPartial = dto.metaPartial === true || dto.phase === "peek"
   const dbU = dto.usageSummary
   const liveU = dto.live.usage
   const hydratedUsage =
@@ -989,13 +1096,44 @@ export function hydrateFromSessionState(state: DesktopStoreState, dto: DesktopSe
             : {}),
         }
       : liveU
-  state.live = { ...dto.live, usage: hydratedUsage }
+  // Snapshot yang diambil saat turn masih berjalan bisa tiba SETELAH event
+  // terminal. Untuk runId yang sama, status terminal lokal lebih baru daripada
+  // `RUNNING` di snapshot — jangan hidupkan lagi indikator running (itu yang
+  // membuat prompt berikutnya salah masuk jalur steer).
+  const prevRunState = prevSid === targetSid && state.live ? state.live.runState : undefined
+  const incomingRunState = dto.live.runState
+  const keepTerminalRunState =
+    prevRunState !== undefined &&
+    incomingRunState?.status === "RUNNING" &&
+    incomingRunState.runId !== null &&
+    prevRunState.runId === incomingRunState.runId &&
+    prevRunState.status !== null &&
+    prevRunState.status !== "RUNNING"
+  state.live = {
+    ...dto.live,
+    ...(keepTerminalRunState ? { runState: prevRunState } : {}),
+    usage: hydratedUsage,
+  }
   state.readOnlyWatch = dto.readOnlyWatch ?? null
   state.pendingSid = targetSid
   state.lang = dto.lang
   state.durableTurns = dto.turns ?? []
-  state.pendingApprovals = dto.live.openApprovals ?? []
-  state.pendingAsks = dto.live.openAsks ?? []
+  const snapshotApprovals = dto.live.openApprovals ?? []
+  const snapshotAsks = dto.live.openAsks ?? []
+  // Event approval/ask bisa tiba setelah snapshot RPC dibuat tetapi sebelum
+  // respons diproses; entri di peta runtime yang belum ada di snapshot
+  // dipertahankan agar dialog baru tidak hilang. Event *Settled tetap
+  // menghapus by id.
+  const existingApprovals = state.runtimeApprovalsBySid[targetSid] ?? []
+  const existingAsks = state.runtimeAsksBySid[targetSid] ?? []
+  const approvalIds = new Set(snapshotApprovals.map((a) => a.approvalId))
+  const askIds = new Set(snapshotAsks.map((a) => a.askId))
+  state.pendingApprovals = [
+    ...snapshotApprovals,
+    ...existingApprovals.filter((a) => !approvalIds.has(a.approvalId)),
+  ]
+  state.pendingAsks = [...snapshotAsks, ...existingAsks.filter((a) => !askIds.has(a.askId))]
+  setRuntimePendingForSid(state, targetSid, state.pendingApprovals, state.pendingAsks)
   if (switchedSession) {
     state.logs = []
     state.failureBanner = null
@@ -1003,7 +1141,7 @@ export function hydrateFromSessionState(state: DesktopStoreState, dto: DesktopSe
   if (dto.live.startupNotices?.length) {
     for (const rawLine of dto.live.startupNotices) {
       const line = formatDiagnosticLogLine("notice", rawLine, state.lang)
-      if (line && !state.logs.includes(line)) pushStoreLog(state, line)
+      if (line && !state.logs.some((entry) => logTextOf(entry) === line)) pushStoreLog(state, line)
     }
   }
 
@@ -1029,7 +1167,7 @@ export function hydrateFromSessionState(state: DesktopStoreState, dto: DesktopSe
     return
   }
 
-  state.turns = hydratedTurns
+  state.turns = preserveLocalOptimisticTurns(state, hydratedTurns)
   state.hydratedTurnsSnapshot = []
   state.seenEventSeqs.clear()
   state.lastSeq = -1
@@ -1150,7 +1288,10 @@ export function resetForReplay(state: DesktopStoreState, phase: "replay" | "live
     state.pendingAsks = []
     state.logs = []
     state.failureBanner = null
-  } else if (phase === "replay" && state.turns.length > 0) {
+  } else if (state.turns.length > 0) {
+    // Snapshot SEMUA fase (bukan hanya "replay"): `subscribed` dengan fase live
+    // (tanpa replay) juga mengosongkan `state.turns`; tanpa snapshot, narasi
+    // hilang permanen sampai hydrate penuh (pindah sesi/restart aplikasi).
     state.hydratedTurnsSnapshot = state.turns.map((t) => ({
       ...t,
       segments: t.segments.map((s) =>
@@ -1158,6 +1299,11 @@ export function resetForReplay(state: DesktopStoreState, phase: "replay" | "live
       ),
     }))
   }
+  // Antrean dialog TIDAK disentuh di sini. Peta runtime dibangun ulang dari
+  // snapshot broker (hydrate / reconcile saat tersambung lagi), dan dialog yang
+  // mati bersama daemon dibersihkan lewat `resetRuntimePendingOnDaemonRestart`.
+  // Menghapus peta di sini justru bisa membuang badge yang baru dihidrasi bila
+  // snapshot tiba sebelum replay (badge hilang sampai poll berikutnya).
   state.turns = []
   state.seenEventSeqs.clear()
   state.lastSeq = -1
@@ -1169,13 +1315,61 @@ export function resetForReplay(state: DesktopStoreState, phase: "replay" | "live
  * turn hasil replay event durable agar step `NARASI -> TOOL -> NARASI -> TOOL`
  * tidak hilang meski `model.delta` tidak disimpan ke tabel event durable.
  */
-export function setStreamPhase(state: DesktopStoreState, phase: "replay" | "live"): void {
+/**
+ * Tutup status run yang tertinggal setelah replay. Event terminal berprovenance
+ * REPLAY sengaja tidak menyentuh `live.runState` (lihat cabang `isReplay` di
+ * `turn.completed`/`turn.failed`/`turn.cancelled`), sehingga tanpa langkah ini
+ * baris sesi tetap berkilau "running" dan penanda selesai tidak pernah muncul.
+ * Run yang `startedAt`-nya lebih baru dari akhir turn terakhir tidak ditutup.
+ */
+export interface SettledRunOutcome {
+  status: "completed" | "failed"
+  turnId: number
+}
+
+export function reconcileSettledRunAfterReplay(
+  state: DesktopStoreState,
+): SettledRunOutcome | null {
+  if (!state.live || state.live.runState.status !== "RUNNING") return null
+  const last = state.turns[state.turns.length - 1]
+  if (!last || last.status === "running") return null
+  const runStartedAt = state.live.runState.startedAt
+  if (
+    typeof runStartedAt === "number" &&
+    typeof last.endedAt === "number" &&
+    runStartedAt > last.endedAt
+  ) {
+    return null
+  }
+  const setStatus = (status: "COMPLETED" | "FAILED" | "INTERRUPTED"): void => {
+    if (!state.live) return
+    state.live = {
+      ...state.live,
+      runState: { runId: state.live.runState.runId, status },
+    }
+  }
+  if (last.status === "completed") {
+    setStatus("COMPLETED")
+    return { status: "completed", turnId: last.turnId }
+  }
+  if (last.status === "failed") {
+    setStatus("FAILED")
+    return { status: "failed", turnId: last.turnId }
+  }
+  if (last.status === "cancelled" || last.status === "interrupted") {
+    setStatus("INTERRUPTED")
+  }
+  return null
+}
+
+export function setStreamPhase(state: DesktopStoreState, phase: "replay" | "live"): SettledRunOutcome | null {
   state.streamPhase = phase
-  if (phase !== "live") return
+  if (phase !== "live") return null
   mergeHydratedSegmentsIntoTurns(state)
   backfillMissingTurnPrompts(state)
   reconcileReplayedRunningTurns(state)
   pruneEmptyFailedTurnsAfterReplay(state)
+  return reconcileSettledRunAfterReplay(state)
 }
 
 /** Terapkan satu batch event replay sekaligus di memori sebelum render tunggal pada fase `live`. */
@@ -1199,11 +1393,23 @@ export function applyDomainEventToStore(
   if (seq >= 0) {
     state.seenEventSeqs.add(seq)
     if (seq > state.lastSeq) state.lastSeq = seq
+    // Batasi memori sesi panjang: seq yang jauh di belakang jendela dedupe
+    // tidak mungkin datang ulang.
+    if (state.seenEventSeqs.size > 8192) {
+      const floor = state.lastSeq - 4096
+      for (const s of state.seenEventSeqs) if (s < floor) state.seenEventSeqs.delete(s)
+    }
   }
 
   const ev = rawEvent as Record<string, unknown>
   const type = typeof ev.type === "string" ? ev.type : ""
-  const turnId = typeof ev.turnId === "number" ? ev.turnId : 1
+  // Event presentasi tanpa `turnId` harus menempel ke turn terakhir yang dikenal.
+  // Default `1` membuat aktivitas nyasar ke turn pertama (biasanya sudah selesai).
+  const lastKnownTurnId =
+    state.turns[state.turns.length - 1]?.turnId ??
+    state.durableTurns[state.durableTurns.length - 1]?.turnId ??
+    1
+  const turnId = typeof ev.turnId === "number" ? ev.turnId : lastKnownTurnId
   const ts = typeof ev.ts === "number" ? ev.ts : Date.now()
   const isReplay = provenance === "REPLAY" || provenance === "RECONSTRUCTED"
 
@@ -1212,6 +1418,23 @@ export function applyDomainEventToStore(
       const last = state.turns[state.turns.length - 1]
       const opt = last?.optimistic ? last : state.turns.find((t) => t.optimistic)
       if (opt) {
+        // Guard identitas duplikat: bila turn dengan `turnId` ini SUDAH ada,
+        // mengadopsi placeholder ke id tersebut menghasilkan DUA turn berkunci
+        // sama — renderer (kunci DOM = turnId) saling menimpa dan menyembunyikan
+        // narasi satu turn sampai rebuild penuh. Buang placeholder yatim dan
+        // terapkan event ke turn yang sudah ada.
+        const idxCheck = getTurnIndex(state)
+        const existing = idxCheck.byId.get(turnId)
+        if (existing && existing !== opt) {
+          removeTurnById(state, opt.turnId)
+          const turn = ensureTurn(state, turnId, ts)
+          if (typeof ev.text === "string" && ev.text && !turn.userPrompt.trim()) {
+            turn.userPrompt = ev.text
+          }
+          if (isReplay) turn.provenance = provenance === "RECONSTRUCTED" ? "reconstructed" : "replay"
+          turn.revision++
+          break
+        }
         const prevTurnId = opt.turnId
         opt.turnId = turnId
         opt.optimistic = false
@@ -1417,6 +1640,7 @@ export function applyDomainEventToStore(
         state.failureBanner = null
         state.pendingApprovals = []
         state.pendingAsks = []
+        clearTerminalRuntimePending(state)
         if (state.live) {
           state.live = {
             ...state.live,
@@ -1444,6 +1668,7 @@ export function applyDomainEventToStore(
         state.failureBanner = null
         state.pendingApprovals = []
         state.pendingAsks = []
+        clearTerminalRuntimePending(state)
         if (state.live) {
           state.live = {
             ...state.live,
@@ -1475,6 +1700,7 @@ export function applyDomainEventToStore(
         state.failureBanner = null
         state.pendingApprovals = []
         state.pendingAsks = []
+        clearTerminalRuntimePending(state)
         if (state.live) {
           state.live = {
             ...state.live,
@@ -1485,11 +1711,11 @@ export function applyDomainEventToStore(
       break
     }
     case "approval.settled": {
+      // Event durable hanya membawa `approvalId`. Pakai jalur yang sama dengan RPC
+      // (`settleRuntimeApproval`) supaya peta per-sesi + antrean aktif bersih;
+      // ask punya namespace id sendiri, jadi TIDAK boleh ikut dihapus di sini.
       const id = String(ev.approvalId ?? "")
-      if (id) {
-        state.pendingApprovals = state.pendingApprovals.filter((a) => a.approvalId !== id)
-        state.pendingAsks = state.pendingAsks.filter((a) => a.askId !== id)
-      }
+      if (id) settleRuntimeApproval(state, id)
       break
     }
     case "finding.detected":
@@ -1531,17 +1757,22 @@ export function applyLiveDeltaToStore(
     sessionTitle?: string
   },
 ): void {
-  if (state.live && delta.sid !== state.live.sid) return
+  // Delta lintas sesi ditolak sejak boot: guard lama hanya aktif bila `live`
+  // sudah ada, sehingga delta sesi lain (termasuk retryToast) bocor ke sesi
+  // yang sedang dipilih (audit 2026-12-14 H5). Sesi keluar/masuk saat
+  // perpindahan tetap diterima lewat `pendingSid`.
+  const knownSids = [state.live?.sid, state.pendingSid].filter((sid): sid is string => Boolean(sid))
+  if (knownSids.length === 0 || !knownSids.includes(delta.sid)) return
   if (delta.sessionTitle && state.live && delta.sid === state.live.sid) {
     state.live = { ...state.live, title: delta.sessionTitle }
   }
   if (delta.textDelta) {
     state.retryToast = null
-    const turn = lastActiveTurn(state, delta.turnId)
+    const turn = lastRunningTurn(state, delta.turnId)
     if (turn) appendTextSegment(turn, delta.textDelta, delta.ts ?? Date.now())
   }
   if (delta.thinkingDelta) {
-    const turn = lastActiveTurn(state, delta.turnId)
+    const turn = lastRunningTurn(state, delta.turnId)
     if (turn) appendThinkingSegment(turn, delta.thinkingDelta)
   }
   if (delta.progress) {
@@ -1618,16 +1849,118 @@ export function applyLiveDeltaToStore(
   }
 }
 
-export function applyApprovalSettledToStore(state: DesktopStoreState, approvalId: string): void {
+/**
+ * Turn terminal tidak selalu diikuti `approvalSettled`/`askSettled` untuk sesi
+ * itu (cancelled paksa, daemon restart). Antrean per-sid harus ikut dibersihkan
+ * atau badge sidebar dan notifikasi tersangkut permanen (audit 2026-12-14 M1).
+ */
+function clearTerminalRuntimePending(state: DesktopStoreState): void {
+  const sid = state.live?.sid ?? state.pendingSid
+  if (sid) setRuntimePendingForSid(state, sid, [], [])
+}
+
+/** Jumlah dialog tertunda satu sesi (badge sidebar). */
+export function pendingRuntimeCount(state: DesktopStoreState, sid: string): number {
+  return (state.runtimeApprovalsBySid[sid]?.length ?? 0) + (state.runtimeAsksBySid[sid]?.length ?? 0)
+}
+
+/** Simpan approval pending per sesi + cermin ke antrean sesi aktif (dedupe per id). */
+export function addRuntimeApproval(state: DesktopStoreState, a: DesktopApprovalDto): void {
+  if (!a.sid || !a.approvalId) return
+  const list = state.runtimeApprovalsBySid[a.sid] ?? []
+  if (!list.some((x) => x.approvalId === a.approvalId)) {
+    state.runtimeApprovalsBySid[a.sid] = [...list, a]
+  }
+  const activeSid = state.pendingSid ?? state.live?.sid
+  if (a.sid === activeSid && !state.pendingApprovals.some((x) => x.approvalId === a.approvalId)) {
+    state.pendingApprovals.push(a)
+  }
+}
+
+/** Simpan ask pending per sesi + cermin ke antrean sesi aktif (dedupe per id). */
+export function addRuntimeAsk(state: DesktopStoreState, a: DesktopAskDto): void {
+  if (!a.sid || !a.askId) return
+  const list = state.runtimeAsksBySid[a.sid] ?? []
+  if (!list.some((x) => x.askId === a.askId)) {
+    state.runtimeAsksBySid[a.sid] = [...list, a]
+  }
+  const activeSid = state.pendingSid ?? state.live?.sid
+  if (a.sid === activeSid && !state.pendingAsks.some((x) => x.askId === a.askId)) {
+    state.pendingAsks.push(a)
+  }
+}
+
+/** Hapus approval dari SEMUA antrean per-sesi (id unik) + antrean sesi aktif. */
+export function settleRuntimeApproval(state: DesktopStoreState, approvalId: string): void {
   if (!approvalId) return
-  state.pendingApprovals = state.pendingApprovals.filter((a) => a.approvalId !== approvalId)
+  for (const [key, rows] of Object.entries(state.runtimeApprovalsBySid)) {
+    if (!rows.some((x) => x.approvalId === approvalId)) continue
+    const next = rows.filter((x) => x.approvalId !== approvalId)
+    if (next.length > 0) state.runtimeApprovalsBySid[key] = next
+    else delete state.runtimeApprovalsBySid[key]
+  }
+  state.pendingApprovals = state.pendingApprovals.filter((x) => x.approvalId !== approvalId)
+}
+
+/** Hapus ask dari SEMUA antrean per-sesi (id unik) + antrean sesi aktif. */
+export function settleRuntimeAsk(state: DesktopStoreState, askId: string): void {
+  if (!askId) return
+  for (const [key, rows] of Object.entries(state.runtimeAsksBySid)) {
+    if (!rows.some((x) => x.askId === askId)) continue
+    const next = rows.filter((x) => x.askId !== askId)
+    if (next.length > 0) state.runtimeAsksBySid[key] = next
+    else delete state.runtimeAsksBySid[key]
+  }
+  state.pendingAsks = state.pendingAsks.filter((x) => x.askId !== askId)
+}
+
+/** Ganti antrean satu sesi dengan snapshot broker (sumber kebenaran). */
+export function setRuntimePendingForSid(
+  state: DesktopStoreState,
+  sid: string,
+  approvals: readonly DesktopApprovalDto[],
+  asks: readonly DesktopAskDto[],
+): void {
+  if (!sid) return
+  if (approvals.length > 0) state.runtimeApprovalsBySid[sid] = [...approvals]
+  else delete state.runtimeApprovalsBySid[sid]
+  if (asks.length > 0) state.runtimeAsksBySid[sid] = [...asks]
+  else delete state.runtimeAsksBySid[sid]
+}
+
+export function clearAllRuntimePending(state: DesktopStoreState): void {
+  state.runtimeApprovalsBySid = {}
+  state.runtimeAsksBySid = {}
+}
+
+/**
+ * Daemon berganti generasi (`incarnation` berubah) = proses lama mati, waiter
+ * approval/ask-nya ikut hilang. Broker hanya menyiarkan `settled` bila waiter
+ * masih ada (`hadWaiter`), jadi tanpa pembersihan ini badge sesi latar bisa
+ * menggantung sampai sesi itu dibuka.
+ *
+ * Hanya bereaksi pada transisi generasi-ke-generasi: observasi pertama
+ * (`prev` null) atau tanpa `incarnation` tidak boleh menghapus apa pun.
+ */
+export function resetRuntimePendingOnDaemonRestart(
+  state: DesktopStoreState,
+  prevIncarnation: string | null,
+  nextIncarnation: string | null,
+): boolean {
+  if (!prevIncarnation || !nextIncarnation || prevIncarnation === nextIncarnation) return false
+  clearAllRuntimePending(state)
+  state.pendingApprovals = []
+  state.pendingAsks = []
+  return true
+}
+
+export function applyApprovalSettledToStore(state: DesktopStoreState, approvalId: string): void {
+  settleRuntimeApproval(state, approvalId)
 }
 
 export function applyAskSettledToStore(state: DesktopStoreState, askId: string): void {
-  if (!askId) return
-  state.pendingAsks = state.pendingAsks.filter((a) => a.askId !== askId)
+  settleRuntimeAsk(state, askId)
 }
-
 /** Tandai run aktif sebagai terputus ketika daemon mati/terputus mendadak agar UI tidak terus berputar. */
 export function markDaemonDisconnectedInStore(state: DesktopStoreState, info: DesktopDaemonInfo): void {
   state.daemon = info
@@ -1636,21 +1969,37 @@ export function markDaemonDisconnectedInStore(state: DesktopStoreState, info: De
   if (!info.alive) {
     state.pendingApprovals = []
     state.pendingAsks = []
+    clearAllRuntimePending(state)
   }
   if (state.live?.runState.status === "RUNNING") {
+    const now = Date.now()
     state.live = {
       ...state.live,
       runState: { ...state.live.runState, status: "INTERRUPTED" },
     }
     for (const t of state.turns) {
       if (t.status === "running") {
+        // Samakan dengan jalur `turn.cancelled`: narasi ditutup dan durasi
+        // serta recap dihitung agar transkrip tidak menggantung tanpa akhir.
+        finalizeLastNarrative(t, now)
         t.status = "cancelled"
+        t.endedAt = now
+        t.durationMs = Math.max(0, now - t.startedAt)
         for (const a of t.activities) {
-          if (a.status === "running") a.status = "interrupted"
+          if (a.status === "running") {
+            a.status = "interrupted"
+            a.tsEnd = now
+            a.durationMs = Math.max(0, now - a.tsStart)
+          }
         }
         for (const a of t.childActivities) {
-          if (a.status === "running") a.status = "interrupted"
+          if (a.status === "running") {
+            a.status = "interrupted"
+            a.tsEnd = now
+            a.durationMs = Math.max(0, now - a.tsStart)
+          }
         }
+        t.recapText = buildRecapLine(t.activities, t.durationMs)
         t.revision++
       }
     }

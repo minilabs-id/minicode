@@ -134,7 +134,8 @@ test("P2: hanya composition.ts yang membuat backend runtime", () => {
   })
   for (const rel of files.stdout
     .split("\n")
-    .filter((s) => s.endsWith(".ts") && s.startsWith("src/"))) {
+    .filter((s) => s.endsWith(".ts") && s.startsWith("src/"))
+    .filter((s) => existsSync(join(repoRoot, s)))) {
     if (rel.startsWith("src/runtime/")) continue
     const src = readFileSync(join(repoRoot, rel), "utf8")
     for (const needle of [
@@ -179,7 +180,10 @@ test("P3: konstruktor authority runtime hanya di src/runtime", () => {
     cwd: repoRoot,
     encoding: "utf8",
   })
-  const tracked = files.stdout.split("\n").filter((s) => s.endsWith(".ts"))
+  const tracked = files.stdout
+    .split("\n")
+    .filter((s) => s.endsWith(".ts"))
+    .filter((s) => existsSync(join(repoRoot, s)))
   const offenders: string[] = []
   for (const [symbol, allowed] of Object.entries(owners)) {
     for (const rel of tracked) {
@@ -464,7 +468,11 @@ test("P18: field korelasi yang di-deprecated tak diisi caller produksi mana pun"
     encoding: "utf8",
   })
   const offenders: string[] = []
-  for (const rel of files.stdout.split("\n").filter((s) => s.endsWith(".ts"))) {
+  const tracked = files.stdout
+    .split("\n")
+    .filter((s) => s.endsWith(".ts"))
+    .filter((s) => existsSync(join(repoRoot, s)))
+  for (const rel of tracked) {
     if (rel === "src/session/journal.ts") continue
     const src = readFileSync(join(repoRoot, rel), "utf8")
     // Hanya relevan untuk pemanggil jurnal legacy: field deprecated hidup di API

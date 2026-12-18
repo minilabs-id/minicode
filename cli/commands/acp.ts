@@ -136,7 +136,7 @@ export function parseRunParams(
     !(typeof p.budget === "number" && Number.isFinite(p.budget) && p.budget >= 0)
   )
     return { ok: false, error: "params.budget must be a non-negative number" }
-  const mode = p.mode === undefined || p.mode === "auto" ? "auto" : p.mode === "ask" ? "ask" : null
+  const mode = p.mode === undefined || p.mode === "ask" ? "ask" : p.mode === "auto" ? "auto" : null
   if (mode === null) return { ok: false, error: 'params.mode must be "auto" or "ask"' }
   // Default ACP harus fail-closed: jangan warisi MINICODE_WORK_MODE dari
   // lingkungan proses; klien yang tak mengirim workMode mendapat DISCUSS.
@@ -410,6 +410,7 @@ export async function runAcpSession(
       verbose: false,
       allowAll: false,
       ask: rp.mode === "ask",
+      auto: rp.mode === "auto",
       allowlist: false,
       verify: false,
       ...(deps.allowLocalConfig ? { allowLocalConfig: true } : {}),
@@ -471,6 +472,7 @@ export async function runAcpSession(
         write(acpErr(id, msg, machineError(new Error(msg))))
       } else {
         const submitted = getSubmittedResult(sessionId)
+        const needsInput = submitted?.needsInput ?? null
         clearSubmittedResult(sessionId)
         // submitted verbatim seperti exec --json (pipeline tak menebak
         // batas); teks dis-scrub + di-cap (bisa megabyte).
@@ -493,6 +495,7 @@ export async function runAcpSession(
             durationMs: Date.now() - t0,
             text: scrubSecrets(text.slice(0, LIMITS.MCP_OUTPUT_MAX_CHARS)),
             ...(submitted ? { submitted: submitted.result } : {}),
+            ...(needsInput ? { status: "needs_input", blockedOnUser: needsInput } : {}),
           }),
         )
       }

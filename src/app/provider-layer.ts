@@ -24,7 +24,7 @@ export class NoProviderError extends Error {
 }
 
 const NO_PROVIDER_MESSAGE =
-  "no provider configured — run `minicode` for setup wizard,\nor: minicode auth login (free, no API key), minicode config add --baseUrl <url> --apiKey <key>, or set OPENAI_API_KEY"
+  "no provider configured — run `minicode` in an interactive terminal for the setup wizard (or `minicode --standalone`),\nor: minicode config add --baseUrl <url> --apiKey <key>, or set OPENAI_API_KEY"
 export async function reloadProviders(
   cwd?: string,
   opts: { allowLocal?: boolean } = {},

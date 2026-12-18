@@ -33,6 +33,16 @@ import {
 } from "../src/daemon/protocol.ts"
 import { canAlwaysForCall } from "../src/policy/permission.ts"
 import type { Usage } from "../src/policy/usage.ts"
+
+/**
+ * Rollback optimistis mode hanya boleh terjadi bila belum ada nilai otoritatif
+ * yang lebih baru dari daemon/broadcast (audit 2026-12-09 W2). Diekspor agar
+ * keputusan ini bisa diuji tanpa harness daemon.
+ */
+export function shouldApplyModeRollback(startEpoch: number, currentEpoch: number): boolean {
+  return currentEpoch === startEpoch
+}
+
 import type { DomainEvent } from "../src/presentation/events.ts"
 import { createInitialState, type PresentationState } from "../src/presentation/model.ts"
 import { createReducerDiagnostics, reduce } from "../src/presentation/reducer.ts"
@@ -99,9 +109,11 @@ export interface DaemonTuiBridge {
     branchId?: string
     prompt?: string
     restoredFiles?: string[]
+    reconstructed?: boolean
     error?: string
   }>
   contextCommand(arg: string): Promise<{ ok: boolean; lines?: string[]; error?: string }>
+  mcpStatusCommand(): Promise<{ ok: boolean; lines?: string[]; error?: string }>
   schedulerCommand(action: string): Promise<{ ok: boolean; lines?: string[]; error?: string }>
   syncProviders(): Promise<{
     ok: boolean
@@ -317,6 +329,21 @@ export type DaemonTuiEligibility =
   | { eligible: false; silent: false; reason: string }
 
 /**
+ * Penentuan fallback ke sesi standalone saat daemon menolak karena belum ada
+ * provider: wizard setup hanya berjalan di jalur standalone (butuh `enterRepl`
+ * atau prompt + TTY). Tanpa fallback, `minicode` di TTY menyuruh user
+ * menjalankan `minicode` lagi = loop error yang sama.
+ */
+export function shouldFallbackStandaloneOnNoProvider(
+  err: unknown,
+  opts: { enterRepl: boolean; prompt?: string; stdinIsTTY?: boolean },
+): boolean {
+  if (!(err instanceof NoProviderError)) return false
+  const tty = opts.stdinIsTTY ?? process.stdin.isTTY === true
+  return opts.enterRepl || (Boolean(opts.prompt) && tty)
+}
+
+/**
  * Gerbang keputusan apakah sesi CLI TUI dilampirkan ke `minicode daemon` bersama
  * atau berjalan standalone. Menjamin tidak ada flag isolasi/budget/sandbox yang
  * diam-diam diabaikan.
@@ -472,7 +499,10 @@ export async function createDaemonTuiSession(
 
   // State live yang selalu sinkron dengan daemon.
   let liveWorkMode: "DISCUSS" | "EXECUTE" = toInternalWorkMode(initialLive.workMode)
-  let livePermMode: string = (initialLive.permissionMode ?? "auto").toLowerCase()
+  let livePermMode: string = (initialLive.permissionMode ?? "ask").toLowerCase()
+  // Epoch nilai mode otoritatif: rollback optimistis hanya boleh terjadi bila
+  // belum ada nilai yang lebih baru dari daemon/broadcast (audit W2).
+  let modeEpoch = 0
   let liveWorkspaceRoots: Array<{ id: string; path: string }> = Array.isArray(
     initialLive.workspaceRoots,
   )
@@ -757,9 +787,13 @@ export async function createDaemonTuiSession(
   }
 
   const applyLiveSummary = (live: LiveSummaryPayload): void => {
-    if (live.workMode) liveWorkMode = toInternalWorkMode(live.workMode)
+    if (live.workMode) {
+      liveWorkMode = toInternalWorkMode(live.workMode)
+      modeEpoch++
+    }
     if (typeof live.permissionMode === "string" && live.permissionMode) {
       livePermMode = live.permissionMode.toLowerCase()
+      modeEpoch++
     }
     if (Array.isArray(live.workspaceRoots)) liveWorkspaceRoots = [...live.workspaceRoots]
     if (typeof live.model === "string") modelRef.current = live.model
@@ -1332,12 +1366,14 @@ export async function createDaemonTuiSession(
         branchId?: string
         prompt?: string
         restoredFiles?: string[]
+        reconstructed?: boolean
       }
       return {
         ok: true,
         ...(payload.branchId ? { branchId: payload.branchId } : {}),
         ...(payload.prompt !== undefined ? { prompt: payload.prompt } : {}),
         ...(Array.isArray(payload.restoredFiles) ? { restoredFiles: payload.restoredFiles } : {}),
+        ...(payload.reconstructed === true ? { reconstructed: true } : {}),
       }
     },
     contextCommand: async (arg) => {
@@ -1351,6 +1387,13 @@ export async function createDaemonTuiSession(
           ? payload.text.split("\n")
           : []
       return { ok: true, lines }
+    },
+    mcpStatusCommand: async () => {
+      if (client.closed) return { ok: false, error: "koneksi daemon tertutup" }
+      const res = await client.interactive("session.mcpStatus", { sid: currentSid })
+      if (!res.ok) return { ok: false, error: res.refusal?.message ?? "gagal membaca status MCP" }
+      const payload = (res.result ?? {}) as { lines?: string[] }
+      return { ok: true, lines: Array.isArray(payload.lines) ? payload.lines : [] }
     },
     schedulerCommand: async (action) => {
       if (client.closed) return { ok: false, error: "koneksi daemon tertutup" }
@@ -1440,10 +1483,24 @@ export async function createDaemonTuiSession(
     getWorkMode: () => liveWorkMode,
     setWorkMode: (wm) => {
       const prev = liveWorkMode
-      liveWorkMode = wm
       if (client.closed) {
-        liveWorkMode = prev
+        // Tanpa efek tapi juga tanpa penjelasan = user menekan Shift+Tab sia-sia.
+        uiHooks?.showToast("Gagal mengubah WorkMode — koneksi daemon terputus")
         return
+      }
+      const epoch = ++modeEpoch
+      liveWorkMode = wm
+      const rollback = (reason: string): void => {
+        if (!shouldApplyModeRollback(epoch, modeEpoch)) {
+          // Nilai otoritatif yang lebih baru sudah masuk (broadcast/sesi lain):
+          // menulis `prev` di sini justru menimpanya (audit W2).
+          uiHooks?.showToast(`${reason} — mode mengikuti nilai terbaru dari daemon`)
+          uiHooks?.repaint()
+          return
+        }
+        liveWorkMode = prev
+        uiHooks?.showToast(reason)
+        uiHooks?.repaint()
       }
       void client
         .interactive("mode.set", {
@@ -1455,15 +1512,11 @@ export async function createDaemonTuiSession(
             applyLiveSummary(res.result as LiveSummaryPayload)
             uiHooks?.repaint()
           } else {
-            liveWorkMode = prev
-            uiHooks?.showToast("Gagal mengubah WorkMode — daemon menolak perubahan")
-            uiHooks?.repaint()
+            rollback("Gagal mengubah WorkMode — daemon menolak perubahan")
           }
         })
         .catch(() => {
-          liveWorkMode = prev
-          uiHooks?.showToast("Gagal mengubah WorkMode — koneksi daemon terputus")
-          uiHooks?.repaint()
+          rollback("Gagal mengubah WorkMode — koneksi daemon terputus")
         })
     },
   }
@@ -1472,10 +1525,21 @@ export async function createDaemonTuiSession(
     getMode: () => livePermMode as ReturnType<PermissionControl["getMode"]>,
     setMode: (pm) => {
       const prev = livePermMode
-      livePermMode = pm
       if (client.closed) {
-        livePermMode = prev
+        uiHooks?.showToast("Gagal mengubah PermissionMode — koneksi daemon terputus")
         return
+      }
+      const epoch = ++modeEpoch
+      livePermMode = pm
+      const rollback = (reason: string): void => {
+        if (!shouldApplyModeRollback(epoch, modeEpoch)) {
+          uiHooks?.showToast(`${reason} — mode mengikuti nilai terbaru dari daemon`)
+          uiHooks?.repaint()
+          return
+        }
+        livePermMode = prev
+        uiHooks?.showToast(reason)
+        uiHooks?.repaint()
       }
       void client
         .interactive("mode.set", { sid: currentSid, permissionMode: pm })
@@ -1484,15 +1548,11 @@ export async function createDaemonTuiSession(
             applyLiveSummary(res.result as LiveSummaryPayload)
             uiHooks?.repaint()
           } else {
-            livePermMode = prev
-            uiHooks?.showToast("Gagal mengubah PermissionMode — daemon menolak perubahan")
-            uiHooks?.repaint()
+            rollback("Gagal mengubah PermissionMode — daemon menolak perubahan")
           }
         })
         .catch(() => {
-          livePermMode = prev
-          uiHooks?.showToast("Gagal mengubah PermissionMode — koneksi daemon terputus")
-          uiHooks?.repaint()
+          rollback("Gagal mengubah PermissionMode — koneksi daemon terputus")
         })
     },
     getRestrictBash: () => false,

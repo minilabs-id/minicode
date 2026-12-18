@@ -92,13 +92,13 @@ export async function buildDoctorReport(cwd?: string, allowLocal?: boolean): Pro
     memoryRows: memRows,
     sandboxOs: osSandbox,
     sandboxDocker: docker,
-    // Tanpa isolasi OS (termasuk Windows tanpa Docker) permission default turun ke allowlist —
-    // lebih baik membatasi daripada berlabel aman palsu.
+    // Tanpa isolasi OS (termasuk Windows tanpa Docker), bash berjalan di host dengan
+    // detektor allowlist (restrictBash): ASK bertanya saat miss, AUTO meloloskan.
     fallbackNote:
       osSandbox === "none" && !docker
         ? process.platform === "win32"
-          ? "no native Windows sandbox (Docker not detected): default permission falls back to allowlist"
-          : "no OS/docker sandbox: default permission falls back to allowlist"
+          ? "no native Windows sandbox (Docker not detected): bash runs on host with restrictBash allowlist guard (ASK asks on miss, AUTO allows)"
+          : "no OS/docker sandbox: bash runs on host with restrictBash allowlist guard (ASK asks on miss, AUTO allows)"
         : osSandbox === "none" && docker
           ? "Docker sandbox available (no native OS sandbox)"
           : "sandbox available",

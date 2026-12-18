@@ -15,6 +15,7 @@ import {
   isAllowedExternalUrl,
   loadLastReportedUpdateTxId,
   loadRecentDesktopWorkspaces,
+  loadDesktopUiPrefs,
   loadWindowFrame,
   resolveDefaultDesktopCwd,
   saveDesktopUiPrefs,
@@ -24,6 +25,7 @@ import {
   setDesktopProjectHidden,
 } from "./daemon-manager.ts"
 import { applyWindowsAppIdentity, applyWindowsWindowIcon } from "./win-icon.ts"
+import { DesktopAttention } from "./attention.ts"
 import { readPendingDesktopUpdateFailure } from "./win-update-locks.ts"
 import { isHttpsReleaseBase, verifyUpdateTrust } from "./update-trust.ts"
 import { WorkspaceGrantSelections } from "./workspace-grants.ts"
@@ -93,24 +95,41 @@ async function checkForDesktopUpdate(): Promise<DesktopUpdateStatusDto> {
   if (updateCheckPromise) return updateCheckPromise
 
   updateCheckPromise = (async () => {
-    publishDesktopUpdateStatus({ state: "checking" })
+    publishDesktopUpdateStatus({ ...desktopUpdateStatus, state: "checking" })
+    const checkedAt = Date.now()
     try {
       assertUpdateChannelTrust()
       const update = await Updater.checkForUpdate()
       if (update.error) throw new Error(update.error)
       if (update.updateAvailable) {
         const trust = verifyUpdateTrust(update)
-        if (!trust.ok) throw new Error(trust.reason ?? "update trust check failed")
+        if (!trust.ok) {
+          // Penolakan pin adalah peristiwa keamanan: jangan disamakan dengan
+          // "tidak ada pembaruan" (audit 2026-12-14 V1/K-1).
+          return publishDesktopUpdateStatus({
+            state: "error",
+            trustRejected: true,
+            lastCheckedAt: checkedAt,
+            lastCheckError: trust.reason ?? "update trust check failed",
+            ...(update.version ? { version: update.version } : {}),
+          })
+        }
+        return publishDesktopUpdateStatus({
+          state: "available",
+          version: update.version,
+          lastCheckedAt: checkedAt,
+        })
       }
-      return publishDesktopUpdateStatus(
-        update.updateAvailable
-          ? { state: "available", version: update.version }
-          : { state: "none" },
-      )
+      return publishDesktopUpdateStatus({ state: "none", lastCheckedAt: checkedAt })
     } catch (error) {
-      // Update bersifat opsional; kegagalan jaringan tidak boleh menghambat startup.
+      // Update opsional: kegagalan tidak menghambat startup, TAPI tidak boleh
+      // menyamar sebagai "sudah terbaru" (V1) — simpan alasan + waktunya.
       console.warn("[MiniCode Desktop] Update check failed:", error)
-      return publishDesktopUpdateStatus({ state: "none" })
+      return publishDesktopUpdateStatus({
+        state: "error",
+        lastCheckedAt: checkedAt,
+        lastCheckError: (error as Error)?.message ?? String(error),
+      })
     } finally {
       updateCheckPromise = null
     }
@@ -161,13 +180,27 @@ async function installDesktopUpdate(): Promise<{ ok: boolean; reason?: "unavaila
       try {
         latest = Updater.updateInfo()
       } catch {}
+      const reason = (error as Error)?.message ?? String(error)
+      // verifyUpdateTrust selalu memakai awalan "update hash ..." untuk penolakan pin.
+      const trustRejected = reason.toLowerCase().startsWith("update hash")
       if (latest?.updateAvailable) {
-        publishDesktopUpdateStatus({ state: "available", version: latest.version || previousVersion })
+        publishDesktopUpdateStatus({
+          state: "available",
+          version: latest.version || previousVersion,
+          lastCheckError: reason,
+          ...(trustRejected ? { trustRejected } : {}),
+        })
       } else if (previousVersion) {
-        // Pertahankan tombol agar pengguna dapat mencoba lagi bila pemeriksaan jaringan gagal.
-        publishDesktopUpdateStatus({ state: "available", version: previousVersion })
+        // Pertahankan tombol agar pengguna dapat mencoba lagi, tetapi bawa
+        // alasannya supaya UI tidak menyuruh "coba lagi" tanpa sebab (V6).
+        publishDesktopUpdateStatus({
+          state: "available",
+          version: previousVersion,
+          lastCheckError: reason,
+          ...(trustRejected ? { trustRejected } : {}),
+        })
       } else {
-        publishDesktopUpdateStatus({ state: "none" })
+        publishDesktopUpdateStatus({ state: "error", lastCheckError: reason })
       }
       return { ok: false, reason: "failed" }
     } finally {
@@ -175,6 +208,38 @@ async function installDesktopUpdate(): Promise<{ ok: boolean; reason?: "unavaila
     }
   })()
   return updateInstallPromise
+}
+
+// Throttle progres unduh: updater bisa memancarkan ratusan event `download-progress`.
+// Kirim paling sering tiap 100 ms atau saat bergerak >= 1%, supaya bridge tidak banjir
+// dan bar tidak bergetar (lihat plan motion update A2).
+const PROGRESS_MIN_INTERVAL_MS = 100
+const PROGRESS_MIN_DELTA = 0.01
+let lastProgressPublishedAt = 0
+let lastProgressPublishedValue = -1
+
+function updateProgressFromEntry(entry: {
+  details?: { progress?: number; bytesDownloaded?: number; totalBytes?: number }
+}): number | undefined {
+  const details = entry.details
+  if (!details) return undefined
+  const total = typeof details.totalBytes === "number" && details.totalBytes > 0 ? details.totalBytes : undefined
+  const done = typeof details.bytesDownloaded === "number" ? details.bytesDownloaded : undefined
+  const raw =
+    typeof details.progress === "number"
+      ? details.progress
+      : total !== undefined && done !== undefined
+        ? done / total
+        : undefined
+  if (raw === undefined || !Number.isFinite(raw)) return undefined
+  const clamped = Math.min(1, Math.max(0, raw))
+  const now = Date.now()
+  const moved = lastProgressPublishedValue < 0 || clamped - lastProgressPublishedValue >= PROGRESS_MIN_DELTA
+  const due = now - lastProgressPublishedAt >= PROGRESS_MIN_INTERVAL_MS
+  if (!due && !moved && clamped < 1) return undefined
+  lastProgressPublishedAt = now
+  lastProgressPublishedValue = clamped
+  return clamped
 }
 
 Updater.onStatusChange((entry) => {
@@ -208,10 +273,25 @@ Updater.onStatusChange((entry) => {
   ]
   if (installingStatuses.includes(entry.status)) {
     if (desktopUpdateStatus.phase !== "installing") {
-      publishDesktopUpdateStatus({ ...desktopUpdateStatus, phase: "installing" })
+      const next: DesktopUpdateStatusDto = { ...desktopUpdateStatus, phase: "installing" }
+      // Fase pasang buram (updater tidak melaporkan progres apply): buang angka lama
+      // supaya bar tidak menampilkan persen unduhan yang sudah selesai.
+      delete next.progress
+      publishDesktopUpdateStatus(next)
     }
-  } else if (downloadingStatuses.includes(entry.status) && desktopUpdateStatus.phase !== "downloading") {
-    publishDesktopUpdateStatus({ ...desktopUpdateStatus, phase: "downloading" })
+  } else if (downloadingStatuses.includes(entry.status)) {
+    const progress = entry.status === "download-progress" ? updateProgressFromEntry(entry) : undefined
+    const done = entry.details?.bytesDownloaded
+    const total = entry.details?.totalBytes
+    if (desktopUpdateStatus.phase !== "downloading" || progress !== undefined) {
+      publishDesktopUpdateStatus({
+        ...desktopUpdateStatus,
+        phase: "downloading",
+        ...(progress !== undefined ? { progress } : {}),
+        ...(typeof done === "number" ? { bytesDownloaded: done } : {}),
+        ...(typeof total === "number" ? { totalBytes: total } : {}),
+      })
+    }
   }
 })
 
@@ -238,6 +318,9 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
   handlers: {
     requests: {
       getUpdateStatus: async () => desktopUpdateStatus,
+      // Cek manual: timer hanya berjalan tiap 6 jam (K-1). Tanpa ini tombol
+      // "Periksa sekarang" di Pengaturan hanya membaca status basi.
+      checkUpdate: async () => checkForDesktopUpdate(),
       installUpdate: async () => installDesktopUpdate(),
       bootstrap: async (params) => {
         // Renderer tidak boleh menentukan cwd sembarang: hanya workspace yang
@@ -349,6 +432,7 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
       setModel: async (params) => daemon.setModel(params),
       decideApproval: async (params) => daemon.decideApproval(params),
       answerAsk: async (params) => daemon.answerAsk(params),
+      getPendingRuntime: async (params) => daemon.getPendingRuntime(params),
       rewindTurn: async (params) => daemon.rewindTurn(params),
       getWorkspaceMeta: async (params) => daemon.getWorkspaceMeta(Boolean(params?.refresh)),
       saveConfig: async (params) => daemon.saveConfig(params),
@@ -376,6 +460,10 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
       },
       saveUiPrefs: async (params) => {
         saveDesktopUiPrefs(params)
+        return { ok: true }
+      },
+      attentionUpdate: async (params) => {
+        attention.update(params)
         return { ok: true }
       },
     },
@@ -427,6 +515,18 @@ const refreshWindowIcon = () => {
 refreshWindowIcon()
 setTimeout(refreshWindowIcon, 250)
 setTimeout(refreshWindowIcon, 1_000)
+
+// Notifikasi minimalis: judul jendela, tray saat unfokus, dan toast singkat.
+// Preferensi notifikasi ikut tersimpan di desktop-state.json.
+const attention = new DesktopAttention({
+  window: mainWindow,
+  baseTitle: formatWindowTitle(daemon.cwd),
+  prefs: loadDesktopUiPrefs(),
+  onOpenSession: (sid) => {
+    rpcRef?.send.attentionOpen({ sid })
+  },
+  onPrefsChange: (patch) => saveDesktopUiPrefs(patch),
+})
 
 if (initialFrame.maximized) {
   try {

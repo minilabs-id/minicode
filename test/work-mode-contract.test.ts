@@ -227,7 +227,7 @@ describe("EXECUTE — identitas keenam PermissionMode", () => {
 
 // ── Requirement 2: DISCUSS = ceiling read-only lokal tanpa network read (Q1=A1, Q2=A2) ──
 
-describe("DISCUSS — ceiling read-only lokal (16 tool, tanpa network read)", () => {
+describe("DISCUSS — ceiling read-only lokal (18 tool, tanpa network read)", () => {
   const LOCAL_READ_ARGS: Record<string, Record<string, unknown>> = {
     read_file: { path: "probe.txt" },
     read_image: { path: "probe.png" },
@@ -245,11 +245,12 @@ describe("DISCUSS — ceiling read-only lokal (16 tool, tanpa network read)", ()
     lsp_symbols: { path: "probe.ts" },
     read_memory: { query: "x" },
     mcp_list: {},
+    skill: { name: "probe" },
     task_output: { task_id: "t1" },
   }
 
   for (const mode of ALL_MODES) {
-    test(`DISCUSS × ${mode}: tulis deny tanpa prompt; 16 local read allow tanpa prompt`, async () => {
+    test(`DISCUSS × ${mode}: tulis deny tanpa prompt; 18 local read allow tanpa prompt`, async () => {
       tty = installFakeTty({ isTTY: true })
       const root = tmpRoot(`discuss-${mode}`)
       let prompts = 0
@@ -275,8 +276,8 @@ describe("DISCUSS — ceiling read-only lokal (16 tool, tanpa network read)", ()
         expect(await h.check(c, {} as never)).toBe("deny")
       }
       expect(prompts).toBe(0)
-      // Ke-17 LOCAL_READONLY_TOOL_NAMES diizinkan tanpa prompt di seluruh 6 PM.
-      expect(LOCAL_READONLY_TOOL_NAMES).toHaveLength(17)
+      // Ke-18 LOCAL_READONLY_TOOL_NAMES diizinkan tanpa prompt di seluruh 6 PM.
+      expect(LOCAL_READONLY_TOOL_NAMES).toHaveLength(18)
       for (const name of LOCAL_READONLY_TOOL_NAMES) {
         expect(
           await h.check(
@@ -415,7 +416,7 @@ async function runGateProbe(opts: {
   `)
 }
 
-describe("DISCUSS × auto/ask — delegate_task: AUTO otonom, ASK tetap gated", () => {
+describe("DISCUSS × auto/ask — delegate_task: gated authorized tanpa prompt di keduanya", () => {
   test("DISCUSS × auto: delegate_task ALLOW tanpa prompt (otonomi penuh, tak gated)", async () => {
     const headless = await runGateProbe({ mode: "auto", tty: false, answer: "allow" })
     expect(headless.decision).toBe("allow")
@@ -425,21 +426,19 @@ describe("DISCUSS × auto/ask — delegate_task: AUTO otonom, ASK tetap gated", 
     expect(tty.asks).toBe(0)
   })
 
-  test("DISCUSS × ask headless: delegate_task deny tanpa prompt (gated)", async () => {
+  test("DISCUSS × ask headless: delegate_task allow tanpa prompt (gated authorized)", async () => {
     const r = await runGateProbe({ mode: "ask", tty: false, answer: "allow" })
-    expect(r.decision).toBe("deny")
+    expect(r.decision).toBe("allow")
     expect(r.asks).toBe(0)
-    expect(r.reason1).toBe("gated approval unavailable")
   })
 
-  test("DISCUSS × ask TTY: prompt dipanggil tepat sekali; deny user dihormati", async () => {
+  test("DISCUSS × ask TTY: delegate_task langsung boleh tanpa prompt", async () => {
     const allow = await runGateProbe({ mode: "ask", tty: true, answer: "allow" })
     expect(allow.decision).toBe("allow")
-    expect(allow.asks).toBe(1)
+    expect(allow.asks).toBe(0)
     const deny = await runGateProbe({ mode: "ask", tty: true, answer: "deny" })
-    expect(deny.decision).toBe("deny")
-    expect(deny.asks).toBe(1)
-    expect(deny.reason1).toBe("declined by user")
+    expect(deny.decision).toBe("allow")
+    expect(deny.asks).toBe(0)
   })
 })
 
@@ -569,11 +568,10 @@ describe("K-1 always — persistensi repo-lokal tetap utuh melalui wrapper", () 
     `
     const r = await runIsolated(script)
     expect(r.first).toBe("allow")
-    expect(r.asksAfterFirst).toBe(1)
+    // ASK modern: delegate_task gated authorized langsung jalan tanpa prompt.
+    expect(r.asksAfterFirst).toBe(0)
     expect(r.second).toBe("allow")
-    // [AGENT-CONTROL-4] Satu ASK = satu delegasi: broker bisa saja menjawab
-    // "always", tapi saveAlways/matchAllowlist kini menolak delegate_task.
-    expect(r.asksAfterSecond).toBe(2)
+    expect(r.asksAfterSecond).toBe(0)
     // Tak ada allowlist.json yang ditulis untuk delegasi.
     expect(r.allowed).toBeNull()
   })

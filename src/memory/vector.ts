@@ -13,6 +13,27 @@ import {
 import { isPrivateHostWithDns } from "../lib/net.ts"
 import { scrubSecrets } from "../policy/scrub.ts"
 
+let warnedMemoryScope = false
+
+/**
+ * Normalisasi MINICODE_MEMORY_SCOPE: `cwd` | `global` | `all`. Nilai lain
+ * (typo, spasi) memberi peringatan sekali lalu jatuh eksplisit ke `cwd`,
+ * bukan diam-diam memilih lokal.
+ */
+function normalizeMemoryScope(raw: unknown): "cwd" | "global" | "all" {
+  const v = String(raw ?? "cwd")
+    .trim()
+    .toLowerCase()
+  if (v === "cwd" || v === "global" || v === "all") return v
+  if (!warnedMemoryScope) {
+    warnedMemoryScope = true
+    process.stderr.write(
+      `[warn] MINICODE_MEMORY_SCOPE: nilai "${String(raw)}" tidak dikenal — memakai "cwd" (pilihan: cwd|global|all)\n`,
+    )
+  }
+  return "cwd"
+}
+
 const dbPath = (cwd?: string) => resolveDbPath("vector.db", cwd)
 const globalVectorPath = () => join(homeDir(), ".minicode", "vector.db")
 
@@ -1323,7 +1344,7 @@ export async function searchHybrid(
     includeSuperseded?: boolean
   } = {},
 ): Promise<MemoryHit[]> {
-  const scope = opts.scope ?? (process.env.MINICODE_MEMORY_SCOPE as string) ?? "cwd"
+  const scope = normalizeMemoryScope(opts.scope ?? process.env.MINICODE_MEMORY_SCOPE ?? "cwd")
   type SourcedMemoryRow = MemoryRow & { _sourceDb?: "local" | "global" }
   // [Fase 6A / ACE-03] Filter status validasi DI SQL (sebelum LIMIT & Map dedup)
   // agar baris provisional/rejected tak menggeser fakta valid keluar dari slot.
@@ -1751,7 +1772,7 @@ export async function reconcileMemoryStores(cwd?: string): Promise<{
   legacySuspectLines: number
   legacySuspectSamples: string[]
 }> {
-  const { existsSync } = await import("node:fs")
+  const { copyFileSync, existsSync } = await import("node:fs")
   const { join, resolve } = await import("node:path")
   const root = cwd ?? process.cwd()
   const localMemPath = resolve(root, ".minicode", "MEMORY.md")
@@ -1833,6 +1854,15 @@ export async function reconcileMemoryStores(cwd?: string): Promise<{
         const parsed = parseMemoryLine(line)
         if (parsed?.text) fileTexts.add(parsed.text)
       }
+      // Backup MEMORY.md sebelum modifikasi apa pun (adopt/prune menulis ulang).
+      let backupDone = false
+      const backupMem = (): void => {
+        if (backupDone) return
+        backupDone = true
+        try {
+          if (existsSync(localMemPath)) copyFileSync(localMemPath, `${localMemPath}.bak`)
+        } catch {}
+      }
 
       let vectorOnlyAdopted = 0
       let fileOnlyAdded = 0
@@ -1850,6 +1880,7 @@ export async function reconcileMemoryStores(cwd?: string): Promise<{
           reconciled += parts.length
           continue
         }
+        backupMem()
         for (const text of present) {
           try {
             await deleteMemoryEntryUnlocked(text, cwd)
@@ -1869,6 +1900,7 @@ export async function reconcileMemoryStores(cwd?: string): Promise<{
         )
         if (representedByLive) continue
         if (supersededEntries.has(text)) {
+          backupMem()
           try {
             await deleteMemoryEntryUnlocked(text, cwd)
             supersededFileRemoved++

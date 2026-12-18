@@ -13,6 +13,42 @@
   berulang sebagai kebiasaan. Verifikasi lokal cukup `tsc` + test terarah
   sampai pemilik memberi perintah gate/rilis.
 
+## Standar desain UI Desktop (ditetapkan pemilik, 2026-12)
+
+Mengikat untuk renderer Desktop (`desktop/src/mainview/**`). CLI/TUI punya kontrak sendiri
+di [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md); jangan mencampur keduanya.
+Rincian audit & rencana yang masih diarsipkan: `.audit/README.md`.
+
+- **Flat, minimalis, tanpa bingkai.** Tidak ada border, garis pemisah, outline, ring fokus,
+  atau shadow dekoratif pada komponen interaktif. Reset `outline: none` di `styles.css`
+  adalah **keputusan desain, bukan bug** — jangan "memperbaikinya" dengan menambah ring.
+- **Tombol = teks/ikon.** Semua tombol (`.btn`, `.seg-btn`, `.side-btn`, `.provider-action`,
+  tombol ikon) berlatar transparan, tanpa border, tanpa padding berbingkai. Varian dibedakan
+  **hanya** oleh warna dan bobot: default `--text`, `.primary` `--info`, `.danger` `--err`,
+  aktif/terpilih `--accent` + `font-weight: 600`. Hover/pressed/focus menguatkan warna ke
+  `--text-strong`; jangan menambah latar atau bingkai saat hover, dan jangan menghapus warna
+  semantik (mis. `.danger` jadi putih) tepat saat hover.
+- **Satu-satunya pengecualian: wadah, bukan kontrol.** Latar isi (`--surface`,
+  `--bg-elevated`, `--surface-inset`) hanya untuk container yang memang harus terpisah dari
+  latar aplikasi (modal, backdrop, popover/dropdown, `input-box`, kartu status). Wadah baru
+  wajib memakai token yang sudah ada, dan **satu layar tidak boleh mencampur** wadah
+  berbingkai visual dengan yang tanpa bingkai — samakan ke pola yang berlaku.
+- **Konfirmasi destruktif = inline, bukan modal.** Hapus, hentikan daemon/ambil alih,
+  undo, bersihkan log, pasang pembaruan: konfirmasi muncul di tempat aksi berada (baris/aksi
+  berubah menjadi pasangan "Ya/Batal"), bukan dialog baru. Fokus awal di **Batal**, Esc =
+  batal, Enter hanya mengonfirmasi bila fokus memang ada di tombol konfirmasi (fail-closed).
+  Alasan: konfirmasi tetap dalam konteks, data yang sedang diperiksa tidak tertutup.
+  Implementasi acuan: `inlineConfirm()` di `desktop/src/mainview/index.ts` (sekali pakai,
+  memulihkan pemicu, mengembalikan fokus, dan mendukung item menu konteks lewat field
+  `confirm`). Jangan membangun ulang dialog konfirmasi baru.
+- **Tanpa tema/zoom tambahan.** Palet tunggal (`:root`) dan tanpa kontrol tema/ukuran font
+  adalah keputusan pemilik; jangan menambah toggle tema atau zoom.
+- **Penyimpangan wajib dilaporkan, bukan ditiru.** Bila menemukan komponen yang melanggar
+  pola di atas, samakan ke pola ini dan sebutkan penyimpangan itu di ringkasan kerja.
+- **Perubahan desain wajib lewat pemilik.** Geometri, warna, kepadatan, atau pola interaksi
+  baru masuk kategori "berdampak besar ke UI" pada *Standar kerja pemilik* di atas:
+  konfirmasi dulu, jangan dikerjakan diam-diam.
+
 Petunjuk untuk agent yang bekerja di repo ini. Peta struktur hidup:
 [docs/architecture.md](docs/architecture.md).
 Kontrak terminal FROZEN: [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md) —
@@ -29,7 +65,7 @@ Roadmap arsitektur adalah milik pemilik repo. `ROADMAP.md` (dan `PLAN.md` legacy
 
 ## Status checkout
 
-Manifest kandidat pada checkout ini mencatat versi **0.70.0** di `package.json`, `desktop/package.json`, dan `desktop/electrobun.config.ts`. Ini metadata versi, bukan klaim gate hijau atau release-ready. Periksa `git status` dan hasil gate pada kandidat yang sama sebelum menyatakan keadaan efektif. Kontrak terminal aktif: [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md); working tree memuat catatan outcome `minicode stats` bertanggal 2026-12-07. Arsip lama dipindah ke `.audit/TERMINAL_CONTRACT_ARCHIVE.md`. `ROADMAP.md`, `PLAN.md`, `docs/ARCHITECTURE.html`, dan `docs/audit/` tidak ada; status roadmap belum tersedia. Catatan bertanggal di `.audit/` adalah bukti/snapshot, bukan status rilis atau roadmap saat ini.
+Manifest kandidat pada checkout ini mencatat versi **0.90.0** di `package.json`, `desktop/package.json`, dan `desktop/electrobun.config.ts`. Ini metadata versi, bukan klaim gate hijau atau release-ready. Periksa `git status` dan hasil gate pada kandidat yang sama sebelum menyatakan keadaan efektif. Kontrak terminal aktif: [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md); working tree memuat catatan outcome `minicode stats` bertanggal 2026-12-07. Arsip lama dipindah ke `.audit/TERMINAL_CONTRACT_ARCHIVE.md`. `ROADMAP.md`, `PLAN.md`, `docs/ARCHITECTURE.html`, dan `docs/audit/` tidak ada; status roadmap belum tersedia. Catatan bertanggal di `.audit/` adalah bukti/snapshot, bukan status rilis atau roadmap saat ini.
 
 Peta dokumentasi aktif: [docs/README.md](docs/README.md), navigasi:
 [`docs/SUMMARY.md`](docs/SUMMARY.md), arsitektur: [docs/architecture.md](docs/architecture.md),
@@ -90,7 +126,7 @@ Gejala flake Windows yang tercatat pada suite penuh lama (lulus saat dijalankan 
 - Hasil tool membawa `ToolOutcome` (`success`, `empty`, `failure`, `cancelled`, `timeout_unknown`); `timeout_unknown` berarti efek samping belum dapat dipastikan. Jangan menyimpulkan kategori dari teks baru bila field tersedia. Ikuti [arsitektur](docs/architecture.md), [event model](docs/OUTPUT_EVENT_MODEL.md), dan [protocol](docs/OUTPUT_PROTOCOL_SPEC.md).
 - Provider dapat memakai `reasoningEfforts[model]`; nilai lama `reasoningEffort` adalah fallback. Default mewarisi fallback provider bila ada; jika tidak, parameter thinking dihilangkan. Ikuti [config/provider](docs/config.md).
 - `todo_write` menerima daftar penuh untuk inisialisasi/penataan ulang atau delta `updates` + `add`; `TaskStore` kanonik, JSON todo hanya proyeksi. Ikuti [tools](docs/tools.md) dan [arsitektur task](docs/architecture.md).
-- Workspace tambahan bersifat alias opsional per sesi. Dalam `UNRESTRICTED + EXECUTE`, tool file/search/LSP/Git dapat menjangkau repo/folder mana pun melalui path absolut atau relatif `..`; root tambahan tidak diperlukan dan tidak menonaktifkan `bash`. LSP tetap memakai root server workspace utama, jadi konfigurasi proyek luar mungkin tak terbaca. File sensitif/hook tetap diblokir oleh tool file dan `code_run` tetap membutuhkan sandbox. Ikuti [policy-sandbox](docs/policy-sandbox.md).
+- Workspace tambahan bersifat alias opsional per sesi. Dalam `ASK`/`AUTO` + BUILD (`EXECUTE`), tool file/search/LSP/Git dapat menjangkau repo/folder mana pun melalui path absolut atau relatif `..`; root tambahan tidak diperlukan dan tidak menonaktifkan `bash`. LSP tetap memakai root server workspace utama, jadi konfigurasi proyek luar mungkin tak terbaca. File sensitif/hook tetap diblokir oleh tool file dan `code_run` tetap membutuhkan sandbox. Ikuti [policy-sandbox](docs/policy-sandbox.md).
 - Desktop adalah klien Electrobun tersendiri: `desktop/src/bun` memiliki otoritas native/daemon; `desktop/src/shared/rpc.ts` adalah batas typed RPC; `desktop/src/mainview` adalah renderer WebView. Aksi file/grant harus berawal dari native picker dan validasi host, bukan otoritas path dari renderer. Detail dan peta test ada di [arsitektur Desktop](docs/architecture.md#desktop-client).
 
 ## Jebakan (semua pernah jadi bug nyata)

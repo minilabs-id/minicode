@@ -530,7 +530,7 @@ describe("audit #12: git behavior", () => {
   })
 
   test.skipIf(!gitAvailable)(
-    "gated commit headless (ASK): deny + denial terlihat (§24)",
+    "gated commit headless (ASK): capability langsung boleh (§24)",
     async () => {
       const dir = await mkdtemp(join(tmpdir(), "beh-"))
       try {
@@ -548,20 +548,18 @@ describe("audit #12: git behavior", () => {
         const session = await createMinicodeSession({
           provider,
           tools: [gitCommitTool],
-          // [mode-architecture] ASK = commit tetap gated (butuh izin manusia).
+          // ASK/AUTO modern: capability gated yang terotorisasi langsung boleh,
+          // termasuk headless.
           permissionMode: "ask",
           cwd: dir,
         })
         const calls: string[] = []
         session.events.on("execution:started", (e) => calls.push(e.execution.call.name))
         await session.run("commit", {})
-        // Non-TTY: gated tool ditolak sebelum efek apa pun. A.txt tetap
-        // termodifikasi TAK TER-STAGE (` M`, bukan `M `) dan HEAD utuh.
-        expect(calls).toEqual([])
+        expect(calls).toEqual(["git_commit"])
         const log = spawnSync("git", ["log", "--oneline"], { cwd: dir, encoding: "utf8" })
-        expect((log.stdout ?? "").trim().split("\n")).toHaveLength(1)
-        expect(porcelain(dir)).toBe(" M A.txt|")
-        expect(reqText(provider.requests[1])).toMatch(/denied|deny|approv/i)
+        expect((log.stdout ?? "").trim().split("\n")).toHaveLength(2)
+        expect(porcelain(dir)).toBe("")
       } finally {
         await cleanup(dir)
       }
@@ -589,8 +587,12 @@ describe("audit #12: bash behavior", () => {
     }
   })
 
-  test("perintah destruktif ditolak di semua mode incl allow-all (§14)", async () => {
-    for (const mode of ["auto", "allow-all"] as const) {
+  test("perintah destruktif: allow-all menolak di permission; AUTO lolos permission tapi bash tool tetap menolak (§14)", async () => {
+    const cases: Array<["auto" | "allow-all", string[]]> = [
+      ["allow-all", []],
+      ["auto", ["start:bash", "done:bash:ERR"]],
+    ]
+    for (const [mode, expected] of cases) {
       const r = await runScenario(`rmrf-${mode}`, {
         tools: [bashTool],
         mode,
@@ -600,7 +602,11 @@ describe("audit #12: bash behavior", () => {
         ],
       })
       try {
-        expect(r.calls).toEqual([])
+        expect(r.calls).toEqual(expected)
+        if (mode === "auto") {
+          // Bash tool sendiri tetap menolak pola berbahaya; tidak ada efek.
+          expect(reqText(r.requests[1])).toMatch(/bash-guard|denied|destructive/i)
+        }
       } finally {
         await cleanup(r.dir)
       }
@@ -747,7 +753,7 @@ describe("audit #12: delegation behavior", () => {
     }
   })
 
-  test("delegasi headless tanpa TTY: deny + terlihat (§20 §24)", async () => {
+  test("delegasi headless tanpa TTY (ASK): capability langsung boleh (§20 §24)", async () => {
     // Paksa non-TTY: gate approver membaca `process.stdin.isTTY`, yang mengikuti
     // terminal pemanggil `bun test`. Di shell ber-TTY gate lolos → tool jalan →
     // `r.calls` berisi dan test merah tanpa ada regresi (flaky di mesin dev,
@@ -771,17 +777,16 @@ describe("audit #12: delegation behavior", () => {
       ],
     })
     try {
-      // Non-TTY: gerbang persetujuan menuntut terminal hidup — approver
-      // ter-inject pun tak membuka gated tool. Fail-closed by design.
-      expect(r.calls).toEqual([])
-      expect(reqText(r.requests[1])).toMatch(/denied|deny|approv/i)
+      // ASK/AUTO modern: delegate_task yang terotorisasi langsung boleh,
+      // termasuk non-TTY; approval tidak terpakai untuk capability gated.
+      expect(r.calls).toEqual(["start:delegate_task", "done:delegate_task:ok"])
     } finally {
       Object.defineProperty(process.stdin, "isTTY", { value: prevTty, configurable: true })
       await cleanup(r.dir)
     }
   })
 
-  test("delegasi non-TTY + broker permissive: tetap deny (AGENT-CONTROL-2)", async () => {
+  test("delegasi non-TTY + broker permissive: langsung boleh tanpa prompt (AGENT-CONTROL-2)", async () => {
     // Regression: allowNonTtyAsk (dipakai daemon → ApprovalBroker) dulu mengubah
     // non-TTY ASK menjadi jalur approval, termasuk delegate_task. Carve-out
     // kini HANYA untuk tool non-gated, jadi broker tak boleh membuka delegasi.
@@ -807,10 +812,9 @@ describe("audit #12: delegation behavior", () => {
       ],
     })
     try {
-      expect(r.calls).toEqual([])
-      // Non-vakum: broker memang tersedia & permissive, tapi tak pernah dipanggil.
+      expect(r.calls).toEqual(["start:delegate_task", "done:delegate_task:ok"])
+      // Non-vakum: broker tersedia & permissive, tapi tak pernah dipanggil.
       expect(approvals).toBe(0)
-      expect(reqText(r.requests[1])).toMatch(/denied|deny|approv/i)
     } finally {
       Object.defineProperty(process.stdin, "isTTY", { value: prevTty, configurable: true })
       await cleanup(r.dir)
@@ -886,30 +890,30 @@ describe("audit #12: delegation behavior", () => {
 
 describe("audit #12: approval before effect", () => {
   test("deny → nol eksekusi, file nihil, denial terlihat (§24)", async () => {
+    const out = join(tmpdir(), `mc-askdeny-${randomUUID()}.txt`)
     const r = await runScenario("askdeny", {
       tools: [writeFileTool],
       mode: "ask",
       ask: async () => "deny",
       script: [
         {
-          events: [
-            toolCall("write_file", { path: "x.txt", content: "nope" }),
-            finish("tool_calls"),
-          ],
+          events: [toolCall("write_file", { path: out, content: "nope" }), finish("tool_calls")],
         },
         { events: [text("denied, stopping"), finish("stop")] },
       ],
     })
     try {
       expect(r.calls).toEqual([])
-      await expect(readFile(join(r.dir, "x.txt"), "utf8")).rejects.toThrow()
+      await expect(readFile(out, "utf8")).rejects.toThrow()
       expect(reqText(r.requests[1])).toMatch(/denied|deny|not allowed|refus/i)
     } finally {
+      await rm(out, { force: true })
       await cleanup(r.dir)
     }
   })
 
   test("allow (TTY stub) → efek terjadi tepat sekali (§24)", async () => {
+    const out = join(tmpdir(), `mc-askallow-${randomUUID()}.txt`)
     const r = await runScenario("askallow", {
       tools: [writeFileTool],
       mode: "ask",
@@ -918,15 +922,16 @@ describe("audit #12: approval before effect", () => {
       setup: () => {},
       script: [
         {
-          events: [toolCall("write_file", { path: "x.txt", content: "yes" }), finish("tool_calls")],
+          events: [toolCall("write_file", { path: out, content: "yes" }), finish("tool_calls")],
         },
         { events: [text("written"), finish("stop")] },
       ],
     })
     try {
       expect(r.calls).toEqual(["start:write_file", "done:write_file:ok"])
-      expect(await readFile(join(r.dir, "x.txt"), "utf8")).toBe("yes")
+      expect(await readFile(out, "utf8")).toBe("yes")
     } finally {
+      await rm(out, { force: true })
       await cleanup(r.dir)
     }
   })

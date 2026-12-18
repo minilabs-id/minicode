@@ -19,10 +19,11 @@ The variables that most determine behaviour (the rest are referenced below):
 | `MINICODE_AUTO_UPDATE` | `0`/`false`/`off` -> disable the automatic update check and install; any other value = enabled |
 | `CI` | `1` -> treat as CI: auto-update is fail-closed (no install, no updater spawn) — see v0.41 |
 | `MINICODE_AUTO_UPDATE_DONE` | Internal guard: set to `1` on the restart process produced by `/update` so it does not trigger another check/install (loop). Do not set manually |
-| `MINICODE_PERMISSION` | `allowlist` -> bash tool-access policy (legacy profile) |
+| `MINICODE_PERMISSION` | `allowlist` -> enables the legacy bash allowlist policy (`restrictBash`); not an approval mode (PermissionMode stays ASK/AUTO) |
 | `MINICODE_TOOL_SCOPE` | `explore` -> read-only subset of 17 tools (same as `--tool-scope explore`) |
 | `MINICODE_WORK_MODE` | `DISCUSS` \| `BUILD` -> operating mode (same as `--work-mode`; default `DISCUSS`; legacy `PLAN` normalises to `DISCUSS`; `BUILD` maps to internal `EXECUTE`; flag wins over env) |
-| `MINICODE_HOOKS` | `1` -> run `pre/post-run` hooks from `~/.minicode/hooks/*.js` & `.minicode/hooks/*.js` (context in the `MINICODE_HOOK_CTX` env; hook env is sanitised without secrets; skipped when the session is cancelled) |
+| `MINICODE_HOOKS` | `1` -> run `pre/post-run` hooks from `~/.minicode/hooks/*.js` & `.minicode/hooks/*.js` (context in the `MINICODE_HOOK_CTX` env; hook env is sanitised without secrets; skipped when the session is cancelled). Since I6 it also runs **per-tool** hooks `tool-pre-<tool>.js`/`tool-post-<tool>.js` or `-all` (JSON payload on stdin: `tool_name`/`tool_input`/`result`; exit 2 = block for pre, append reason for post; 10 s timeout; WorkMode `EXECUTE` only) |
+| `MINICODE_HOOKS_FAIL_CLOSED` | `1`/`true`/`yes` -> a timeout or failed-start of a `tool-pre` hook blocks **that tool call only** (the reason is returned to the model; the turn continues and the model can use another approach). Default: fail-open + notice `[hooks] ... timeout (fail-open, non-blocking)` |
 | `MINICODE_SESSION_TTL_DAYS` | Session TTL (default 30; `0` = forever) |
 | `MINICODE_REWIND_DRAFT` | Internal `/undo` handoff: `1` -> the TUI loads the target prompt from the rewind record into the branch composer |
 | `MINICODE_REWIND_NOTICE` | Internal `/undo`/`/redo` handoff: base64 notice shown once in the child session transcript |
@@ -118,6 +119,7 @@ TUI; non-TTY/one-shot/ACP answer "not available" without spawning any updater.
 | `TAVILY_API_KEY` | API key for Tavily web_search (falls back to keyless Firecrawl/Mwmbl/Marginalia when empty) |
 | `BRAVE_API_KEY` | Brave Search API key (second fallback after Tavily) |
 | `MINICODE_ALLOW_DDG` | `1` -> enable the DDG HTML fallback. Off by default because DuckDuckGo is blocked in Indonesia |
+| `MINICODE_ALLOW_FIRECRAWL_KEYLESS` | `1` -> enable the keyless Firecrawl fallback (opt-in; off by default because it frequently returns 403/429 for datacenter/VPN IPs) |
 
 ## Budget & config
 

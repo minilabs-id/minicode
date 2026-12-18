@@ -151,6 +151,19 @@ const ws = (name: string, idempotent = false, opts: ContractFlags = {}) =>
     jailTarget: "file",
     ...opts,
   })
+/**
+ * Mutasi workspace yang mengedit BANYAK berkas (WorkspaceEdit): tidak bisa
+ * dikunci per `args.path` karena berkas lain ikut berubah. `exclusive` membuat
+ * executor menjalankan batch sekuensial penuh — dua edit multi-berkas, atau
+ * satu edit + `write_file` pada berkas lain, tidak boleh overlap.
+ */
+const wsExclusive = (name: string, opts: ContractFlags = {}) =>
+  C(name, "WORKSPACE_MUTATION", "exclusive", {
+    journalMutation: true,
+    jailTarget: "file",
+    ...opts,
+  })
+
 const lm = (name: string, cc: ConcurrencyClass, opts: ContractFlags = {}) =>
   C(name, "LOCAL_ENV_MUTATION", cc, opts)
 const ex = (name: string, cc: ConcurrencyClass, opts: ContractFlags = {}) =>
@@ -181,6 +194,10 @@ export const TOOL_CONTRACTS: readonly ToolContractMetadata[] = [
   pr("git_diff", { allowedInExplore: true, jailTarget: "cwd" }),
   pr("git_log", { jailTarget: "cwd" }),
   pr("read_memory"),
+  // Skill = instruksi on-demand (level 2 progressive disclosure). Read-only:
+  // ia hanya membaca berkas skill; eksekusi tetap milik tool lain, dan skill
+  // repo tetap data tak terpercaya.
+  pr("skill", { allowedInExplore: true, allowedInAutonomous: true }),
   pr("todo_read"),
   pr("mcp_list"),
   pr("lsp_diagnostics", { jailTarget: "file" }),
@@ -208,10 +225,17 @@ export const TOOL_CONTRACTS: readonly ToolContractMetadata[] = [
   ws("delete_file", true),
   // v7.38: tool tulis baru memakai `ws(...)` → otomatis jailTarget:"file" dan
   // FILE_WRITE_TOOL_NAMES. `gatedByDefault` karena restore/rename merusak kerja
-  // user; idempotent sengaja false (destructive → tetap butuh persetujuan).
+  // user; idempotent sengaja false. Di mode `ask` destructive → tetap butuh
+  // persetujuan manusia; di mode `auto` otomatis setelah diotorisasi (D1=A).
   ws("git_restore", false, { gatedByDefault: true }),
   ws("git_checkout", false, { gatedByDefault: true }),
-  ws("lsp_rename", false, { gatedByDefault: true }),
+  // Rename mengedit banyak berkas lewat WorkspaceEdit → eksklusif, bukan
+  // path-locked (kunci `args.path` tak menutup berkas target lain).
+  wsExclusive("lsp_rename", { gatedByDefault: true }),
+  // Format = mutasi SATU berkas (setara write_file): tetap path-locked.
+  ws("lsp_format"),
+  // Satu code action bisa menyentuh banyak berkas → eksklusif + gate.
+  wsExclusive("lsp_code_action", { gatedByDefault: true }),
 
   // ── LOCAL_ENV_MUTATION ──────────────────────────────────────────────────
   // `bash` memakai argumen `cwd` → jailTarget "cwd". Sisanya yang mengubah
@@ -327,7 +351,7 @@ export const READONLY_TOOL_NAMES: ReadonlySet<string> = new Set(
 
 /**
  * Derivasi P0.2 (Q1/Q2): semua tool `PURE_READ` lokal yang diizinkan pada
- * ceiling `DISCUSS` (17 tool saat ini: `visible === callable`, tanpa mutasi
+ * ceiling `DISCUSS` (18 tool saat ini: `visible === callable`, tanpa mutasi
  * workspace/DB maupun network read). Diturunkan dari `TOOL_CONTRACTS`.
  */
 export const LOCAL_READONLY_TOOL_NAMES: readonly string[] = TOOL_CONTRACTS.filter(
@@ -473,7 +497,7 @@ export function hiddenBuiltinToolMessage(
   if (name.includes(".") || contractForTool(name) === undefined) return undefined
   if (builtinVisibleInMode(name, workMode, permissionMode)) return undefined
   const mode = workMode === "DISCUSS" ? "DISCUSS" : "EXECUTE"
-  return `tool '${name}' tidak tersedia di WorkMode ${mode}; operator: /mode build atau /unrestric. Tidak perlu mengulang perintah.`
+  return `tool '${name}' tidak tersedia di WorkMode ${mode}; operator: /mode build. Tidak perlu mengulang perintah.`
 }
 
 /** Deteksi redaksi di atas di lapisan presentasi (bukan `unknown tool` biasa). */
@@ -482,4 +506,4 @@ export const HIDDEN_TOOL_MESSAGE_RE =
 
 /** Aksi singkat untuk lampiran `hint` pada event `tool.failed`. */
 export const HIDDEN_TOOL_ACTION_HINT =
-  "Ganti WorkMode ke BUILD (/mode build) atau aktifkan akses penuh (/unrestric). Jangan ulangi perintah yang sama."
+  "Ganti WorkMode ke BUILD (/mode build). Jangan ulangi perintah yang sama."

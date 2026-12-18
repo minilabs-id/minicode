@@ -21,7 +21,7 @@ Di mana pengaturan dan data Minicode tinggal, bagaimana file lokal yang tak tepe
 ```
 
 - `providers` — bisa juga diisi lewat wizard/`minicode config add`/`/provider`; lihat daftar preset di bawah.
-- `providers[].contextWindows` — batas konteks dalam token per model; exact model ID menang, lalu key `"*"` menjadi fallback provider. Nilai boleh **angka** (`128000`) atau **string preset** (`"128k"`, `"1m"`, `"1024x1024"`, `"auto"`); `"auto"` berarti hapus nilai dan kembali ke deteksi otomatis. Karena gateway memakai alias model, MiniCode memakai **default konservatif 128K** untuk alias generik (`auto`/`best`/...) dan **32K** untuk model tak dikenal lainnya; jendela eksak tersedia lewat katalog built-in (keluarga umum), overlay `minicode pricing sync` (models.dev), dan **tokenizer presisi on-demand** dari HuggingFace untuk model open. `--context-window` mengalahkan nilai config selama sesi itu.
+- `providers[].contextWindows` — batas konteks dalam token per model; exact model ID menang, lalu key `"*"` menjadi fallback provider. Nilai boleh **angka** (`128000`) atau **string preset** (`"128k"`, `"1m"`, `"1024x1024"`, `"auto"`); `"auto"` berarti hapus nilai dan kembali ke deteksi otomatis. Karena gateway memakai alias model, MiniCode memakai **default konservatif 128K** untuk alias generik (`auto`/`best`/...) dan **131.072 token (128K)** untuk model tak dikenal lainnya; jendela eksak tersedia lewat katalog built-in (keluarga umum), overlay `minicode pricing sync` (models.dev), dan **tokenizer presisi on-demand** dari HuggingFace untuk model open. `--context-window` mengalahkan nilai config selama sesi itu.
 
   **Provider yang tidak melaporkan kapasitas** (gateway lokal, endpoint kompatibel, alias): setel manual — nilai tersimpan berlabel `user` sehingga `minicode sync` **tidak** menimpanya:
 
@@ -51,7 +51,9 @@ Di mana pengaturan dan data Minicode tinggal, bagaimana file lokal yang tak tepe
 
   Pilihan yang diterima mengikuti ukuran yang benar-benar dipakai model produksi: `16K`, `32K`, `64K`, `128K`, `200K`, `256K`, `400K`, `500K`, `1M`, `1M (1024²)`, `1.05M`, `2M`, `4M`, `10M`, ditambah angka eksak. **Tiga varian 1M** disengaja karena memang berbeda: `1000000` (Anthropic/DeepSeek/Qwen), `1048576` (Google/Gemini, Kimi, GLM), `1050000` (OpenAI) — selisihnya sampai ~50K token.
 - `mcpServers` — dua bentuk: stdio (`command`+`args`) dan HTTP (`url`+opsional `headers`). Detail transport di [MCP & LSP](mcp-lsp.md).
-- `verifyCommand` — dipakai `--verify` bila auto-detect tidak menemukan (urutan deteksi: `typecheck` → `test` → `tsconfig`).
+- `verifyCommand` — dipakai `--verify` bila auto-detect tidak menemukan (urutan deteksi: `typecheck` → `lint` → `test` → `tsconfig`, lalu `pyproject`/`pytest.ini`/`tox.ini` → pytest, `Cargo.toml` → cargo, `go.mod` → go, `composer.json` → composer, `Makefile` target `check`/`test`). Bentuk lama (string tunggal) tetap didukung.
+- `verifyCommands` — rangkaian perintah verify (aditif), bentuk `string[]` atau `[{ "id": "typecheck", "run": "bun x tsc --noEmit", "timeoutMs": 180000, "parser": "bun" }]`. Precedence: env `MINICODE_VERIFY_CMD` > `verifyCommands` > `verifyCommand` > auto-detect (auto-detect hanya saat repo dipercaya / `--allow-local-config`). Maksimal 8 perintah.
+- `verifyMode` — `fail-fast` (default; berhenti di kegagalan pertama) atau `always` (jalankan semua untuk laporan lengkap).
 - `bashAllowlist` — pola glob perintah bash tambahan yang dianggap aman. Precedence: env `MINICODE_BASH_ALLOWLIST` > `bashAllowlist` (config) > daftar bawaan. Di daftar narrow pola config **menggantikan seluruh** bawaan; di daftar developer (fallback tanpa sandbox, `restrictBash`) pola config **menambah**. Artinya, bila override aktif, penambahan bawaan (mis. `tree`/`du`/`df`/`date`/`uname`) tidak ikut dipakai — sertakan sendiri pola yang dibutuhkan. Perintah majemuk diperiksa per segmen — lihat [Policy & Sandbox](policy-sandbox.md).
 
 ## Pengaturan provider langsung (Base URL + API key)
@@ -60,22 +62,15 @@ Tidak ada daftar provider terdaftar bawaan: baik wizard setup awal maupun `/prov
 
 Alur: wizard / `/provider` → isi `Base URL` & `API key` (ter-masking) → auto-detect models via `GET /models` timeout 4 dtk → provider otomatis pindah saat pilih model beda provider (tanpa restart, via `reloadProviders()`).
 
-## Dua jalur autentikasi
+## Autentikasi: Base URL + API key
 
 ```bash
-# 1. API key
+# Satu-satunya jalur login: Base URL + API key
 minicode config add --baseUrl https://api.openai.com/v1 --apiKey sk-…
-
-# 2. OAuth device-code (tanpa API key, tanpa kartu kredit) — RFC 8628
-minicode auth list            # provider yang mendukung
-minicode auth login qwen      # kode singkat → buka URL → tunggu persetujuan
-minicode auth status          # kredensial + kapan kedaluwarsa
-minicode auth logout qwen
+minicode config set-key openrouter   # simpan key di keyring OS, config tinggal referensi
 ```
 
-Token di `~/.minicode/auth.json` (chmod 600), bukan `config.json`. Refresh otomatis margin 60 dtk. Provider OAuth yang belum login dibuang dari daftar dengan peringatan, bukan dikirim dengan header kosong.
-
-> Kejujuran: device flow teruji lengkap ke server OAuth lokal (pending/slow_down/denied/expired/clamp), tapi endpoint/clientId provider belum semua terkonfirmasi live. `auth login chatgpt` fail-fast di non-TTY. Jangan baca token aplikasi desktop orang lain — itu pencurian kredensial.
+Login OAuth (device-code) dihapus. Setiap provider wajib punya API key: entri tanpa kunci tidak dibangun saat runtime dan dilaporkan sebagai peringatan, bukan dikirim dengan header `Authorization` kosong.
 
 ## Keyring OS (ganti plaintext config)
 
@@ -84,7 +79,7 @@ minicode config set-key openrouter      # pindah API key ke OS store, config tin
 minicode config delete-key openrouter   # lupakan (provider nonaktif sampai di-set ulang)
 ```
 
-Windows memakai DPAPI user-scope (hanya user ini yang bisa membuka); selain itu berkas chmod 600 dengan label jujur `plain-file` (bukan keyring). Referensi hilang/rusak = provider di-skip dengan peringatan (fail-closed, seperti OAuth). Matikan paksa via `MINICODE_KEYSTORE_DISABLE=1`.
+Windows memakai DPAPI user-scope (hanya user ini yang bisa membuka); selain itu berkas chmod 600 dengan label jujur `plain-file` (bukan keyring). Referensi hilang/rusak = provider di-skip dengan peringatan (fail-closed). Matikan paksa via `MINICODE_KEYSTORE_DISABLE=1`.
 
 ## Model & thinking effort
 
@@ -96,7 +91,7 @@ Esc             → batal total
 
 Effort dapat diatur per model di `ProviderEntry.reasoningEfforts[modelId]`; nilai lama `ProviderEntry.reasoningEffort` tetap menjadi fallback provider-wide. Override model menang, dan memilih `default` menghapus override agar mewarisi fallback bila ada. CLI model manager dan Settings Desktop menampilkan pilihan yang didukung serta sumber jendela konteks bila tersedia.
 
-**Default tanpa konfigurasi = omit** (tanpa param thinking): default bawaan tiap model sudah di-tune vendornya. Knob hanya dikirim ke keluarga terbukti, dalam bahasa native-nya: OpenAI reasoning (`o1`/`o3`/`o4`, `gpt-5`/`gpt-6` → `reasoning_effort`, level tervalidasi per model — pro = high saja); Claude ≤4.5 → budget `1024/2048/4096`; Claude ≥4.6/5 → adaptive + `output_config.effort`. Selain itu tak pernah dikirimi param thinking (DeepSeek, Gemini, Groq, Ollama, free-tier, custom). Untuk jalur OpenAI-compatible yang memakai effort, penolakan param (400/500) memicu satu retry tanpa param; penolakan deterministik diingat per provider::model selama proses dan dicatat di stderr. Picker effort hanya muncul untuk model yang mendukung. `detectAndSave`/`auth login` mempertahankan effort, dan mutasi ditulis ke file scope asal agar config lokal/global tidak terduplikasi.
+**Default tanpa konfigurasi = omit** (tanpa param thinking): default bawaan tiap model sudah di-tune vendornya. Knob hanya dikirim ke keluarga terbukti, dalam bahasa native-nya: OpenAI reasoning (`o1`/`o3`/`o4`, `gpt-5`/`gpt-6` → `reasoning_effort`, level tervalidasi per model — pro = high saja); Claude ≤4.5 → budget `1024/2048/4096`; Claude ≥4.6/5 → adaptive + `output_config.effort`. Selain itu tak pernah dikirimi param thinking (DeepSeek, Gemini, Groq, Ollama, free-tier, custom). Untuk jalur OpenAI-compatible yang memakai effort, penolakan param (400/500) memicu satu retry tanpa param; penolakan deterministik diingat per provider::model selama proses dan dicatat di stderr. Picker effort hanya muncul untuk model yang mendukung. `detectAndSave` mempertahankan effort, dan mutasi ditulis ke file scope asal agar config lokal/global tidak terduplikasi.
 
 Model override sekali jalan:
 
@@ -135,16 +130,15 @@ Merge dengan **prioritas lokal menang**. Mutasi (add/update provider, MCP, LSP) 
 
 **Kenapa lokal default-diabaikan:** `.minicode/config.json` sering ikut ter-commit; repo yang Anda clone bisa mendaftarkan MCP server atau menyedot prompt lewat config. Percayai hanya di workspace milik Anda.
 
-## Token OAuth bukan di config
+## Kredensial tidak pernah di config lokal
 
-Kredensial OAuth di `~/.minicode/auth.json` (chmod 600) — terpisah dari config karena config lokal rawan ikut ter-commit sedangkan token rahasia berumur pendek. Provider OAuth menyimpan `apiKey: ""` di config dan mengambil token saat runtime.
+Provider menerima API key langsung di config global atau referensi `keystore:<nama>`. Config lokal (di dalam repo) tidak pernah menyimpan secret mentah: key disimpan ke keystore OS dan yang ditulis hanya referensi `local-keystore:<token>`.
 
 ## Lokasi data
 
 | Path | Isi |
 |---|---|
 | `~/.minicode/config.json` | Config global |
-| `~/.minicode/auth.json` | Token OAuth (chmod 600) |
 | `.minicode/config.json` | Config lokal (default diabaikan) |
 | `.minicode/sessions.db` atau `~/.minicode/sessions.db` | Sessions SQLite (WAL, capped + busy-retry); lokasi dipilih oleh `resolveDbPath` berdasarkan keberadaan `.minicode/` workspace |
 | `.minicode/vector.db` atau `~/.minicode/vector.db` | Index memory vector hybrid; memakai aturan lokasi database yang sama dengan sessions |

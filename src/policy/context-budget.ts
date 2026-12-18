@@ -69,6 +69,20 @@ export function outputReserveFor(windowTokens: number, maxOutputTokens?: number)
   )
 }
 
+/**
+ * Anggaran karakter system prompt untuk sebuah jendela konteks.
+ *
+ * KENAPA proporsional: cap tetap 8.000 char benar untuk model kecil, tetapi
+ * model 200k/1M tetap hanya mendapat ~2k token system prompt sementara skema
+ * 45 tool saja ~8k token — akibatnya AGENTS.md/MEMORY.md terpotong sampai
+ * ratusan karakter (audit 2026-12-14: 327/360 char di repo ini). Rumus memberi
+ * lantai 8k (kontrak lama) sampai plafon 16k pada ~3% jendela.
+ */
+export function systemPromptCharsFor(windowTokens: number): number {
+  const window = Number.isFinite(windowTokens) && windowTokens > 0 ? windowTokens : 0
+  return Math.min(16_000, Math.max(LIMITS.SYSTEM_PROMPT_MAX_CHARS, Math.floor(window * 0.12)))
+}
+
 /** Buffer kompaksi, diskalakan secara kontinu untuk semua ukuran jendela. */
 export function compactBufferFor(windowTokens: number): number {
   const window = Number.isFinite(windowTokens) && windowTokens > 0 ? windowTokens : 0

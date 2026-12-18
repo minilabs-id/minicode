@@ -6,6 +6,8 @@ import { sanitizeGitInternalEnv } from "../lib/git-hardening.ts"
 import { killProcessTree } from "../lib/process-tree.ts"
 import { getConfiguredExts, lspDiagnostics } from "../lsp/client.ts"
 import { scrubSecrets } from "./scrub.ts"
+import type { VerifyCommandSpec } from "./verify-detect.ts"
+import { formatVerifyFailures, parseTestOutput, type VerifyFailure } from "./verify-parse.ts"
 
 const VERIFY_MAX_CAPTURE_BYTES = 256 * 1024
 
@@ -20,6 +22,19 @@ export interface VerifyResult {
   /** v0.33: kegagalan INFRASTRUKTUR (ENOENT, maxBuffer, spawn error), bukan
    *  assertion test. Pemanggil tak boleh mengira ini "test gagal exit 1". */
   infraFailure?: boolean
+  /** Hasil per perintah bila verify dijalankan sebagai rangkaian. */
+  runs?: VerifyRun[]
+}
+
+export interface VerifyRun {
+  id: string
+  command: string
+  ok: boolean
+  exitCode?: number
+  timedOut?: boolean
+  infraFailure?: boolean
+  failures: VerifyFailure[]
+  truncated: boolean
 }
 
 const TEST_OUTPUT_NOISE_RE =
@@ -235,6 +250,105 @@ export async function runVerify(
     })
   })
 }
+/**
+ * Jalankan rangkaian perintah verify (multi-bahasa) dengan anggaran waktu dan
+ * keluaran.
+ *
+ * `fail-fast` (default) berhenti di kegagalan pertama: rangkaian
+ * typecheck→lint→test tidak membuang waktu menjalankan test bila typecheck
+ * sudah merah. `always` menjalankan semua untuk laporan lengkap.
+ *
+ * `output` sengaja berupa RINGKASAN (per perintah + nama test gagal), bukan
+ * 256 KiB keluaran mentah: itulah yang membuat model tahu apa yang harus
+ * diperbaiki.
+ */
+export async function runVerifySpec(
+  specs: readonly VerifyCommandSpec[],
+  cwd: string,
+  opts: {
+    signal?: AbortSignal
+    mode?: "fail-fast" | "always"
+    timeoutMs?: number
+    totalTimeoutMs?: number
+    onActivity?: () => void
+  } = {},
+): Promise<VerifyResult> {
+  const runs: VerifyRun[] = []
+  const command = specs.map((s) => s.run).join(" && ")
+  if (specs.length === 0) return { ok: true, output: "", command, runs }
+  const deadline = Date.now() + (opts.totalTimeoutMs ?? LIMITS.VERIFY_TOTAL_TIMEOUT_MS)
+  const chunks: string[] = []
+  let usedChars = 0
+  const pushChunk = (text: string): void => {
+    if (!text) return
+    const room = LIMITS.VERIFY_OUTPUT_MAX_CHARS - usedChars
+    if (room <= 0) return
+    const take = text.slice(0, room)
+    chunks.push(take)
+    usedChars += take.length
+  }
+
+  for (const spec of specs) {
+    opts.signal?.throwIfAborted()
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      runs.push({
+        id: spec.id,
+        command: spec.run,
+        ok: false,
+        failures: [],
+        truncated: false,
+        infraFailure: true,
+      })
+      pushChunk(`[verify] ${spec.id}: not run (total deadline exceeded)`)
+      break
+    }
+    const timeout = Math.min(
+      spec.timeoutMs ?? opts.timeoutMs ?? LIMITS.VERIFY_DEFAULT_TIMEOUT_MS,
+      remaining,
+    )
+    const res = await runVerify(spec.run, cwd, timeout, opts.signal, opts.onActivity)
+    const parsed = parseTestOutput(res.output, spec.parser)
+    runs.push({
+      id: spec.id,
+      command: spec.run,
+      ok: res.ok,
+      ...(res.exitCode !== undefined ? { exitCode: res.exitCode } : {}),
+      ...(res.timedOut ? { timedOut: true } : {}),
+      ...(res.infraFailure ? { infraFailure: true } : {}),
+      failures: parsed.failures,
+      truncated: parsed.truncated,
+    })
+    const status = res.ok ? "ok" : res.timedOut ? "FAILED (timeout)" : "FAILED"
+    const exit = res.exitCode !== undefined ? ` (exit ${res.exitCode})` : ""
+    pushChunk(`[verify] ${spec.id}: ${status}${exit} — ${spec.run}`)
+    if (!res.ok) {
+      const block = formatVerifyFailures(parsed.failures, parsed.counts)
+      if (block) pushChunk(`\n${block}`)
+      // Jangan buang bukti saat parser tidak mengenali bentuk keluaran:
+      // kirim potongan mentah yang discrub, bukan diam-diam kosong.
+      else if (res.output) pushChunk(`\n${scrubSecrets(res.output).slice(0, 1500)}`)
+      if ((opts.mode ?? "fail-fast") !== "always") break
+    }
+  }
+
+  const failed = runs.find((r) => !r.ok)
+  const lastExit = [...runs].reverse().find((r) => r.exitCode !== undefined)?.exitCode
+  return {
+    ok: runs.length > 0 && runs.every((r) => r.ok),
+    output: chunks.join("").trim(),
+    command,
+    ...(failed?.exitCode !== undefined
+      ? { exitCode: failed.exitCode }
+      : lastExit !== undefined
+        ? { exitCode: lastExit }
+        : {}),
+    ...(runs.some((r) => r.timedOut) ? { timedOut: true } : {}),
+    ...(runs.some((r) => r.infraFailure) ? { infraFailure: true } : {}),
+    runs,
+  }
+}
+
 // Deteksi perintah verify yang masuk akal untuk proyek di `cwd`.
 export function detectVerifyCommand(cwd?: string): string | undefined {
   const pkg = resolve(cwd ?? ".", "package.json")

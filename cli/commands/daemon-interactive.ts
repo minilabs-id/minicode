@@ -25,7 +25,6 @@ import type { DaemonHost } from "../../src/daemon/host.ts"
 import type { InteractiveActions, InteractiveHandlerResult } from "../../src/daemon/interactive.ts"
 import type { LiveDeltaKind, RefusalBody } from "../../src/daemon/protocol.ts"
 import { homeDir } from "../../src/lib/db-path.ts"
-import { resolveContextWindow } from "../../src/policy/context-window.ts"
 import type { PermissionMode } from "../../src/policy/permission.ts"
 import { canAlwaysForCall } from "../../src/policy/permission.ts"
 import { DURABILITY } from "../../src/presentation/events.ts"
@@ -42,6 +41,7 @@ import type { RuntimeProductionMode } from "../../src/runtime/production-executi
 import { describeSessionHolder, isProcessAlive } from "../../src/session/authority.ts"
 import { markerObject } from "../../src/session/blobs.ts"
 import { resolveSessionDisplayTarget } from "../../src/session/identity.ts"
+import { localProviderSummaries } from "../../src/session/local-meta.ts"
 import {
   deleteSessionPermanently,
   getSessionTitle,
@@ -54,6 +54,7 @@ import {
   resolveUserTurnBoundaryByOrdinal,
   saveSessionModel,
   setSessionFlags,
+  setSessionTitle,
 } from "../../src/session/persistence.ts"
 import {
   listUserTurns,
@@ -61,6 +62,7 @@ import {
   restoreRewindTarget,
   rewindToTurn,
 } from "../../src/session/rewind.ts"
+import { normalizeUserSessionTitle } from "../../src/session/title.ts"
 import { clearWorkspaceFilesCache, listWorkspaceFiles } from "../../src/session/workspace-files.ts"
 import { readActiveSessionAuthoritiesReadOnly, TaskStore } from "../../src/task/store.ts"
 import { listBackgroundJobs } from "../../src/tools/bash.ts"
@@ -674,9 +676,13 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
           if (auth) {
             const alive = isProcessAlive(auth.ownerPid)
             if (alive) {
-              const run = runningBySid.get(s.id)
+              const isDaemon = auth.ownerPid === daemonPid
+              // Daemon yang tidak menghost sesi ini tidak sedang menjalankan turn.
+              // Jangan percaya baris runs RUNNING yang tertinggal agar daemon idle
+              // tidak masuk indikator Live.
+              const run = isDaemon ? undefined : runningBySid.get(s.id)
               activeOwner = {
-                source: auth.ownerPid === daemonPid ? "daemon" : "cli",
+                source: isDaemon ? "daemon" : "cli",
                 pid: auth.ownerPid,
                 alive: true,
                 running: Boolean(run),
@@ -955,8 +961,17 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       const sid = typeof args.sid === "string" ? args.sid.trim() : ""
       const action = typeof args.action === "string" ? args.action.trim() : ""
       if (!sid) return err("PROTOCOL_ERROR", "args.sid wajib diisi")
-      if (!["pin", "unpin", "archive", "unarchive", "delete"].includes(action)) {
+      if (!["pin", "unpin", "archive", "unarchive", "delete", "rename"].includes(action)) {
         return err("PROTOCOL_ERROR", "action sesi tidak valid")
+      }
+      // Validasi judul SEBELUM menyentuh state: rename dengan judul kosong/
+      // placeholder dibatalkan, bukan menulis label generik ke DB.
+      const renameTitle =
+        action === "rename"
+          ? normalizeUserSessionTitle(typeof args.title === "string" ? args.title : "")
+          : ""
+      if (action === "rename" && !renameTitle) {
+        return err("PROTOCOL_ERROR", "judul sesi tidak valid (kosong atau placeholder)")
       }
       const mountedTarget = dctx.getSession(sid)
       const isCur = Boolean(mountedTarget && mountedTarget.sessionId === sid)
@@ -972,7 +987,16 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         )
       }
       const rootCwd = dctx.cwd ?? mountedTarget?.cwd ?? process.cwd()
-      if (action === "pin" || action === "unpin") {
+      if (action === "rename") {
+        // Rename tidak menyentuh run/histori: aman dilakukan bahkan saat RUNNING.
+        // `source: "user"` mengunci judul agar auto-title model tidak menimpanya.
+        const renamed = setSessionTitle(sid, renameTitle, rootCwd, { source: "user" })
+        if (!renamed) return err("SESSION_MISMATCH", "sesi tidak ditemukan untuk diperbarui")
+        // Label runtime sesi ter-mount ikut diperbarui supaya model melihat nama
+        // yang SAMA dengan sidebar pada turn berikutnya (bukan judul lama).
+        if (isCur) mountedTarget?.setSessionLabel?.(renameTitle)
+        broadcastSessionState(mountedTarget ?? null)
+      } else if (action === "pin" || action === "unpin") {
         const changed = setSessionFlags(sid, { pinned: action === "pin" }, rootCwd)
         if (!changed) return err("SESSION_MISMATCH", "sesi tidak ditemukan untuk diperbarui")
       } else if (action === "archive" || action === "unarchive") {
@@ -1073,6 +1097,23 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       })
     },
 
+    async sessionMcpStatus(args) {
+      const resolved = resolveMountedTarget(args)
+      if (!resolved.ok) return resolved.res
+      const current = resolved.session
+      const cfg = await loadConfig(current.cwd ?? dctx.cwd ?? process.cwd(), {
+        allowLocal: current.allowLocalConfig,
+      })
+      const { getMcpServerStatuses } = await import("../../src/mcp/client.ts")
+      const { formatMcpCommandLines } = await import("../mcp-command.ts")
+      return ok({
+        lines: formatMcpCommandLines(
+          (cfg.mcpServers ?? []).map((m) => m.id),
+          getMcpServerStatuses(),
+        ),
+      })
+    },
+
     async submitTurn(args) {
       await syncExternalConfigIfChanged()
       const resolved = resolveMountedTarget(args)
@@ -1148,50 +1189,54 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
     },
 
     async setMode(args) {
-      const resolved = resolveMountedTarget(args)
-      if (!resolved.ok) return resolved.res
-      const current = resolved.session
+      // Serialisasi dengan open/release sesi: `current` tidak boleh dipakai
+      // setelah sesi diganti request lain (RACE-5/W5).
+      return withSessionLock(async () => {
+        const resolved = resolveMountedTarget(args)
+        if (!resolved.ok) return resolved.res
+        const current = resolved.session
 
-      // Validasi dulu semua sumbu, baru terapkan — tidak boleh ada partial update
-      // (sebelumnya WorkMode diterapkan lalu PermissionMode baru divalidasi).
-      const wm =
-        typeof args.workMode === "string" && args.workMode
-          ? resolveRequestedWorkMode(args.workMode)
-          : undefined
-      if (typeof args.workMode === "string" && args.workMode && !wm) {
-        return err("PROTOCOL_ERROR", "workMode hanya mendukung DISCUSS atau BUILD")
-      }
-      const rawPm =
-        typeof args.permissionMode === "string" && args.permissionMode
-          ? args.permissionMode.toLowerCase()
-          : undefined
-      if (
-        rawPm &&
-        rawPm !== "auto" &&
-        rawPm !== "ask" &&
-        rawPm !== "readonly" &&
-        rawPm !== "plan" &&
-        rawPm !== "unrestricted" &&
-        rawPm !== "allow-all" &&
-        rawPm !== "allowlist"
-      ) {
-        return err(
-          "PROTOCOL_ERROR",
-          "permissionMode hanya mendukung auto | ask | readonly | plan | unrestricted | allow-all | allowlist",
-        )
-      }
-      const pm = rawPm as PermissionMode | undefined
-      if (wm && !current.workModeControl) {
-        return err("SCOPE_DENIED", "workMode tidak dapat diubah pada sesi terpolicy")
-      }
-      if (pm && !current.permissions) {
-        return err("SCOPE_DENIED", "permissionMode tidak dapat diubah pada sesi ini")
-      }
-      if (wm) current.workModeControl!.setWorkMode(wm, "mode.set")
-      if (pm) current.permissions!.setMode(pm, "mode.set")
-      const summary = liveSessionSummary(current, dctx.getHost())
-      broadcastSessionState(current)
-      return ok(summary)
+        // Validasi dulu semua sumbu, baru terapkan — tidak boleh ada partial update
+        // (sebelumnya WorkMode diterapkan lalu PermissionMode baru divalidasi).
+        const wm =
+          typeof args.workMode === "string" && args.workMode
+            ? resolveRequestedWorkMode(args.workMode)
+            : undefined
+        if (typeof args.workMode === "string" && args.workMode && !wm) {
+          return err("PROTOCOL_ERROR", "workMode hanya mendukung DISCUSS atau BUILD")
+        }
+        const rawPm =
+          typeof args.permissionMode === "string" && args.permissionMode
+            ? args.permissionMode.toLowerCase()
+            : undefined
+        if (
+          rawPm &&
+          rawPm !== "auto" &&
+          rawPm !== "ask" &&
+          rawPm !== "readonly" &&
+          rawPm !== "plan" &&
+          rawPm !== "unrestricted" &&
+          rawPm !== "allow-all" &&
+          rawPm !== "allowlist"
+        ) {
+          return err(
+            "PROTOCOL_ERROR",
+            "permissionMode hanya mendukung auto | ask | readonly | plan | unrestricted | allow-all | allowlist",
+          )
+        }
+        const pm = rawPm as PermissionMode | undefined
+        if (wm && !current.workModeControl) {
+          return err("SCOPE_DENIED", "workMode tidak dapat diubah pada sesi terpolicy")
+        }
+        if (pm && !current.permissions) {
+          return err("SCOPE_DENIED", "permissionMode tidak dapat diubah pada sesi ini")
+        }
+        if (wm) current.workModeControl!.setWorkMode(wm, "mode.set")
+        if (pm) current.permissions!.setMode(pm, "mode.set")
+        const summary = liveSessionSummary(current, dctx.getHost())
+        broadcastSessionState(current)
+        return ok(summary)
+      })
     },
 
     async setWorkspaceRoots(args) {
@@ -1199,10 +1244,14 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       if (!resolved.ok) return resolved.res
       const current = resolved.session
       const sid = current.sessionId
-      if (current.permissions?.getMode() !== "unrestricted" || current.workMode !== "EXECUTE") {
+      const rootMode = current.permissions?.getMode()
+      if (
+        (rootMode !== "unrestricted" && rootMode !== "auto" && rootMode !== "ask") ||
+        current.workMode !== "EXECUTE"
+      ) {
         return err(
           "SCOPE_DENIED",
-          "workspace roots hanya dapat diubah pada sesi UNRESTRICTED + EXECUTE",
+          "workspace roots hanya dapat diubah pada sesi ASK/AUTO + EXECUTE",
         )
       }
       if (!Array.isArray(args.roots) || args.roots.length > 4) {
@@ -1227,16 +1276,22 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
           response = err("SESSION_MISMATCH", "sesi berubah sebelum grant diterapkan")
           return
         }
-        if (live.permissions?.getMode() !== "unrestricted" || live.workMode !== "EXECUTE") {
+        const livePerms = live.permissions
+        const liveMode = livePerms?.getMode()
+        if (
+          !livePerms ||
+          (liveMode !== "unrestricted" && liveMode !== "auto" && liveMode !== "ask") ||
+          live.workMode !== "EXECUTE"
+        ) {
           response = err("SCOPE_DENIED", "mode sesi berubah sebelum grant diterapkan")
           return
         }
-        const setRoots = live.permissions?.setWorkspaceRoots
+        const setRoots = livePerms.setWorkspaceRoots
         if (!setRoots) {
           response = err("SCOPE_DENIED", "sesi tidak mendukung workspace roots")
           return
         }
-        const existing = live.permissions.getWorkspaceRoots?.() ?? []
+        const existing = livePerms.getWorkspaceRoots?.() ?? []
         const nextRoots = roots.length === 0 ? [] : [...existing, ...roots]
         if (nextRoots.length > 4) {
           response = err("PROTOCOL_ERROR", "maksimal 4 workspace tambahan per sesi")
@@ -1245,7 +1300,7 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         try {
           await setRoots(nextRoots)
           broadcastSessionState(live)
-          response = ok({ workspaceRoots: live.permissions.getWorkspaceRoots?.() ?? [] })
+          response = ok({ workspaceRoots: livePerms.getWorkspaceRoots?.() ?? [] })
         } catch (error) {
           response = err("PROTOCOL_ERROR", String((error as Error).message ?? error))
         }
@@ -1273,6 +1328,16 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         if (!cfg.providers.some((p) => p.id === providerId)) {
           return err("NOT_FOUND", `provider "${providerId}" belum terdaftar di konfigurasi`)
         }
+      }
+      // Guard: model TIDAK boleh diganti saat turn berjalan. Memutasi
+      // `modelRef.current` mid-run membuat kernel berpindah provider di tengah
+      // stream — turn langsung mati (laporan pengguna). Konsisten dengan guard
+      // di jalur session.manage ("model baru tak boleh menimpa run berjalan").
+      if (dctx.isRunning(current.sessionId) || current.runState().status === "RUNNING") {
+        return err(
+          "RUN_TERMINAL",
+          "tidak dapat ganti model saat turn berjalan; tunggu hingga turn selesai",
+        )
       }
       persistModelChoice(model, current.modelRef)
       try {
@@ -1474,40 +1539,12 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       return ok({
         cwd: rootCwd,
         lang,
-        providers: cfg.providers.map((p) => ({
-          id: p.id,
-          baseUrl: p.baseUrl,
-          models: p.models ?? [],
-          modelDetails: Object.fromEntries(
-            (p.models ?? []).map((model) => {
-              const context = resolveContextWindow(cfg, `${p.id}::${model}`)
-              const options = effortOptionsForModel(model)
-              const selectedEffort = p.reasoningEfforts?.[model] ?? "default"
-              return [
-                model,
-                {
-                  contextWindowTokens: context.tokens,
-                  contextWindowSource: context.origin
-                    ? `${context.source} · ${context.origin}`
-                    : context.source,
-                  reasoningOptions: options,
-                  reasoningEffort: options.includes(
-                    selectedEffort as "default" | "low" | "medium" | "high",
-                  )
-                    ? selectedEffort
-                    : "default",
-                  ...(p.reasoningEffort ? { providerReasoningEffort: p.reasoningEffort } : {}),
-                },
-              ]
-            }),
-          ),
-          auth: p.auth ?? "apikey",
-          hasApiKey: Boolean(p.apiKey && p.apiKey.trim().length > 0),
-        })),
+        providers: localProviderSummaries(cfg),
         mcpServers: (cfg.mcpServers ?? []).map((m) => ({
           id: m.id,
           command: m.command ?? m.url ?? "",
         })),
+        mcpStatus: (await import("../../src/mcp/client.ts")).getMcpServerStatuses(),
         lspServers: (cfg.lspServers ?? []).map((l) => ({
           ext: l.ext,
           command: l.command,
@@ -1598,21 +1635,17 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         if (!apiKey && keepExistingKey && existing?.apiKey) {
           apiKey = existing.apiKey
         }
-        const rawAuth = (entry as { auth?: unknown }).auth ?? existing?.auth
-        const nextAuth: ProviderEntry["auth"] =
-          rawAuth === "oauth"
-            ? "oauth"
-            : rawAuth === "apikey" || rawAuth === "apiKey"
-              ? "apikey"
-              : undefined
-        if (nextAuth !== "oauth" && !apiKey) {
-          return err("PROTOCOL_ERROR", "API key wajib diisi untuk provider non-OAuth")
+        if (!apiKey) {
+          return err(
+            "PROTOCOL_ERROR",
+            "API key wajib diisi — login OAuth tidak didukung lagi; pakai Base URL + API key",
+          )
         }
         let models = Array.isArray(entry.models)
           ? entry.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
           : []
         let detectedExtra: Partial<ProviderEntry> = {}
-        if (models.length === 0 && nextAuth !== "oauth" && apiKey) {
+        if (models.length === 0 && apiKey) {
           // Bila user mengosongkan daftar model, coba deteksi otomatis `/models` (mirip wizard CLI).
           const resolvedKey = await resolveDetectApiKey(apiKey)
           if (resolvedKey === null) {
@@ -1655,10 +1688,9 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
             ...existingWithoutKey,
             id,
             baseUrl,
-            apiKey: nextAuth === "oauth" ? apiKey || "" : apiKey,
+            apiKey,
             models,
             ...detectedExtra,
-            ...(nextAuth ? { auth: nextAuth } : {}),
           },
           { global: true },
         )

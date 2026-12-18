@@ -38,6 +38,7 @@ const FAMILY_TAGS = [
   "PLAN:",
   "RESULT:",
   "INTERACT:",
+  "SKILL:",
 ] as const
 
 /** Kalimat aturan pilih-tool yang HARUS identik di edit/apply_patch/write_file. */
@@ -71,9 +72,9 @@ afterEach(() => {
 })
 
 test("setiap deskripsi tool diawali family tag", () => {
-  // 42 = semua tool registry (41 lama + dep_graph);
-  // jangan diam-diam bertambah tanpa tag.
-  expect(allTools).toHaveLength(42)
+  // 45 = semua tool registry (43 + lsp_format + lsp_code_action); jangan
+  // diam-diam bertambah tanpa tag dan tanpa pembaruan inventaris lain.
+  expect(allTools).toHaveLength(45)
   for (const tool of allTools) {
     expect(
       FAMILY_TAGS.some((tag) => tool.description.startsWith(tag)),

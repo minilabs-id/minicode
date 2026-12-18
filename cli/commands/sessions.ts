@@ -14,8 +14,10 @@ import {
   listSessionSummariesReadOnly,
   loadSession,
   purgeExpired,
+  setSessionTitle,
   sweepBlobsForDatabase,
 } from "../../src/session/persistence.ts"
+import { normalizeUserSessionTitle } from "../../src/session/title.ts"
 import { readActiveSessionAuthoritiesReadOnly } from "../../src/task/store.ts"
 import { t } from "../../src/ui/i18n/locale.ts"
 import { sanitizeAnsiLine } from "../../src/ui/render/sanitize.ts"
@@ -26,6 +28,7 @@ import { hasHelpFlag, positionalSubArg } from "../args.ts"
 const SESSIONS_HELP = `minicode sessions — session history
 
   minicode sessions list                 list recent sessions
+  minicode sessions rename <id> <nama>   rename a session
   minicode sessions export <id> [--jsonl]  export message history
   minicode sessions purge                remove expired sessions (TTL)`
 
@@ -167,6 +170,39 @@ export async function handleSessions(
     }
     if (asJsonl) for (const m of sess.messages) out(JSON.stringify(m))
     else out(JSON.stringify(sess, null, 2))
+    process.exit(0)
+  } else if (sub === "rename") {
+    // Judul operator (`source: "user"`) tidak akan ditimpa auto-title model.
+    const id = positionalSubArg(args, 2)
+    // Kata judul = token posisional; flag (`--cwd path`) tidak boleh ikut menjadi
+    // bagian nama sesi.
+    const words: string[] = []
+    for (let i = 3; i < args.length; i++) {
+      const a = args[i]!
+      if (a === "--cwd") {
+        i++
+        continue
+      }
+      if (a.startsWith("--")) continue
+      words.push(a)
+    }
+    const rawTitle = words.join(" ")
+    if (!id || !rawTitle.trim()) {
+      err("usage: minicode sessions rename <id> <nama sesi>")
+      process.exit(2)
+    }
+    const cwdArg = getArg("--cwd")
+    const title = normalizeUserSessionTitle(rawTitle)
+    if (!title) {
+      err("judul sesi tidak valid (kosong atau placeholder)")
+      process.exit(2)
+    }
+    const sid = resolveSessionDisplayTarget(id, cwdArg)
+    if (!setSessionTitle(sid, title, cwdArg, { source: "user" })) {
+      err(`session "${sanitizeAnsiLine(id)}" not found`)
+      process.exit(1)
+    }
+    out(`Renamed ${sanitizeAnsiLine(sid)} -> ${sanitizeAnsiLine(title)}`)
     process.exit(0)
   } else if (sub === "purge") {
     const cwdArg = getArg("--cwd")

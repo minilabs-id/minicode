@@ -347,7 +347,9 @@ export async function runPicker(opts: PickerOptions): Promise<void> {
             break
           case "char": {
             if (isFilterable) {
-              filter += d.key.ch
+              // Paste multi-baris masuk ke filter sebagai satu baris: newline
+              // mentah merusak layout satu-baris input filter.
+              filter += d.key.ch.replace(/[\r\n]+/g, " ")
               sel = 0
               scroll = 0
               render()
@@ -367,15 +369,8 @@ export async function runPicker(opts: PickerOptions): Promise<void> {
             break
           }
           case "delete": {
-            // Del = edit-teks di semua permukaan (paritas Backspace).
-            if (isFilterable && filter.length > 0) {
-              const graphemes = toGraphemes(filter)
-              graphemes.pop()
-              filter = graphemes.join("")
-              sel = 0
-              scroll = 0
-              render()
-            }
+            // Filter satu-baris tanpa kursor: Delete tidak menghapus apa pun
+            // (dulu menyamai Backspace = menyesatkan). Hapus di ujung pakai Backspace.
             break
           }
           case "ctrl-u": {
@@ -468,15 +463,19 @@ export async function runPicker(opts: PickerOptions): Promise<void> {
         // busy=true bocor di pemanggil nested (= manager terkunci, terlihat
         // hang). Batal adalah satu-satunya jawaban jujur saat render rusak.
         // Kegagalan ikut BERSUARA (prinsip Fase D: tak ada jendela bisu).
+        // cleanup() menutup alt-screen; cetak pesan SESUDAH cleanup agar
+        // benar-benar sampai ke scrollback (dulu dicetak ke buffer yang dibuang).
+        let failLine = ""
+        try {
+          failLine = `⚠ ${t("pick.fail", {
+            msg: cleanUntrusted(String((e as Error)?.message ?? e), !!process.stdout.isTTY),
+          })}`
+        } catch {}
         try {
           cleanup()
         } catch {}
         try {
-          console.log(
-            `⚠ ${t("pick.fail", {
-              msg: cleanUntrusted(String((e as Error)?.message ?? e), !!process.stdout.isTTY),
-            })}`,
-          )
+          if (failLine) console.log(failLine)
         } catch {}
         try {
           opts.onCancel()
@@ -501,15 +500,18 @@ export async function runPicker(opts: PickerOptions): Promise<void> {
       // Sama seperti di atas: setup gagal (raw-mode ConPTY rusak) harus
       // settle, bukan gantung. Kegagalan BERSUARA (satu baris scrollback),
       // bukan bisu — kelas bug "jendela kosong" hanya bisa diburu bila terlihat.
+      // cleanup() menutup alt-screen; cetak pesan SESUDAH cleanup agar sampai ke scrollback.
+      let openFailLine = ""
+      try {
+        openFailLine = `⚠ ${t("pick.failOpen", {
+          msg: cleanUntrusted(String((e as Error)?.message ?? e), !!process.stdout.isTTY),
+        })}`
+      } catch {}
       try {
         cleanup()
       } catch {}
       try {
-        console.log(
-          `⚠ ${t("pick.failOpen", {
-            msg: cleanUntrusted(String((e as Error)?.message ?? e), !!process.stdout.isTTY),
-          })}`,
-        )
+        if (openFailLine) console.log(openFailLine)
       } catch {}
       try {
         opts.onCancel()

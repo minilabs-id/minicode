@@ -48,6 +48,12 @@ export const DEFAULT_SESSION_MAX_STEPS = 200
  */
 export const DEFAULT_SUB_AGENT_MAX_STEPS = 50
 
+/** Prompt internal untuk melanjutkan turn yang mentok langkah setelah batasnya
+ * dinaikkan otomatis (TUI dan daemon/Desktop). Progres parsial sudah durable
+ * di boundary turn, jadi model cukup melanjutkan tanpa mengulang dari nol. */
+export const STEP_LIMIT_CONTINUE_PROMPT =
+  "Your previous turn reached the tool-step limit; the limit was raised automatically and its completed steps are preserved. Continue the same task from where you left off (re-read state if needed) and do not start over from scratch."
+
 /** Anak tangga berikutnya di atas `current`, atau `undefined` bila sudah di
  * batas atas. Tidak melompat: satu langkah per kejadian. */
 export function nextStepLadderStep(current: number): number | undefined {

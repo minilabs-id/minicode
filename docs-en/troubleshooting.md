@@ -12,16 +12,15 @@ minicode doctor [--json]   # runtime, provider, pricing, memory, sandbox, config
 
 - **LSP not working:** `minicode config lsp add .ts --command typescript-language-server --args --stdio`. Make sure the server is installed.
 - **Docker sandbox:** `docker pull node:22-alpine`. If the daemon is down while `--sandbox docker` is set, the run is **REFUSED** (fail-closed), not silently downgraded; set `MINICODE_SANDBOX_ALLOW_FALLBACK=1` for a deliberate host fallback.
-- **A safe command was denied?** Probably the default `allowlist` because there is no OS sandbox. The `[sandbox]` message is printed only for an explicit `--sandbox` request — the implicit fallback is silent. Choose `--allow-all`/`--ask`, or run `bun experiments/bash-bypass-probe.ts` to see what counts as legitimate.
+- **A command was denied / asked approval?** Without an OS sandbox, bash runs on the host with the `restrictBash` allowlist guard: under `ASK` an allowlist miss asks approval, under `AUTO` it runs; hard-deny bash-guard reasons still reject in both modes. The `[sandbox]` message is printed only for an explicit `--sandbox` request. Use `--sandbox docker` for isolation, or `bun experiments/bash-bypass-probe.ts` to see what counts as legitimate.
 - **`--sandbox os` has no effect:** bwrap/seatbelt do not exist on Windows. Use `--sandbox docker`.
 - **Env missing in a subprocess:** only credential keywords are stripped. `GITHUB_WORKSPACE`/`REDIS_HOST`/`AWS_REGION` remain; `GITHUB_TOKEN`/`AWS_SECRET_ACCESS_KEY`/`DATABASE_URL` are stripped. If a non-secret disappears too, that is a bug — report the variable name.
 - **`grep` is slow:** install `rg`. Compare with `MINICODE_GREP_ENGINE=js`.
 - **`/undo` did not restore a file:** that file is probably in `.gitignore` (shadow-git only snapshots what git tracks).
 - **MCP HTTP "private host":** requires `--allow-private` when adding. This is an SSRF guard.
 - **MCP "redirect not followed":** fix the URL; redirects are deliberately not followed.
-- **`auth login` failed:** the server error is shown as-is. Check `minicode auth list`.
-- **An OAuth provider disappeared:** not logged in / refresh failed. `minicode auth status` -> `auth login <id>`.
-- **`git_commit` refused:** it is gated. Denied on non-TTY, and under `ASK`/`readonly`/`plan`/`allowlist`; in an authorised `AUTO` it runs without a prompt, and under `ASK`+TTY it asks once. That is the intended behaviour.
+- **A provider vanished from the list:** its API key is empty or the keystore reference is missing. Run `minicode config set-key <id>`, then `/provider sync`.
+- **`git_commit` refused:** under modern ASK/AUTO an authorised gate runs directly without prompts (including non-TTY); a refusal comes from a hard deny/jail or a legacy `readonly`/`plan`/`allowlist` profile. Read the `permission denied: ...` reason in the transcript.
 - **Cost shows N/A:** `minicode pricing sync` -> `pricing show <model>`.
 - **A large file will not read:** use `offset`/`limit` (`read_file` really refuses >2 MB without them).
 - **Background job will not run:** `background:true` is refused while `--sandbox` is active.

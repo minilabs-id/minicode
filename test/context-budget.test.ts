@@ -13,6 +13,7 @@ import {
   OUTPUT_RESERVE_MIN_TOKENS,
   outputReserveFor,
   SMALL_WINDOW_THRESHOLD_TOKENS,
+  systemPromptCharsFor,
 } from "../src/policy/context-budget.ts"
 
 describe("outputReserveFor: reserve output proporsional", () => {
@@ -137,6 +138,25 @@ describe("contextReclassifyThreshold: ambang 400 relatif jendela", () => {
       const t = contextReclassifyThreshold(w)
       expect(t).toBeLessThanOrEqual(50_000)
       expect(t).toBeLessThanOrEqual(w * 0.5)
+    }
+  })
+})
+
+describe("systemPromptCharsFor: anggaran prompt proporsional jendela", () => {
+  test("lantai 8k dipertahankan; jendela besar naik sampai plafon 16k", () => {
+    // Kontrak lama 8.000 char tidak berubah untuk model kecil / tanpa metadata.
+    expect(systemPromptCharsFor(0)).toBe(8_000)
+    expect(systemPromptCharsFor(32_000)).toBe(8_000)
+    expect(systemPromptCharsFor(64_000)).toBe(8_000)
+    // 200k → 24k mentah, dipotong plafon 16k; 128k → 15.360.
+    expect(systemPromptCharsFor(128_000)).toBe(15_360)
+    expect(systemPromptCharsFor(200_000)).toBe(16_000)
+    expect(systemPromptCharsFor(1_048_576)).toBe(16_000)
+  })
+
+  test("input tidak wajar tidak pernah menghasilkan anggaran negatif/nol", () => {
+    for (const w of [Number.NaN, -1, 0, 1]) {
+      expect(systemPromptCharsFor(w)).toBeGreaterThanOrEqual(8_000)
     }
   })
 })

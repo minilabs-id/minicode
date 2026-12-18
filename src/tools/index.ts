@@ -16,8 +16,10 @@ export {
 export { globTool } from "./glob.ts"
 export { grepTool } from "./grep.ts"
 export {
+  lspCodeActionTool,
   lspDefinitionTool,
   lspDiagnosticsTool,
+  lspFormatTool,
   lspHoverTool,
   lspReferencesTool,
   lspRenameTool,
@@ -30,6 +32,7 @@ export { moveFileTool } from "./move_file.ts"
 export { applyPatchTool } from "./patch.ts"
 export { readFileTool } from "./read_file.ts"
 export { readImageTool } from "./read_image.ts"
+export { skillTool } from "./skill.ts"
 export { submitResultTool } from "./submit_result.ts"
 export { delegateTaskTool } from "./task.ts"
 export { todoReadTool, todoSession, todoWriteTool } from "./todo.ts"
@@ -56,8 +59,10 @@ import {
 import { globTool } from "./glob.ts"
 import { grepTool } from "./grep.ts"
 import {
+  lspCodeActionTool,
   lspDefinitionTool,
   lspDiagnosticsTool,
+  lspFormatTool,
   lspHoverTool,
   lspReferencesTool,
   lspRenameTool,
@@ -70,6 +75,7 @@ import { moveFileTool } from "./move_file.ts"
 import { applyPatchTool } from "./patch.ts"
 import { readFileTool } from "./read_file.ts"
 import { readImageTool } from "./read_image.ts"
+import { skillTool } from "./skill.ts"
 import { submitResultTool } from "./submit_result.ts"
 import { delegateTaskTool } from "./task.ts"
 import { todoReadTool, todoWriteTool } from "./todo.ts"
@@ -141,6 +147,7 @@ export const allTools: Tool[] = [
   readMemoryTool,
   writeMemoryTool,
   forgetMemoryTool,
+  skillTool,
   todoWriteTool,
   todoReadTool,
   delegateTaskTool,
@@ -155,6 +162,8 @@ export const allTools: Tool[] = [
   lspSymbolsTool,
   lspWorkspaceSymbolsTool,
   lspRenameTool,
+  lspFormatTool,
+  lspCodeActionTool,
   moveFileTool,
   deleteFileTool,
   readImageTool,

@@ -15,12 +15,12 @@ describe("tool workspace context", () => {
     expect(() => requireToolCwd({ cwd: "" })).toThrow("ToolContext.cwd is required")
   })
 
-  test("additional root aliases resolve only in unrestricted mode", () => {
+  test("additional root aliases resolve only in full-access mode (ASK/AUTO/unrestricted)", () => {
     const primary = join(tmpdir(), "mc-primary-fixture")
     const labs = join(tmpdir(), "mc-labs-fixture")
     const context = {
       cwd: primary,
-      permissionMode: "unrestricted",
+      permissionMode: "ask",
       workspaceRoots: [{ id: "labs", path: labs }],
     }
     expect(resolveToolPath("@labs/docs/README.md", context)).toMatchObject({
@@ -29,18 +29,23 @@ describe("tool workspace context", () => {
       workspaceId: "labs",
       relaxed: false,
     })
+    for (const mode of ["auto", "unrestricted"]) {
+      expect(
+        resolveToolPath("@labs/docs/README.md", { ...context, permissionMode: mode }).workspaceId,
+      ).toBe("labs")
+    }
     expect(() => resolveToolPath("@labs/../outside.txt", context)).toThrow("invalid path")
     expect(() =>
-      resolveToolPath("@labs/docs/README.md", { ...context, permissionMode: "auto" }),
+      resolveToolPath("@labs/docs/README.md", { ...context, permissionMode: "readonly" }),
     ).toThrow("unknown or unavailable workspace alias")
   })
 
-  test("unrestricted accepts absolute and relative paths outside the primary root", () => {
+  test("full-access modes accept absolute and relative paths outside the primary root", () => {
     const primary = join(tmpdir(), "mc-primary-fixture")
     const labs = join(tmpdir(), "mc-labs-fixture")
     const context = {
       cwd: primary,
-      permissionMode: "unrestricted",
+      permissionMode: "auto",
       workspaceRoots: [{ id: "labs", path: labs }],
     }
     expect(resolveToolPath(join(labs, "README.md"), context)).toMatchObject({
@@ -54,27 +59,22 @@ describe("tool workspace context", () => {
     )
     expect(resolveToolPath("@labs/README.md", context).workspaceId).toBe("labs")
     expect(() =>
-      resolveToolPath(join(labs, "README.md"), { ...context, permissionMode: "auto" }),
+      resolveToolPath(join(labs, "README.md"), { ...context, permissionMode: "readonly" }),
     ).toThrow("outside workspace")
   })
 
-  test("session rejects roots outside unrestricted EXECUTE and duplicate grants", async () => {
+  test("session accepts additional roots in full-access EXECUTE and rejects others/duplicates", async () => {
     const primary = await mkdtemp(join(tmpdir(), "mc-primary-root-"))
     const extra = await mkdtemp(join(tmpdir(), "mc-extra-root-"))
     try {
       await expect(
-        validateWorkspaceRoots([{ id: "labs", path: extra }], primary, "auto", "EXECUTE"),
-      ).rejects.toThrow("require unrestricted")
+        validateWorkspaceRoots([{ id: "labs", path: extra }], primary, "readonly", "EXECUTE"),
+      ).rejects.toThrow("require full-access")
       await expect(
-        validateWorkspaceRoots([{ id: "labs", path: extra }], primary, "unrestricted", "DISCUSS"),
-      ).rejects.toThrow("require unrestricted")
+        validateWorkspaceRoots([{ id: "labs", path: extra }], primary, "ask", "DISCUSS"),
+      ).rejects.toThrow("require full-access")
       expect(
-        await validateWorkspaceRoots(
-          [{ id: "labs", path: extra }],
-          primary,
-          "unrestricted",
-          "EXECUTE",
-        ),
+        await validateWorkspaceRoots([{ id: "labs", path: extra }], primary, "auto", "EXECUTE"),
       ).toEqual([
         {
           id: "labs",

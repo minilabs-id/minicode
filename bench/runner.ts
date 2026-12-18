@@ -8,7 +8,9 @@
 // `--judge-model <provider::model>`: nilai kualitas penjelasan tiap run
 // (model HARUS beda dari aktor); tanpa flag = tak dinilai.
 // `--tasks <path.json>`: ganti BENCH_TASKS dengan task eksternal.
+// `--only <id,id>`: subset task (murah untuk nightly).
 // `--out <path>`: file laporan JSON (default bench/results.json).
+import { spawnSync } from "node:child_process"
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -22,7 +24,9 @@ import { createUsageCollector } from "../src/policy/usage.ts"
 import { buildProviderList } from "../src/providers/build.ts"
 import { createRouterProvider } from "../src/providers/router.ts"
 import { allTools } from "../src/tools/index.ts"
-import { BENCH_TASKS, loadExternalTasks } from "./tasks.ts"
+import { buildProtocol, selectTasks } from "./protocol.ts"
+import { median, medianOf } from "./stats.ts"
+import { BENCH_TASKS, loadExternalTasks, PLANNING_REGRESSION_TASKS } from "./tasks.ts"
 
 // F2.3 — taksonomi kegagalan run (pure + diekspor agar bisa diuji).
 // Sidik kegagalan adalah properti harness, bukan model: tanpa klasifikasi,
@@ -83,6 +87,18 @@ const benchTimeoutMs = numFlag("--timeout")
 // Judge terpisah (model berbeda dari aktor): --judge-model <provider::model>.
 // Tanpa flag = tak dinilai (hemat biaya); --fake tak pernah dinilai.
 const benchJudgeModel = strFlag("--judge-model")
+const benchOnly = strFlag("--only")
+
+/** SHA harness bila tersedia (repo git); null = artifact tetap sah, hanya tanpa provenance. */
+function resolveHarnessSha(): string | null {
+  try {
+    const r = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", timeout: 5000 })
+    const sha = r.status === 0 ? String(r.stdout).trim() : ""
+    return /^[0-9a-f]{7,40}$/i.test(sha) ? sha : null
+  } catch {
+    return null
+  }
+}
 
 async function main(): Promise<void> {
   let provider: ModelProvider
@@ -115,11 +131,34 @@ async function main(): Promise<void> {
     provider = createRouterProvider({ providers })
   }
 
+  // --suite: pilih baterai task. `planning` = 3 task hermetik (jalur planning,
+  // batch paralel, dan stagnasi) yang sebelumnya hanya diuji setup/verify-nya.
+  const suiteArg = strFlag("--suite")
+  let tasks: typeof BENCH_TASKS = BENCH_TASKS
+  if (suiteArg === "planning") tasks = PLANNING_REGRESSION_TASKS
+  else if (suiteArg && suiteArg !== "default") {
+    console.error(`[bench] --suite tak dikenal: ${suiteArg} (pakai "default" atau "planning")`)
+    process.exit(1)
+  }
+
   // --tasks <path.json>: muat task eksternal (SWE-bench-format) — ganti BENCH_TASKS
-  let tasks = BENCH_TASKS
   const tasksPathIdx = process.argv.indexOf("--tasks")
   if (tasksPathIdx !== -1 && process.argv[tasksPathIdx + 1]) {
     tasks = await loadExternalTasks(process.argv[tasksPathIdx + 1]!)
+  }
+  // --only: subset eksplisit. Id tak dikenal = TOLAK, jangan diam-diam jalan
+  // dengan baterai lebih kecil dari yang diminta (itu membuat angka menyesatkan).
+  if (benchOnly) {
+    const picked = selectTasks(tasks, benchOnly)
+    if (picked.missing.length > 0) {
+      console.error(`[bench] --only memuat id tak dikenal: ${picked.missing.join(", ")}`)
+      process.exit(1)
+    }
+    if (picked.tasks.length === 0) {
+      console.error("[bench] --only tidak memilih task apa pun")
+      process.exit(1)
+    }
+    tasks = picked.tasks
   }
 
   // aggregator per task: median dari n run agar outlier provider tidak menyesatkan
@@ -156,6 +195,7 @@ async function main(): Promise<void> {
       passed: 0,
       durations: [] as number[],
       tokens: [] as number[],
+      costs: [] as number[],
       memoryHits: [] as number[],
       judgeScores: [] as number[],
       failClasses: emptyFailClasses(),
@@ -254,6 +294,10 @@ async function main(): Promise<void> {
         }
         stats.durations.push(durationMs)
         stats.tokens.push(u.totalTokens)
+        // Biaya hanya dicatat bila benar-benar diketahui (model tanpa harga =
+        // null, bukan 0) agar artifact tidak melaporkan "gratis" palsu.
+        if (typeof u.cost === "number" && Number.isFinite(u.cost) && u.cost >= 0)
+          stats.costs.push(u.cost)
         stats.memoryHits.push(memoryHits)
         process.stdout.write(
           `${passed ? "PASS" : "FAIL"} ${task.id} run=${r + 1}/${runs} steps=${steps} tokens=${u.totalTokens} memHits=${memoryHits} ${durationMs}ms${failClass ? ` class=${failClass}` : ""}${error ? ` error=${error.slice(0, 80)}` : ""}\n`,
@@ -277,7 +321,6 @@ async function main(): Promise<void> {
       }
     }
     perTask.set(task.id, stats)
-    const median = (a: number[]) => a.slice().sort((x, y) => x - y)[Math.floor(a.length / 2)]!
     results.push({
       id: task.id,
       description: task.description,
@@ -285,6 +328,7 @@ async function main(): Promise<void> {
       passedCount: stats.passed,
       medianDurationMs: median(stats.durations),
       medianTokens: median(stats.tokens),
+      medianCostUsd: stats.costs.length > 0 ? median(stats.costs) : null,
       medianMemoryHits: median(stats.memoryHits),
       medianJudge: stats.judgeScores.length > 0 ? median(stats.judgeScores) : null,
       failClasses: stats.failClasses,
@@ -328,8 +372,21 @@ async function main(): Promise<void> {
     tasksTotal,
     tasksCompleted,
   }
+  const startedAt = new Date().toISOString()
   const summary = {
-    timestamp: new Date().toISOString(),
+    timestamp: startedAt,
+    protocol: buildProtocol({
+      harnessSha: resolveHarnessSha(),
+      fake,
+      model: benchModel ?? null,
+      provider: benchProvider ?? null,
+      maxSteps: benchMaxSteps ?? null,
+      timeoutMs: benchTimeoutMs ?? null,
+      runsPerTask: runs,
+      tasks,
+      judgeModel: benchJudgeModel ?? null,
+      startedAt,
+    }),
     fake,
     runsPerTask: runs,
     memory: memoryOn ? "on" : "off",
@@ -365,20 +422,8 @@ async function main(): Promise<void> {
   // per run ke bench/history.jsonl — ringkas, tanpa histori task per-run.
   try {
     const historyPath = join(dirname(outPath), "history.jsonl")
-    const medianDuration = results.length
-      ? Number(
-          results
-            .map((r) => (r as { medianDurationMs?: number }).medianDurationMs ?? 0)
-            .sort((a, b) => a - b)[Math.floor(results.length / 2)] ?? 0,
-        ).toFixed(0)
-      : "0"
-    const medianTokens = results.length
-      ? Number(
-          results
-            .map((r) => (r as { medianTokens?: number }).medianTokens ?? 0)
-            .sort((a, b) => a - b)[Math.floor(results.length / 2)] ?? 0,
-        )
-      : 0
+    const medianDuration = Number(medianOf(results, "medianDurationMs")).toFixed(0)
+    const medianTokens = Number(medianOf(results, "medianTokens"))
     appendFileSync(
       historyPath,
       `${JSON.stringify({
@@ -389,6 +434,8 @@ async function main(): Promise<void> {
         model: benchModel ?? null,
         provider: benchProvider ?? null,
         total: summary.total,
+        protocolHash: summary.protocol.tasksHash,
+        medianCostUsd: medianOf(results, "medianCostUsd", Number.NaN),
         resolveRate: summary.resolveRate,
         medianDurationMs: medianDuration,
         medianTokens,

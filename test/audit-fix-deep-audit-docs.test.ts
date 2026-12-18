@@ -30,7 +30,7 @@ function literal(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
-test("docs/tools.md mendaftarkan ke-41 tool bawaan (satu baris tabel = satu tool)", () => {
+test("docs/tools.md mendaftarkan ke-45 tool bawaan (satu baris tabel = satu tool)", () => {
   // Ambil sel teks sebelum `|` pertama pada setiap baris tabel. Kolom pertama
   // berisi nama tool dalam backtick; baris `todo_write` / `todo_read` sengaja
   // menyimpan DUA nama, jadi keduanya harus ikut terhitung.
@@ -39,8 +39,9 @@ test("docs/tools.md mendaftarkan ke-41 tool bawaan (satu baris tabel = satu tool
     const firstCell = row.slice(1).split("|")[0] ?? ""
     for (const m of firstCell.matchAll(/`([a-z][a-z0-9_]*)`/g)) names.add(m[1]!)
   }
-  // 42 = jumlah `allTools` di src/tools/index.ts (v7.38+: 3 tool baru, +dep_graph).
-  expect(names.size).toBe(42)
+  // 45 = jumlah `allTools` di src/tools/index.ts (+dep_graph, +skill,
+  // +lsp_format, +lsp_code_action).
+  expect(names.size).toBe(45)
 })
 
 test("docs/tools.md memuat git_restore/git_checkout/lsp_rename dan wire `path`", () => {

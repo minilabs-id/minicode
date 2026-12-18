@@ -257,6 +257,10 @@ describe("Single-Engine Phase A: handshake, state_changed broadcast, idle reap &
         expect(schedRes.ok).toBe(true)
         expect((schedRes.lines ?? []).length).toBeGreaterThan(0)
 
+        const mcpRes = await tuiSession.daemonBridge!.mcpStatusCommand()
+        expect(mcpRes.ok).toBe(true)
+        expect((mcpRes.lines ?? []).length).toBeGreaterThan(0)
+
         // 4) Detach CLI TUI TIDAK mematikan daemon — peer tetap tersambung!
         const detachInfo = await tuiSession.daemonBridge!.detach()
         expect(detachInfo.wasRunning).toBe(false)

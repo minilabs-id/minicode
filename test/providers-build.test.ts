@@ -1,14 +1,10 @@
-// Test lapisan provider yang belum tercakup: build (hybrid anthropic/openai +
-// OAuth), auth-store, dan jalur error router.
+// Test lapisan provider: build (hybrid anthropic/openai-compat) dan jalur error router.
 //
 // Ini area yang paling sering diam-diam salah: id provider yang hilang membuat
-// router memetakan semua provider ke satu kunci generik, dan provider OAuth yang
-// belum login mengirim `Authorization: Bearer undefined`.
+// router memetakan semua provider ke satu kunci generik, dan provider tanpa
+// kredensial bisa terkirim dengan header Authorization kosong.
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { describe, expect, test } from "bun:test"
 import { buildProviderList, buildProviderListAsync } from "../src/providers/build.ts"
 
 const cfg = (providers: unknown[]) => ({ providers }) as never
@@ -17,8 +13,8 @@ describe("buildProviderList", () => {
   test("id provider diteruskan — router tidak boleh melihat id generik", () => {
     const list = buildProviderList(
       cfg([
-        { id: "satu", baseUrl: "https://a/v1", apiKey: "k", models: ["m1"] },
-        { id: "dua", baseUrl: "https://b/v1", apiKey: "k", models: ["m2"] },
+        { id: "satu", baseUrl: "https://a/v1", apiKey: "k1", models: ["m1"] },
+        { id: "dua", baseUrl: "https://b/v1", apiKey: "k2", models: ["m2"] },
       ]),
     )
     expect(list.map((p) => p.id)).toEqual(["satu", "dua"])
@@ -76,53 +72,30 @@ describe("buildProviderList", () => {
   })
 })
 
-describe("buildProviderListAsync: OAuth", () => {
-  let home: string
-  const origHome = process.env.HOME
-  const origUserProfile = process.env.USERPROFILE
-  const origMinicodeHome = process.env.MINICODE_HOME
-
-  beforeEach(() => {
-    home = mkdtempSync(join(tmpdir(), "minicode-auth-"))
-    process.env.HOME = home
-    process.env.USERPROFILE = home
-    process.env.MINICODE_HOME = home
-  })
-  afterEach(() => {
-    if (origHome == null) delete process.env.HOME
-    else process.env.HOME = origHome
-    if (origUserProfile == null) delete process.env.USERPROFILE
-    else process.env.USERPROFILE = origUserProfile
-    if (origMinicodeHome == null) delete process.env.MINICODE_HOME
-    else process.env.MINICODE_HOME = origMinicodeHome
-    try {
-      rmSync(home, { recursive: true, force: true })
-    } catch {}
-  })
-
-  test("provider non-OAuth diteruskan apa adanya", async () => {
+describe("buildProviderListAsync: kunci wajib", () => {
+  test("provider berkunci literal diteruskan apa adanya", async () => {
     const list = await buildProviderListAsync(
-      cfg([{ id: "p", baseUrl: "https://a/v1", apiKey: "k", models: ["m"] }]),
+      cfg([{ id: "p", baseUrl: "https://a/v1", apiKey: "sk-literal", models: ["m"] }]),
     )
     expect(list.map((p) => p.id)).toEqual(["p"])
   })
 
-  // Provider OAuth tanpa kredensial harus DIBUANG, bukan dikirim dengan token
-  // undefined — itu menghasilkan 401 yang membingungkan alih-alih pesan jelas
-  // "jalankan minicode auth login".
-  test("provider OAuth tanpa login dibuang dari daftar", async () => {
+  // Entri tanpa kunci (termasuk sisa config lama ber-`auth: "oauth"`) harus
+  // DIBUANG: mengirim header Authorization kosong menghasilkan 401 yang
+  // membingungkan alih-alih pesan jelas "API key belum diisi".
+  test("provider tanpa kunci dibuang dari daftar", async () => {
     const list = await buildProviderListAsync(
       cfg([
-        { id: "oauth-x", baseUrl: "https://a/v1", apiKey: "", auth: "oauth", models: ["m"] },
+        { id: "tanpa-kunci", baseUrl: "https://a/v1", apiKey: "", models: ["m"] },
         { id: "biasa", baseUrl: "https://b/v1", apiKey: "k", models: ["m"] },
       ]),
     )
     expect(list.map((p) => p.id)).toEqual(["biasa"])
   })
 
-  test("semua provider OAuth belum login → daftar kosong, bukan melempar", async () => {
+  test("semua provider tanpa kunci → daftar kosong, bukan melempar", async () => {
     const list = await buildProviderListAsync(
-      cfg([{ id: "oauth-y", baseUrl: "https://a/v1", apiKey: "", auth: "oauth", models: ["m"] }]),
+      cfg([{ id: "p", baseUrl: "https://a/v1", apiKey: "", models: ["m"] }]),
     )
     expect(list).toEqual([])
   })

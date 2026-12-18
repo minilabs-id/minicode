@@ -151,11 +151,6 @@ export async function dispatch(
     await handleProviders(scoped, subGetArg)
     return true
   }
-  if (cmd === "auth") {
-    const { handleAuth } = await import("./commands/auth.ts")
-    await handleAuth(scoped)
-    return true
-  }
   if (cmd === "pricing") {
     const { handlePricing } = await import("./commands/pricing.ts")
     await handlePricing(scoped)

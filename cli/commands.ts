@@ -122,6 +122,8 @@ export interface CommandContext {
   onDaemonContext?: (arg: string) => Promise<string[]>
   /** Hook opsional `/scheduler` via daemon. */
   onDaemonScheduler?: (arg: string) => Promise<string[]>
+  /** Hook opsional `/mcp` via daemon (status koneksi server di proses daemon). */
+  onDaemonMcpStatus?: () => Promise<string[]>
   /** Hook opsional `/undo` via daemon (rewind + switch in-place). */
   onDaemonUndo?: (arg: string) => Promise<void>
   /** Hook opsional `/redo` via daemon (restore + switch in-place). */
@@ -211,8 +213,9 @@ export const BUILTIN_COMMANDS: BuiltinCommand[] = [
   { name: "provider", args: "[sync]", descKey: "help.desc.provider" },
   { name: "model", descKey: "help.desc.model" },
   { name: "context", descKey: "help.desc.context" },
+  { name: "mcp", descKey: "help.desc.mcp" },
   { name: "status", descKey: "help.desc.status" },
-  { name: "sessions", args: "[id|history|branches]", descKey: "help.desc.sessions" },
+  { name: "sessions", args: "[id|history|branches|archived|all]", descKey: "help.desc.sessions" },
   { name: "init", descKey: "help.desc.init" },
   { name: "shell", descKey: "help.desc.shell" },
   { name: "update", descKey: "help.desc.update" },
@@ -255,14 +258,14 @@ export const HELP_GROUPS: readonly { key: MsgKey; names: readonly string[] }[] =
       "exit",
     ],
   },
-  { key: "help.gModel", names: ["model", "context", "provider"] },
+  { key: "help.gModel", names: ["model", "context", "mcp", "provider"] },
   { key: "help.gMode", names: ["mode", "undo", "redo", "lang"] },
   { key: "help.gView", names: ["view"] },
   { key: "help.gTask", names: ["scheduler"] },
 ]
 
 /** Pintasan papan tombol TUI — didokumentasikan di /help keys, bukan hanya kode. */
-const KEYBOARD_HELP: [string, MsgKey][] = [
+export const KEYBOARD_HELP: [string, MsgKey][] = [
   ["enter", "help.k.submit"],
   ["tab", "help.k.workMode"],
   ["shift+tab", "help.k.permission"],
@@ -273,6 +276,8 @@ const KEYBOARD_HELP: [string, MsgKey][] = [
   ["left / right", "help.k.move"],
   ["alt+b/f / ctrl+arrow", "help.k.wordMove"],
   ["home / end", "help.k.jump"],
+  ["shift+left / shift+right", "help.k.select"],
+  ["shift+home / shift+end", "help.k.selectLine"],
   ["delete", "help.k.delChar"],
   ["ctrl+a / ctrl+e", "help.k.lineEnds"],
   ["ctrl+r", "help.k.histSearch"],
@@ -280,7 +285,10 @@ const KEYBOARD_HELP: [string, MsgKey][] = [
   ["ctrl+w", "help.k.delWord"],
   ["ctrl+k", "help.k.killLine"],
   ["ctrl+u", "help.k.clearLine"],
+  ["ctrl+z", "help.k.undo"],
+  ["ctrl+y", "help.k.yank"],
   ["esc", "help.k.esc"],
+  ["esc esc (draft)", "help.k.escEsc"],
   ["ctrl+c", "help.k.ctrlC"],
   ["ctrl+d", "help.k.ctrlD"],
 ]
@@ -318,7 +326,7 @@ function statusLines(ctx: CommandContext): string[] {
     t("st.provider", { v: provider }),
     t("st.tools", { v: ctx.toolsCount }),
     t("st.workMode", { v: titleCase(ctx.workMode ?? "DISCUSS") }),
-    t("st.permissionMode", { v: titleCase(ctx.permissionMode ?? "auto") }),
+    t("st.permissionMode", { v: titleCase(ctx.permissionMode ?? "ask") }),
     t("st.context", { v: ctx.getContextTokens().toLocaleString() }),
     t("st.turn", { v: last.totalTokens.toLocaleString() }),
     t("st.input", { v: u.inputTokens.toLocaleString() }),
@@ -499,11 +507,13 @@ async function resumeById(
   else delete childEnv.MINICODE_SKIP_ACTIVE_REWIND
 
   const permLower = ctx.permissionMode?.toLowerCase()
+  const autoPerm = permLower === "auto" || permLower === "unrestricted"
   const child = spawn(
     process.execPath,
     buildResumeSpawnArgs(entryPath, canonical, targetCwd, ctx.runtimeMode, {
       allowLocalConfig: ctx.allowLocalConfig,
       ask: permLower === "ask",
+      ...(autoPerm ? { auto: true } : {}),
       ...(permLower === "allow_all" ? { allowAll: true } : {}),
       schedulerEnabled: ctx.scheduler?.handle.enabled === true,
       // Pada /undo & /redo pertahankan workMode sekarang agar keamanan berkas konsisten;
@@ -542,6 +552,7 @@ export function buildResumeSpawnArgs(
   opts?: {
     allowLocalConfig?: boolean
     ask?: boolean
+    auto?: boolean
     allowAll?: boolean
     schedulerEnabled?: boolean
     workMode?: string
@@ -559,6 +570,7 @@ export function buildResumeSpawnArgs(
     ...(runtimeMode ? ["--runtime", runtimeMode] : []),
     ...(opts?.allowLocalConfig ? ["--allow-local-config"] : []),
     ...(opts?.ask ? ["--ask"] : []),
+    ...(opts?.auto ? ["--auto"] : []),
     ...(opts?.allowAll ? ["--allow-all"] : []),
     ...(opts?.schedulerEnabled ? ["--enable-scheduler"] : []),
     ...(workModeArg ? ["--work-mode", workModeArg] : []),
@@ -823,7 +835,8 @@ async function handleUndoCommand(args: string, ctx: CommandContext): Promise<voi
         ctx.permissionMode !== undefined &&
         !["readonly", "plan"].includes(ctx.permissionMode.toLowerCase()),
     })
-    const notice = encodeEnvText(t("undo.branchNotice", { n: target.ordinal, id: ctx.sessionId }))
+    const noticeKey = result.reconstructed ? "undo.branchNoticeReconstructed" : "undo.branchNotice"
+    const notice = encodeEnvText(t(noticeKey, { n: target.ordinal, id: ctx.sessionId }))
     await resumeById(result.branchId, ctx, {
       allowEmpty: true,
       isRewindFlow: true,
@@ -921,7 +934,16 @@ export async function handleBuiltinCommand(
           const b = all.get(name)
           if (!b || b.hidden) continue
           const withArgs = b.args ? `${b.name} ${b.args}` : b.name
-          console.log(`    ${pad(`/${withArgs}`, 26)}  ${t(b.descKey)}`)
+          const desc = t(b.descKey)
+          const oneLine = `    ${pad(`/${withArgs}`, 26)}  ${desc}`
+          // Args panjang (mis. /sessions [...]) bisa melewati 80 kolom: turunkan
+          // deskripsi ke baris berikutnya alih-alih melebarkan baris.
+          if (oneLine.length > 80) {
+            console.log(`    /${withArgs}`)
+            console.log(`      ${desc}`)
+          } else {
+            console.log(oneLine)
+          }
         }
       }
       console.log(`\n${t("help.keysLine")}\n`)
@@ -1069,6 +1091,25 @@ export async function handleBuiltinCommand(
       // `fire()` tak punya caller — handle ada, memegang lease, tapi tak bisa
       // dijangkau dari mana pun. Case inilah caller-nya.
       await handleSchedulerCommand(args, ctx)
+      return { handled: true }
+    }
+
+    case "mcp": {
+      if (ctx.onDaemonMcpStatus) {
+        printCommandLines(await ctx.onDaemonMcpStatus())
+        return { handled: true }
+      }
+      const cfg = await loadConfig(ctx.cwd ?? process.cwd(), {
+        allowLocal: ctx.allowLocalConfig,
+      })
+      const { getMcpServerStatuses } = await import("../src/mcp/client.ts")
+      const { formatMcpCommandLines } = await import("./mcp-command.ts")
+      printCommandLines(
+        formatMcpCommandLines(
+          (cfg.mcpServers ?? []).map((m) => m.id),
+          getMcpServerStatuses(),
+        ),
+      )
       return { handled: true }
     }
 

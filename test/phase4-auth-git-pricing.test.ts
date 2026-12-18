@@ -1,4 +1,7 @@
-// Fase 4 — OAuth device flow, git_commit, pricing models.dev.
+// Fase 4 — git_commit dan pricing models.dev.
+//
+// Login OAuth dihapus (keputusan 2026-12): provider hanya memakai Base URL +
+// API key. Test device-flow/auth-store ikut dihapus bersama kodenya.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
@@ -17,19 +20,12 @@ import type { ToolContext } from "#minicore"
 import { createPermissionHandler } from "../src/policy/permission.ts"
 import {
   BUILTIN_PRICING,
+  extractContextWindows,
   extractPricing,
   findPrice,
   pickRepresentativePrice,
 } from "../src/policy/pricing.ts"
-import { isExpired } from "../src/providers/auth-store.ts"
-import {
-  findOAuthProvider,
-  loginWithDeviceFlow,
-  OAUTH_PROVIDERS,
-  type OAuthProviderSpec,
-  pollDeviceTokenOnce,
-  startDeviceFlow,
-} from "../src/providers/oauth.ts"
+import { buildProviderList, buildProviderListAsync } from "../src/providers/build.ts"
 import { gitCommitTool } from "../src/tools/git.ts"
 
 const ctx = {
@@ -39,287 +35,6 @@ const ctx = {
 } as unknown as ToolContext
 
 isolateGitConfigForTests()
-
-// ── OAuth: server device-flow lokal ──
-// Mekanismenya diuji end-to-end terhadap server nyata, bukan mock fetch, karena
-// yang rawan adalah urutan poll + penanganan slow_down/expired.
-
-let server: ReturnType<typeof Bun.serve> | null = null
-
-/** Port server uji; melempar bila server belum dinyalakan (lebih jelas dari `!`). */
-function port(): number {
-  const p = server?.port
-  if (typeof p !== "number") throw new Error("server uji belum dinyalakan")
-  return p
-}
-
-function spec(port: number, overrides: Partial<OAuthProviderSpec> = {}): OAuthProviderSpec {
-  return {
-    id: "uji",
-    label: "Uji",
-    deviceUrl: `http://127.0.0.1:${port}/device`,
-    tokenUrl: `http://127.0.0.1:${port}/token`,
-    clientId: "client-uji",
-    scope: "openid",
-    apiBaseUrl: `http://127.0.0.1:${port}/v1`,
-    fallbackModels: ["m1"],
-    ...overrides,
-  }
-}
-
-afterEach(() => {
-  server?.stop(true)
-  server = null
-})
-
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
-
-describe("OAuth: device authorization (langkah 1)", () => {
-  test("mengembalikan device_code, user_code, dan interval", async () => {
-    server = Bun.serve({
-      port: 0,
-      fetch: () =>
-        json({
-          device_code: "DEV-1",
-          user_code: "ABCD-EFGH",
-          verification_uri: "https://example.com/device",
-          interval: 3,
-          expires_in: 600,
-        }),
-    })
-    const start = await startDeviceFlow(spec(port()))
-    expect(start.deviceCode).toBe("DEV-1")
-    expect(start.userCode).toBe("ABCD-EFGH")
-    expect(start.interval).toBe(3)
-    expect(start.expiresAt).toBeGreaterThan(Date.now())
-  })
-
-  test("verification_url non-standar juga diterima", async () => {
-    server = Bun.serve({
-      port: 0,
-      fetch: () =>
-        json({ device_code: "D", user_code: "U", verification_url: "https://alt.example/d" }),
-    })
-    const start = await startDeviceFlow(spec(port()))
-    expect(start.verificationUri).toBe("https://alt.example/d")
-  })
-
-  test("interval default 5 detik bila server tak menyebut", async () => {
-    server = Bun.serve({
-      port: 0,
-      fetch: () => json({ device_code: "D", user_code: "U", verification_uri: "https://x/d" }),
-    })
-    expect((await startDeviceFlow(spec(port()))).interval).toBe(5)
-  })
-
-  test("interval liar di-clamp (server nakal tak bisa bikin poll tiap 1ms atau tiap jam)", async () => {
-    server = Bun.serve({
-      port: 0,
-      fetch: () =>
-        json({
-          device_code: "D",
-          user_code: "U",
-          verification_uri: "https://x/d",
-          interval: 99999,
-        }),
-    })
-    expect((await startDeviceFlow(spec(port()))).interval).toBe(60)
-  })
-
-  test("error dari server dilaporkan dengan deskripsinya", async () => {
-    server = Bun.serve({
-      port: 0,
-      fetch: () => json({ error: "invalid_client", error_description: "client tak dikenal" }, 400),
-    })
-    await expect(startDeviceFlow(spec(port()))).rejects.toThrow(/client tak dikenal/)
-  })
-
-  test("balasan tanpa device_code ditolak dengan pesan jelas", async () => {
-    server = Bun.serve({ port: 0, fetch: () => json({ user_code: "U" }) })
-    await expect(startDeviceFlow(spec(port()))).rejects.toThrow(/device_code/)
-  })
-
-  test("balasan HTML (proxy/captive portal) tidak jadi 'undefined is not an object'", async () => {
-    server = Bun.serve({
-      port: 0,
-      fetch: () => new Response("<html>login wifi dulu</html>", { status: 200 }),
-    })
-    await expect(startDeviceFlow(spec(port()))).rejects.toThrow(/not JSON/)
-  })
-})
-
-describe("OAuth: polling token (langkah 3)", () => {
-  test("authorization_pending → tetap pending dengan interval sama", async () => {
-    server = Bun.serve({ port: 0, fetch: () => json({ error: "authorization_pending" }, 400) })
-    const r = await pollDeviceTokenOnce(spec(port()), "D", 5)
-    expect(r.state).toBe("pending")
-    if (r.state === "pending") expect(r.nextIntervalSec).toBe(5)
-  })
-
-  test("slow_down menaikkan interval minimal 5 detik (RFC 8628 §3.5)", async () => {
-    server = Bun.serve({ port: 0, fetch: () => json({ error: "slow_down" }, 400) })
-    const r = await pollDeviceTokenOnce(spec(port()), "D", 5)
-    expect(r.state).toBe("pending")
-    if (r.state === "pending") expect(r.nextIntervalSec).toBe(10)
-  })
-
-  test("slow_down berulang tetap di-cap 60 detik", async () => {
-    server = Bun.serve({ port: 0, fetch: () => json({ error: "slow_down" }, 400) })
-    const r = await pollDeviceTokenOnce(spec(port()), "D", 58)
-    if (r.state === "pending") expect(r.nextIntervalSec).toBe(60)
-  })
-
-  test("access_denied berhenti, bukan lanjut polling", async () => {
-    server = Bun.serve({
-      port: 0,
-      fetch: () => json({ error: "access_denied", error_description: "user menolak" }, 400),
-    })
-    const r = await pollDeviceTokenOnce(spec(port()), "D", 5)
-    expect(r.state).toBe("denied")
-  })
-
-  test("expired_token dilaporkan sebagai expired", async () => {
-    server = Bun.serve({ port: 0, fetch: () => json({ error: "expired_token" }, 400) })
-    expect((await pollDeviceTokenOnce(spec(port()), "D", 5)).state).toBe("expired")
-  })
-
-  test("error tak dikenal berhenti, tidak polling sampai timeout", async () => {
-    server = Bun.serve({ port: 0, fetch: () => json({ error: "teapot_error" }, 418) })
-    const r = await pollDeviceTokenOnce(spec(port()), "D", 5)
-    expect(r.state).toBe("denied")
-    if (r.state === "denied") expect(r.message).toContain("teapot_error")
-  })
-
-  test("sukses menghasilkan kredensial dengan expiresAt dan tokenUrl", async () => {
-    server = Bun.serve({
-      port: 0,
-      fetch: () =>
-        json({ access_token: "AT", refresh_token: "RT", expires_in: 3600, scope: "openid" }),
-    })
-    const s = spec(port())
-    const r = await pollDeviceTokenOnce(s, "D", 5)
-    expect(r.state).toBe("success")
-    if (r.state === "success") {
-      expect(r.creds.accessToken).toBe("AT")
-      expect(r.creds.refreshToken).toBe("RT")
-      expect(r.creds.expiresAt).toBeGreaterThan(Date.now())
-      // tokenUrl+clientId disimpan supaya refresh nanti tak perlu hard-code
-      expect(r.creds.tokenUrl).toBe(s.tokenUrl)
-      expect(r.creds.clientId).toBe(s.clientId)
-    }
-  })
-})
-
-describe("OAuth: alur lengkap", () => {
-  test("pending lalu sukses — sleep di-inject agar test tak menunggu", async () => {
-    let polls = 0
-    server = Bun.serve({
-      port: 0,
-      fetch: (req) => {
-        if (new URL(req.url).pathname === "/device") {
-          return json({
-            device_code: "D",
-            user_code: "U-1",
-            verification_uri: "https://x/d",
-            interval: 1,
-            expires_in: 600,
-          })
-        }
-        polls++
-        if (polls < 3) return json({ error: "authorization_pending" }, 400)
-        return json({ access_token: "AT-final", expires_in: 60 })
-      },
-    })
-    let prompted = false
-    const creds = await loginWithDeviceFlow(
-      spec(port()),
-      {
-        onPrompt: (info) => {
-          prompted = true
-          expect(info.userCode).toBe("U-1")
-        },
-      },
-      async () => {}, // sleep no-op
-    )
-    expect(prompted).toBe(true)
-    expect(creds.accessToken).toBe("AT-final")
-    expect(polls).toBe(3)
-  })
-
-  test("abort membatalkan polling", async () => {
-    server = Bun.serve({
-      port: 0,
-      fetch: (req) =>
-        new URL(req.url).pathname === "/device"
-          ? json({
-              device_code: "D",
-              user_code: "U",
-              verification_uri: "https://x/d",
-              interval: 1,
-              expires_in: 600,
-            })
-          : json({ error: "authorization_pending" }, 400),
-    })
-    const ac = new AbortController()
-    let n = 0
-    await expect(
-      loginWithDeviceFlow(spec(port()), { onPrompt: () => {}, signal: ac.signal }, async () => {
-        if (++n >= 2) ac.abort()
-      }),
-    ).rejects.toThrow(/canceled/)
-  })
-
-  test("device code kedaluwarsa menghentikan loop", async () => {
-    server = Bun.serve({
-      port: 0,
-      fetch: (req) =>
-        new URL(req.url).pathname === "/device"
-          ? json({
-              device_code: "D",
-              user_code: "U",
-              verification_uri: "https://x/d",
-              interval: 1,
-              expires_in: 0, // langsung kedaluwarsa
-            })
-          : json({ error: "authorization_pending" }, 400),
-    })
-    await expect(
-      loginWithDeviceFlow(spec(port()), { onPrompt: () => {} }, async () => {}),
-    ).rejects.toThrow(/expired/)
-  })
-})
-
-describe("auth-store: kedaluwarsa", () => {
-  test("token tanpa expiresAt dianggap valid", () => {
-    expect(isExpired({ type: "oauth", accessToken: "x" })).toBe(false)
-  })
-
-  test("margin 60 detik: token yang habis 30 detik lagi sudah dianggap kedaluwarsa", () => {
-    const now = 1_000_000
-    expect(isExpired({ type: "oauth", accessToken: "x", expiresAt: now + 30_000 }, now)).toBe(true)
-    expect(isExpired({ type: "oauth", accessToken: "x", expiresAt: now + 120_000 }, now)).toBe(
-      false,
-    )
-  })
-})
-
-describe("OAuth: registry provider", () => {
-  test("lookup case-insensitive", () => {
-    expect(findOAuthProvider("QWEN")?.id).toBe("qwen")
-    expect(findOAuthProvider("tidak-ada")).toBeUndefined()
-  })
-
-  test("setiap spec punya field yang dibutuhkan alur", () => {
-    for (const p of OAUTH_PROVIDERS) {
-      expect(p.deviceUrl).toStartWith("https://")
-      expect(p.tokenUrl).toStartWith("https://")
-      expect(p.clientId.length).toBeGreaterThan(0)
-      expect(p.apiBaseUrl).toStartWith("https://")
-      expect(p.fallbackModels.length).toBeGreaterThan(0)
-    }
-  })
-})
 
 // ── git_commit ──
 //
@@ -428,7 +143,7 @@ describe.skipIf(!gitAvailable)("git_commit", () => {
 describe("git_commit: permission", () => {
   const h = createPermissionHandler({ mode: "auto", root: process.cwd() }) as ReturnType<
     typeof createPermissionHandler
-  > & { __setMode(m: "auto" | "plan" | "readonly" | "allowlist"): void }
+  > & { __setMode(m: "auto" | "ask" | "plan" | "readonly" | "allowlist"): void }
   const check = (args: Record<string, unknown> = {}) =>
     h.check({ id: "1", name: "git_commit", args } as never, {} as never)
 
@@ -439,9 +154,12 @@ describe("git_commit: permission", () => {
     expect(await check({ message: "x", all: true })).toBe("allow")
   })
 
-  test("path sensitif ditolak sebelum sampai ke gate", async () => {
+  test("path sensitif tetap ditolak; path luar workspace elevated (AUTO allow, ASK headless deny)", async () => {
     expect(await check({ message: "x", paths: [".env"] })).toBe("deny")
+    expect(await check({ message: "x", paths: ["../luar.ts"] })).toBe("allow")
+    h.__setMode("ask")
     expect(await check({ message: "x", paths: ["../luar.ts"] })).toBe("deny")
+    h.__setMode("auto")
   })
 
   test("readonly/plan/allowlist menolak", async () => {
@@ -456,6 +174,90 @@ describe("git_commit: permission", () => {
     for (const n of ["git_status", "git_diff", "git_log"]) {
       expect(await h.check({ id: "1", name: n, args: {} } as never, {} as never)).toBe("allow")
     }
+  })
+
+  test("path di dalam workspace diizinkan; elemen non-string diabaikan", async () => {
+    expect(await check({ message: "x", paths: ["src/a.ts"] })).toBe("allow")
+    expect(await check({ message: "x", paths: [123, "src/a.ts"] })).toBe("allow")
+  })
+
+  test("kredensial sensitif lain tetap ditolak di AUTO", async () => {
+    expect(await check({ message: "x", paths: [".ssh/id_rsa"] })).toBe("deny")
+    expect(await check({ message: "x", paths: ["sub/.env"] })).toBe("deny")
+  })
+})
+
+// ── Tanpa login OAuth: provider wajib Base URL + API key ──
+
+describe("providers: tanpa login OAuth (wajib API key)", () => {
+  const cfgWith = (providers: Record<string, unknown>[]) =>
+    ({ providers }) as unknown as Parameters<typeof buildProviderList>[0]
+
+  test("buildProviderListAsync melewati entri tanpa API key (sisa OAuth lama)", async () => {
+    const list = await buildProviderListAsync(
+      cfgWith([
+        { id: "oauth-old", baseUrl: "https://oauth.example/v1", apiKey: "", models: ["m"] },
+        {
+          id: "valid",
+          baseUrl: "https://api.example/v1",
+          apiKey: "sk-valid",
+          models: ["gpt-4o"],
+        },
+        { id: "oauth-old-2", baseUrl: "https://oauth2.example/v1", apiKey: "", models: ["m"] },
+      ]),
+    )
+    expect(list.map((p) => p.id)).toEqual(["valid"])
+    expect(list).toHaveLength(1)
+    expect(list[0]?.id).toBe("valid")
+    expect(list.map((p) => p.id)).not.toContain("oauth-old")
+    expect(list.map((p) => p.id)).not.toContain("oauth-old-2")
+  })
+
+  test("semua entri tanpa kunci → daftar provider kosong (fail-closed)", async () => {
+    const list = await buildProviderListAsync(
+      cfgWith([{ id: "legacy", baseUrl: "https://legacy.example/v1", apiKey: "", models: ["m"] }]),
+    )
+    expect(list).toEqual([])
+    expect(list).toHaveLength(0)
+  })
+
+  test("provider valid dengan kunci tetap dibangun berurutan", async () => {
+    const list = await buildProviderListAsync(
+      cfgWith([
+        { id: "a", baseUrl: "https://a.example/v1", apiKey: "ka", models: ["m1"] },
+        { id: "b", baseUrl: "https://b.example/v1", apiKey: "kb", models: ["m2"] },
+      ]),
+    )
+    expect(list.map((p) => p.id)).toEqual(["a", "b"])
+    expect(list).toHaveLength(2)
+    expect(list[0]?.models).toEqual(["m1"])
+    expect(list[1]?.models).toEqual(["m2"])
+  })
+
+  test("buildProviderList merutekan providerHint ke adapter yang benar", () => {
+    const list = buildProviderList(
+      cfgWith([
+        {
+          id: "resp",
+          baseUrl: "https://resp.example/v1",
+          apiKey: "k",
+          models: ["r1"],
+          providerHint: "responses",
+        },
+        {
+          id: "claude",
+          baseUrl: "https://api.anthropic.com/v1",
+          apiKey: "k",
+          models: ["claude-x"],
+        },
+        { id: "oai", baseUrl: "https://api.openai.com/v1", apiKey: "k", models: ["gpt-4o"] },
+      ]),
+    )
+    expect(list.map((p) => p.id)).toEqual(["resp", "claude", "oai"])
+    expect(list).toHaveLength(3)
+    expect(list[0]?.models).toEqual(["r1"])
+    expect(list[1]?.models).toEqual(["claude-x"])
+    expect(list[2]?.models).toEqual(["gpt-4o"])
   })
 })
 
@@ -515,6 +317,92 @@ describe("pricing: ekstraksi models.dev", () => {
     expect(extractPricing({})).toEqual({})
     expect(extractPricing({ p: {} })).toEqual({})
     expect(extractPricing(undefined as never)).toEqual({})
+  })
+
+  test("harga negatif/NaN/Infinity dibuang (tak pernah mengurangi biaya)", () => {
+    const out = extractPricing({
+      p: {
+        models: {
+          neg: { id: "neg", cost: { input: -1, output: 2 } },
+          nan: { id: "nan", cost: { input: Number.NaN, output: 2 } },
+          inf: { id: "inf", cost: { input: 1, output: Number.POSITIVE_INFINITY } },
+          ok: { id: "ok", cost: { input: 1, output: 2 } },
+        },
+      },
+    })
+    expect(out.neg).toBeUndefined()
+    expect(out.nan).toBeUndefined()
+    expect(out.inf).toBeUndefined()
+    expect(out.ok).toEqual({ input: 1, output: 2 })
+  })
+
+  test("cacheRead negatif diabaikan; cacheWrite sah dipertahankan", () => {
+    const out = extractPricing({
+      p: {
+        models: {
+          a: { id: "a", cost: { input: 1, output: 2, cache_read: -5, cache_write: 0.5 } },
+        },
+      },
+    })
+    expect(out.a?.cacheRead).toBeUndefined()
+    expect(out.a?.cacheWrite).toBe(0.5)
+  })
+
+  test("id kosong memakai key model", () => {
+    const out = extractPricing({
+      p: { models: { "kunci-model": { cost: { input: 1, output: 2 } } } },
+    })
+    expect(out["kunci-model"]).toEqual({ input: 1, output: 2 })
+    expect(out["kunci-model"]?.input).toBe(1)
+  })
+
+  test("pickRepresentativePrice: kosong → undefined, tunggal → apa adanya", () => {
+    expect(pickRepresentativePrice([])).toBeUndefined()
+    const only = { input: 1, output: 2 }
+    expect(pickRepresentativePrice([only])).toBe(only)
+  })
+
+  test("pickRepresentativePrice: median n genap = rata-rata dua tengah", () => {
+    const r = pickRepresentativePrice([
+      { input: 1, output: 2 },
+      { input: 3, output: 4 },
+      { input: 5, output: 6 },
+      { input: 7, output: 8 },
+    ])
+    expect(r?.input).toBe(4)
+    expect(r?.output).toBe(5)
+  })
+
+  test("pickRepresentativePrice: cache hanya disertakan bila ada datanya", () => {
+    const withCache = pickRepresentativePrice([
+      { input: 1, output: 2, cacheRead: 0.1 },
+      { input: 3, output: 4, cacheRead: 0.3 },
+    ])
+    expect(withCache?.cacheRead).toBeCloseTo(0.2)
+    const withWrite = pickRepresentativePrice([
+      { input: 1, output: 2, cacheWrite: 0.2 },
+      { input: 3, output: 4, cacheWrite: 0.4 },
+    ])
+    expect(withWrite?.cacheWrite).toBeCloseTo(0.3)
+    const withoutCache = pickRepresentativePrice([
+      { input: 1, output: 2 },
+      { input: 3, output: 4 },
+    ])
+    expect(withoutCache?.cacheRead).toBeUndefined()
+    expect(withoutCache?.cacheWrite).toBeUndefined()
+  })
+
+  test("extractContextWindows: abaikan non-positif, ambil max antar provider", () => {
+    const out = extractContextWindows({
+      a: { models: { x: { id: "X-Win", context_length: 0 } } },
+      b: { models: { y: { id: "x-win", context_length: 128000 } } },
+      c: { models: { z: { id: "x-win", context_length: 200000 } } },
+      d: { models: { s: { id: "str", context_length: { total: 64000 } } } },
+    })
+    expect(out["x-win"]).toBe(200000)
+    expect(out["x-win"]).not.toBe(128000)
+    expect(out["str"]).toBe(64000)
+    expect(out["X-Win"]).toBeUndefined()
   })
 })
 

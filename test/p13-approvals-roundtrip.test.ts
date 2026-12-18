@@ -192,7 +192,12 @@ afterEach(async () => {
 
 describe("P13.6 - persetujuan sesi hosted lewat broker daemon", () => {
   test("usulan sampai ke konsumen; accept mengekusi tool dan meninggalkan baris accepted", async () => {
-    const fx = await startOwned([TOOL_REPLY, { kind: "text", text: "selesai" }])
+    // Target di luar root workspace = elevated di ASK → memicu broker approval.
+    const target = join(tempDir(), "approved.txt")
+    const fx = await startOwned([
+      { ...TOOL_REPLY, args: { path: target, content: "isi-p136" } },
+      { kind: "text", text: "selesai" },
+    ])
     const { host } = fx.started
     const session = fx.session
     const client = await connectApprover(host, "p136-approver")
@@ -232,8 +237,8 @@ describe("P13.6 - persetujuan sesi hosted lewat broker daemon", () => {
     }
 
     await turn
-    expect(existsSync(join(fx.dir, "approved.txt"))).toBe(true)
-    expect(readFileSync(join(fx.dir, "approved.txt"), "utf8")).toBe("isi-p136")
+    expect(existsSync(target)).toBe(true)
+    expect(readFileSync(target, "utf8")).toBe("isi-p136")
 
     // Bukti presentasi: tool + turn terekam sebagai event durable.
     await waitFor(
@@ -258,8 +263,9 @@ describe("P13.6 - persetujuan sesi hosted lewat broker daemon", () => {
   }, 30_000)
 
   test("keputusan deny menolak eksekusi tanpa merusak turn; baris denied tersimpan", async () => {
+    const target = join(tempDir(), "jangan.txt")
     const fx = await startOwned([
-      { ...TOOL_REPLY, args: { path: "jangan.txt", content: "x" } },
+      { ...TOOL_REPLY, args: { path: target, content: "x" } },
       { kind: "text", text: "selesai" },
     ])
     const { host } = fx.started
@@ -296,7 +302,7 @@ describe("P13.6 - persetujuan sesi hosted lewat broker daemon", () => {
     }
 
     await turn
-    expect(existsSync(join(fx.dir, "jangan.txt"))).toBe(false)
+    expect(existsSync(target)).toBe(false)
     await waitFor(
       () => seen.some((m) => eventType(m) === "turn.completed"),
       "turn tidak selesai setelah penolakan",
@@ -320,8 +326,9 @@ describe("P13.6 - persetujuan sesi hosted lewat broker daemon", () => {
   }, 30_000)
 
   test("shutdown saat persetujuan menggantung: DENY + baris cancelled, dan shutdown menunggu turn", async () => {
+    const target = join(tempDir(), "menggantung.txt")
     const fx = await startOwned([
-      { ...TOOL_REPLY, args: { path: "menggantung.txt", content: "x" } },
+      { ...TOOL_REPLY, args: { path: target, content: "x" } },
       { kind: "text", text: "selesai" },
     ])
     const { host } = fx.started
@@ -349,7 +356,7 @@ describe("P13.6 - persetujuan sesi hosted lewat broker daemon", () => {
     await host.shutdown("p136-pending")
     await turn
 
-    expect(existsSync(join(fx.dir, "menggantung.txt"))).toBe(false)
+    expect(existsSync(target)).toBe(false)
     expect(host.shutdownSteps).toContain("settle-approvals")
     expect(host.shutdownSteps).toContain("close-hosted-session")
     expect(host.shutdownErrors).toEqual([])

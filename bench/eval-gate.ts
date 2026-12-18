@@ -14,6 +14,8 @@
 // --observe-tokens = pelanggaran token jadi peringatan (exit tetap 0 bila
 // rate lolos) — untuk 2–3 run pertama sebelum ambang dikunci.
 
+import { type BenchProtocol, protocolMismatches } from "./protocol.ts"
+
 interface TaskResult {
   id?: string
   passedCount?: number
@@ -28,6 +30,7 @@ interface EvalSummary {
   fake?: boolean
   model?: string | null
   timestamp?: string
+  protocol?: Partial<BenchProtocol>
 }
 
 export interface GateOptions {
@@ -146,6 +149,82 @@ export function evaluateGate(summary: EvalSummary, opts: GateOptions): GateVerdi
     summary: ok
       ? `[eval-gate] PASS rate=${rate}${model} (${results.length} task)${warnSuffix}`
       : `[eval-gate] FAIL (${failures.length}): ${failures.slice(0, 5).join("; ")}${warnSuffix}`,
+  }
+}
+
+/**
+ * Gate REGRESI berpasangan terhadap baseline (bukan ambang absolut).
+ *
+ * Menjawab "apakah perubahan harness menurunkan hasil?" dengan membandingkan
+ * task yang sama pada protokol yang sama. `maxRateDrop` mentoleransi riak
+ * stokastik provider; penurunan per task tetap dilaporkan sebagai peringatan
+ * agar tidak hilang di agregat.
+ */
+export function compareBaseline(
+  current: EvalSummary,
+  baseline: EvalSummary,
+  opts: { maxRateDrop: number; minRuns: number },
+): GateVerdict {
+  const failures: string[] = []
+  const warnings: string[] = []
+  const mismatches = protocolMismatches(current.protocol, baseline.protocol)
+  failures.push(...mismatches)
+  const runs = current.protocol?.runsPerTask ?? current.runsPerTask ?? 0
+  if (!Number.isSafeInteger(runs) || runs < opts.minRuns) {
+    failures.push(`runsPerTask ${runs} < min ${opts.minRuns} (angka n=1 tidak boleh dikutip)`)
+  }
+  if (!Number.isFinite(opts.maxRateDrop) || opts.maxRateDrop < 0 || opts.maxRateDrop > 1) {
+    failures.push("maxRateDrop harus finite dalam rentang [0,1]")
+  }
+  const curRate = typeof current.resolveRate === "number" ? current.resolveRate : Number.NaN
+  const baseRate = typeof baseline.resolveRate === "number" ? baseline.resolveRate : Number.NaN
+  if (!Number.isFinite(curRate) || !Number.isFinite(baseRate)) {
+    failures.push("resolveRate hilang di kandidat atau baseline")
+  }
+
+  const curTasks = new Map(
+    (current.results ?? [])
+      .filter((r) => typeof r?.id === "string")
+      .map((r) => [r.id as string, r] as const),
+  )
+  const baseTasks = new Map(
+    (baseline.results ?? [])
+      .filter((r) => typeof r?.id === "string")
+      .map((r) => [r.id as string, r] as const),
+  )
+  const dropped: string[] = []
+  for (const [id, base] of baseTasks) {
+    const cur = curTasks.get(id)
+    if (!cur) {
+      failures.push(`task ${id} hilang dari kandidat`)
+      continue
+    }
+    const before = base.passedCount ?? 0
+    const after = cur.passedCount ?? 0
+    if (after < before) dropped.push(`${id} ${before}→${after}`)
+  }
+  for (const id of curTasks.keys()) {
+    if (!baseTasks.has(id)) warnings.push(`task ${id} hanya ada di kandidat (tak dibandingkan)`)
+  }
+  if (Number.isFinite(curRate) && Number.isFinite(baseRate)) {
+    const drop = Number((baseRate - curRate).toFixed(4))
+    if (drop > opts.maxRateDrop) {
+      failures.push(`resolve rate turun ${drop} > max ${opts.maxRateDrop} (${baseRate}→${curRate})`)
+    }
+  }
+  if (dropped.length > 0) {
+    warnings.push(
+      `task menurun: ${dropped.slice(0, 5).join("; ")}${dropped.length > 5 ? " …" : ""}`,
+    )
+  }
+  const ok = failures.length === 0
+  return {
+    ok,
+    failures,
+    warnings,
+    summary: ok
+      ? `[eval-gate] regression PASS rate ${baseRate}→${curRate} (${curTasks.size} task)`
+      : `[eval-gate] regression FAIL (${failures.length}): ${failures.slice(0, 3).join("; ")}`,
   }
 }
 
@@ -530,6 +609,33 @@ if (import.meta.main) {
     console.error(`[eval-gate] tak bisa baca ${path}: ${(e as Error).message}`)
     process.exit(1)
   }
+  // --baseline: gate REGRESI berpasangan (bukan ambang absolut). Dua artifact
+  // hanya sebanding bila protokolnya cocok — itu ditegakkan `protocolMismatches`.
+  const baselinePath = getArg("--baseline")
+  if (baselinePath) {
+    const maxRateDrop = Number(getArg("--max-rate-drop") ?? "0.1")
+    const minRuns = Number(getArg("--min-runs") ?? "2")
+    let baseline: EvalSummary
+    try {
+      const { readFileSync } = await import("node:fs")
+      const raw = JSON.parse(readFileSync(baselinePath, "utf8")) as {
+        summary?: EvalSummary
+      } & EvalSummary
+      baseline = (raw.summary ?? raw) as EvalSummary
+    } catch (e) {
+      console.error(`[eval-gate] tak bisa baca baseline ${baselinePath}: ${(e as Error).message}`)
+      process.exit(1)
+    }
+    const regression = compareBaseline(summary, baseline, {
+      maxRateDrop: Number.isFinite(maxRateDrop) ? maxRateDrop : 0.1,
+      minRuns: Number.isSafeInteger(minRuns) && minRuns > 0 ? minRuns : 2,
+    })
+    console.log(regression.summary)
+    for (const w of regression.warnings) console.error(`  [warn] ${w}`)
+    for (const f of regression.failures) console.error(`  - ${f}`)
+    process.exit(regression.ok ? 0 : 1)
+  }
+
   if (deterministic) {
     const metrics = summary.metrics ?? {}
     const verdict = computeDeterministicEvalScore(metrics, {

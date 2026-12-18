@@ -215,7 +215,9 @@ describe.skipIf(!gitAvailable)("TOOL-07: git_commit menolak custom filter sebelu
         expect(toolResult, mode).toHaveLength(1)
         expect(toolResult[0]?.isError === true, mode).toBe(true)
         expect(String(toolResult[0]?.content), mode).toContain("blocked before staging")
-        expect(approvalCount, mode).toBe(mode === "ask" ? 1 : 0)
+        // git_commit adalah gated capability yang langsung boleh di ASK/AUTO
+        // modern; guard custom-filter tetap memblokir di dalam eksekusi.
+        expect(approvalCount, mode).toBe(0)
         expect(await has(marker), mode).toBe(false)
         expect(git(["diff", "--cached", "--name-only"], dir).stdout.trim(), mode).toBe("")
         expect(git(["rev-parse", "--verify", "HEAD"], dir).status, mode).not.toBe(0)

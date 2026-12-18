@@ -1,5 +1,6 @@
 import type { Tool } from "#minicore"
 import type { MinicodeConfig } from "../config.ts"
+import { withToolHooks } from "../hooks/tool-hooks.ts"
 import { configureServers as lspConfigure } from "../lsp/client.ts"
 import { connectAll as mcpConnectAll } from "../mcp/client.ts"
 import {
@@ -36,6 +37,9 @@ const LSP_WIRE_TOOLS = [
   // v7.38: rename juga butuh server; sembunyikan dari wire saat LSP kosong
   // (wireCapability hiding), sama seperti tool LSP baca.
   "lsp_rename",
+  // Format & code action juga tidak bermakna tanpa server terkonfigurasi.
+  "lsp_format",
+  "lsp_code_action",
 ] as const
 
 /**
@@ -66,6 +70,7 @@ export function workModeVisible(
   name: string,
   workMode: "DISCUSS" | "EXECUTE",
   permissionMode?: string,
+  opts: { interactiveAsk?: boolean } = {},
 ): boolean {
   const wm = workMode === "EXECUTE" ? "EXECUTE" : "DISCUSS"
   if (isMcpToolName(name)) {
@@ -95,11 +100,13 @@ export function workModeVisible(
   // termasuk FILE/INTERNAL/READONLY), jadi sembunyikan bersama gated/MCP — kalau
   // tidak, model membuang langkah mencoba tool yang pasti deny.
   if (permissionMode === "allowlist") return !GATED_TOOLS.has(name) && name !== "code_run"
-  // Di EXECUTE × `auto`, `ask_user` tetap ditolak handler permission AUTO
-  // secara deterministik (`permission.ts`). Sembunyikan agar model tak mencoba
-  // tool yang pasti ditolak. Hiding headless (`interactiveAsk: false`) tetap di
+  // Di EXECUTE × `auto`, `ask_user` ditolak handler permission AUTO bila tak
+  // ada operator interaktif (`permission.ts`) → sembunyikan agar model tak
+  // mencoba tool yang pasti ditolak. Bila operator interaktif tersedia
+  // (opts.interactiveAsk), biarkan terlihat: handler auto mengizinkannya
+  // (dengan batas per turn). Hiding headless tetap di
   // `computeUnavailableWireTools`.
-  if (name === "ask_user" && permissionMode === "auto") return false
+  if (name === "ask_user" && permissionMode === "auto" && opts.interactiveAsk !== true) return false
   return true
 }
 
@@ -107,8 +114,9 @@ export function applyWorkModeFilter<T extends Tool>(
   tools: readonly T[],
   workMode: "DISCUSS" | "EXECUTE",
   permissionMode?: string,
+  opts: { interactiveAsk?: boolean } = {},
 ): T[] {
-  return tools.filter((t) => workModeVisible(t.name, workMode, permissionMode))
+  return tools.filter((t) => workModeVisible(t.name, workMode, permissionMode, opts))
 }
 
 export type ToolEvidenceMode = "events" | "canonical"
@@ -121,7 +129,13 @@ export async function setupToolLayer(
   jobOwnerSid?: string,
   workMode: "DISCUSS" | "EXECUTE" = "EXECUTE",
   cwd?: string,
-  scopedOverrides?: { askUser?: Tool; delegateTask?: Tool },
+  scopedOverrides?: {
+    askUser?: Tool
+    delegateTask?: Tool
+    allowLocalHooks?: boolean
+    /** Operator interaktif tersedia (TTY/broker daemon) → ask_user tampil di AUTO. */
+    interactiveAsk?: boolean
+  },
 ): Promise<{
   sessionTools: Tool[]
   evidenceMode: ToolEvidenceMode
@@ -185,15 +199,28 @@ export async function setupToolLayer(
   // P12 S2.2 + P0.2 - visibilitas tool runtime (sinkron terhadap WorkMode DAN
   // PermissionMode). `parallelExecutor` meresolusi `registry.get(name)` dari
   // `list()` yang sama sehingga `callable === visible` di kedua arah transisi.
-  const candidates = sessionTools
   let currentWm: "DISCUSS" | "EXECUTE" = workMode
   let currentPm: string | undefined = permissionMode
+  // I6: hook per-tool hanya saat hooks opt-in (MINICODE_HOOKS=1). Sesi tanpa
+  // hooks tidak membayar wrapper dan identitas tool tetap (test inventory).
+  if (process.env.MINICODE_HOOKS === "1") {
+    const hookOpts = {
+      cwd: cwd ?? process.cwd(),
+      allowLocal: scopedOverrides?.allowLocalHooks === true,
+      getWorkMode: () => currentWm,
+      getPermissionMode: () => currentPm,
+      ...(verification?.sessionId ? { sessionId: verification.sessionId } : {}),
+    }
+    sessionTools = sessionTools.map((t) => withToolHooks(t, hookOpts))
+  }
+  const candidates = sessionTools
+  const askVisibleInAuto = scopedOverrides?.interactiveAsk === true
   const computeVisible = (wm: "DISCUSS" | "EXECUTE", pm?: string): Tool[] => {
     if (scope === "explore") {
       // Scope explore sudah dibatasi ke EXPLORE_TOOL_NAMES; tetap terapkan irisan WorkMode.
-      return applyWorkModeFilter(candidates, wm, pm)
+      return applyWorkModeFilter(candidates, wm, pm, { interactiveAsk: askVisibleInAuto })
     }
-    return applyWorkModeFilter(candidates, wm, pm)
+    return applyWorkModeFilter(candidates, wm, pm, { interactiveAsk: askVisibleInAuto })
   }
   // Array LIVE: identitas objek ini yang dipegang kernel.
   const visible: Tool[] = computeVisible(currentWm, currentPm)

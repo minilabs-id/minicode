@@ -732,37 +732,3 @@ test("audit: pesan error tak membocorkan kredensial", () => {
   const g = friendlyError("oops token=SEKRET-2 end")
   expect(g.message).not.toContain("SEKRET-2")
 })
-
-// ── 7. OAuth refresh dedup ──
-
-test("audit: refresh konkuren satu POST (dedup inflight)", async () => {
-  const { getValidAccessToken } = await import("../src/providers/oauth.ts")
-  const { saveAuth, removeAuth } = await import("../src/providers/auth-store.ts")
-  let posts = 0
-  const srv = Bun.serve({
-    port: 0,
-    fetch: async () => {
-      posts++
-      await Bun.sleep(150)
-      return Response.json({ access_token: "AT-baru", expires_in: 3600 })
-    },
-  })
-  const pid = "test-oauth-dedup-audit03"
-  try {
-    await saveAuth(pid, {
-      type: "oauth",
-      refreshToken: "RT",
-      tokenUrl: `http://127.0.0.1:${srv.port}/token`,
-      clientId: "cid",
-      accessToken: "AT-lama",
-      expiresAt: Date.now() - 1000,
-    })
-    const [a, b] = await Promise.all([getValidAccessToken(pid), getValidAccessToken(pid)])
-    expect(a).toBe("AT-baru")
-    expect(b).toBe("AT-baru")
-    expect(posts).toBe(1)
-  } finally {
-    await removeAuth(pid).catch(() => {})
-    srv.stop(true)
-  }
-})

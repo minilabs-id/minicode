@@ -7,7 +7,14 @@ export class Pool {
     onAbort?: () => void
   }[] = []
 
-  constructor(private concurrency: number) {}
+  private concurrency: number
+
+  constructor(concurrency: number) {
+    // Konkurensi 0/negatif/NaN = deadlock permanen (semua run masuk antrean
+    // dan tak ada yang pernah selesai). Clamp minimal 1, bukan diam.
+    const n = Math.floor(concurrency)
+    this.concurrency = Number.isFinite(n) && n >= 1 ? n : 1
+  }
 
   async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (signal?.aborted) throw signal.reason ?? new Error("aborted")

@@ -84,7 +84,7 @@ export async function peekSession(opts: {
     // grant EXECUTE eksplisit adalah default yang fail-closed.
     workMode: stored.workMode === "EXECUTE" ? "EXECUTE" : "DISCUSS",
     permissionMode:
-      stored.permissionMode ?? loadSessionPermissionMode(sid, cwd, { readOnly: true }) ?? "auto",
+      stored.permissionMode ?? loadSessionPermissionMode(sid, cwd, { readOnly: true }) ?? "ask",
     model,
     contextWindow: cfg ? resolveContextWindow(cfg, model).tokens : 0,
     runState: run ? { runId: run.runId, status: "RUNNING" } : { runId: null, status: null },

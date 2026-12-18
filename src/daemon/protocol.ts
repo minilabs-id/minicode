@@ -235,6 +235,13 @@ export interface ApprovalView {
   createdAt: number
   expiresAt: number | null
   decidedAt: number | null
+  /**
+   * Otoritas policy: apakah "Always" boleh ditawarkan untuk call ini
+   * (`canAlwaysForCall`: bukan delegate_task dan args dapat dipersist).
+   * `undefined` = tak diketahui (mis. daemon restart tanpa memori request) →
+   * konsumen wajib menyembunyikan opsi Always (fail-closed).
+   */
+  canAlways?: boolean
 }
 
 /** Operasi kontrol yang didukung (whitelist eksplisit — tanpa evaluasi dinamis). */
@@ -307,6 +314,7 @@ export const INTERACTIVE_OPS = [
   "session.listAll",
   "session.history",
   "session.context",
+  "session.mcpStatus",
   "session.manage",
   "turn.submit",
   "turn.steer",
@@ -317,6 +325,7 @@ export const INTERACTIVE_OPS = [
   "scheduler.action",
   "ask.list",
   "ask.answer",
+  "runtime.pending",
   "approval.allowAlways",
   "workspace.meta",
   "config.save",
@@ -333,6 +342,7 @@ export function requiredInteractiveScope(op: InteractiveOp): DaemonScope {
     case "session.listAll":
     case "session.history":
     case "session.context":
+    case "session.mcpStatus":
     case "workspace.meta":
       return "read:session"
     case "session.open":
@@ -350,6 +360,7 @@ export function requiredInteractiveScope(op: InteractiveOp): DaemonScope {
       return "control:session"
     case "ask.list":
     case "ask.answer":
+    case "runtime.pending":
     case "approval.allowAlways":
       return "approve"
   }

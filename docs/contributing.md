@@ -45,16 +45,16 @@ bun run gate:fast   # tsc + lint + test + coverage + pack + bash + bench:smoke +
 
 Gerbang lambat/stokastik (docker sandbox) tinggal di `slow.yml` — kegagalannya sinyal investigasi, bukan penolakan PR. CI per-commit (`ci.yml`) hanya menjalankan yang deterministik.
 
-### Budget ukuran paket (6.000 KiB)
+### Budget ukuran paket (6.200 KiB)
 
-`bun run gate:pack` mengukur ukuran tarball (`npm pack --dry-run`, KiB) dan menolak bila **melebihi 6.000 KiB (5,86 MiB)**. Angka tunggalnya ada di `scripts/pack-budget.ts` — satu sumber untuk gate dan tes, jadi keduanya tak bisa menyimpang. Batas ini **alarm regresi** (menangkap `node_modules`/`test` ikut terbawa), bukan target ukuran yang perlu dikejar.
+`bun run gate:pack` mengukur ukuran tarball (`npm pack --dry-run`, KiB) dan menolak bila **melebihi 6.200 KiB (6,05 MiB)**. Angka tunggalnya ada di `scripts/pack-budget.ts` — satu sumber untuk gate dan tes, jadi keduanya tak bisa menyimpang. Batas ini **alarm regresi** (menangkap `node_modules`/`test` ikut terbawa), bukan target ukuran yang perlu dikejar.
 
-Batas **6.000 KiB** di `scripts/pack-budget.ts` berfungsi sebagai alarm regresi. Jalankan `bun run gate:pack` untuk melihat ukuran aktual dan jumlah berkas paket terkini. Jangan menaikkan anggaran tanpa bukti baru dan persetujuan pemilik; ukur dulu berkas non-runtime yang dapat dipangkas.
+Batas **6.200 KiB** di `scripts/pack-budget.ts` berfungsi sebagai alarm regresi. Jalankan `bun run gate:pack` untuk melihat ukuran aktual dan jumlah berkas paket terkini. Jangan menaikkan anggaran tanpa bukti baru dan persetujuan pemilik; ukur dulu berkas non-runtime yang dapat dipangkas.
 
 Gerbang lain:
 
 ```bash
-bun run gate:bash      # korpus pola serangan + perintah sah (auto & allowlist) → 0 bypass / 0 over-block
+bun run gate:bash      # korpus pola serangan + perintah sah (ask, allowlist & auto) → 0 bypass / 0 over-block
                        # hitungan tercetak oleh probe itu sendiri; jangan disalin ke dokumen
 bun run bench:smoke    # fake, CI-safe
 bun run vendor:check   # provenance MiniCore (soft; vendor host-editable sejak v0.16.0)

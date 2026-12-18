@@ -231,17 +231,31 @@ describe("dep-graph hybrid engine (Wave 3)", () => {
       const cycles = (await depGraphTool.execute({ action: "cycles" }, ctx)) as string
       expect(cycles).toContain("no runtime dependency cycles")
 
-      // Permission jail menolak path & cwd luar workspace + .env.
+      // ASK/AUTO modern: path/cwd luar workspace elevated (AUTO allow; ASK
+      // headless deny); file sensitif tetap hard-deny.
       const perms = createPermissionHandler({ mode: "auto", root: dir })
+      const askHeadless = createPermissionHandler({ mode: "ask", root: dir })
       expect(
         await perms.check(
           { id: "g1", name: "dep_graph", args: { cwd: ".." } } as never,
           {} as never,
         ),
-      ).toBe("deny")
+      ).toBe("allow")
       expect(
         await perms.check(
           { id: "g2", name: "dep_graph", args: { action: "file", path: "../secret.ts" } } as never,
+          {} as never,
+        ),
+      ).toBe("allow")
+      expect(
+        await askHeadless.check(
+          { id: "g1a", name: "dep_graph", args: { cwd: ".." } } as never,
+          {} as never,
+        ),
+      ).toBe("deny")
+      expect(
+        await askHeadless.check(
+          { id: "g2a", name: "dep_graph", args: { action: "file", path: "../secret.ts" } } as never,
           {} as never,
         ),
       ).toBe("deny")

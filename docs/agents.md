@@ -7,14 +7,14 @@ Sub-agent = instans agent dengan **context terpisah** dari parent: memory, signa
 
 **Anggaran & tampilan child.** `delegate_task` menerima `timeoutMs` opsional per delegasi (finite, >0, dibatasi batas timer internal); defaultnya `MINICODE_SUB_AGENT_TIMEOUT_MS` = **3.600.000 ms (1 jam)** — naik dari 300.000 ms karena 4 explorer paralel dengan ~38–51 tool call masih kehabisan waktu (prompt pendek kena ratio 0,6 ⇒ 180 dtk). Aman karena watchdog liveness membunuh anak yang benar-benar diam dalam 120 dtk; pagu panjang hanya membantu anak sehat yang lambat. Saat timeout, child berstatus `timeout`, ACE verdict FAIL/BLOCKED, dan teks yang sudah mengalir dikembalikan sebagai **bagian hasil** (fail-soft, tanpa rollback efek berkas). Beri `name` agar child tampil dengan nama manusiawi (`explore-1`, `plan-2`, … bila tidak diisi) di transkrip alih-alih kode `run_<8>`/`sub_<8>`; nama dari model tetap disanitasi sebelum ditampilkan. Untuk fan-out banyak, pecah scope per agen (**2–5** bila scope benar-benar terpisah). Kirim `scope` (`file`|`dir`|`subtree`|`repo`) — runtime **tetapkan** budget (**24/40/64/100**, `plan` ×1,5, di-clamp ke **`[24,600]`** sehingga `repo`+`plan` = 150) dan menaikkannya bertahap **`[24,40,64,100,150,250,400,600]`** bila anak mentok. **Jangan set `maxSteps` sendiri:** nilai eksplisit mematikan eskalasi. Tanpa `scope`, fallback kontrak lama tetap 5/15. Setelah `max_steps_exceeded`, mendelegasikan ulang scope yang sama adalah cara memakai eskalasi adaptif — jangan mengulang scope yang TIDAK berubah secara buta.
 
-`delegate_task` meminta persetujuan di **ASK** (TTY); non-TTY menolak, termasuk bila broker persetujuan daemon di-inject — pengecualian `allowNonTtyAsk` hanya untuk tool non-gated. Di **AUTO**, delegasi berjalan tanpa prompt jika capability telah diotorisasi. Anak mewarisi WorkMode parent; `DISCUSS` membatasi tool anak ke subset eksplorasi baca-saja. **Satu approval di ASK hanya mencakup satu delegasi:** opsi "Always" tidak tersedia untuk `delegate_task`, jadi delegasi identik berikutnya tetap butuh izin baru.
+`delegate_task` adalah capability gated yang di **ASK** maupun **AUTO** modern langsung boleh tanpa prompt jika terotorisasi (tools parent dapat melihat/memanggilnya); opsi "Always" tetap tidak tersedia untuk `delegate_task`. Anak mewarisi WorkMode parent; `DISCUSS` membatasi tool anak ke subset eksplorasi baca-saja. Profil legacy `readonly`/`plan`/`allowlist` tetap memaksa anak ke `explore`; parent ASK/AUTO tidak lagi memaksa `explore`.
 
 ## Mode anak: `explore` / `plan`
 
 | Mode anak | Kemampuan |
 |---|---|
 | `explore` | Subset tool eksplorasi baca-saja untuk mencari dan memahami kode |
-| `plan` | Tidak mendapat `todo_write`, mutasi memory, commit, nesting, atau job background. Parent PermissionMode `ASK`, `plan`, atau `readonly` memaksa mode anak menjadi `explore`. WorkMode parent `DISCUSS` juga membatasi daftar tool anak ke subset eksplorasi; pada `BUILD`, mode `plan` dapat memakai tool dasar yang tersedia, tetap tunduk pada PermissionMode anak |
+| `plan` | Tidak mendapat `todo_write`, mutasi memory, commit, nesting, atau job background. Parent PermissionMode `ASK` tidak memaksa mode anak menjadi `explore`; profil legacy `plan`/`readonly`/`allowlist` dan nilai tak dikenal masih memaksa `explore` (fail-closed). WorkMode parent `DISCUSS` membatasi daftar tool anak ke subset eksplorasi; pada `BUILD`, mode `plan` dapat memakai tool dasar yang tersedia, tetap tunduk pada PermissionMode anak |
 
 Restriksi anak yang **selalu** berlaku: `delegate_task`, `git_commit`, memory/todo writes, `submit_result`, `bash_output`, dan `bash_kill` tidak tersedia. Background shell ditolak agar tidak membuat job yatim. Daftar tool dinamis MCP tidak diteruskan ke anak. WorkMode `BUILD` adalah label produk untuk identitas runtime `EXECUTE`.
 
@@ -36,4 +36,4 @@ Turn parent gagal **setelah** anak `committed`: jurnal menandai delegasi; warnin
 
 - [Tools](tools.md) — semua tool yang boleh dipakai anak.
 - [Policy & Sandbox](policy-sandbox.md) — mode permission parent vs anak.
-- [Otomasi & CI](exec.md) — delegasi di non-TTY (ditolak, fail-closed).
+- [Otomasi & CI](exec.md) — delegasi di non-TTY (langsung boleh bila terotorisasi; `ask_user` headless ditolak).

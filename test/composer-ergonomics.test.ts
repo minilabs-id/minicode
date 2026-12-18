@@ -246,7 +246,7 @@ describe("TUI T5+T7+T8+T9: seleksi keyboard, kill seleksi, Tab guard, & jendela 
     await runP
   })
 
-  test("Tab di draft berisi adalah no-op WorkMode; wheel composer manual dipertahankan saat mengetik di jendela", async () => {
+  test("Tab di draft berisi tetap memutar WorkMode; wheel composer manual dipertahankan saat mengetik di jendela", async () => {
     let cycles = 0
     const { app, screenText } = setup({
       columns: 60,
@@ -261,7 +261,7 @@ describe("TUI T5+T7+T8+T9: seleksi keyboard, kill seleksi, Tab guard, & jendela 
 
     await tty!.send("b0\nb1\nb2\nb3")
     await tty!.send(KEY.tab)
-    expect(cycles).toBe(0) // T8: tidak memutar WorkMode saat draft berisi
+    expect(cycles).toBe(1) // draft berisi tetap memutar WorkMode (revisi T8 2026-12-14)
 
     // Wheel-up di kotak composer (y=11): geser ke b1..b2, kursor otomatis masuk ke jendela (b2)
     await tty!.send("\x1b[<64;10;11M")

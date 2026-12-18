@@ -10,7 +10,6 @@ import {
   deriveTurnSummary,
   reduce,
 } from "../src/presentation/reducer.ts"
-import { getAuth, removeAuth, saveAuth } from "../src/providers/auth-store.ts"
 import { beginSessionDbScope, endSessionDbScope, withSessionDb } from "../src/session/db/schema.ts"
 import {
   appendMutationIntent,
@@ -267,23 +266,6 @@ describe("performance optimization regressions", () => {
     ).toBe("tc1")
     const sum = deriveTurnSummary(state, "s1", 1)
     expect(sum.toolsFailed).toBe(1)
-  })
-
-  test("auth-store cache reflects saveAuth and removeAuth updates", async () => {
-    const prevHome = process.env.MINICODE_HOME
-    const home = makeTempDir("minicode-auth-")
-    process.env.MINICODE_HOME = home
-    try {
-      await saveAuth("qwen", { type: "oauth", accessToken: "tok-1" })
-      expect((await getAuth("qwen"))?.accessToken).toBe("tok-1")
-      await saveAuth("qwen", { type: "oauth", accessToken: "tok-2" })
-      expect((await getAuth("qwen"))?.accessToken).toBe("tok-2")
-      expect(await removeAuth("qwen")).toBe(true)
-      expect(await getAuth("qwen")).toBeUndefined()
-    } finally {
-      if (prevHome === undefined) delete process.env.MINICODE_HOME
-      else process.env.MINICODE_HOME = prevHome
-    }
   })
 
   test("globTool with preFilter returns matches while excluding sensitive files", async () => {

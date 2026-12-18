@@ -184,7 +184,7 @@ test("verify: crash matrix A–K vs keputusan", () => {
 // v7.38: 3 tool mutasi baru (`git_restore`/`git_checkout`/`lsp_rename`) ikut
 // menulis journal lewat wiring generik → 15 kelas (dulu 12; judul lama "13"
 // sudah keliru sebelum perubahan ini).
-test("verify: hanya 15 kelas mutasi yang menulis saat event aktual", async () => {
+test("verify: hanya 17 kelas mutasi yang menulis saat event aktual", async () => {
   const dir = tmpRoot()
   try {
     const bus = fakeBus()
@@ -205,7 +205,7 @@ test("verify: hanya 15 kelas mutasi yang menulis saat event aktual", async () =>
     // polling 20s (bukan sleep) menjaga determinisme tanpa melemahkan asersi.
     // Harus menunggu 15 baris (jumlah tool mutasi yang diharapkan di bawah),
     // bukan 12 — kalau tidak, asersi bisa membaca sebelum semua jurnal masuk.
-    const recs = await waitLines("cl1", dir, 15, 20_000)
+    const recs = await waitLines("cl1", dir, 17, 20_000)
     const tools = new Set(recs.map((r) => r.tool))
     expect([...tools].sort()).toEqual(
       [
@@ -220,6 +220,8 @@ test("verify: hanya 15 kelas mutasi yang menulis saat event aktual", async () =>
         "git_push",
         "git_restore",
         "lsp_rename",
+        "lsp_format",
+        "lsp_code_action",
         "mcp_call",
         "move_file",
         "write_file",

@@ -30,7 +30,7 @@ function makeWorkspace(): string {
 }
 
 describe("cli/setup: permissionMode & timeout & budget", () => {
-  test("auto mode default", async () => {
+  test("default mode is ask", async () => {
     const cwd = makeWorkspace()
     const s = await createCliSession({
       cwd,
@@ -44,12 +44,12 @@ describe("cli/setup: permissionMode & timeout & budget", () => {
       allowlist: false,
       verify: false,
     })
-    expect(s.permissionMode).toBe("auto")
+    expect(s.permissionMode).toBe("ask")
     expect(s.effectiveTimeoutMs).toBe(3_600_000)
     await s.close()
   })
 
-  test("allowAll -> allow-all", async () => {
+  test("allowAll legacy -> auto (ASK/AUTO already full-access)", async () => {
     const cwd = makeWorkspace()
     const s = await createCliSession({
       cwd,
@@ -63,7 +63,26 @@ describe("cli/setup: permissionMode & timeout & budget", () => {
       allowlist: false,
       verify: false,
     })
-    expect(s.permissionMode).toBe("allow-all")
+    expect(s.permissionMode).toBe("auto")
+    await s.close()
+  })
+
+  test("explicit auto -> auto", async () => {
+    const cwd = makeWorkspace()
+    const s = await createCliSession({
+      cwd,
+      allowLocalConfig: true,
+      sessionId: "s2-auto",
+      prompt: "hi",
+      enterRepl: false,
+      verbose: false,
+      allowAll: false,
+      auto: true,
+      ask: false,
+      allowlist: false,
+      verify: false,
+    })
+    expect(s.permissionMode).toBe("auto")
     await s.close()
   })
 
@@ -85,7 +104,7 @@ describe("cli/setup: permissionMode & timeout & budget", () => {
     await s.close()
   })
 
-  test("workMode DISCUSS default (permission tetap auto)", async () => {
+  test("workMode DISCUSS default (permission tetap ask)", async () => {
     const cwd = makeWorkspace()
     const s = await createCliSession({
       cwd,
@@ -99,12 +118,12 @@ describe("cli/setup: permissionMode & timeout & budget", () => {
       allowlist: false,
       verify: false,
     })
-    expect(s.permissionMode).toBe("auto")
+    expect(s.permissionMode).toBe("ask")
     expect(s.workMode).toBe("DISCUSS")
     await s.close()
   })
 
-  test("allowlist -> auto + restrictBash (lapis terpisah)", async () => {
+  test("allowlist -> ask + restrictBash (lapis terpisah)", async () => {
     const cwd = makeWorkspace()
     const s = await createCliSession({
       cwd,
@@ -119,8 +138,8 @@ describe("cli/setup: permissionMode & timeout & budget", () => {
       verify: false,
     })
     // [mode-architecture] allowlist BUKAN lagi permission mode — ia jadi
-    // restrictBash (lapis kapabilitas bash), permission tetap auto.
-    expect(s.permissionMode).toBe("auto")
+    // restrictBash (lapis kapabilitas bash), permission default tetap ask.
+    expect(s.permissionMode).toBe("ask")
     expect(s.permissions?.getRestrictBash?.()).toBe(true)
     await s.close()
   })

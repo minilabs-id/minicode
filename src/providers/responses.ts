@@ -13,7 +13,7 @@ export interface ResponsesConfig {
   id?: string
   baseUrl: string
   apiKey?: string
-  /** Optional dynamic token resolver untuk sesi OAuth jangka panjang. */
+  /** Optional dynamic token resolver untuk sesi berjangka panjang. */
   getApiKey?: () => Promise<string | undefined>
   /** Optional paksa refresh token saat server mengembalikan HTTP 401. */
   refreshApiKey?: () => Promise<string | undefined>

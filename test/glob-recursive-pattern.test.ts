@@ -119,4 +119,15 @@ describe("glob tool — hasil rekursif", () => {
     expect(lines).not.toContain("root.ts")
     expect(lines.length).toBe(3)
   })
+
+  test("hasil yang melebihi limit mencetak penanda truncation, bukan potong diam-diam", async () => {
+    const root = makeTree()
+    const out = String(await globTool.execute({ pattern: "**/*.ts", limit: 2 }, session(root)))
+    const lines = out.split("\n")
+    // 2 file pertama + 1 baris penanda truncation.
+    expect(lines.length).toBe(3)
+    expect(lines[2]).toContain("truncated")
+    expect(lines[2]).toContain("first 2")
+    expect(lines[2]).toContain("at least 3")
+  })
 })

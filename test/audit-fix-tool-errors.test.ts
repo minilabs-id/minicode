@@ -285,7 +285,7 @@ describe("hidden built-in tool → pesan actionable", () => {
     expect(r.isError).toBe(true)
     expect(text).toContain("WorkMode DISCUSS")
     expect(text).toContain("/mode build")
-    expect(text).toContain("/unrestric")
+    expect(text).not.toContain("/unrestric")
     expect(text).not.toContain("unknown tool")
     expect(text).not.toContain("invalid arguments")
   })

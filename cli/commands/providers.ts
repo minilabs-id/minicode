@@ -65,7 +65,7 @@ export async function handleProviders(
   if (firstArg === "providers") {
     if (cfg.providers.length === 0) {
       out(
-        "(no providers yet - run `minicode` for the wizard, `minicode auth login` (free, no API key),\nor `minicode config add --baseUrl <url> --apiKey <key>`)",
+        "(no providers yet - run `minicode` for the wizard,\nor `minicode config add --baseUrl <url> --apiKey <key>`)",
       )
       process.exit(0)
     }

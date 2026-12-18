@@ -1,6 +1,6 @@
 import { mkdir, readFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import type { ToolCall } from "#minicore/core/types.ts"
 import { atomicWriteText } from "../lib/atomic-write.ts"
 
@@ -79,14 +79,78 @@ function allowlistRe(pat: string): RegExp {
   return re
 }
 
-export function matchAllowlist(call: ToolCall, allowlist: string[]): boolean {
+/**
+ * Tool file-write yang opsi "Always"-nya diikat ke PATH target, bukan ke isi
+ * args. Tanpa ini edit/write berisi >2 KB tak pernah bisa "Always" karena
+ * kunci args penuh terlalu besar untuk dipersist dan tiap konten berbeda
+ * dianggap operasi baru.
+ */
+const PATH_GRANT_TOOLS: ReadonlySet<string> = new Set([
+  "write_file",
+  "edit",
+  "apply_patch",
+  "delete_file",
+  "move_file",
+])
+
+export function isPathGrantTool(name: string): boolean {
+  return PATH_GRANT_TOOLS.has(name)
+}
+
+function normalizeGrantPath(root: string, rawPath: string): string | null {
+  try {
+    const abs = isAbsolute(rawPath) ? resolve(rawPath) : resolve(root, rawPath)
+    const rel = relative(root, abs)
+    // Di luar root → tak ada grant path (fail-closed; tool jail tetap berlaku).
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null
+    const posix = abs.replace(/\\/g, "/")
+    return process.platform === "win32" ? posix.toLowerCase() : posix
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Kunci grant `path:<tool>:<abs-path>` untuk call file-write. Semua path target
+ * harus valid dan berada di dalam root; jika salah satu gagal → [] (jangan
+ * pernah membuat grant sebagian yang lebih longgar dari yang dilihat user).
+ */
+export function pathGrantKeys(call: ToolCall, root: string): string[] {
+  if (!PATH_GRANT_TOOLS.has(call.name)) return []
+  const args = (call.args ?? {}) as Record<string, unknown>
+  const rawPaths: unknown[] = [args.path]
+  if (call.name === "move_file") rawPaths.push(args.destination)
+  const out: string[] = []
+  for (const raw of rawPaths) {
+    if (typeof raw !== "string" || !raw.trim()) return []
+    const norm = normalizeGrantPath(root, raw)
+    if (!norm) return []
+    const key = `${call.name}:${norm}`
+    if (!out.includes(key)) out.push(key)
+  }
+  return out
+}
+
+export function matchAllowlist(
+  call: ToolCall,
+  allowlist: string[],
+  opts?: { root?: string },
+): boolean {
   // Tanpa pemotongan: kunci = nama + JSON ARG PENUH. Versi lama memakai
   // `.slice(0, 200)` sehingga dua panggilan dengan 200-char prefix sama
   // berbagi kunci — entri "always" untuk perintah jinak panjang otomatis
   // me-allow perintah jahat dengan prefix sama (temuan audit #07, reproducer:
   // prefix 'A'x195 + tail jinak vs tail jahat → kunci terpotong identik).
   const key = `${call.name}:${JSON.stringify(call.args)}`
+  // Entri path-scoped (`path:<tool>:<abs-path>`): hanya cocok bila path target
+  // ter-resolve IDENTIK. Cocokkan exact — tanpa wildcard.
+  let pathKeys: string[] | null = null
+  const getPathKeys = (): string[] => {
+    if (pathKeys === null) pathKeys = opts?.root ? pathGrantKeys(call, opts.root) : []
+    return pathKeys
+  }
   return allowlist.some((pat) => {
+    if (pat.startsWith("path:")) return getPathKeys().some((k) => `path:${k}` === pat)
     // Entri `exact:` ditulis `saveAlways` saat argumen memuat `*` literal agar
     // klik "Always" pada `ls *.ts` tidak berubah menjadi wildcard `.*` global.
     if (pat.startsWith("exact:")) return key === pat.slice("exact:".length)

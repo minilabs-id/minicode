@@ -24,6 +24,7 @@ import {
   createRun,
   ensureDefaultThread,
   getActiveRun,
+  getSessionTitleMeta,
   loadPresentationEvents,
   purgeExpired,
   readWriterEpoch,
@@ -293,7 +294,9 @@ describe("Fase 0 — daemon interaktif untuk Desktop", () => {
           expect(meta.ok).toBe(true)
           const m = meta.result as {
             providers: Array<{ id: string; apiKey?: string; hasApiKey: boolean }>
+            mcpStatus?: unknown[]
           }
+          expect(Array.isArray(m.mcpStatus)).toBe(true)
           expect(m.providers.length).toBe(1)
           expect(m.providers[0]!.hasApiKey).toBe(true)
           // Secret / apiKey tidak boleh pernah dikirim via RPC.
@@ -326,6 +329,29 @@ describe("Fase 0 — daemon interaktif untuk Desktop", () => {
           expect(titledStored?.title).toBe("Turn kedua tetap jalan")
 
           // Uji pin, arsip, buka sesi baru, dan hapus sesi via session.manage.
+          // Rename operator: judul tersimpan berubah dan sumbernya `user` sehingga
+          // auto-title model tidak boleh menimpanya lagi.
+          const renameRes = await client2.interactive("session.manage", {
+            sid,
+            action: "rename",
+            title: "  audit ui desktop  ",
+          })
+          expect(renameRes.ok).toBe(true)
+          const renamedStored = (
+            renameRes.result as { sessions: { stored: Array<{ sid: string; title?: string }> } }
+          ).sessions.stored.find((s) => s.sid === sid)
+          expect(renamedStored?.title).toBe("Audit ui desktop")
+          expect(getSessionTitleMeta(sid, dir)).toEqual({
+            title: "Audit ui desktop",
+            source: "user",
+          })
+          // Judul kosong/placeholder ditolak, bukan menulis label generik.
+          const badRename = await client2.interactive("session.manage", {
+            sid,
+            action: "rename",
+            title: "   ",
+          })
+          expect(badRename.ok).toBe(false)
           const pinRes = await client2.interactive("session.manage", { sid, action: "pin" })
           expect(pinRes.ok).toBe(true)
           const archRes = await client2.interactive("session.manage", { sid, action: "archive" })
@@ -863,7 +889,6 @@ describe("Fase 0 — daemon interaktif untuk Desktop", () => {
         files: string[]
         providers: Array<{
           id: string
-          auth: string
           modelDetails?: Record<
             string,
             {
@@ -876,7 +901,6 @@ describe("Fase 0 — daemon interaktif untuk Desktop", () => {
         }>
       }
       expect(meta.files).toContain("untracked-new.ts")
-      expect(meta.providers[0]?.auth).toBe("apikey")
       expect(meta.providers[0]?.modelDetails?.["gpt-4o"]?.contextWindowTokens).toBe(128_000)
       expect(meta.providers[0]?.modelDetails?.["gpt-5.4"]?.reasoningEffort).toBe("high")
       expect(meta.providers[0]?.modelDetails?.["gpt-5.4"]?.reasoningOptions).toEqual([

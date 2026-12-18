@@ -9,7 +9,7 @@ export interface CliFlagSpec {
 
 // Tabel deklaratif tunggal seluruh flag CLI yang dikenal parser — BOOLEAN_FLAGS,
 // VALUE_FLAGS, dan KNOWN_FLAGS diturunkan darinya agar tidak menyimpang.
-const CLI_FLAG_SPECS: Readonly<Record<string, CliFlagSpec>> = {
+export const CLI_FLAG_SPECS: Readonly<Record<string, CliFlagSpec>> = {
   // ── Flag meta ─────────────────────────────────────────────────────────────
   "-h": { kind: "meta" },
   "--help": { kind: "meta" },
@@ -21,6 +21,7 @@ const CLI_FLAG_SPECS: Readonly<Record<string, CliFlagSpec>> = {
   "--allow-all": { kind: "boolean" },
   "-y": { kind: "boolean" }, // alias ringkas untuk --allow-all
   "--ask": { kind: "boolean" },
+  "--auto": { kind: "boolean" }, // AUTO eksplisit; default permukaan adalah ASK
   "--interactive": { kind: "boolean" },
   "--tui": { kind: "boolean" }, // alias usang: TUI fullscreen kini satu-satunya tampilan interaktif
   "--verify": { kind: "boolean" },

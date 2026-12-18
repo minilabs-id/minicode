@@ -104,16 +104,28 @@ describe("Wave 1 — security & isolation regressions", () => {
     expect(targets.envFiles).toContain("a/b/c/d/e/.env.secret")
 
     const perms = createPermissionHandler({ mode: "auto", restrictBash: true, root: dir })
+    const strict = createPermissionHandler({ mode: "allowlist", root: dir })
     const deps = { state: { history: [], turnCount: 0, stepCount: 0 } } as never
+    // AUTO modern: perintah elevated (subshell/pushd) diloloskan.
     expect(
       await perms.check({ id: "1", name: "bash", args: { cmd: "(cd /etc && git status)" } }, deps),
-    ).toBe("deny")
+    ).toBe("allow")
     expect(
       await perms.check({ id: "2", name: "bash", args: { cmd: "pushd .. && git status" } }, deps),
-    ).toBe("deny")
+    ).toBe("allow")
     expect(await perms.check({ id: "3", name: "bash", args: { cmd: "git status" } }, deps)).toBe(
       "allow",
     )
+    // Profil ketat (allowlist) tetap menolak subshell/pushd.
+    expect(
+      await strict.check(
+        { id: "s1", name: "bash", args: { cmd: "(cd /etc && git status)" } },
+        deps,
+      ),
+    ).toBe("deny")
+    expect(
+      await strict.check({ id: "s2", name: "bash", args: { cmd: "pushd .. && git status" } }, deps),
+    ).toBe("deny")
 
     const typo = resolveSandbox("typo-mode", false, { os: () => false, docker: () => false })
     expect(typo.mode).toBe("none")

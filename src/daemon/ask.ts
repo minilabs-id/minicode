@@ -175,6 +175,11 @@ export class AskBroker {
     return n
   }
 
+  /** Jumlah pertanyaan yang masih menunggu jawaban (gate watchdog kerja). */
+  get pendingCount(): number {
+    return this.#waiters.size
+  }
+
   /** Batalkan semua waiter saat shutdown daemon. */
   shutdownAll(): number {
     const waiters = [...this.#waiters.values()]

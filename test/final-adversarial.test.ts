@@ -526,11 +526,18 @@ describe("audit #13 chain 18: allow-local-config boundary intact", () => {
         )
         expect(verdict, sensitive).toBe("deny")
       }
-      const denyRm = await h.check(
-        { id: "2", name: "bash", args: { cmd: "rm -rf /" } } as never,
+      // Hard-deny bash-guard (environment dump) tetap ditolak di AUTO; rm -rf
+      // adalah elevated yang diloloskan AUTO oleh desain full-access.
+      const denyEnv = await h.check(
+        { id: "2", name: "bash", args: { cmd: "printenv" } } as never,
         {} as never,
       )
-      expect(denyRm).toBe("deny")
+      expect(denyEnv).toBe("deny")
+      const allowRm = await h.check(
+        { id: "2b", name: "bash", args: { cmd: "rm -rf /" } } as never,
+        {} as never,
+      )
+      expect(allowRm).toBe("allow")
     } finally {
       await cleanup(dir)
     }

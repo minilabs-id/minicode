@@ -71,13 +71,6 @@ minicode
 
 If no provider is configured yet, the setup wizard appears. Fill it in order: pick a gateway -> paste the API key (masked) -> auto-detect models. The wizard uses a picker (arrows + filter) rather than numbered `readline` — out-of-range input no longer silently selects `[0]`.
 
-Alternative without an API key:
-
-```bash
-minicode auth login          # device-code: short code + URL, approve in the browser
-minicode auth status         # show credentials and when they expire
-```
-
 ## 2. First prompt (2 minutes)
 
 ```bash
@@ -107,7 +100,7 @@ Before the agent runs, the baseline is tested first. If the baseline is already 
 ## Everyday patterns
 
 ```bash
-minicode --ask "deploy script"          # human-in-loop confirmation card
+minicode --ask "deploy script"          # ASK (default): normal actions run directly; elevated actions ask approval
 minicode --sandbox docker "task"        # bash in an ephemeral container
 minicode --budget 0.50 "large task"     # warn at 80%; over the cap -> new prompts refused + running turn discarded
 minicode exec "prompt" --json           # headless CI: JSONL stream + summary
@@ -118,9 +111,9 @@ minicode "/review src/a.ts"             # skill slash-command
 
 | OS | Automatic sandbox | Default permission | Notes |
 |---|---|---|---|
-| Linux + bubblewrap | Yes, no flag needed | `auto` | Strongest isolation for `bash` |
-| macOS + seatbelt | Yes, no flag needed | `auto` | Same, via seatbelt |
-| Windows (all) / no bwrap-seatbelt | Not available | `auto` (bash `restrictBash` allow-list automatically) | Better to restrict commands than to fake a safe label. Choose yourself with `--allow-all` / `--ask`, disable with `--sandbox none`, or use `--sandbox docker` |
+| Linux + bubblewrap | Yes, no flag needed | `ask` | Strongest isolation for `bash` |
+| macOS + seatbelt | Yes, no flag needed | `ask` | Same, via seatbelt |
+| Windows (all) / no bwrap-seatbelt | Not available | `ask` (host bash behind `restrictBash`; ASK asks on an allowlist miss, `--auto` allows) | No fake safe label: bash runs on the host and hard denies still apply. The default ASK already asks for elevated actions; use `--auto` for autonomy or `--sandbox docker` for isolation |
 
 Docker is **not** used automatically even when available — pulling an image unasked is too invasive for a default.
 
@@ -171,7 +164,7 @@ Uninstall = `bun remove -g minicode-ai` (or delete the clone + `bun unlink` if y
 ## Data locations
 
 - Global config `~/.minicode/config.json` + local `.minicode/config.json` (merged, local wins, atomic write + chmod 600).
-- OAuth tokens in `~/.minicode/auth.json` (chmod 600) — **not** in `config.json`, because local config is often committed.
+- API keys in the OS keystore or global config — **not** in local `config.json`, because local config is often committed.
 - Sessions `.minicode/sessions.db` (WAL), vector memory `vector.db`, repo-map `.minicode/repomap.json`, traces `.minicode/traces.jsonl`, checkpoints `.minicode/checkpoints/`, trash `.minicode/.trash/`.
 - Override the DB home with `MINICODE_HOME` (useful for keeping tests hermetic on POSIX).
 

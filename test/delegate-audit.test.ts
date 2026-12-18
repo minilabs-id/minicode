@@ -81,7 +81,7 @@ function fakeFactory(
 
 // ── 1. Komposisi toolset anak ──
 
-test("delegate: explore = 12 read-only tepat; plan = 32 tanpa denylist", async () => {
+test("delegate: explore = 13 read-only tepat; plan = 34 tanpa denylist", async () => {
   const restore = providerEnv()
   const dir = tmpRoot()
   const prevTodo = todoSession.id
@@ -96,12 +96,12 @@ test("delegate: explore = 12 read-only tepat; plan = 32 tanpa denylist", async (
     await delegateTaskTool.execute({ prompt: "x" }, ctxFor(dir, "auto"))
     const exploreNames = seen[0]!.tools.map((t) => t.name).sort()
     expect(exploreNames).toEqual([...EXPLORE_TOOL_NAMES].sort())
-    expect(EXPLORE_TOOL_NAMES).toHaveLength(17)
+    expect(EXPLORE_TOOL_NAMES).toHaveLength(18)
     seen.length = 0
     await delegateTaskTool.execute({ prompt: "x", mode: "plan" }, ctxFor(dir, "auto"))
     const planNames = new Set(seen[0]!.tools.map((t) => t.name))
-    // v7.38+: 33 = 32 lama + dep_graph.
-    expect(planNames.size).toBe(33)
+    // v7.38+: 36 = 34 lama + lsp_format + lsp_code_action.
+    expect(planNames.size).toBe(36)
     for (const banned of [
       "delegate_task",
       "write_memory",
@@ -134,11 +134,12 @@ test("delegate: explore = 12 read-only tepat; plan = 32 tanpa denylist", async (
   }
 })
 
-test("delegate: forced explore untuk parent plan/readonly/ask; default explore", async () => {
+test("delegate: forced explore untuk parent plan/readonly; parent ask modern boleh plan; default explore", async () => {
   const restore = providerEnv()
   const dir = tmpRoot()
   const prevTodo = todoSession.id
   todoSession.id = "p-force"
+  setSubAgentWorkMode(() => "EXECUTE")
   try {
     const seen: SubAgentSpec[] = []
     setSubAgentSessionFactory(fakeFactory(seen))
@@ -150,13 +151,13 @@ test("delegate: forced explore untuk parent plan/readonly/ask; default explore",
     expect(out).toContain("sub-agent (explore) done")
     // Parent readonly meminta plan → dipaksa explore.
     await delegateTaskTool.execute({ prompt: "x", mode: "plan" }, ctxFor(dir, "readonly"))
-    // F-07: parent ask meminta plan → dipaksa explore (anak auto dari parent
-    // ask adalah eskalasi: satu approval menjadi N aksi tak-disetujui).
+    // ASK/AUTO modern full-access: parent ASK tidak lagi dipaksa explore;
+    // anak yang diminta plan mendapat toolset plan.
     const outAsk = (await delegateTaskTool.execute(
       { prompt: "x", mode: "plan" },
       ctxFor(dir, "ask"),
     )) as string
-    expect(outAsk).toContain("sub-agent (explore) done")
+    expect(outAsk).toContain("sub-agent (plan) done")
     // Tanpa mode → explore.
     await delegateTaskTool.execute({ prompt: "x" }, ctxFor(dir, "auto"))
     expect(seen).toHaveLength(4)
@@ -172,11 +173,13 @@ test("delegate: forced explore untuk parent plan/readonly/ask; default explore",
       expect(asExplore(s)).toEqual([...EXPLORE_TOOL_NAMES].sort())
       expect(s.permissionMode).toBe("auto")
     }
-    expect(asExplore(sAsk!)).toEqual([...EXPLORE_TOOL_NAMES].sort())
+    expect(asExplore(sAsk!)).not.toEqual([...EXPLORE_TOOL_NAMES].sort())
+    expect(asExplore(sAsk!)).toContain("write_file")
     expect(sAsk!.permissionMode).toBe("auto")
   } finally {
     todoSession.id = prevTodo
     clearSubAgentSessionFactory()
+    setSubAgentWorkMode(() => undefined)
     restore()
     await cleanup(dir)
   }
@@ -352,7 +355,9 @@ test("delegate: enforcement anak = kolom auto; MCP/ask mati, tulis/bash hidup", 
     expect(await check("write_file", { path: "a.txt", content: "x" })).toBe("allow")
     expect(await check("edit", { path: "a.txt", oldString: "a", newString: "b" })).toBe("allow")
     expect(await check("bash", { cmd: "echo hi" })).toBe("allow")
-    expect(await check("bash", { cmd: "rm -rf /" })).toBe("deny")
+    // Hard-deny sensitif tetap ditolak; elevated bash (mis. rm -rf) lolos di AUTO.
+    expect(await check("bash", { cmd: "cat .env" })).toBe("deny")
+    expect(await check("bash", { cmd: "rm -rf /" })).toBe("allow")
     // code_run ikut flag global (bukan per-anak).
     expect(await check("code_run", { lang: "node", code: "1" })).toBe("deny")
     // Baca-baca: hidup.
@@ -384,8 +389,9 @@ test("delegate: gate parent per mode (readonly/plan/allowlist/allow-all/ask)", a
     expect(await h("plan").check(call, {} as never)).toBe("allow")
     expect(await h("allowlist").check(call, {} as never)).toBe("deny")
     expect(await h("allow-all").check(call, {} as never)).toBe("allow")
-    expect(await h("ask").check(call, {} as never)).toBe("deny") // headless
-    // Ask + TTY + user: TEPAT SATU prompt untuk delegasi (bukan per tool anak).
+    // ASK/AUTO modern: gated capability langsung boleh, termasuk headless.
+    expect(await h("ask").check(call, {} as never)).toBe("allow")
+    // Ask + TTY + user: delegasi gated tidak memicu approval (langsung boleh).
     // stdin.isTTY di-stub karena test jalan non-TTY (pola highlight.test.ts).
     const prevTty = process.stdin.isTTY
     Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true })
@@ -396,7 +402,7 @@ test("delegate: gate parent per mode (readonly/plan/allowlist/allow-all/ask)", a
         return "allow" as const
       }) as never
       expect(await h("ask", ask).check(call, {} as never)).toBe("allow")
-      expect(prompts).toBe(1)
+      expect(prompts).toBe(0)
     } finally {
       Object.defineProperty(process.stdin, "isTTY", { value: prevTty, configurable: true })
     }

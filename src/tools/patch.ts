@@ -10,7 +10,7 @@ export const applyPatchTool: Tool = {
   // v7.33: kalimat keputusan identik dengan edit.ts & write_file.ts (wire
   // contract). Jangan diubah sendiri-sendiri — test audit membandingkannya.
   description:
-    "FILE EDIT: Apply SEARCH/REPLACE blocks to one file (max 50, sequential). 1 change → edit; ≥2 changes in one file → apply_patch; full rewrite/new file → write_file. Every search block must match exactly once — add surrounding lines if ambiguous. Normally workspace-only; unrestricted accepts absolute or ../ paths to any repo/folder. Secrets (.env, .ssh, node_modules, .minicode/hooks/) stay blocked.",
+    "FILE EDIT: Apply SEARCH/REPLACE blocks to one file (max 50, sequential). 1 change → edit; ≥2 changes in one file → apply_patch; full rewrite/new file → write_file. Every search block must match exactly once — add surrounding lines if ambiguous. Required shape: {path, patches:[{search, replace}, ...]}; a single block still goes inside the `patches` array (there is no top-level `patch` field), and a patch whose search equals its replace is rejected (no silent no-op). Normally workspace-only; unrestricted accepts absolute or ../ paths to any repo/folder. Secrets (.env, .ssh, node_modules, .minicode/hooks/) stay blocked.",
   parameters: {
     type: "object",
     properties: {
@@ -45,15 +45,19 @@ export const applyPatchTool: Tool = {
     const patchList = patches as { search: string; replace: string }[]
     if (patchList.length > 50) throw new Error(`too many patches: ${patchList.length} (max 50)`)
     const applied: string[] = []
-    let changedCount = 0
 
     for (let i = 0; i < patchList.length; i++) {
       ctx.signal.throwIfAborted()
       const { search: oldS, replace: newS } = patchList[i]!
-      if (oldS === newS) {
-        applied.push(`[${i}] skipped: oldString == newString`)
-        continue
-      }
+      // No-op BUKAN sukses: model yang mengira berkas berubah akan melanjutkan
+      // dengan asumsi yang salah (audit 2026-12-14: 341 hasil "all patches
+      // skipped" dilaporkan sukses, sementara `edit` menolak no-op — dua tool
+      // memberi pelajaran berlawanan untuk kesalahan yang sama). Tolak SEBELUM
+      // ada tulisan; `content` masih salinan di memori.
+      if (oldS === newS)
+        throw new Error(
+          `patch[${i}]: search and replace are identical (no-op) — change the replacement text or drop that patch; nothing was written`,
+        )
       const match = flexibleMatch(content, oldS)
       if (!match) throw new Error(`patch[${i}]: search block not found in ${p}`)
       // ensure uniqueness untuk semua mode
@@ -68,11 +72,6 @@ export const applyPatchTool: Tool = {
         throw new Error(`result too large after patch[${i}]: ${content.length} chars (max 5M)`)
       const note = match.mode !== "exact" ? ` (${match.mode} match)` : ""
       applied.push(`[${i}] replaced ${oldS.length} → ${newS.length} chars${note}`)
-      changedCount++
-    }
-
-    if (changedCount === 0) {
-      return `no changes written to ${realAbs} (all patches skipped):\n${applied.join("\n")}`
     }
 
     return await commitSafeTextEdit(

@@ -1,6 +1,6 @@
 {
   "name": "minicode-ai",
-  "version": "0.81.0",
+  "version": "0.90.0",
   "description": "Open-source terminal coding agent on a vendored zero-dependency MiniCore kernel — layered permissions, path jail, sandboxing, MCP/LSP, and durable shadow-git checkpoints",
   "type": "module",
   "private": false,
@@ -48,7 +48,6 @@
     "vendor/minicore/src",
     "vendor/minicore/package.json",
     "vendor/minicore/VENDOR.md",
-    "scripts/vendor-overlays/minicode-context.patch",
     "README.md",
     "LICENSE",
     "docs"
@@ -60,7 +59,7 @@
     "test:coverage": "bun test --coverage",
     "gate:fast": "bun x tsc --noEmit && bun run lint && bun run test && bun run gate:coverage && bun run gate:pack && bun run gate:bash && bun run bench:smoke && bun run audit:harness && bun run gate:telemetry",
     "gate:coverage": "bun scripts/coverage-gate.ts",
-    "gate:bash": "bun experiments/bash-bypass-probe.ts && bun experiments/bash-bypass-probe.ts --mode allowlist",
+    "gate:bash": "bun experiments/bash-bypass-probe.ts && bun experiments/bash-bypass-probe.ts --mode allowlist && bun experiments/bash-bypass-probe.ts --mode auto",
     "gate:pack": "bun scripts/pack-check.ts",
     "vendor:minicore": "bun scripts/vendor-minicore.ts",
     "vendor:check": "bun scripts/vendor-minicore.ts --check",

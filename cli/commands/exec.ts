@@ -55,6 +55,8 @@ Options:
   --model <provider::m>   override model
   --sandbox docker|os     bash sandbox mode
   --verify                auto-verify + self-heal (requires BUILD)
+  --ask                   ASK mode (default): elevated actions ask approval
+  --auto                  AUTO mode: elevated actions run directly
   --auto-continue         continue if turn hits --max-steps
   --autonomous            enable multi-epoch autonomous loop (BUILD recommended)
   --max-turns <n>         auto-continue turn cap (default: 3, max: 20 without --autonomous)
@@ -121,6 +123,13 @@ export async function handleExec(
   const sessionFlag = getArg("--session") ?? ""
   const allowAll = hasFlag(subArgs, "--allow-all") || hasFlag(subArgs, "-y")
   const ask = hasFlag(subArgs, "--ask")
+  const auto = hasFlag(subArgs, "--auto")
+  if (ask && auto) {
+    const msg = "[error] --ask and --auto are mutually exclusive"
+    console.error(msg)
+    if (jsonMode) writeMachineLine(JSON.stringify(machineFailure(prompt.trim(), new Error(msg))))
+    process.exit(1)
+  }
   const allowlistFlag = hasFlag(subArgs, "--allowlist")
   // Sama seperti jalur interaktif: OS sandbox otomatis, dan tanpa isolasi nyata
   // permission default turun ke allowlist. Headless CI justru paling butuh ini —
@@ -135,18 +144,18 @@ export async function handleExec(
       writeMachineLine(JSON.stringify(machineFailure(prompt.trim(), new Error(sandboxRefusal))))
     process.exit(1)
   }
-  const sandbox = resolveSandbox(requestedSandbox, allowAll || ask || allowlistFlag)
+  const sandbox = resolveSandbox(requestedSandbox, allowAll || ask || auto || allowlistFlag)
   if (sandbox.mode === "none") delete process.env.MINICODE_SANDBOX
   else process.env.MINICODE_SANDBOX = sandbox.mode
   const allowlist = allowlistFlag || sandbox.fallbackPermission === "allowlist"
   // [mode-architecture] Deprecation notice utk profil warisan (paritas jalur utama).
   if (allowAll)
     console.error(
-      `[deprecated] --allow-all is a privileged access profile (hard jail/guard still apply); treat it as an explicit override, not ordinary AUTO`,
+      `[deprecated] --allow-all is a legacy access profile; ASK/AUTO already use the full-access base (hard-denies still apply)`,
     )
   if (allowlistFlag)
     console.error(
-      `[deprecated] --allowlist is a bash/tool access policy; persistent grants remain in ~/.minicode/allowlist.json`,
+      `[deprecated] --allowlist sets the legacy bash allowlist policy (restrictBash); in ASK an allowlist miss asks approval, in AUTO it runs directly`,
     )
   // Audit #07 P0: local config repo tak dipercaya kecuali operator opt-in.
   const allowLocal = allowLocalConfig(subArgs)
@@ -237,6 +246,7 @@ export async function handleExec(
     verbose: false,
     allowAll,
     ask,
+    auto,
     allowlist,
     verify: hasFlag(subArgs, "--verify"),
     // [P1 M15] Mode runtime produksi, deterministik per invokasi (sama seperti
@@ -470,6 +480,10 @@ export async function handleExec(
       // submit_result dari model (bila dipanggil) ikut verbatim — pipeline CI
       // tak perlu menebak batas JSON dari prosa turn terakhir.
       const submitted = getSubmittedResult(ctx.sessionId)
+      // Turn yang berakhir "needs_input" tetap sukses (ok:true, exit code tak
+      // berubah); pipeline hanya mendapat sinyal terstruktur bahwa manusia
+      // diminta memutuskan, bukan tebakan agent.
+      const needsInput = submitted?.needsInput ?? null
       clearSubmittedResult(ctx.sessionId)
       // P11.1 — hasil verify TERAKHIR (final pasca-self-heal) untuk summary.
       // Aditif & absen bila verify tak jalan: cermin lastVerify sesi, bukan
@@ -495,6 +509,7 @@ export async function handleExec(
         // P12 S2.2 (F-DISCUSS-4) + P0.2: surface terstruktur WorkMode efektif di summary mesin
         workMode: displayWorkMode(ctx.workMode),
         ...(submitted ? { submitted: submitted.result } : {}),
+        ...(needsInput ? { status: "needs_input", blockedOnUser: needsInput } : {}),
         ...(lastVerify
           ? {
               verify: {

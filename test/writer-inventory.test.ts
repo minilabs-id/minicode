@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
 // Inventaris writer langsung (OAP-008, Phase 7): setiap tulis langsung ke
@@ -28,7 +28,10 @@ const INVENTORY: Record<string, { max: number; owner: string }> = {
   // [context] 31 -> 32 for exactly ONE writer: `/context` emits its table as a
   // single joined block (one call per invocation, not one per line). Declared
   // here rather than absorbed, per the rule above.
-  "cli/commands.ts": { max: 32, owner: "human-cmd" },
+  // [help-wrap] 32 -> 34 for exactly TWO extra writers: `/help` entries longer
+  // than 80 columns wrap into an args line + description line instead of
+  // widening the row (e.g. `/sessions [...]`). Declared, not absorbed.
+  "cli/commands.ts": { max: 34, owner: "human-cmd" },
   // [P1 M15] 25 -> 26 for exactly ONE writer: the warning when `--runtime` is
   // given an unknown value. Silent fail-closed here would be an expectation
   // trap — the operator would believe the runtime is active while the process
@@ -141,6 +144,8 @@ const INVENTORY: Record<string, { max: number; owner: string }> = {
   // diagnostic, now redundant with the P3.3 `[select sid=…]` provenance line
   // (T7 selector consolidation). Declared, not absorbed.
   "cli/setup.ts": { max: 45, owner: "diagnostic" },
+  // [v0.81.0] a11y: satu writer (pengumuman screen-reader mode alt-screen).
+  "src/ui/runtime/a11y.ts": { max: 1, owner: "a11y" },
   // [v7.44] 9 -> 11 for exactly TWO new writers: (a) the one-line startup
   // progress (`start N%\r`) and (b) the closing summary block written to
   // stdout AFTER the alt-screen closes (persistent, copyable scrollback).
@@ -153,7 +158,7 @@ const INVENTORY: Record<string, { max: number; owner: string }> = {
   // protocol message — stderr diagnostic is the honest channel. Declared,
   // not absorbed, per the rule above.
   "cli/commands/acp.ts": { max: 4, owner: "machine" },
-  "cli/commands/auth.ts": { max: 27, owner: "human-cmd" },
+  // Subperintah `auth login/logout/status` sudah dihapus bersama OAuth.
   // 34 -> 37: subperintah `config context-window` (list semua / per provider /
   // set / clear) menambah writer keluaran pengguna — satu `console.log` per
   // hasil dan satu `console.error` per penolakan. Bukan writer terminal
@@ -165,7 +170,9 @@ const INVENTORY: Record<string, { max: number; owner: string }> = {
   // (kumpulkan ke array, flush di akhir) — pola yang sama dengan yang dipakai
   // /scheduler, supaya satu baris perintah tidak jadi enam panggilan tulis.
   // Declared, not absorbed, per the rule above.
-  "cli/commands/daemon.ts": { max: 7, owner: "human-cmd" }, // +1 P2.3: hosted-run failure diagnostic
+  // [P2.3] +1 hosted-run failure diagnostic. [sesi-rename] +1: satu baris log
+  // saat auto-title jatuh ke nama heuristik (bukan lagi gagal senyap).
+  "cli/commands/daemon.ts": { max: 8, owner: "human-cmd" },
   "cli/commands/doctor.ts": { max: 4, owner: "human-cmd" },
   // [P2.2] 7 -> 8 for exactly ONE writer: the stale-writer message on the
   // non-JSON path when history could not be made durable (mirrors the JSON
@@ -264,10 +271,15 @@ function trackedSources(): string[] {
     },
   )
   if (r.status !== 0) return []
-  return r.stdout
-    .split("\n")
-    .map((s) => s.trim())
-    .filter((s) => s.endsWith(".ts"))
+  return (
+    r.stdout
+      .split("\n")
+      .map((s) => s.trim())
+      .filter((s) => s.endsWith(".ts"))
+      // Berkas yang dihapus dari working tree tapi masih di index (belum commit)
+      // tidak punya sumber untuk dipindai — lewati, bukan crash.
+      .filter((s) => existsSync(join(process.cwd(), s)))
+  )
 }
 
 describe("inventaris writer langsung (OAP-008)", () => {

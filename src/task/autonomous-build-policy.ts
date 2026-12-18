@@ -122,9 +122,16 @@ export function createModeBoundedAutonomousPermissionHandler(
         opts.ledger.deny(call.name, "SANDBOX_UNAVAILABLE")
         return "deny"
       }
+      // [mode-architecture] AUTO modern berakses dasar penuh; worker otonom
+      // BUILD tetap wajib terjail di workspace. Paksa enforceJail agar jalur
+      // jail universal (path/cwd/alias/sensitif) menolak path keluar root.
+      const jailedDeps =
+        deps && typeof deps === "object"
+          ? { ...(deps as Record<string, unknown>), enforceJail: true }
+          : { enforceJail: true }
       const decision = await inner.check(
         call as Parameters<typeof inner.check>[0],
-        deps as Parameters<typeof inner.check>[1],
+        jailedDeps as unknown as Parameters<typeof inner.check>[1],
       )
       if (decision !== "allow") {
         opts.ledger.deny(call.name, "OUT_OF_SCOPE")

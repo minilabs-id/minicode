@@ -214,8 +214,9 @@ describe("R2 — grant & mode berumur handler/proses; lintas-proses hanya allowl
   test("always → h1; handler/proses baru tak mewarisi; opt-in yang mengaktifkan", async () => {
     const root = mkdtempSync(join(tmpdir(), "mc-resume-grant-"))
     try {
-      const args = { path: "r-grant.txt", content: "x" }
-      const key = `write_file:${JSON.stringify(args)}`
+      // Aksi elevated di ASK (bash-guard non-hard-deny) agar grant benar-benar
+      // teruji lewat prompt.
+      const args = { cmd: "rm -rf /" }
 
       // Proses A — grant "always" hidup hanya di h1; handler baru di proses
       // yang sama tidak mewarisinya, dan mode __setMode juga tidak bocor.
@@ -226,17 +227,17 @@ describe("R2 — grant & mode berumur handler/proses; lintas-proses hanya allowl
           const root = ${JSON.stringify(root)}
           const args = ${JSON.stringify(args)}
           let asks = 0
-          const h1 = createPermissionHandler({ mode: "ask", root, ask: async () => { asks++; return "always" } })
-          const first = await h1.check({ id: "ra-1", name: "write_file", args }, {})
+          const h1 = createPermissionHandler({ mode: "ask", root, allowNonTtyAsk: true, ask: async () => { asks++; return "always" } })
+          const first = await h1.check({ id: "ra-1", name: "bash", args }, {})
           const asksAfterFirst = asks
-          const second = await h1.check({ id: "ra-2", name: "write_file", args }, {})
+          const second = await h1.check({ id: "ra-2", name: "bash", args }, {})
           const asksAfterSecond = asks
           h1.__setMode("allow-all")
           const modeH1 = h1.__getMode()
           let asksFresh = 0
-          const h2 = createPermissionHandler({ mode: "ask", root, ask: async () => { asksFresh++; return "deny" } })
+          const h2 = createPermissionHandler({ mode: "ask", root, allowNonTtyAsk: true, ask: async () => { asksFresh++; return "deny" } })
           const modeH2 = h2.__getMode()
-          const freshDecision = await h2.check({ id: "ra-3", name: "write_file", args }, {})
+          const freshDecision = await h2.check({ id: "ra-3", name: "bash", args }, {})
           const file = join(root, ".minicode", "allowlist.json")
           const stored = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).allowed : null
           console.log(JSON.stringify({ first, asksAfterFirst, second, asksAfterSecond, modeH1, modeH2, freshDecision, asksFresh, stored }))
@@ -254,7 +255,8 @@ describe("R2 — grant & mode berumur handler/proses; lintas-proses hanya allowl
       expect(a.freshDecision).toBe("deny")
       expect(a.asksFresh).toBe(1)
       // M4: persistensi "always" menulis ke repo-lokal <root>/.minicode/...
-      expect(a.stored).toEqual([key])
+      // Kunci penuh nama tool + JSON args (bash non-path).
+      expect(a.stored).toEqual([`bash:${JSON.stringify(args)}`])
 
       // Proses B — proses baru, tanpa opt-in: entri yang SUDAH ada di disk
       // tetap inert; grant/mode proses A tidak menyeberang (mutasi M5
@@ -264,15 +266,15 @@ describe("R2 — grant & mode berumur handler/proses; lintas-proses hanya allowl
           const root = ${JSON.stringify(root)}
           const args = ${JSON.stringify(args)}
           let asked = 0
-          const h = createPermissionHandler({ mode: "ask", root, ask: async () => { asked++; return "deny" } })
-          const decision = await h.check({ id: "rb-1", name: "write_file", args }, {})
+          const h = createPermissionHandler({ mode: "ask", root, allowNonTtyAsk: true, ask: async () => { asked++; return "deny" } })
+          const decision = await h.check({ id: "rb-1", name: "bash", args }, {})
           const modeDefault = createPermissionHandler({ root }).__getMode()
           console.log(JSON.stringify({ decision, asked, modeDefault }))
         `)
       expect(b.decision).toBe("deny")
       expect(b.asked).toBe(1)
-      // Handler segar mulai dari default konstruktor, bukan state proses lama.
-      expect(b.modeDefault).toBe("auto")
+      // Handler segar mulai dari default konstruktor (ASK), bukan state proses lama.
+      expect(b.modeDefault).toBe("ask")
 
       // Proses C — satunya kanal lintas-proses: allowlist repo-lokal, dan
       // hanya aktif dengan opt-in eksplisit (K-1 dipertahankan).
@@ -281,8 +283,8 @@ describe("R2 — grant & mode berumur handler/proses; lintas-proses hanya allowl
           const root = ${JSON.stringify(root)}
           const args = ${JSON.stringify(args)}
           let asked = 0
-          const h = createPermissionHandler({ mode: "ask", root, allowLocalConfig: true, ask: async () => { asked++; return "deny" } })
-          const decision = await h.check({ id: "rc-1", name: "write_file", args }, {})
+          const h = createPermissionHandler({ mode: "ask", root, allowLocalConfig: true, allowNonTtyAsk: true, ask: async () => { asked++; return "deny" } })
+          const decision = await h.check({ id: "rc-1", name: "bash", args }, {})
           console.log(JSON.stringify({ decision, asked }))
         `)
       expect(c.decision).toBe("allow")

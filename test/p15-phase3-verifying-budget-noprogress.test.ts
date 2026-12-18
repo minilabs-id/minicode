@@ -662,6 +662,53 @@ describe("LOOP-G19 & LOOP-G27 — detektor deterministik No-Progress & Oscillati
     )
   })
 
+  test("LOOP-G27b: latch OSCILLATION tidak memblokir shell yang tidak menyebut file itu", () => {
+    const dir = tempDir()
+    const det = createNoProgressDetector({ maxOscillations: 2, oscillationLatchMs: 60_000 })
+    const hA = sha256("version A")
+    const hB = sha256("version B")
+    det.recordFileMutation({ path: "tmp/osc.log", preTargetHash: hA, postTargetHash: hB })
+    det.recordFileMutation({ path: "tmp/osc.log", preTargetHash: hB, postTargetHash: hA })
+    det.recordFileMutation({ path: "tmp/osc.log", preTargetHash: hA, postTargetHash: hB })
+    const latched = det.recordFileMutation({
+      path: "tmp/osc.log",
+      preTargetHash: hB,
+      postTargetHash: hA,
+    })
+    expect(latched.allowed).toBe(false)
+
+    // Perintah yang menyebut path berosilasi tetap diblokir...
+    const mentions = det.evaluateBeforeCall(
+      { name: "bash", args: { cmd: "echo hi >> tmp/osc.log" } },
+      dir,
+    )
+    expect(mentions.allowed).toBe(false)
+    if (!mentions.allowed) expect(mentions.reason).toBe("WORKSPACE_REVERT_CYCLE")
+
+    // ...tapi shell lain TIDAK ikut diblokir (regresi: dulu semua path terlacak
+    // ikut dievaluasi sehingga `echo ok` pun ditolak).
+    expect(det.evaluateBeforeCall({ name: "bash", args: { cmd: "echo ok" } }, dir).allowed).toBe(
+      true,
+    )
+  })
+
+  test("LOOP-G27c: latch OSCILLATION lepas otomatis setelah TTL (bukan ban permanen)", () => {
+    const det = createNoProgressDetector({ maxOscillations: 2, oscillationLatchMs: 0 })
+    const hA = sha256("version A")
+    const hB = sha256("version B")
+    det.recordFileMutation({ path: "osc-ttl.ts", preTargetHash: hA, postTargetHash: hB })
+    det.recordFileMutation({ path: "osc-ttl.ts", preTargetHash: hB, postTargetHash: hA })
+    det.recordFileMutation({ path: "osc-ttl.ts", preTargetHash: hA, postTargetHash: hB })
+    expect(
+      det.recordFileMutation({ path: "osc-ttl.ts", preTargetHash: hB, postTargetHash: hA }).allowed,
+    ).toBe(false)
+    // TTL 0 → latch langsung lepas; menulis path yang sama boleh lagi.
+    expect(
+      det.evaluateBeforeCall({ name: "write_file", args: { path: "osc-ttl.ts", content: "x" } })
+        .allowed,
+    ).toBe(true)
+  })
+
   test("Sinyal 3 (LOOP-G19): PURE_READ thrashing terpicu di mode aktif, namun TIDAK terpicu di explore/readonly", async () => {
     // (a) Mode aktif: melampaui ambang batas memicu READ_ONLY_THRASHING
     const activeDet = createNoProgressDetector({
@@ -923,7 +970,7 @@ describe("Wave 5 / G4 — pengetatan NoProgressDetector & regresi planning", () 
     expect(det.isBlocked({ name: "read_file", args: { path: "a.ts" } }).allowed).toBe(true)
   })
 
-  test("gate denial window: deny diselingi sukses tetap memblokir", () => {
+  test("gate denial window: hanya command yang ditolak yang diblokir, command baru tetap boleh", () => {
     const det = createNoProgressDetector({
       maxSimilarErrors: 99,
       maxWindowedGateDenials: 5,
@@ -936,15 +983,18 @@ describe("Wave 5 / G4 — pengetatan NoProgressDetector & regresi planning", () 
         isError: true,
         content: "permission denied: bash-guard: empty command",
       })
-      // Sukses tool lain TIDAK boleh menyembunyikan loop bash.
+      // Sukses tool lain TIDAK boleh menyembunyikan loop command yang sama.
       det.recordOutcome({ name: "read_file", args: { path: `f${i}` }, content: "ok" })
     }
-    expect(det.isBlocked({ name: "bash", args: { cmd: "next" } }).allowed).toBe(false)
+    // Command yang benar-benar ditolak terkunci; `next` bukan bagian blokir → tetap boleh.
+    expect(det.isBlocked({ name: "bash", args: { cmd: "x0" } }).allowed).toBe(false)
+    expect(det.isBlocked({ name: "bash", args: { cmd: "next" } }).allowed).toBe(true)
     expect(det.isBlocked({ name: "read_file", args: { path: "x" } }).allowed).toBe(true)
   })
 
   test("gate denial window: headline berbeda tidak diblokir; sukses bash membersihkan", () => {
     const det = createNoProgressDetector({
+      maxRepeatedErrors: 99,
       maxSimilarErrors: 99,
       maxWindowedGateDenials: 5,
       gateDenialWindowSize: 20,
@@ -962,14 +1012,15 @@ describe("Wave 5 / G4 — pengetatan NoProgressDetector & regresi planning", () 
     for (let i = 0; i < 5; i++) {
       det.recordOutcome({
         name: "bash",
-        args: { cmd: `y${i}` },
+        args: { cmd: "y" },
         isError: true,
         content: "permission denied: bash-guard: empty command",
       })
     }
-    expect(det.isBlocked({ name: "bash", args: { cmd: "next" } }).allowed).toBe(false)
-    det.recordOutcome({ name: "bash", args: { cmd: "ok" }, content: "done" })
+    expect(det.isBlocked({ name: "bash", args: { cmd: "y" } }).allowed).toBe(false)
     expect(det.isBlocked({ name: "bash", args: { cmd: "next" } }).allowed).toBe(true)
+    det.recordOutcome({ name: "bash", args: { cmd: "ok" }, content: "done" })
+    expect(det.isBlocked({ name: "bash", args: { cmd: "y" } }).allowed).toBe(true)
   })
 
   test("gate denial window: reset per-turn mencegah blokir lintas turn", () => {

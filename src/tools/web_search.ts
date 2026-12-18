@@ -227,6 +227,177 @@ const stripHtml = (s: string): string =>
     .replace(/\s+/g, " ")
     .trim()
 
+/**
+ * Parser RSS Bing dipisah dari fetch agar bisa diuji tanpa jaringan.
+ * Bing `format=rss` adalah satu-satunya general-web keyless yang terverifikasi
+ * hidup saat audit 2026-12-14 (Mojeek = CAPTCHA, Qwant/Yep = 403, SearX =
+ * verifikasi browser/timeout).
+ */
+export function parseBingRss(xml: string, count: number): DeveloperResult[] {
+  const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)]
+  const pick = (block: string, tag: string): string => {
+    const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(block)
+    return m ? decodeXmlEntities(m[1] ?? "").trim() : ""
+  }
+  return items
+    .map((m) => {
+      const block = m[1] ?? ""
+      const link = pick(block, "link")
+      return {
+        title: pick(block, "title") || link,
+        url: link,
+        snippet: stripHtml(pick(block, "description")),
+      }
+    })
+    .filter((r) => r.url.length > 0)
+    .slice(0, Math.max(1, count))
+}
+
+const QUERY_STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "that",
+  "this",
+  "what",
+  "how",
+  "why",
+  "does",
+  "using",
+  "into",
+  "your",
+  "you",
+  "are",
+  "was",
+  "were",
+  "has",
+  "have",
+  "had",
+  "not",
+  "any",
+  "all",
+  "can",
+  "use",
+  "its",
+])
+
+/**
+ * Saring hasil yang tidak memuat satu pun kata kunci query.
+ *
+ * Kenapa perlu: audit 2026-12-14 menemukan Bing RSS menjawab 200 tetapi
+ * mengembalikan halaman acak (mis. "Windows display brightness" untuk query
+ * "typescript satisfies operator"). Memberikannya ke model sama buruknya
+ * dengan gagal: model membuang langkah. Baris yang tak relevan dibuang, dan
+ * bila semuanya dibuang pemanggil melempar "no relevant results" sehingga
+ * chain lanjut ke provider lain.
+ */
+export function filterRelevant(query: string, rows: DeveloperResult[]): DeveloperResult[] {
+  const tokens = query
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}+#._-]+/u)
+    .filter((t) => t.length >= 3 && !QUERY_STOPWORDS.has(t))
+  if (tokens.length === 0) return rows
+  return rows.filter((r) => {
+    const hay = `${r.title} ${r.snippet}`.toLowerCase()
+    return tokens.some((t) => hay.includes(t))
+  })
+}
+
+/** Parser hasil `list=search` Wikipedia (umum, bukan pencarian judul persis). */
+export function parseWikipediaSearch(
+  payload: { query?: { search?: { title?: string; snippet?: string }[] } },
+  count: number,
+): DeveloperResult[] {
+  return (payload.query?.search ?? [])
+    .filter((r) => typeof r.title === "string" && r.title.length > 0)
+    .slice(0, Math.max(1, count))
+    .map((r) => {
+      const title = String(r.title)
+      return {
+        title,
+        url: `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, "_"))}`,
+        snippet: stripHtml(decodeNumericHtmlEntities(r.snippet ?? "")),
+      }
+    })
+}
+
+async function bingRssSearch(
+  query: string,
+  count: number,
+  signal: AbortSignal,
+  timeoutMs = 8000,
+): Promise<string> {
+  return withKeylessRequest(
+    signal,
+    async (controller) => {
+      const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss`
+      const res = await fetch(url, {
+        headers: keylessHeaders({ accept: "application/rss+xml" }),
+        signal: controller.signal,
+        redirect: "manual",
+      })
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new Error(`HTTP ${res.status}`)
+      }
+      const body = await readBodyCapped(res, controller)
+      if (body.truncated) throw new Error("Bing response exceeds body cap")
+      const rows = filterRelevant(query, parseBingRss(body.text, count))
+      if (rows.length === 0) throw new Error("no relevant results")
+      return fenceKeyless(
+        capTotal(
+          `[bing ${rows.length} results for "${query}"]\n${rows
+            .map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${cutSnippet(r.snippet)}`)
+            .join("\n\n")}`,
+          12000,
+        ),
+      )
+    },
+    timeoutMs,
+  )
+}
+
+async function wikipediaSearchApi(
+  query: string,
+  count: number,
+  signal: AbortSignal,
+  timeoutMs = 8000,
+): Promise<string> {
+  return withKeylessRequest(
+    signal,
+    async (controller) => {
+      const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+        query,
+      )}&format=json&srlimit=${Math.max(1, count)}`
+      const res = await fetch(url, {
+        headers: keylessHeaders(),
+        signal: controller.signal,
+        redirect: "manual",
+      })
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new Error(`HTTP ${res.status}`)
+      }
+      const data = await readJsonCapped<{
+        query?: { search?: { title?: string; snippet?: string }[] }
+      }>(res, controller, "Wikipedia")
+      const rows = parseWikipediaSearch(data, count)
+      if (rows.length === 0) throw new Error("no results")
+      return fenceKeyless(
+        capTotal(
+          `[wikipedia ${rows.length} results for "${query}"]\n${rows
+            .map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${cutSnippet(r.snippet)}`)
+            .join("\n\n")}`,
+          12000,
+        ),
+      )
+    },
+    timeoutMs,
+  )
+}
+
 async function fetchJsonKeyless<T>(
   url: string,
   signal: AbortSignal,
@@ -426,7 +597,9 @@ async function grepAppResults(
     .slice(0, count)
 }
 
-function decodeXmlEntities(s: string): string {
+/** Decode entitas XML/RSS; `&#39;` ikut ditangani di sini karena Bing RSS
+ * meng-encode apostrof sebagai entitas numerik. */
+export function decodeXmlEntities(s: string): string {
   return decodeNumericHtmlEntities(s)
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -826,17 +999,44 @@ export const webSearchTool: Tool = {
         providerErrors.push(`brave: ${scrubSecrets((e as Error).message)}`)
       }
     }
-    // Fallback keyless: Firecrawl -> Mwmbl -> Marginalia. Semua tanpa API key;
-    // beri batas waktu total 12 dtk agar jaringan mati tidak menunggu 3 x 8 dtk.
+    // Fallback keyless: Bing RSS (general, terverifikasi hidup) -> Mwmbl ->
+    // Marginalia -> Wikipedia search (umum). Batas total 12 dtk agar jaringan
+    // mati tidak menunggu 4 x 8 dtk. Firecrawl keyless TIDAK ikut default:
+    // endpoint tanpa key menjawab 403 untuk IP datacenter/VPN (audit
+    // 2026-12-14) — opt-in lewat MINICODE_ALLOW_FIRECRAWL_KEYLESS=1.
     const keylessDeadlineMs = Date.now() + 12_000
     const keylessProviders: Array<{
       name: string
       run: (sig: AbortSignal, timeoutMs: number) => Promise<string>
     }> = [
-      { name: "firecrawl", run: (sig, ms) => firecrawlKeylessSearch(q, n, sig, ms) },
+      // Mwmbl dulu: satu-satunya keyless yang hasilnya relevan untuk query
+      // teknis saat diuji 2026-12-14 (Bing RSS hidup tetapi sering acak,
+      // Marginalia 429 karena kunci publik bersama).
       { name: "mwmbl", run: (sig, ms) => mwmblSearch(q, n, sig, ms) },
-      { name: "marginalia", run: (sig, ms) => marginaliaSearch(q, n, sig, ms) },
+      { name: "bing", run: (sig, ms) => bingRssSearch(q, n, sig, ms) },
+      {
+        name: "marginalia",
+        run: async (sig, ms) => {
+          try {
+            return await marginaliaSearch(q, n, sig, ms)
+          } catch (e) {
+            // 429 = rate limit kunci publik bersama; satu retry pendek masih
+            // masuk deadline dan sering lolos saat burst.
+            if (!/HTTP 429/.test(String(e))) throw e
+            await new Promise((resolve) => setTimeout(resolve, 1200))
+            sig.throwIfAborted()
+            return marginaliaSearch(q, n, sig, Math.min(8000, ms))
+          }
+        },
+      },
+      { name: "wikipedia", run: (sig, ms) => wikipediaSearchApi(q, n, sig, ms) },
     ]
+    if (process.env.MINICODE_ALLOW_FIRECRAWL_KEYLESS === "1") {
+      keylessProviders.unshift({
+        name: "firecrawl",
+        run: (sig, ms) => firecrawlKeylessSearch(q, n, sig, ms),
+      })
+    }
     for (const provider of keylessProviders) {
       const remainingMs = keylessDeadlineMs - Date.now()
       if (remainingMs <= 0) {
@@ -930,7 +1130,7 @@ export const webSearchTool: Tool = {
       )
     }
     throw new Error(
-      `web_search failed: no provider succeeded${detail}. Free targeted sources: ${freeSources}. Or set TAVILY_API_KEY (1,000 free/month) or BRAVE_API_KEY for reliable general web results; DuckDuckGo is disabled by default because it is blocked in Indonesia (set MINICODE_ALLOW_DDG=1 to opt in).`,
+      `web_search failed: no provider succeeded${detail}. Keyless fallbacks already tried: Mwmbl, Bing RSS (junk filtered), Marginalia, Wikipedia search. Free targeted sources: ${freeSources}. Or set TAVILY_API_KEY (1,000 free/month) or BRAVE_API_KEY for reliable general web results; DuckDuckGo is disabled by default because it is blocked in Indonesia (set MINICODE_ALLOW_DDG=1 to opt in), and Firecrawl's keyless endpoint is opt-in (MINICODE_ALLOW_FIRECRAWL_KEYLESS=1) because it answers 403 for datacenter/VPN IPs.`,
     )
   },
 }

@@ -129,14 +129,15 @@ describe("audit fixes — file, edit, move, patch, read", () => {
     expect(trashed).toHaveLength(0)
   })
 
-  test("apply_patch semua patch no-op melaporkan tanpa menulis ulang disk", async () => {
+  test("apply_patch menolak patch no-op tanpa menulis ulang disk", async () => {
     const dir = makeTmpDir()
     writeFileSync(join(dir, "noop.txt"), "keep\n", "utf8")
-    const out = (await applyPatchTool.execute(
-      { path: "noop.txt", patches: [{ search: "keep", replace: "keep" }] },
-      makeCtx(dir),
-    )) as string
-    expect(out).toContain("no changes written")
+    await expect(
+      applyPatchTool.execute(
+        { path: "noop.txt", patches: [{ search: "keep", replace: "keep" }] },
+        makeCtx(dir),
+      ),
+    ).rejects.toThrow(/no-op/)
     expect(readFileSync(join(dir, "noop.txt"), "utf8")).toBe("keep\n")
   })
 

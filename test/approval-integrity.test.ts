@@ -19,7 +19,7 @@
 // sungguhan dengan hook `beforeToolEffect` yang mengubah file saat barrier
 // efek menunggu (jendela await yang nyata antara izin dan eksekusi).
 
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -36,7 +36,17 @@ import { editTool } from "../src/tools/edit.ts"
 
 const roots: string[] = []
 
+// Prompt elevated di ASK mensyaratkan TTY (fail-closed saat headless).
+const ORIGINAL_STDIN_IS_TTY = process.stdin.isTTY
+beforeEach(() => {
+  Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true })
+})
+
 afterEach(() => {
+  Object.defineProperty(process.stdin, "isTTY", {
+    value: ORIGINAL_STDIN_IS_TTY,
+    configurable: true,
+  })
   for (const d of roots.splice(0)) {
     try {
       rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
@@ -48,6 +58,13 @@ function ws(): string {
   const dir = mkdtempSync(join(tmpdir(), "minicode-appr-"))
   roots.push(dir)
   mkdirSync(join(dir, ".minicode"), { recursive: true })
+  return dir
+}
+
+/** Direktori di luar workspace: aksi write/edit ke sini adalah elevated yang memicu approval. */
+function ext(): string {
+  const dir = mkdtempSync(join(tmpdir(), "minicode-ext-"))
+  roots.push(dir)
   return dir
 }
 
@@ -67,6 +84,7 @@ function depsFor(cwd: string): never {
 describe("Area B: preview approval Mewakili operasi nyata", () => {
   test("pratinjau edit memakai oldString/newString (skema tool), bukan nama lama", async () => {
     const dir = ws()
+    const file = join(ext(), "a.ts")
     let seen: { riskTier?: string; diffPreview?: string } | undefined
     const handler = createPermissionHandler({
       mode: "ask",
@@ -80,7 +98,7 @@ describe("Area B: preview approval Mewakili operasi nyata", () => {
       {
         id: "c1",
         name: "edit",
-        args: { path: "a.ts", oldString: "const lama = 1", newString: "const baru = 2" },
+        args: { path: file, oldString: "const lama = 1", newString: "const baru = 2" },
       } as never,
       depsFor(dir),
     )
@@ -92,6 +110,7 @@ describe("Area B: preview approval Mewakili operasi nyata", () => {
 
   test("pratinjau apply_patch memakai patches[] (skema tool)", async () => {
     const dir = ws()
+    const file = join(ext(), "b.ts")
     let seen: { diffPreview?: string } | undefined
     const handler = createPermissionHandler({
       mode: "ask",
@@ -106,7 +125,7 @@ describe("Area B: preview approval Mewakili operasi nyata", () => {
         id: "c2",
         name: "apply_patch",
         args: {
-          path: "b.ts",
+          path: file,
           patches: [{ search: "lama", replace: "baru" }],
         },
       } as never,
@@ -121,7 +140,7 @@ describe("Area B: preview approval Mewakili operasi nyata", () => {
 describe("Area B: TOCTOU target ditolak saat prompt (lapis-1)", () => {
   test("file target berubah saat prompt terbuka → operasi basi DITOLAK", async () => {
     const dir = ws()
-    const file = join(dir, "a.ts")
+    const file = join(ext(), "a.ts")
     writeFileSync(file, "const lama = 1\n", "utf8")
 
     const store = new ApprovalBindingStore(dir)
@@ -154,7 +173,7 @@ describe("Area B: TOCTOU target ditolak saat prompt (lapis-1)", () => {
 
   test("file target tak berubah → operasi yang disetujui tetap berjalan", async () => {
     const dir = ws()
-    const file = join(dir, "a.ts")
+    const file = join(ext(), "a.ts")
     writeFileSync(file, "const lama = 1\n", "utf8")
 
     const store = new ApprovalBindingStore(dir)
@@ -179,7 +198,7 @@ describe("Area B: TOCTOU target ditolak saat prompt (lapis-1)", () => {
 
   test("file baru: boleh menulis bila target tetap absen; ditolak bila muncul setelah approval", async () => {
     const dir = ws()
-    const file = join(dir, "baru.ts")
+    const file = join(ext(), "baru.ts")
 
     // (a) target tetap absen → boleh.
     {
@@ -201,7 +220,7 @@ describe("Area B: TOCTOU target ditolak saat prompt (lapis-1)", () => {
     // (b) file muncul setelah approval → menimpa isi lain = operasi basi.
     {
       const dir2 = ws()
-      const file2 = join(dir2, "baru.ts")
+      const file2 = join(ext(), "baru.ts")
       const store = new ApprovalBindingStore(dir2)
       const handler = createPermissionHandler({
         mode: "ask",
@@ -225,7 +244,7 @@ describe("Area B: TOCTOU target ditolak saat prompt (lapis-1)", () => {
 describe("Area B: TOCTOU target ditolak di BATAS EKSEKUSI (lapis-2, integrasi kernel)", () => {
   test("file berubah saat barrier efek menunggu → tool TAK dijalankan", async () => {
     const dir = ws()
-    const file = join(dir, "a.ts")
+    const file = join(ext(), "a.ts")
     writeFileSync(file, "const lama = 1\n", "utf8")
 
     // Sesi kernel NYATA. `beforeToolEffect` menulis intent jurnal secara
@@ -265,7 +284,7 @@ describe("Area B: TOCTOU target ditolak di BATAS EKSEKUSI (lapis-2, integrasi ke
 
   test("file tak berubah → tool dijalankan normal (tak ada false-deny)", async () => {
     const dir = ws()
-    const file = join(dir, "a.ts")
+    const file = join(ext(), "a.ts")
     writeFileSync(file, "const lama = 1\n", "utf8")
 
     const provider = new FakeProvider([
@@ -299,7 +318,7 @@ describe("Area B: TOCTOU target ditolak di BATAS EKSEKUSI (lapis-2, integrasi ke
 
   test("approval basi / pergantian mode saat ask membatalkan SEBELUM beforeToolEffect menulis jurnal", async () => {
     const dir = ws()
-    const file = join(dir, "a.ts")
+    const file = join(ext(), "a.ts")
     writeFileSync(file, "const lama = 1\n", "utf8")
 
     let beforeEffectCalled = 0
@@ -345,8 +364,9 @@ describe("Area B: TOCTOU target ditolak di BATAS EKSEKUSI (lapis-2, integrasi ke
 describe("Area B: izin tak lintas operasi / tak lintas sesi", () => {
   test("approval untuk file A tak mengizinkan file B", async () => {
     const dir = ws()
-    const fileA = join(dir, "a.ts")
-    const fileB = join(dir, "b.ts")
+    const edir = ext()
+    const fileA = join(edir, "a.ts")
+    const fileB = join(edir, "b.ts")
     writeFileSync(fileA, "lama\n", "utf8")
     writeFileSync(fileB, "lama\n", "utf8")
 

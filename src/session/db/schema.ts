@@ -57,6 +57,7 @@ const SESSION_REQUIRED_COLUMNS: Record<string, readonly string[]> = {
     "writer_epoch",
     "default_thread_id",
     "title",
+    "title_source",
     "pinned",
     "archived",
     "model",
@@ -376,7 +377,7 @@ export function openSessionHandle(cwd?: string, local = false): Database {
       execDdlRequired(
         db,
         `
-    CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, created_at INTEGER, cwd TEXT, system TEXT, writer_epoch INTEGER NOT NULL DEFAULT 0, default_thread_id TEXT NULL, work_mode TEXT NULL, title TEXT NULL, pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, model TEXT NULL, permission_mode TEXT NULL);
+    CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, created_at INTEGER, cwd TEXT, system TEXT, writer_epoch INTEGER NOT NULL DEFAULT 0, default_thread_id TEXT NULL, work_mode TEXT NULL, title TEXT NULL, title_source TEXT NULL, pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, model TEXT NULL, permission_mode TEXT NULL);
     CREATE TABLE IF NOT EXISTS messages (session_id TEXT, seq INTEGER, role TEXT, content TEXT, toolCalls TEXT, toolCallId TEXT, name TEXT, reasoning TEXT, is_error INTEGER, ts INTEGER, thread_id TEXT NULL, event_id TEXT NULL, run_id TEXT NULL, migrated INTEGER NOT NULL DEFAULT 0, migrated_compacted INTEGER NOT NULL DEFAULT 0, projection_note TEXT NULL, PRIMARY KEY(session_id, seq));
     CREATE TABLE IF NOT EXISTS turns (session_id TEXT, turn_idx INTEGER, usage TEXT, ts INTEGER, PRIMARY KEY(session_id, turn_idx));
     CREATE TABLE IF NOT EXISTS turn_ledger (
@@ -489,6 +490,13 @@ export function openSessionHandle(cwd?: string, local = false): Database {
         }
         if (!sessCols.some((c) => c.name === "title")) {
           execAlter(db, "ALTER TABLE sessions ADD COLUMN title TEXT NULL")
+        }
+        // `title_source` membedakan judul ketikan operator dari judul model/heuristik.
+        // Auto-title hanya boleh meng-upgrade baris tanpa judul atau berjudul
+        // heuristik; rename operator tidak pernah ditimpa model. Aditif: NULL =
+        // baris lama (dianggap terkurasi, tidak diubah).
+        if (!sessCols.some((c) => c.name === "title_source")) {
+          execAlter(db, "ALTER TABLE sessions ADD COLUMN title_source TEXT NULL")
         }
         if (!sessCols.some((c) => c.name === "pinned")) {
           execAlter(db, "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")

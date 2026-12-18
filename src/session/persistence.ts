@@ -14,6 +14,7 @@ import {
   collectImageMarkers,
   gcOrphanBlobs,
   hashBytes,
+  imageMimeOfBytes,
   MAX_BLOB_BYTES,
   makeImageMarker,
   markerJson,
@@ -71,6 +72,7 @@ import {
   withSessionTxn,
 } from "./db/schema.ts"
 import { deleteJournalFile } from "./journal.ts"
+import type { SessionTitleSource } from "./title.ts"
 import { normalizeSessionTitle } from "./title.ts"
 
 export type { RunningSessionInfo, RunRow, RunStatus }
@@ -107,28 +109,6 @@ export {
 // [Audit 2026-12-01 / R10] Binary image tak bisa disimpan utuh di kolom TEXT
 // (dan jangan sampai JSON.stringify(Uint8Array) meledak jadi index map).
 // Simpan deskriptor actionable; model bisa memanggil read_image lagi.
-function imageMimeOfBytes(bytes: Uint8Array): string | undefined {
-  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e)
-    return "image/png"
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff)
-    return "image/jpeg"
-  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46)
-    return "image/gif"
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  )
-    return "image/webp"
-  return undefined
-}
-
 function describeBinaryForStorage(bytes: Uint8Array): string {
   const mime = imageMimeOfBytes(bytes)
   return mime
@@ -2402,29 +2382,70 @@ export interface SessionSummaryRecord {
   archived?: boolean
 }
 
-/** Baca judul sesi tersimpan (null bila belum diberi judul oleh model/operator). */
-export function getSessionTitle(id: string, cwd?: string): string | null {
+/**
+ * Baca judul + asalnya. `source` menentukan kebijakan auto-title: judul `user`
+ * tidak pernah ditimpa model; `model`/`heuristic` boleh di-upgrade model.
+ * Baris lama tanpa `title_source` dilaporkan sebagai `null` (dianggap terkurasi).
+ */
+export function getSessionTitleMeta(
+  id: string,
+  cwd?: string,
+): { title: string; source: SessionTitleSource | null } | null {
   return withReadOnlyDb(
     cwd,
     (db) => {
-      const row = db.prepare("SELECT title FROM sessions WHERE id = ?").get(id) as {
-        title: string | null
-      } | null
+      let row: { title: string | null; title_source: string | null } | null = null
+      try {
+        row = db.prepare("SELECT title, title_source FROM sessions WHERE id = ?").get(id) as {
+          title: string | null
+          title_source: string | null
+        } | null
+      } catch {
+        // DB lama tanpa kolom `title_source`: baca judul saja.
+        const legacy = db.prepare("SELECT title FROM sessions WHERE id = ?").get(id) as {
+          title: string | null
+        } | null
+        row = legacy ? { title: legacy.title, title_source: null } : null
+      }
       const clean = row?.title ? normalizeSessionTitle(row.title, "") : ""
-      return clean || null
+      if (!clean) return null
+      const raw = String(row?.title_source ?? "").trim()
+      const source: SessionTitleSource | null =
+        raw === "user" || raw === "model" || raw === "heuristic" || raw === "inherited" ? raw : null
+      return { title: clean, source }
     },
     null,
   )
 }
 
-/** Simpan judul sesi terkurasi ke kolom `sessions.title` setelah dinormalisasi. */
-export function setSessionTitle(id: string, title: string, cwd?: string): boolean {
+/** Baca judul sesi tersimpan (null bila belum diberi judul oleh model/operator). */
+export function getSessionTitle(id: string, cwd?: string): string | null {
+  const meta = getSessionTitleMeta(id, cwd)
+  return meta ? meta.title : null
+}
+
+/**
+ * Simpan judul sesi terkurasi ke kolom `sessions.title` setelah dinormalisasi.
+ * `opts.source` mencatat asal judul (`user` = rename operator). Tanpa `source`,
+ * kolom `title_source` tidak disentuh (kompatibel dengan pemanggil lama).
+ */
+export function setSessionTitle(
+  id: string,
+  title: string,
+  cwd?: string,
+  opts?: { source?: SessionTitleSource },
+): boolean {
   const normalized = normalizeSessionTitle(title, "")
   if (!normalized) return false
+  const source = opts?.source
   return execBusyRetryOrThrow(
     () =>
       withSessionDb(cwd, (db) => {
-        const res = db.prepare("UPDATE sessions SET title = ? WHERE id = ?").run(normalized, id)
+        const res = source
+          ? db
+              .prepare("UPDATE sessions SET title = ?, title_source = ? WHERE id = ?")
+              .run(normalized, source, id)
+          : db.prepare("UPDATE sessions SET title = ? WHERE id = ?").run(normalized, id)
         return Number(res.changes ?? 0) > 0
       }),
     "setSessionTitle",
@@ -4542,20 +4563,35 @@ export async function branchSession(
   const runTxn = () => {
     if (opts?.expectedEpoch !== undefined) assertWriterEpochInTxn(db, dstId, opts.expectedEpoch)
     const src = db
-      .prepare("SELECT cwd, system, work_mode, model, permission_mode FROM sessions WHERE id = ?")
+      .prepare(
+        "SELECT cwd, system, work_mode, model, permission_mode, title, title_source FROM sessions WHERE id = ?",
+      )
       .get(srcId) as {
       cwd: string
       system: string
       work_mode: string | null
       model: string | null
       permission_mode: string | null
+      title: string | null
+      title_source: string | null
     } | null
     if (!src) throw new Error(`session not found: ${srcId}`)
     if (db.prepare("SELECT id FROM sessions WHERE id = ?").get(dstId))
       throw new Error(`branch destination already exists: ${dstId}`)
     db.prepare(
-      "INSERT INTO sessions (id, created_at, updated_at, cwd, system, work_mode, model, permission_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    ).run(dstId, now, now, src.cwd, src.system, src.work_mode, src.model, src.permission_mode)
+      "INSERT INTO sessions (id, created_at, updated_at, cwd, system, work_mode, model, permission_mode, title, title_source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      dstId,
+      now,
+      now,
+      src.cwd,
+      src.system,
+      src.work_mode,
+      src.model,
+      src.permission_mode,
+      src.title ?? null,
+      src.title_source ?? null,
+    )
     // P2.2: cabang = garis otoritas BARU. Epoch sumber tak diwarisi (0):
     // penulis cabang mulai dari generasi awal domainnya sendiri.
     db.prepare("UPDATE sessions SET writer_epoch = 0, updated_at = ? WHERE id = ?").run(now, dstId)

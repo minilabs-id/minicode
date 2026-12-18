@@ -86,6 +86,9 @@ export const globTool: Tool = {
     const re = globToRegExp(pattern as string)
     const ignoreMatchers = await loadIgnoreMatchers(root)
     const out: string[] = []
+    // Kumpulkan satu elemen ekstra (`lim + 1`) agar pemotongan bisa dideteksi:
+    // berhenti tepat di `lim` membuat penanda truncation di bawah tak pernah
+    // tercapai (out.length > shown.length selalu false).
     await walkWorkspaceFiles(
       {
         dir: root,
@@ -94,7 +97,7 @@ export const globTool: Tool = {
         ignoreMatchers,
         relaxed,
         includeDotfiles: includeDotfiles === true,
-        shouldStop: () => out.length >= lim,
+        shouldStop: () => out.length > lim,
         preFilter: ({ rel, name }) => re.test(rel) || re.test(name),
       },
       ({ rel }) => {
@@ -110,9 +113,9 @@ export const globTool: Tool = {
     out.sort()
     const shown = out.slice(0, lim)
     // Jangan potong diam-diam: model butuh tahu ada hasil lain di luar limit.
-    if (out.length > shown.length) {
+    if (out.length > lim) {
       shown.push(
-        `… [truncated: showing first ${shown.length} of ${out.length} matches — increase limit or narrow pattern]`,
+        `… [truncated: showing first ${lim} of at least ${out.length} matches — increase limit or narrow pattern]`,
       )
     }
     return shown.join("\n")

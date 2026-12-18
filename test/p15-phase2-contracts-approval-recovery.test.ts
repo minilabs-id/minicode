@@ -131,12 +131,22 @@ describe("TOOL-01/LOOP-INV-04 — registry kontrak tool = sumber tunggal", () =>
         "delete_file",
         "git_restore",
         "git_checkout",
-        "lsp_rename",
+        "lsp_format",
       ]),
     )
     // EXCLUSIVE_TOOLS = tanpa path tunggal (di luar internal state) → batch penuh sekuensial
     expect(setOf([...EXCLUSIVE_TOOLS])).toEqual(
-      new Set(["bash", "code_run", "git_commit", "git_push", "write_memory", "forget_memory"]),
+      new Set([
+        "bash",
+        "code_run",
+        "git_commit",
+        "git_push",
+        "write_memory",
+        "forget_memory",
+        // WorkspaceEdit multi-berkas: tidak bisa dikunci per args.path.
+        "lsp_rename",
+        "lsp_code_action",
+      ]),
     )
     expect(setOf([...INTERNAL_EXCLUSIVE_TOOLS])).toEqual(new Set(["todo_write"]))
     // GATED_TOOLS = di-gate approval secara default
@@ -152,6 +162,7 @@ describe("TOOL-01/LOOP-INV-04 — registry kontrak tool = sumber tunggal", () =>
         "git_restore",
         "git_checkout",
         "lsp_rename",
+        "lsp_code_action",
       ]),
     )
     // EXPLORE_TOOL_NAMES = subset read-only sub-agen explore
@@ -163,6 +174,7 @@ describe("TOOL-01/LOOP-INV-04 — registry kontrak tool = sumber tunggal", () =>
         "grep",
         "dep_graph",
         "read_memory",
+        "skill",
         "todo_read",
         "git_status",
         "git_diff",
@@ -200,6 +212,7 @@ describe("TOOL-01/LOOP-INV-04 — registry kontrak tool = sumber tunggal", () =>
         "read_memory",
         "todo_read",
         "mcp_list",
+        "skill",
         "lsp_diagnostics",
         "lsp_definition",
         "lsp_references",

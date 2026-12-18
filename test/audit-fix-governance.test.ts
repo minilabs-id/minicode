@@ -155,6 +155,8 @@ describe("F2 — derivasi kontrak identik dengan daftar lama", () => {
       "git_restore",
       "git_checkout",
       "lsp_rename",
+      "lsp_format",
+      "lsp_code_action",
     ])
     eq(INTERNAL_WRITE_TOOL_NAMES, [
       "write_memory",
@@ -177,6 +179,7 @@ describe("F2 — derivasi kontrak identik dengan daftar lama", () => {
       "mcp_prompt",
       "ask_user",
       "lsp_rename",
+      "lsp_code_action",
     ])
   })
 
@@ -190,6 +193,8 @@ describe("F2 — derivasi kontrak identik dengan daftar lama", () => {
       "git_restore",
       "git_checkout",
       "lsp_rename",
+      "lsp_format",
+      "lsp_code_action",
       "read_file",
       "read_image",
     ])
@@ -227,10 +232,11 @@ describe("F2 — derivasi kontrak identik dengan daftar lama", () => {
 // ── F2 — guard perilaku ─────────────────────────────────────────────────────
 
 describe("F2 — guard: jail & approval mengikuti flag kontrak", () => {
-  test("setiap jailTarget:'file': auto-allow di dalam root, deny di luar", async () => {
+  test("setiap jailTarget:'file': AUTO allow di dalam/luar root; ASK headless deny di luar", async () => {
     const root = tmpRoot("f2-jail")
     try {
-      const h = createPermissionHandler({ mode: "auto", root })
+      const auto = createPermissionHandler({ mode: "auto", root })
+      const askHeadless = createPermissionHandler({ mode: "ask", root })
       const inside = "safe.txt"
       const inside2 = "safe2.txt"
       const outside = resolve(root, "..", "escape-secret.txt")
@@ -240,12 +246,18 @@ describe("F2 — guard: jail & approval mengikuti flag kontrak", () => {
         const argsOut =
           c.name === "move_file" ? { path: outside, destination: inside2 } : { path: outside }
         expect(
-          await h.check(call(`${c.name}-in`, c.name, argsIn), {} as never),
+          await auto.check(call(`${c.name}-in`, c.name, argsIn), {} as never),
           `auto harus allow ${c.name} di dalam root`,
         ).toBe("allow")
+        // ASK/AUTO modern full-access: path luar elevated. AUTO meloloskan;
+        // ASK tanpa operator menolak (gated approval unavailable).
         expect(
-          await h.check(call(`${c.name}-out`, c.name, argsOut), {} as never),
-          `auto harus deny ${c.name} di luar root`,
+          await auto.check(call(`${c.name}-out`, c.name, argsOut), {} as never),
+          `auto elevated allow ${c.name} di luar root`,
+        ).toBe("allow")
+        expect(
+          await askHeadless.check(call(`${c.name}-ask-out`, c.name, argsOut), {} as never),
+          `ASK headless harus deny ${c.name} di luar root`,
         ).toBe("deny")
       }
     } finally {
@@ -253,7 +265,7 @@ describe("F2 — guard: jail & approval mengikuti flag kontrak", () => {
     }
   })
 
-  test("setiap gatedByDefault tool memicu prompt di mode ASK", async () => {
+  test("setiap gatedByDefault tool langsung boleh di mode ASK tanpa prompt", async () => {
     const root = tmpRoot("f2-ask")
     const tty = installFakeTty({ isTTY: true })
     try {
@@ -267,20 +279,17 @@ describe("F2 — guard: jail & approval mengikuti flag kontrak", () => {
         },
       })
       for (const name of GATED_TOOLS) {
-        const before = prompts
-        // v7.38: tool jail-by-path (FILE_JAIL/LSP_FILE_JAIL) butuh `path` valid,
-        // kalau tidak jail menolak DULUAN sebelum handler ASK sempat mem-prompt.
-        // Sertakan path di dalam root + nonce unik (anti short-circuit allowlist).
+        if (name === "ask_user") continue // kanal pertanyaan terpisah, diuji di tempat lain
         const needsPath = FILE_JAIL_TOOL_NAMES.has(name) || LSP_FILE_JAIL_TOOL_NAMES.has(name)
         const decision = await h.check(
           call(`g-${name}`, name, {
             ...(needsPath ? { path: "in-root.txt" } : {}),
-            __auditNonce: `${name}-${before}-${prompts}`,
+            __auditNonce: `${name}-${prompts}`,
           }),
           {} as never,
         )
-        expect(decision, `ASK prompt untuk ${name}`).toBe("deny")
-        expect(prompts, `${name} wajib memanggil ask`).toBe(before + 1)
+        expect(decision, `ASK allow untuk ${name}`).toBe("allow")
+        expect(prompts, `${name} tak boleh memicu prompt`).toBe(0)
       }
     } finally {
       tty.restore()

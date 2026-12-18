@@ -4,17 +4,29 @@
 
 import type { RPCSchema } from "electrobun/bun"
 import type { DesktopAttachmentSelectionDto } from "./attachments.ts"
+import type { AttentionPayload } from "./attention.ts"
 export type { DesktopAttachmentSelectionDto } from "./attachments.ts"
 
 export type DesktopWorkMode = "DISCUSS" | "BUILD"
-export type DesktopPermissionMode = "auto" | "ask" | "readonly" | "plan" | "unrestricted"
+export type DesktopPermissionMode = "auto" | "ask"
 export type DesktopLang = "id" | "en"
 
 export interface DesktopUpdateStatusDto {
-  state: "checking" | "available" | "updating" | "none"
+  state: "checking" | "available" | "updating" | "none" | "error"
   currentVersion?: string
   version?: string
   phase?: "checking" | "downloading" | "installing"
+  /** Progres unduh 0..1 bila updater melaporkannya (bar determinate, bukan animasi). */
+  progress?: number
+  /** Byte terunduh & total, untuk label "42% · 12,4/38 MB". */
+  bytesDownloaded?: number
+  totalBytes?: number
+  /** Epoch ms pemeriksaan terakhir (sukses maupun gagal). */
+  lastCheckedAt?: number
+  /** Alasan kegagalan cek/pemasangan; ditampilkan di Pengaturan. */
+  lastCheckError?: string
+  /** true = paket ditolak pin SHA-256 (peristiwa keamanan, bukan "tidak ada update"). */
+  trustRejected?: boolean
   lastFailure?: {
     transactionId: string
     version?: string
@@ -120,6 +132,10 @@ export interface DesktopSessionListDto {
     runStatus: string | null
     workMode?: string
     recoveryStatus?: string | null
+    /** Job bash latar yang belum selesai (sinyal daemon untuk indikator kerja). */
+    backgroundJobs?: number
+    /** Scheduler produksi sesi aktif (sinyal daemon untuk indikator kerja). */
+    schedulerActive?: boolean
   }>
   stored: Array<{
     sid: string
@@ -150,10 +166,20 @@ export interface DesktopWorkspaceMetaDto {
       reasoningEffort: "default" | "low" | "medium" | "high"
       providerReasoningEffort?: "low" | "medium" | "high"
     }>
-    auth: string
     hasApiKey: boolean
   }>
   mcpServers: Array<{ id: string; command: string }>
+  /** Status koneksi terakhir per server di proses daemon (aditif; absen di peek lokal). */
+  mcpStatus?: Array<{
+    id: string
+    state: "connected" | "failed"
+    tools: number
+    kind?: string
+    reused?: boolean
+    extra?: string
+    error?: string
+    at: number
+  }>
   lspServers: Array<{ ext: string; command: string }>
   skills: Array<{ name: string; description: string }>
   files: string[]
@@ -172,6 +198,10 @@ export interface DesktopWorkspaceMetaDto {
 export interface DesktopUiPrefsDto {
   sidebarWidth?: number
   sidebarOpen?: boolean
+  /** Notifikasi OS saat ada dialog tertunda (default aktif saat unfokus). */
+  notificationsEnabled?: boolean
+  /** Epoch ms; notifikasi dijeda sampai waktu ini (menu tray). */
+  notificationsPausedUntil?: number
 }
 
 export interface DesktopRecentWorkspaceDto {
@@ -235,6 +265,11 @@ export type MinicodeDesktopRPC = {
         params: undefined
         response: { ok: boolean; reason?: "unavailable" | "failed" }
       }
+      /** Paksa cek pembaruan sekarang (timer hanya tiap 6 jam). */
+      checkUpdate: {
+        params: undefined
+        response: DesktopUpdateStatusDto
+      }
       bootstrap: {
         params: { cwd?: string } | undefined
         response: DesktopSessionStateDto
@@ -275,7 +310,9 @@ export type MinicodeDesktopRPC = {
         params: {
           sid: string
           cwd?: string
-          action: "pin" | "unpin" | "archive" | "unarchive" | "delete"
+          action: "pin" | "unpin" | "archive" | "unarchive" | "delete" | "rename"
+          /** Wajib untuk `rename`: nama sesi baru (dinormalisasi di host). */
+          title?: string
         }
         response: {
           ok: boolean
@@ -349,6 +386,10 @@ export type MinicodeDesktopRPC = {
         params: { sid: string; askId: string; answer: string | null }
         response: { ok: boolean; error?: string }
       }
+      getPendingRuntime: {
+        params: { sid: string }
+        response: { approvals: DesktopApprovalDto[]; asks: DesktopAskDto[]; error?: string }
+      }
       rewindTurn: {
         params: { sid: string; action: "undo" | "redo"; turnOrdinal?: number }
         response: {
@@ -376,9 +417,8 @@ export type MinicodeDesktopRPC = {
             id: string
             baseUrl: string
             apiKey?: string
-            models?: string[]
-            auth?: "apikey" | "apiKey" | "oauth"
-          }
+             models?: string[]
+           }
         }
         response: {
           ok: boolean
@@ -404,6 +444,10 @@ export type MinicodeDesktopRPC = {
         params: DesktopUiPrefsDto
         response: { ok: boolean }
       }
+      attentionUpdate: {
+        params: AttentionPayload
+        response: { ok: boolean }
+      }
     }
     messages: {}
   }>
@@ -413,6 +457,8 @@ export type MinicodeDesktopRPC = {
       daemonStatus: DesktopDaemonInfo
       updateStatus: DesktopUpdateStatusDto
       windowState: { maximized: boolean }
+      /** Minta renderer membuka sesi yang menunggu jawaban (klik tray). */
+      attentionOpen: { sid: string }
       streamReset: { sid: string; phase: "replay" | "live" }
       domainEvent: { sid: string; seq: number; provenance: string; event: unknown }
       /** Pengiriman batch event replay agar sesi panjang tidak membanjiri bridge WebView2 satu per satu. */

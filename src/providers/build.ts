@@ -10,17 +10,7 @@ import {
   withEffortFallback,
 } from "./effort.ts"
 import { withStreamGuards } from "./guards.ts"
-import { forceRefreshAccessToken, getValidAccessToken } from "./oauth.ts"
 import { createResponsesProvider } from "./responses.ts"
-
-export interface DynamicAuthResolver {
-  getApiKey: () => Promise<string | undefined>
-  refreshApiKey: () => Promise<string | undefined>
-}
-
-export interface BuildProviderOptions {
-  authResolvers?: Readonly<Record<string, DynamicAuthResolver>>
-}
 
 // Satu-satunya tempat membangun daftar provider dari config (hybrid anthropic/openai-compat).
 // Dipakai CLI, sub-agent (task.ts), dan MCP server agar logika tidak terduplikasi.
@@ -32,13 +22,9 @@ export interface BuildProviderOptions {
 // Diekspor agar teruji tanpa membangun provider sungguhan.
 export { mapReasoningToThinking } from "./anthropic.ts"
 
-export function buildProviderList(
-  cfg: MinicodeConfig,
-  opts: BuildProviderOptions = {},
-): ModelProvider[] {
+export function buildProviderList(cfg: MinicodeConfig): ModelProvider[] {
   const out: ModelProvider[] = []
   for (const p of cfg.providers) {
-    const auth = opts.authResolvers?.[p.id]
     if (p.providerHint === "responses") {
       out.push(
         // F-11/F-16: guard stream (timeout + text-cap) di satu titik bangun —
@@ -48,7 +34,6 @@ export function buildProviderList(
             id: p.id,
             baseUrl: p.baseUrl,
             apiKey: p.apiKey,
-            ...(auth ?? {}),
             models: p.models,
             defaultModel: p.models[0],
             ...(p.reasoningEffort ? { reasoningEffort: p.reasoningEffort } : {}),
@@ -64,7 +49,6 @@ export function buildProviderList(
           createAnthropicProvider({
             id: p.id,
             apiKey: p.apiKey,
-            ...(auth ?? {}),
             baseUrl: p.baseUrl,
             models: p.models,
             defaultModel: p.models[0],
@@ -84,7 +68,6 @@ export function buildProviderList(
         id: p.id,
         baseUrl: p.baseUrl,
         apiKey: p.apiKey,
-        ...(auth ?? {}),
         models: p.models,
         defaultModel: p.models[0],
         ...(zenHeaders ? { headers: zenHeaders } : {}),
@@ -130,13 +113,12 @@ export function buildProviderList(
 }
 
 /**
- * Versi async: provider ber-`auth: "oauth"` mendapat access token segar dari
- * `~/.minicode/auth.json` (di-refresh bila perlu) alih-alih `apiKey` di config.
+ * Versi async: resolve referensi keystore (`keystore:<nama>`) ke secret OS, dan
+ * buang provider yang kuncinya tidak bisa di-resolve.
  *
- * Dipisah dari `buildProviderList` agar jalur sinkron yang sudah ada tidak
- * berubah perilaku, dan agar pemanggil yang tak peduli OAuth tak jadi async.
- * Provider OAuth yang belum login dibuang dengan peringatan — lebih baik hilang
- * dari daftar daripada mengirim header Authorization tanpa token.
+ * Provider harus punya API key: login OAuth tidak didukung lagi (2026-12) —
+ * entri lama ber-`auth: "oauth"` tampil tanpa kunci dan di-skip di sini,
+ * bukan mengirim header Authorization kosong.
  */
 export async function buildProviderListAsync(cfg: MinicodeConfig): Promise<ModelProvider[]> {
   const { getSecret } = await import("../lib/keystore.ts")
@@ -148,76 +130,60 @@ export async function buildProviderListAsync(cfg: MinicodeConfig): Promise<Model
   // `cfg.providers` agar urutan fallback router tidak berubah.
   const jobs = cfg.providers.map(async (p) => {
     const fromLocal = isLocalConfigProvider(p)
-    if (p.auth !== "oauth") {
-      // Referensi keystore (`keystore:<nama>`) di-resolve ke secret OS di
-      // sini (lapisan provisioning) — config.ts tetap IO murni. Gagal =
-      // skip dengan peringatan, sama seperti OAuth yang belum login.
-      if (p.apiKey.startsWith("local-keystore:")) {
-        // Secret yang dibuat khusus untuk config lokal (token acak). Aman
-        // dipakai dari repo karena tidak bisa menunjuk credential global lain.
-        const secret = await getSecret(
-          `local-keystore-${p.apiKey.slice("local-keystore:".length)}`,
-        ).catch(() => null)
-        if (!secret) {
-          process.stderr.write(
-            `[auth] provider "${p.id}" local keystore entry missing — run: minicode config set-key ${p.id}\n`,
-          )
-          return null
-        }
-        return { ...p, apiKey: secret }
-      } else if (p.apiKey.startsWith("keystore:")) {
-        if (fromLocal) {
-          process.stderr.write(
-            `[auth] provider "${p.id}" from local repo config cannot access global keystore credentials — skipped.\n`,
-          )
-          return null
-        }
-        const secret = await getSecret(p.apiKey.slice("keystore:".length)).catch(() => null)
-        if (!secret) {
-          process.stderr.write(
-            `[auth] provider "${p.id}" keystore entry missing/unreadable — skipped. Run: minicode config set-key ${p.id}\n`,
-          )
-          return null
-        }
-        return { ...p, apiKey: secret }
+    // Referensi keystore (`keystore:<nama>`) di-resolve ke secret OS di sini
+    // (lapisan provisioning) — config.ts tetap IO murni. Gagal = skip dengan
+    // peringatan. Provider tanpa kunci (termasuk sisa entri OAuth lama) tidak
+    // dibangun: lebih baik hilang dari daftar daripada mengirim header kosong.
+    if (p.apiKey.startsWith("local-keystore:")) {
+      // Secret yang dibuat khusus untuk config lokal (token acak). Aman
+      // dipakai dari repo karena tidak bisa menunjuk credential global lain.
+      const secret = await getSecret(
+        `local-keystore-${p.apiKey.slice("local-keystore:".length)}`,
+      ).catch(() => null)
+      if (!secret) {
+        process.stderr.write(
+          `[auth] provider "${p.id}" local keystore entry missing — run: minicode config set-key ${p.id}\n`,
+        )
+        return null
       }
-      return p
+      return { ...p, apiKey: secret }
+    } else if (p.apiKey.startsWith("keystore:")) {
+      if (fromLocal) {
+        process.stderr.write(
+          `[auth] provider "${p.id}" from local repo config cannot access global keystore credentials — skipped.\n`,
+        )
+        return null
+      }
+      const secret = await getSecret(p.apiKey.slice("keystore:".length)).catch(() => null)
+      if (!secret) {
+        process.stderr.write(
+          `[auth] provider "${p.id}" keystore entry missing/unreadable — skipped. Run: minicode config set-key ${p.id}\n`,
+        )
+        return null
+      }
+      return { ...p, apiKey: secret }
     }
-    if (fromLocal) {
+    // Provider tanpa kunci (mis. sisa entri OAuth lama) tidak dibangun.
+    if (!p.apiKey) {
       process.stderr.write(
-        `[auth] provider "${p.id}" from local repo config cannot access global OAuth tokens — skipped.\n`,
+        `[auth] provider "${p.id}" has no API key — skipped. Run: minicode config set-key ${p.id}\n`,
       )
       return null
     }
-    const token = await getValidAccessToken(p.id)
-    if (!token) {
-      process.stderr.write(
-        `[auth] provider "${p.id}" uses OAuth but is not logged in (or refresh failed) — skipped. Run: minicode auth login ${p.id}\n`,
-      )
-      return null
-    }
-    return { ...p, apiKey: token }
+    return p
   })
 
   const settled = await Promise.allSettled(jobs)
   const resolved: MinicodeConfig = { ...cfg, providers: [] }
-  const authResolvers: Record<string, DynamicAuthResolver> = {}
   settled.forEach((s, i) => {
     if (s.status === "fulfilled") {
       if (s.value !== null) {
         resolved.providers.push(s.value)
-        if (s.value.auth === "oauth") {
-          const pid = s.value.id
-          authResolvers[pid] = {
-            getApiKey: async () => (await getValidAccessToken(pid)) ?? undefined,
-            refreshApiKey: async () => (await forceRefreshAccessToken(pid)) ?? undefined,
-          }
-        }
       }
       return
     }
     const id = cfg.providers[i]?.id ?? "?"
     process.stderr.write(`[auth] provider "${id}" resolution failed — skipped.\n`)
   })
-  return buildProviderList(resolved, { authResolvers })
+  return buildProviderList(resolved)
 }

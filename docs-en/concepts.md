@@ -40,7 +40,7 @@ Full details and their FROZEN contract: [Terminal Contract](../docs/TERMINAL_CON
 Several design decisions come from refusing to pretend:
 
 - **Numbers are not written permanently** in the docs — run `bun test` / `bun run gate:coverage` / check CI. A page claiming a test count goes stale the moment it is pushed.
-- **Failures are reported as they are**: `auth login` shows the raw server error; `minicode sync`/`/provider sync` honestly returns `{updated, failed}`; an unavailable sandbox is **not** labelled safe — the default falls back to `allowlist` and the reason is printed once.
+- **Failures are reported as they are**: `minicode sync`/`/provider sync` honestly returns `{updated, failed}`; an unavailable sandbox is **not** labelled safe — bash then runs on the host with the `restrictBash` allowlist guard (ASK asks on a miss, AUTO allows) and hard denies still apply.
 - **Measure, do not claim**: bash-guard is validated against an attack corpus plus legitimate commands (run `bun run gate:bash`). See [Security](security.md).
 - **Benchmark scores are reported as-is** with their validity limits (environment, sample size). See [Verify & Benchmark](verify-benchmark.md).
 
@@ -63,11 +63,11 @@ MiniCode terms with a specific meaning.
 | **Tool** | A capability the model selects inside the ReAct loop; MCP tools are added dynamically as `serverId.toolName` |
 | **Tool scope** | `full` or a read-only `explore` subset — `--tool-scope` |
 | **WorkMode** | How the agent works: `DISCUSS` or `BUILD` (product alias for the internal `EXECUTE` identity); legacy `PLAN` normalises to `DISCUSS` |
-| **PermissionMode** | The supervision choice: `AUTO` runs authorised capabilities; `ASK` requests approval for gated actions |
-| **Tool Access Policy** | The available capability boundary, such as read-only, allowlist, or the legacy `--allow-all` access profile |
-| **Gate** | A tool requiring human approval on a TTY; non-TTY always denies (e.g. `git_commit`, MCP, `delegate_task`) |
-| **Path jail** | Restricting file access to the workspace (realpath + symlink; `O_NOFOLLOW` on POSIX and `dev+ino` handle-identity matching on all platforms); active even under `--allow-all` |
-| **Bash-guard** | Normalisation + blocking of dangerous bash patterns before execution (quote-split, indirection, wrappers); a platform-aware tokenizer (`shell-tokenize.ts`) splits arguments before a mutating-verb denylist runs ahead of the allowlist |
+| **PermissionMode** | The supervision choice over a full-access (full-unrestricted) base: `ASK` (default) asks approval only for elevated actions (outside paths/extra roots, non-hard-deny bash-guard, allowlist misses, browser install); `AUTO` runs normal/elevated/gated actions without prompts. Hard denies apply to both |
+| **Tool Access Policy** | The available capability boundary (scope, configured MCP/LSP, gated tools). Internal `readonly`/`plan`/`allowlist`/`allow-all`/`unrestricted` profiles are legacy/compatibility, not user-facing supervision choices |
+| **Gate** | A capability/tool that requires authorisation (e.g. `git_commit`, `delegate_task`, configured MCP). Under modern ASK/AUTO an authorised gate runs directly without a prompt; `ask_user` is a separate question channel, not execution approval |
+| **Path jail** | Restricting file access to the workspace (realpath + symlink; `O_NOFOLLOW` on POSIX and `dev+ino` handle-identity matching on all platforms). Under ASK/AUTO + BUILD, outside paths are elevated (ASK asks, AUTO allows); the hard jail applies in WorkMode `DISCUSS` and legacy profiles. Sensitive files/hooks/critical state stay hard-denied in all modes |
+| **Bash-guard** | Normalisation + blocking of dangerous bash patterns before execution (quote-split, indirection, wrappers); a platform-aware tokenizer (`shell-tokenize.ts`) splits arguments before a mutating-verb denylist runs ahead of the allowlist. Under ASK/AUTO non-hard-deny results are elevated; hard denies still reject |
 | **OS sandbox** | bubblewrap (Linux) / seatbelt (macOS) — automatic when available |
 | **Docker sandbox** | Ephemeral container `--network none`, 512m, 1 CPU, `node:22-alpine` |
 | **Checkpoint** | A per-turn snapshot via shadow-git: tree SHA under `refs/minicode/...` (O(delta), HEAD/index untouched) |
@@ -77,7 +77,7 @@ MiniCode terms with a specific meaning.
 | **Hybrid RAG** | Memory search with cosine 0.7 + keyword 0.3, MMR ranking (lambda 0.7), dedup >0.92 |
 | **Repo-map** | Per-file symbols (9-language regex, LSP fallback) injected into the system prompt |
 | **Skill** | A packaged prompt `.minicode/skills/*.md` with `name`/`description` frontmatter |
-| **Hook** | `pre/post-run` scripts from `~/.minicode/hooks` + `.minicode/hooks`; off by default, `MINICODE_HOOKS=1` |
+| **Hook** | `pre/post-run` and `tool-pre/tool-post-<tool>` scripts from `~/.minicode/hooks` + `.minicode/hooks`; off by default, `MINICODE_HOOKS=1`. A tool-pre hook exiting 2 blocks the tool (stderr = reason); tool-post only appends the reason |
 | **Env scrub** | `sanitizeSpawnEnv` strips credential keywords from subprocess env |
 | **Secret scrubber** | Redacts `sk-`/`ghp_`/`AKIA`/PEM/JWT/Bearer before text reaches the LLM |
 | **Ledger** | Lines `  > name target` / `  > name: ...` on stderr — the trace of agent actions |

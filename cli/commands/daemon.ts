@@ -25,6 +25,7 @@ import { createStoreFeed } from "../../src/daemon/feed.ts"
 import type { DaemonHost } from "../../src/daemon/host.ts"
 import { DAEMON_SCOPES, type DaemonScope } from "../../src/daemon/protocol.ts"
 import { sanitizeLabel } from "../../src/daemon/sanitize.ts"
+import { STEP_LIMIT_CEILING, STEP_LIMIT_CONTINUE_PROMPT } from "../../src/policy/step-escalation.ts"
 import { VerifyWorkModeConflictError } from "../../src/policy/work-mode.ts"
 import {
   type RuntimeProductionMode,
@@ -32,10 +33,15 @@ import {
 } from "../../src/runtime/production-execution.ts"
 import {
   getSessionTitle,
+  getSessionTitleMeta,
   listRunningSessionsReadOnly,
   loadSessionPermissionMode,
   setSessionTitle,
 } from "../../src/session/persistence.ts"
+import {
+  deriveFallbackSessionTitle,
+  sessionTitleSourceIsUpgradable,
+} from "../../src/session/title.ts"
 import { readActiveSessionAuthoritiesReadOnly, TaskStore } from "../../src/task/store.ts"
 import {
   killBackgroundJobsForSessionAsync,
@@ -301,7 +307,7 @@ export async function startDaemonHostedRuntime(opts: {
   const mounted = new Map<string, MountedSessionEntry>()
   let defaultSid: string | null = null
   // Hitung percobaan auto-title per sesi: jangan blacklist permanen bila Turn 1 kena 502/timeout.
-  const MAX_AUTO_TITLE_ATTEMPTS = 3
+  const MAX_AUTO_TITLE_ATTEMPTS = 5
   const titleAttemptCounts = new Map<string, number>()
   const titleCompletedSids = new Set<string>()
   let idleSoftTimer: ReturnType<typeof setTimeout> | null = null
@@ -349,7 +355,69 @@ export async function startDaemonHostedRuntime(opts: {
     return true
   }
 
+  // ── Rilis LSP berbasis kerja (warm idle) ────────────────────────────────
+  // Proses daemon dirancang tetap hidup (terutama yang di-spawn Desktop), tetapi
+  // bila `workIdleMs` tanpa kerja nyata, language server dilepas — pemakan RAM
+  // terbesar setelah proses daemon itu sendiri. AMAN: `getConnection()` spawn
+  // ulang server secara otomatis saat ekstensi file berikutnya disentuh. Berbeda
+  // dengan watchdog idle-koneksi di atas, pemicunya "ada kerja atau tidak", bukan
+  // "ada koneksi atau tidak" — koneksi Desktop tidak memblokir rilis ini. MCP
+  // sengaja TIDAK dirilis di sini: wrapper tool-nya tidak bisa reconnect
+  // on-demand (melempar "not connected"), jadi rilis MCP harus dipasangkan
+  // dengan unmount sesi (perubahan tersendiri).
+  const workIdleRaw = getArg("--work-idle-ms") ?? process.env.MINICODE_DAEMON_WORK_IDLE_MS
+  const workIdleMs =
+    workIdleRaw !== undefined && /^\d+$/.test(workIdleRaw.trim())
+      ? Number(workIdleRaw.trim())
+      : DEFAULT_WORK_IDLE_RELEASE_MS
+  let workReleaseTimer: ReturnType<typeof setTimeout> | null = null
+
+  const hasRealWork = (): boolean => {
+    const h = hostRef
+    if (!h || h.closing) return false
+    for (const entry of mounted.values()) {
+      if (isEntryRunning(entry)) return true
+      if (
+        entry.session.productionScheduler.enabled &&
+        entry.session.productionScheduler.isActive()
+      ) {
+        return true
+      }
+    }
+    if (listBackgroundJobs().some((j) => !j.done)) return true
+    if (h.approvals.pendingCount > 0) return true
+    if (h.asks.pendingCount > 0) return true
+    return false
+  }
+
+  const refreshWorkRelease = (): void => {
+    if (workReleaseTimer) {
+      clearTimeout(workReleaseTimer)
+      workReleaseTimer = null
+    }
+    if (workIdleMs <= 0 || hostRef?.closing) return
+    if (hasRealWork()) return
+    workReleaseTimer = setTimeout(() => {
+      workReleaseTimer = null
+      void (async () => {
+        // Verifikasi ulang saat fire: kerja bisa mulai setelah timer dipasang
+        // (trigger terlewat) — tidak rilis keliru, cukup re-arm.
+        if (!hasRealWork()) {
+          try {
+            const { closeAllLsp } = await import("../../src/lsp/client.ts")
+            await closeAllLsp()
+          } catch {}
+        }
+        refreshWorkRelease()
+      })()
+    }, workIdleMs)
+    workReleaseTimer.unref?.()
+  }
+
   const refreshIdleWatchdog = (): void => {
+    // Rilis berbasis kerja berjalan mandiri dari timer idle-koneksi: ikut
+    // berjalan meski idleTimeoutMs = 0 (daemon Desktop memang stay alive).
+    refreshWorkRelease()
     if (idleTimeoutMs <= 0) return
     if (!isDaemonIdle()) {
       clearIdleTimers()
@@ -499,6 +567,45 @@ export async function startDaemonHostedRuntime(opts: {
     }
   }
 
+  /**
+   * Siarkan judul baru ke UI: notice per-sesi (delta live) + daftar sesi agar
+   * sidebar & Settings ikut berubah tanpa menunggu polling.
+   */
+  const publishSessionTitle = (session: CliSession, sid: string, title: string): void => {
+    try {
+      session.session.events.emit({
+        type: "provider:extension",
+        kind: "session-notice",
+        data: { sid, sessionTitle: title },
+      })
+    } catch {}
+    hostRef?.server.broadcastState({ kind: "sessions_changed", activeSid: sid })
+  }
+
+  /**
+   * Nama sesi sementara yang STABIL setelah auto-title gagal: ditulis sebagai
+   * `source: "heuristic"` supaya sidebar berhenti menurunkan ulang teks mentah
+   * prompt dan model masih boleh meng-upgradenya di lain waktu.
+   */
+  const persistHeuristicTitle = (session: CliSession, firstUserPrompt: string): void => {
+    const sid = session.sessionId
+    const meta = getSessionTitleMeta(sid, cwd)
+    if (meta && !sessionTitleSourceIsUpgradable(meta.source)) return
+    if (meta?.source === "heuristic") return
+    const fallback = deriveFallbackSessionTitle(firstUserPrompt)
+    if (!fallback) return
+    if (setSessionTitle(sid, fallback, cwd, { source: "heuristic" })) {
+      session.setSessionLabel?.(fallback)
+      publishSessionTitle(session, sid, fallback)
+      try {
+        // Diagnostik hanya ke log (bukan TTY): nama final kini stabil di sidebar.
+        if (process.stderr.isTTY !== true) {
+          process.stderr.write(`[session-title] fallback heuristik: ${fallback}\n`)
+        }
+      } catch {}
+    }
+  }
+
   /** Beri judul otomatis memakai model aktif setelah turn selesai tanpa menghambat input berikutnya. */
   const scheduleSessionAutoTitle = (session: CliSession, turnPrompt: string): void => {
     const sid = session.sessionId
@@ -506,30 +613,51 @@ export async function startDaemonHostedRuntime(opts: {
     if (!entry || entry.closed || entry.session !== session || !session.suggestSessionTitle) return
     if (titleCompletedSids.has(sid)) return
     const priorAttempts = titleAttemptCounts.get(sid) ?? 0
-    if (priorAttempts >= MAX_AUTO_TITLE_ATTEMPTS) return
-    if (getSessionTitle(sid, cwd)) {
+    // Judul operator (`user`) atau model yang sudah ada TIDAK PERNAH ditimpa.
+    // `heuristic` boleh di-upgrade model; baris lama tanpa sumber (null) dianggap
+    // terkurasi agar perilaku DB lama tidak berubah.
+    const meta = getSessionTitleMeta(sid, cwd)
+    if (meta && !sessionTitleSourceIsUpgradable(meta.source)) {
       titleCompletedSids.add(sid)
       return
     }
+    // Backfill saat mount hanya untuk sesi tanpa judul; judul heuristic tidak
+    // ditimpa hanya karena sesi dibuka ulang (nama tetap stabil).
+    if (!turnPrompt.trim() && meta) return
 
     const history = session.session.state.history as Array<{ role?: string; content?: unknown }>
-    let firstUserPrompt = turnPrompt.trim()
+    const userPrompts: string[] = []
     for (const msg of history) {
       if (msg.role === "user" && typeof msg.content === "string" && msg.content.trim()) {
-        firstUserPrompt = msg.content.trim()
-        break
+        userPrompts.push(msg.content.trim())
       }
     }
+    let firstUserPrompt = turnPrompt.trim()
+    if (userPrompts.length > 0) firstUserPrompt = userPrompts[0]!
     if (!firstUserPrompt) return
+    const recentPrompts = userPrompts.slice(1).slice(-2)
 
-    let assistantSummary = ""
-    for (let i = history.length - 1; i >= 0; i--) {
-      const m = history[i]!
-      if (m.role === "assistant" && typeof m.content === "string" && m.content.trim()) {
-        assistantSummary = m.content.trim()
-        break
-      }
+    // Percobaan habis: tulis nama heuristik yang stabil (0 token) alih-alih
+    // membiarkan sidebar menampilkan prompt mentah selamanya.
+    if (priorAttempts >= MAX_AUTO_TITLE_ATTEMPTS) {
+      persistHeuristicTitle(session, firstUserPrompt)
+      return
     }
+
+    // Sumber judul = prompt pertama + jawaban assistant PERTAMA yang substantif.
+    // Pesan assistant terakhir sering hanya narasi pendek ("Saya cek dulu.") dan
+    // menghasilkan judul generik; fallback ke pesan terakhir bila tak ada yang panjang.
+    let assistantSummary = ""
+    let firstAssistant = ""
+    let lastAssistant = ""
+    for (const m of history) {
+      if (m.role !== "assistant" || typeof m.content !== "string") continue
+      const text = m.content.trim()
+      if (!text) continue
+      lastAssistant = text
+      if (!firstAssistant && text.length >= 40) firstAssistant = text
+    }
+    assistantSummary = firstAssistant || lastAssistant
 
     titleAttemptCounts.set(sid, priorAttempts + 1)
     try {
@@ -544,21 +672,22 @@ export async function startDaemonHostedRuntime(opts: {
           firstUserPrompt,
           assistantSummary || undefined,
           titleCtl.signal,
+          { recentPrompts },
         )
         if (!title || titleCtl.signal.aborted || entry.closed || mounted.get(sid) !== entry) return
-        if (setSessionTitle(sid, title, cwd)) {
+        // Re-cek setelah await: rename operator atau judul lain yang selesai lebih
+        // dulu tidak boleh tertimpa model; pulihkan label runtime ke judul DB.
+        const latestMeta = getSessionTitleMeta(sid, cwd)
+        if (latestMeta && !sessionTitleSourceIsUpgradable(latestMeta.source)) {
+          session.setSessionLabel?.(latestMeta.title)
           titleCompletedSids.add(sid)
-          try {
-            session.session.events.emit({
-              type: "provider:extension",
-              kind: "session-notice",
-              data: { sid, sessionTitle: title },
-            })
-          } catch {}
-          hostRef?.server.broadcastState({
-            kind: "sessions_changed",
-            activeSid: sid,
-          })
+          return
+        }
+        if (setSessionTitle(sid, title, cwd, { source: "model" })) {
+          titleCompletedSids.add(sid)
+          // Model langsung menerima namanya sendiri di system prompt turn berikutnya.
+          session.setSessionLabel?.(title)
+          publishSessionTitle(session, sid, title)
         }
       } catch {
       } finally {
@@ -625,6 +754,7 @@ export async function startDaemonHostedRuntime(opts: {
       (buildOpts.resumeId ? loadSessionPermissionMode(buildOpts.resumeId, cwd) : undefined)
     )?.toLowerCase()
     const askFlag = reqPerm === undefined ? true : reqPerm === "ask"
+    const autoFlag = reqPerm === "auto" || reqPerm === "unrestricted"
     // Ikat sid & runId langsung ke instans sesi ini (bukan global `sessionRef`) agar
     // approval dan ask_user multi-session selalu tertuju ke sesi yang tepat.
     let boundSession: CliSession | null = null
@@ -639,6 +769,7 @@ export async function startDaemonHostedRuntime(opts: {
       verbose: false,
       allowAll: false,
       ask: askFlag,
+      auto: autoFlag,
       allowConcurrentSession: true,
       ...(buildOpts.quietStartup ? { quietStartup: true, skipResumeWorkspaceCheck: true } : {}),
       // [P13.6] Ask-mode pada sesi hosted: prompt TTY selalu deny di proses
@@ -722,6 +853,11 @@ export async function startDaemonHostedRuntime(opts: {
     const feed = buildHostedSessionFeed(session, cwd)
     feeds.set(sid, feed)
     hosted.set(sid, buildHostedSessionInfo(session, feed, cwd))
+    // Backfill judul AI saat sesi dibuka: sesi lama yang kolom `title`-nya kosong
+    // hanya akan dinamai bila user mengirim turn BARU — tanpa backfill ini judul
+    // heuristik di sidebar bisa bertahan selamanya. Hanya jalan bila histori sudah
+    // punya prompt user; percobaan tetap dibatasi MAX_AUTO_TITLE_ATTEMPTS.
+    scheduleSessionAutoTitle(session, "")
     // Siarkan runState terbaru (termasuk runId baru) segera saat turn.started terbit
     // supaya Desktop & CLI TUI selalu memegang runId aktif untuk interrupt/Stop.
     entry.unsubTurnBroadcast = session.onDomainEvent((ev) => {
@@ -764,14 +900,46 @@ export async function startDaemonHostedRuntime(opts: {
     }
     entry.lastUsedAt = Date.now()
     clearIdleTimers()
+    // Kerja baru mulai: batalkan hitung mundur rilis LSP seketika.
+    refreshWorkRelease()
     const ctl = new AbortController()
     entry.activeRunCtl = ctl
     const turnTask = (async () => {
       let turnErr: unknown = null
       try {
         if (!autonomousPrompt) {
-          await session.runPromptWithVerify(runPrompt, ctl.signal)
-          return
+          // Tugas panjang (termasuk sesi Desktop): saat turn mentok langkah,
+          // sesi menaikkan batas satu tangga; kita lanjut otomatis alih-alih
+          // menggantung menunggu user mengetik "lanjut". Berhenti saat tidak
+          // ada kenaikan nyata (batas error <= batas sebelumnya) atau plafon
+          // tercapai, lalu error diteruskan apa adanya.
+          const isStepLimit = (e: unknown): boolean =>
+            (e as { kind?: string } | undefined)?.kind === "max_steps_exceeded" ||
+            /max.?steps/i.test(String((e as { message?: string } | undefined)?.message ?? ""))
+          let promptForTurn = runPrompt
+          let prevLimit = 0
+          for (;;) {
+            if (ctl.signal.aborted) return
+            let err: unknown = null
+            try {
+              await session.runPromptWithVerify(promptForTurn, ctl.signal)
+            } catch (e) {
+              err = e
+            }
+            if (ctl.signal.aborted) {
+              if (err !== null) throw err
+              return
+            }
+            if (err === null) return
+            if (!isStepLimit(err)) throw err
+            const details = (err as { details?: { maxSteps?: unknown } } | null)?.details
+            const limit = typeof details?.maxSteps === "number" ? details.maxSteps : null
+            if (limit === null || limit <= prevLimit || limit >= STEP_LIMIT_CEILING) {
+              throw err
+            }
+            prevLimit = limit
+            promptForTurn = STEP_LIMIT_CONTINUE_PROMPT
+          }
         }
         const { createAutonomousLoopController } = await import(
           "../../src/policy/autonomous-loop.ts"
@@ -983,7 +1151,7 @@ export async function startDaemonHostedRuntime(opts: {
       const restoredPerm = bOpts.permissionMode ?? safeStoredPerm
       return buildSession({
         ...bOpts,
-        permissionMode: restoredPerm ?? "auto",
+        permissionMode: restoredPerm ?? "ask",
         quietStartup: true,
       })
     },
@@ -1088,6 +1256,13 @@ export interface DaemonHostedRuntime {
 
 /** Default idle auto-reap untuk `minicode daemon start` manual tanpa flag (30 menit; `--idle-timeout-ms 0` menonaktifkan). */
 export const DEFAULT_MANUAL_DAEMON_IDLE_MS = 30 * 60_000
+
+/**
+ * Default rilis berbasis kerja (2 menit): daemon tetap hidup, tetapi language
+ * server dilepas bila tidak ada turn/background job/scheduler/approval berjalan.
+ * `--work-idle-ms 0` atau env `MINICODE_DAEMON_WORK_IDLE_MS=0` menonaktifkan.
+ */
+export const DEFAULT_WORK_IDLE_RELEASE_MS = 2 * 60_000
 
 async function startDaemon(
   sub: string[],

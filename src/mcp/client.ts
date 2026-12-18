@@ -398,6 +398,33 @@ export interface McpPromptDef {
 }
 
 const activeConnections = new Map<string, McpConnection>()
+
+/** Status koneksi MCP terakhir per server (proses ini) — untuk notice/startup. */
+export interface McpServerStatus {
+  id: string
+  state: "connected" | "failed"
+  tools: number
+  kind?: string
+  reused?: boolean
+  extra?: string
+  error?: string
+  at: number
+}
+
+const mcpServerStatuses = new Map<string, McpServerStatus>()
+
+export function getMcpServerStatuses(): McpServerStatus[] {
+  return [...mcpServerStatuses.values()].sort((a, b) => a.id.localeCompare(b.id))
+}
+
+/** Baris status ringkas (tanpa ANSI) — why a configured server has no tools. */
+export function formatMcpStatusLines(): string[] {
+  return getMcpServerStatuses().map((s) =>
+    s.state === "connected"
+      ? `[mcp] ${s.id} connected via ${s.kind ?? "?"} (${s.tools} tools${s.extra ? `, ${s.extra}` : ""})${s.reused ? " [reused]" : ""}`
+      : `[mcp] ${s.id} failed: ${s.error ?? "unknown error"} — check \`minicode config mcp list\` or \`minicode doctor\``,
+  )
+}
 /**
  * P2.3: reference count per server. `closeAll()` dipanggil oleh setiap sesi;
  * tanpa refcount, menutup sesi A mematikan MCP sesi B. Server ditutup hanya
@@ -923,6 +950,10 @@ export async function connectAll(configs: McpServerConfig[], cwd?: string): Prom
   // Pin persisten per workspace: server yang skemanya berubah setelah restart
   // harus terdeteksi, bukan dipin ulang diam-diam.
   configureMcpSchemaPins(cwd)
+  // Bersihkan status server yang sudah tidak dikonfigurasi lagi.
+  for (const id of [...mcpServerStatuses.keys()]) {
+    if (!configs.some((c) => c.id === id)) mcpServerStatuses.delete(id)
+  }
   // Paralel: server independen — sequential membuat startup membayar jumlah
   // timeout handshake (3s/server). Urutan pesan stderr dipertahankan sesuai
   // config agar log deterministik.
@@ -947,7 +978,17 @@ export async function connectAll(configs: McpServerConfig[], cwd?: string): Prom
   for (const s of settled) {
     if (s.status === "rejected") {
       const cfg = configs[settled.indexOf(s)]!
-      process.stderr.write(`[mcp] ${cfg.id} failed: ${(s.reason as Error)?.message ?? s.reason}\n`)
+      const detail = scrubSecrets(String((s.reason as Error)?.message ?? s.reason)).slice(0, 300)
+      mcpServerStatuses.set(cfg.id, {
+        id: cfg.id,
+        state: "failed",
+        tools: 0,
+        error: detail,
+        at: Date.now(),
+      })
+      process.stderr.write(
+        `[mcp] ${cfg.id} failed: ${detail} — check \`minicode config mcp list\` or \`minicode doctor\`\n`,
+      )
       continue
     }
     const { cfg, conn, reused } = s.value
@@ -981,6 +1022,15 @@ export async function connectAll(configs: McpServerConfig[], cwd?: string): Prom
         ? `[mcp] ${cfg.id} reused existing connection (${tools.length} tools${extra ? `, ${extra}` : ""})\n`
         : `[mcp] ${cfg.id} connected via ${activeConn.kind} (${tools.length} tools${extra ? `, ${extra}` : ""})\n`,
     )
+    mcpServerStatuses.set(cfg.id, {
+      id: cfg.id,
+      state: "connected",
+      tools: tools.length,
+      kind: activeConn.kind,
+      reused: isReused,
+      ...(extra ? { extra } : {}),
+      at: Date.now(),
+    })
   }
 
   return allTools

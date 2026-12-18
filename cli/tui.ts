@@ -29,6 +29,7 @@ import {
   type AutonomousLoopController,
   createAutonomousLoopController,
 } from "../src/policy/autonomous-loop.ts"
+import { STEP_LIMIT_CEILING, STEP_LIMIT_CONTINUE_PROMPT } from "../src/policy/step-escalation.ts"
 import { budgetStatus } from "../src/policy/usage.ts"
 import {
   describeActivity,
@@ -39,7 +40,7 @@ import {
 } from "../src/presentation/projection.ts"
 import { loadJournal } from "../src/session/journal.ts"
 import { collectSessionModifiedFiles } from "../src/session/verification.ts"
-import { renderSkill } from "../src/skills/loader.ts"
+import { findSkill, renderSkill } from "../src/skills/loader.ts"
 import { listBackgroundJobs, onBackgroundJobFinished } from "../src/tools/bash.ts"
 import {
   clipboardByteLength,
@@ -1016,16 +1017,12 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
   // dimutasi dari sini (bocor antar berkas tes).
   if (ctx.uiState && process.env.MINICODE_ACTIVITY_PANEL !== "0") ui.setActivityPanel(true)
 
-  let mode: string = permissions?.getMode() ?? permissionMode ?? "auto"
+  let mode: string = permissions?.getMode() ?? permissionMode ?? "ask"
   // Satu sumber kebenaran mode permission: kontrol runtime bila tersedia, baru
   // snapshot boot. /status dan footer WAJIB lewat helper yang sama — sebelumnya
   // /status memakai live control sementara footer memakai `mode` basi, sehingga
   // label keduanya bisa berbeda setelah Shift+Tab.
   const livePermissionMode = (): string => permissions?.getMode() ?? mode
-  // Permission mode sebelum /unrestric diaktifkan — dipakai untuk memulihkan
-  // izin saat operator menonaktifkannya kembali. WorkMode sengaja TIDAK
-  // disimpan/dipulihkan: kedua sumbu independen.
-  let modeBeforeUnrestricted: string | null = null
   if (process.env.MINICODE_COMPACT === undefined) ui.setCompactMode(true)
   if (process.env.MINICODE_MINIMIZE_TOOL === undefined) ui.setSectionMinimized("tool", true)
   // Grouping aktivitas tool jadi satu baris (opencode-like): default ON di TUI;
@@ -1036,6 +1033,21 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     ui.setMinimizeActivity(true)
   let warned80 = false
   let abort: AbortController | null = null
+  // Penunggu idle turn: dipakai akhir TUI agar close() menunggu runTurnOnce
+  // unwind (finalize checkpoint/persist/clear marker) sebelum DB scope dilepas.
+  const turnIdleWaiters: Array<() => void> = []
+  const currentTurnAbort = (): AbortController | null => abort
+  const waitForTurnIdle = (maxMs = 8_000): Promise<void> =>
+    currentTurnAbort() === null
+      ? Promise.resolve()
+      : new Promise((resolve) => {
+          const done = () => {
+            clearTimeout(timer)
+            resolve()
+          }
+          const timer = setTimeout(done, maxMs)
+          turnIdleWaiters.push(done)
+        })
   // Menutup seluruh siklus runTurn (termasuk kuras queuedCommands) agar auto-resume
   // background atau @mention async tidak membuka runTurn re-entrant maupun
   // meninggalkan prompt nyangkut di queuedPrompts.
@@ -1316,6 +1328,10 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
             const res = await daemonBridge.contextCommand(arg)
             return res.ok ? (res.lines ?? []) : [res.error ?? t("tui.daemonContextFailed")]
           },
+          onDaemonMcpStatus: async () => {
+            const res = await daemonBridge.mcpStatusCommand()
+            return res.ok ? (res.lines ?? []) : [res.error ?? t("tui.daemonMcpFailed")]
+          },
           onDaemonScheduler: async (arg) => {
             const res = await daemonBridge.schedulerCommand(arg)
             return res.ok ? (res.lines ?? []) : [res.error ?? t("tui.daemonSchedulerFailed")]
@@ -1342,21 +1358,29 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
             if (!raw && process.stdin.isTTY && process.stdout.isTTY) {
               const { runPicker } = await import("../src/ui/screens/picker.ts")
               let picked: string | undefined
-              await runPicker({
-                title: t("undo.listHead"),
-                showTitle: true,
-                filterable: true,
-                items: [...turns].reverse().map((turn) => ({
-                  name: `${turn.ordinal}. ${sanitizeAnsiLine(turn.prompt).slice(0, 88)}`,
-                  provider:
-                    turn.checkpointId && turn.checkpointId !== "none" ? t("undo.filesTag") : "",
-                  value: String(turn.ordinal),
-                })),
-                onPick: (value) => {
-                  picked = value
-                },
-                onCancel: () => {},
-              })
+              // Picker melukis region sendiri di atas layar App; tanpa suspend,
+              // listener stdin App tetap hidup dan ketikan bocor ke composer di
+              // belakang popup (pola sama `/view` di bawah).
+              app.suspend()
+              try {
+                await runPicker({
+                  title: t("undo.listHead"),
+                  showTitle: true,
+                  filterable: true,
+                  items: [...turns].reverse().map((turn) => ({
+                    name: `${turn.ordinal}. ${sanitizeAnsiLine(turn.prompt).slice(0, 88)}`,
+                    provider:
+                      turn.checkpointId && turn.checkpointId !== "none" ? t("undo.filesTag") : "",
+                    value: String(turn.ordinal),
+                  })),
+                  onPick: (value) => {
+                    picked = value
+                  },
+                  onCancel: () => {},
+                })
+              } finally {
+                app.resume()
+              }
               if (!picked) return
               ordinal = Number(picked)
             } else if (raw && raw !== "last") {
@@ -1373,7 +1397,9 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
               return
             }
             const targetOrd = ordinal ?? turns[turns.length - 1]!.ordinal
-            const notice = t("undo.branchNotice", { n: targetOrd, id: activeSessionId })
+            const notice = res.reconstructed
+              ? t("undo.branchNoticeReconstructed", { n: targetOrd, id: activeSessionId })
+              : t("undo.branchNotice", { n: targetOrd, id: activeSessionId })
             const sw = await daemonBridge.switchSession(res.branchId, {
               ...(res.prompt !== undefined ? { draft: res.prompt } : {}),
               notice,
@@ -1524,8 +1550,6 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
   function setPermissionAxis(next: (typeof PERMISSION_MODES)[number]): void {
     permissions?.setMode(next, "tui")
     mode = next
-    // Perubahan izin eksplisit tidak boleh menggeser sumbu kerja.
-    modeBeforeUnrestricted = null
   }
 
   async function modePopup(): Promise<void> {
@@ -1538,8 +1562,16 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
         transcript.pushInfo([c.muted(t("gate.tuiPicker", { title: t("tui.modeTitle") }))])
         return
       }
-      const work = displayWorkMode(workModeControl?.getWorkMode() ?? "DISCUSS")
-      const permission = livePermissionMode() === "ask" ? "Ask" : "Auto"
+      const workRaw = workModeControl?.getWorkMode() ?? "DISCUSS"
+      const workNow = displayWorkMode(parseWorkModeValue(workRaw) ?? "DISCUSS")
+      const rawPerm = livePermissionMode().toLowerCase()
+      const rawPermUi =
+        rawPerm === "ask" || rawPerm === "readonly" || rawPerm === "plan" || rawPerm === "allowlist"
+          ? "ask"
+          : "auto"
+      const permOptions = ["auto", "ask"]
+      const permLabels = [t("tui.permAuto"), t("tui.permAsk")]
+      const permIndex = Math.max(0, permOptions.indexOf(rawPermUi))
       const result = await runForm(
         {
           title: t("tui.modeTitle"),
@@ -1548,21 +1580,25 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
               id: "work",
               label: t("tui.modeWork"),
               kind: "select",
-              options: ["Discuss", "Build"],
-              initial: work === "BUILD" ? 1 : 0,
-              validate: (value) =>
-                !workModeControl && value.toUpperCase() !== work
+              options: ["DISCUSS", "BUILD"],
+              optionLabels: [t("tui.workDiscuss"), t("tui.workBuild")],
+              initial: workNow === "BUILD" ? 1 : 0,
+              validate: (value) => {
+                const parsed = parseWorkModeValue(value)
+                return !workModeControl && parsed && displayWorkMode(parsed) !== workNow
                   ? t("tui.workModeUnavailable")
-                  : null,
+                  : null
+              },
             },
             {
               id: "permission",
               label: t("tui.modePermission"),
               kind: "select",
-              options: ["Auto", "Ask"],
-              initial: permission === "Ask" ? 1 : 0,
+              options: permOptions,
+              optionLabels: permLabels,
+              initial: permIndex,
               validate: (value) =>
-                !permissions && value !== permission ? t("tui.permissionUnavailable") : null,
+                !permissions && value !== rawPerm ? t("tui.permissionUnavailable") : null,
             },
           ],
         },
@@ -1570,12 +1606,11 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       )
       if (result.cancelled || !result.values) return
       const nextWork = parseWorkModeValue(result.values.work ?? "")
-      if (nextWork && displayWorkMode(nextWork) !== work)
+      if (nextWork && displayWorkMode(nextWork) !== workNow)
         workModeControl?.setWorkMode(nextWork, "tui")
-      if (result.values.permission !== permission) {
-        setPermissionAxis(
-          result.values.permission?.toLowerCase() as (typeof PERMISSION_MODES)[number],
-        )
+      const nextPermRaw = (result.values.permission ?? rawPerm).toLowerCase()
+      if (nextPermRaw !== rawPerm && (nextPermRaw === "auto" || nextPermRaw === "ask")) {
+        setPermissionAxis(nextPermRaw as (typeof PERMISSION_MODES)[number])
       }
     } finally {
       screen.clearRegion()
@@ -1822,14 +1857,33 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
               : esc
                 ? String(esc.observedSteps)
                 : "?"
-          transcript.pushInfo([
-            c.yellow(
-              t(esc ? "tui.maxStepsPausedEscalated" : "tui.maxStepsPaused", {
-                steps: stepsText,
-                to: String(esc?.toSteps ?? ""),
-              }),
-            ),
-          ])
+          const canAutoContinue =
+            esc !== null &&
+            esc.toSteps > lastAutoContinueToSteps &&
+            esc.toSteps <= STEP_LIMIT_CEILING &&
+            !ctrl.signal.aborted &&
+            !(ctx.autonomous && activeAutonomousLoop !== null)
+          if (canAutoContinue) {
+            lastAutoContinueToSteps = esc.toSteps
+            transcript.pushInfo([
+              c.yellow(
+                t("tui.maxStepsAutoContinue", {
+                  steps: stepsText,
+                  to: String(esc.toSteps),
+                }),
+              ),
+            ])
+            queuedPrompts.push({ text: STEP_LIMIT_CONTINUE_PROMPT, needsEcho: false })
+          } else {
+            transcript.pushInfo([
+              c.yellow(
+                t(esc ? "tui.maxStepsPausedEscalated" : "tui.maxStepsPaused", {
+                  steps: stepsText,
+                  to: String(esc?.toSteps ?? ""),
+                }),
+              ),
+            ])
+          }
           childRecap.clear()
           if (ctx.autonomous && activeAutonomousLoop !== null && !ctrl.signal.aborted) {
             const liveWm = workModeControl?.getWorkMode() ?? ctx.workMode ?? "DISCUSS"
@@ -1962,6 +2016,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       // Audit #1: satu-satunya titik pelepasan abort. Tetap jalan saat throw,
       // tapi TIDAK lebih awal dari persist/recap.
       abort = null
+      for (const resolve of turnIdleWaiters.splice(0)) resolve()
       // Audit #3: notifikasi job yang ditunda saat turn sibuk kini aman
       // dikeluarkan — streaming sudah selesai, tak ada fence untuk dipecah.
       const deferred = bgNotices.drain()
@@ -2006,6 +2061,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     const isOuterTurn = !turnLoopActive
     if (isOuterTurn) {
       turnLoopActive = true
+      lastAutoContinueToSteps = 0
       if (ctx.autonomous && activeAutonomousLoop === null) {
         const wm = workModeControl?.getWorkMode() ?? ctx.workMode ?? "DISCUSS"
         activeAutonomousLoop = {
@@ -2193,9 +2249,10 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       app.repaint()
       return
     }
-    // /unrestric — full akses tanpa gerbang (jail + bash-guard + sandbox/allowlist).
-    // HIDDEN dari daftar "/" dan /help: operator yang tahu perintahnya yang bisa
-    // memanggil. Berlaku per-sesi, toggle. Gerbang keamanan = kepercayaan operator.
+    // /unrestric — alias kompatibilitas, bukan mode khusus lagi: akses dasar
+    // penuh sudah menjadi baseline ASK/AUTO. `on` (atau tanpa argumen) memilih
+    // AUTO; `off` memilih ASK. Hard-deny sensitif/hooks/state kritis/code_run
+    // tanpa sandbox tetap berlaku di kedua mode. HIDDEN dari daftar "/" dan /help.
     if (name === "unrestric" || name === "unrestrict") {
       const parsed = parseToggleArg(args)
       if (parsed === "invalid") {
@@ -2203,30 +2260,15 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
         app.showToast(t("tui.unrestrictedUsage"))
         return
       }
-      const current = livePermissionMode()
-      const next = parsed === undefined ? current !== "unrestricted" : parsed
-      if (next) {
-        if (current !== "unrestricted") {
-          modeBeforeUnrestricted = current
-        }
-        permissions?.setMode("unrestricted", "unrestric")
-        mode = "unrestricted"
-        // Unrestricted hanya mengubah sumbu izin; WorkMode tidak disentuh.
-        app.repaint()
-        app.showToast(`${glyphs.unlock} ${t("tui.unrestrictedOn")}`)
-        return
-      }
-      if (current !== "unrestricted") {
-        app.showToast(`${glyphs.lock} ${t("tui.unrestrictedOff", { m: current })}`)
-        return
-      }
-      mode = modeBeforeUnrestricted ?? "auto"
-      permissions?.setMode(mode as "auto" | "ask" | "allow-all" | "allowlist", "unrestric")
-      // Jangan sentuh WorkMode: BUILD yang dipilih operator tetap aktif. Ceiling
-      // tulis hanya berubah kalau operator sendiri memilih DISCUSS/readonly/plan.
-      modeBeforeUnrestricted = null
+      const on = parsed !== false
+      const next: (typeof PERMISSION_MODES)[number] = on ? "auto" : "ask"
+      setPermissionAxis(next)
       app.repaint()
-      app.showToast(`${glyphs.lock} ${t("tui.unrestrictedOff", { m: mode })}`)
+      app.showToast(
+        on
+          ? `${glyphs.unlock} ${t("tui.unrestrictedOn")}`
+          : `${glyphs.lock} ${t("tui.unrestrictedOff", { m: "ASK" })}`,
+      )
       return
     }
     if (name === "lang") {
@@ -2513,7 +2555,20 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       return
     }
     // handleBuiltinCommand tak menangani → skill atau unknown (paritas REPL).
-    const skill = allLoadedSkills.find((s) => s.name === name)
+    let skill = allLoadedSkills.find((s) => s.name === name)
+    if (!skill) {
+      // Auto-install on-demand: skill eksternal ber-pin yang belum terpasang
+      // dipasang saat diminta (tanpa wajib CLI). Dapat dimatikan lewat
+      // MINICODE_SKILLS_AUTOFETCH=0. Gagal jaringan = toast biasa di bawah.
+      try {
+        const { autoInstallExternalSkill } = await import("../src/skills/installer.ts")
+        if (await autoInstallExternalSkill(name)) {
+          const { invalidateSkillCache } = await import("../src/skills/loader.ts")
+          invalidateSkillCache()
+          skill = await findSkill(name, cwd, { allowLocal: allowLocalConfig === true })
+        }
+      } catch {}
+    }
     if (!skill) {
       const hint = suggestSimilar(name, [
         ...BUILTIN_COMMANDS.map((b) => b.name),
@@ -2546,13 +2601,26 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
       // F-05: satu pembacaan token per paint (dua pemakaian di footer). Tracker
       // menjamin angka ini cache-backed & tanpa deep clone riwayat.
       const ctxTokens = getContextTokens()
+      const footerWorkRaw = workModeControl?.getWorkMode() ?? "DISCUSS"
+      const footerWorkIsBuild = (footerWorkRaw as string) === "BUILD" || footerWorkRaw === "EXECUTE"
+      const footerPermNorm =
+        liveMode === "ask" ? "ask" : liveMode === "unrestricted" ? "unrestricted" : "auto"
+      const footerPermissionLabel =
+        footerPermNorm === "ask"
+          ? t("tui.permAsk")
+          : footerPermNorm === "unrestricted"
+            ? t("tui.permUnrestricted")
+            : t("tui.permAuto")
       const status = {
         footer: {
           // Normalisasi: sumbu persetujuan hanya AUTO/ASK. Profil warisan
           // (allow-all/allowlist) tak lagi bocor sebagai label mode. "unrestricted"
           // adalah mode full-akses eksplisit (/unrestric) — tampil apa adanya.
           // Baca kontrol live (bukan snapshot `mode`) — lihat livePermissionMode.
-          mode: liveMode === "ask" ? "ask" : liveMode === "unrestricted" ? "unrestricted" : "auto",
+          mode: footerPermNorm,
+          // Label lokal (i18n) untuk footer; gerbang menyusut tetap sama.
+          permissionLabel: footerPermissionLabel,
+          workModeLabel: footerWorkIsBuild ? t("tui.workBuild") : t("tui.workDiscuss"),
           // Gembok (allow-list) terang HANYA saat allow-list benar-benar menahan
           // bash: restrictBash + mode AUTO. Di ASK bash diawasi prompt (bukan
           // allow-list), dan di allow-all bash bebas — keduanya gembok redup.
@@ -2878,6 +2946,10 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     toSteps: number
     observedSteps: number
   } | null = null
+  // Batas target eskalasi terakhir yang sudah dipakai untuk auto-continue.
+  // Monoton per tugas: mencegah loop bila event eskalasi yang sama terulang
+  // (mis. sesi plafon atau fixture yang selalu melaporkan 200→400).
+  let lastAutoContinueToSteps = 0
   const unsubscribeExtensionLogs = session.events.on(
     "provider:extension",
     (e: { kind?: unknown; data?: unknown }) => {
@@ -3069,7 +3141,6 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
           onSessionSwitched: (newSid, replay, swOpts) => {
             activeSessionId = newSid
             mode = livePermissionMode()
-            modeBeforeUnrestricted = null
             app.clearView()
             if (replay.length > 0) transcript.replayHistory(replay)
             if (swOpts?.notice) transcript.pushInfo([c.muted(sanitizeAnsiLine(swOpts.notice))])
@@ -3118,6 +3189,16 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
         const detachInfo = await daemonBridge.detach()
         if (detachInfo.wasRunning) detachedRunningSid = detachInfo.sid
       } else {
+        // Esc dua kali / quit memutus app.run() saat runTurnOnce masih unwind.
+        // Abort lalu tunggu (maks 8 dtk) agar finally turn sempat persist,
+        // settle ledger, dan clear marker sebelum close() melepas presentation/DB.
+        const pendingAbort = currentTurnAbort()
+        if (pendingAbort) {
+          try {
+            pendingAbort.abort()
+          } catch {}
+          await waitForTurnIdle()
+        }
         await close()
       }
     } finally {

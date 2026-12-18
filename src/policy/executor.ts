@@ -5,6 +5,7 @@ import type { ExecutorDeps, ToolExecutor } from "#minicore/core/index.ts"
 import type { ToolCall, ToolResult } from "#minicore/core/types.ts"
 import { LIMITS } from "../constants.ts"
 import { classifyToolOutcome } from "../tools/outcome.ts"
+import { isFullAccessPermissionMode } from "./permission.ts"
 // [Fase 2 / TOOL-01] Klasifikasi konkurensi diturunkan dari SATU registry
 // kontrak tool — dulu dua Set manual di file ini yang bisa menyimpang.
 import {
@@ -157,12 +158,13 @@ export function parallelExecutor(
       ?.__getWorkMode
     const liveWorkMode =
       typeof getLiveWorkMode === "function" ? getLiveWorkMode.call(rawDeps.permissions) : "EXECUTE"
-    // INV-WM1: `unrestricted` hanya berlaku di WorkMode EXECUTE; saat DISCUSS
-    // aktif, klaim `unrestricted` diturunkan ke `auto` di ToolContext agar
-    // `contextUnrestricted(ctx)` pada tool baca tidak melewati jail workspace.
+    // INV-WM1: akses penuh (ASK/AUTO/unrestricted) hanya berlaku di WorkMode
+    // EXECUTE; saat DISCUSS aktif, turunkan ke `readonly` di ToolContext agar
+    // `contextUnrestricted(ctx)` pada tool baca tidak melewati jail workspace
+    // (permission layer tetap memasang ceiling read-only + enforceJail).
     const effectivePm =
-      rawDeps.permissionMode === "unrestricted" && liveWorkMode !== "EXECUTE"
-        ? "auto"
+      isFullAccessPermissionMode(rawDeps.permissionMode) && liveWorkMode !== "EXECUTE"
+        ? "readonly"
         : rawDeps.permissionMode
     const baseDeps: ExecutorDeps = {
       ...rawDeps,
@@ -342,7 +344,7 @@ export function parallelExecutor(
   async function waitForDrain(): Promise<void> {
     if (drainTimedOut) {
       throw new Error(
-        "tool executor is still waiting for a previous tool that ignored cancellation; restart the session",
+        "tool executor is still waiting for a previous tool that ignored cancellation; temporary, no restart needed — it clears automatically once the previous tool finishes",
       )
     }
     // Batch normal (termasuk bash 30 menit) tidak boleh kena timeout ini;
@@ -360,7 +362,7 @@ export function parallelExecutor(
             drainTimedOut = true
             reject(
               new Error(
-                "tool executor is still waiting for a previous tool that ignored cancellation; restart the session",
+                "tool executor is still waiting for a previous tool that ignored cancellation; temporary, no restart needed — it clears automatically once the previous tool finishes",
               ),
             )
           }, DRAIN_GRACE_MS)

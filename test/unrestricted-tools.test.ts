@@ -36,7 +36,7 @@ function ctx(root: string, relaxed = false): ToolContext {
   return {
     signal: new AbortController().signal,
     cwd: root,
-    permissionMode: relaxed ? "unrestricted" : "auto",
+    permissionMode: relaxed ? "auto" : "readonly",
     state: {} as never,
     emit() {},
   } as unknown as ToolContext
@@ -55,13 +55,13 @@ async function runErr(tool: Tool, args: Record<string, unknown>, c: ToolContext)
   }
 }
 
-describe("unrestricted di lapisan tool (relaxed via ToolContext.permissionMode)", () => {
+describe("akses dasar penuh di lapisan tool (relaxed via ToolContext.permissionMode)", () => {
   test("write_file menulis ke repo lain dengan path absolut atau relatif tanpa grant", async () => {
     const root = makeRoot()
     const outside = makeRoot()
     const target = join(outside, "sub", "nested.txt")
     mkdirSync(join(outside, "sub"), { recursive: true })
-    // Mode auto (default): jail di dalam tool menolak.
+    // Mode non-full-access (readonly): jail di dalam tool menolak.
     expect(await runErr(writeFileTool, { path: target, content: "x" }, ctx(root))).toContain(
       "outside workspace",
     )
@@ -200,7 +200,7 @@ describe("unrestricted di lapisan tool (relaxed via ToolContext.permissionMode)"
   })
 })
 
-describe("sanitizeSpawnEnv passthrough kredensial git (hanya unrestricted)", () => {
+describe("sanitizeSpawnEnv passthrough kredensial git (hanya akses penuh)", () => {
   test("default: GH_TOKEN/GITHUB_TOKEN/SSH_AUTH_SOCK di-strip", () => {
     const env = sanitizeSpawnEnv({
       PATH: "x",

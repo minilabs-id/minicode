@@ -53,7 +53,7 @@ Run `bun run gate:pack` to inspect current actual bytes and file counts. Do not 
 Other gates:
 
 ```bash
-bun run gate:bash      # attack-pattern corpus + legitimate commands (auto & allowlist) -> 0 bypass / 0 over-block
+bun run gate:bash      # attack-pattern corpus + legitimate commands (ask, allowlist & auto) -> 0 bypass / 0 over-block
                        # the counts are printed by the probe itself; do not copy them into documents
 bun run bench:smoke    # fake, CI-safe
 bun run vendor:check   # MiniCore provenance (soft; vendor host-editable since v0.16.0)

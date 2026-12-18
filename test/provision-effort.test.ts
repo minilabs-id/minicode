@@ -69,7 +69,7 @@ test("detectAndSave mempertahankan reasoningEffort provider yang sudah ada", asy
   expect(saved.find((p) => p.id === "gw")?.reasoningEffort).toBe("high")
 })
 
-test("P1-1: detectAndSave mempertahankan auth oauth provider yang sudah ada", async () => {
+test("P1-1: detectAndSave menolak provider tanpa kunci (OAuth sudah dihapus)", async () => {
   clearDetectCache()
   await writeFile(
     globalPath,
@@ -79,20 +79,21 @@ test("P1-1: detectAndSave mempertahankan auth oauth provider yang sudah ada", as
           id: "oauthgw",
           baseUrl: "https://oauth-gw.example/v1",
           apiKey: "",
-          auth: "oauth",
           models: ["m1"],
         },
       ],
     }),
     "utf8",
   )
-  const entry = await detectAndSave("https://oauth-gw.example/v1", "", "oauthgw", {
-    global: true,
-    fallbackModels: ["fb"],
-  })
-  expect(entry.auth).toBe("oauth")
-  const saved = (await globalProviders()) as { id: string; auth?: string }[]
-  expect(saved.find((p) => p.id === "oauthgw")?.auth).toBe("oauth")
+  // Tanpa kunci, entri lama ber-`auth: "oauth"` tidak bisa diselamatkan lagi:
+  // provider wajib Base URL + API key, dan penolakan ini lebih jelas daripada
+  // menyimpan provider yang tak bisa dibangun.
+  await expect(
+    detectAndSave("https://oauth-gw.example/v1", "", "oauthgw", {
+      global: true,
+      fallbackModels: ["fb"],
+    }),
+  ).rejects.toThrow(/apiKey required/)
 })
 
 test("detectAndSave provider baru tanpa effort tetap tanpa kunci effort", async () => {

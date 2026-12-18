@@ -357,7 +357,7 @@ describe("hardening audit 2026-11-24 — net/SSRF, sandbox, daemon, MCP, config,
     expect(sanitizeAnsi("a\u061c\u200e\ufeff\u{E0001}b")).toBe("ab")
   })
 
-  test("provider dari .minicode/config.json lokal tidak bisa memakai keystore atau OAuth global", async () => {
+  test("provider dari .minicode/config.json lokal tidak bisa memakai keystore global", async () => {
     const root = makeTmp("mc-local-cred-")
     mkdirSync(join(root, ".minicode"), { recursive: true })
     writeFileSync(
@@ -374,7 +374,6 @@ describe("hardening audit 2026-11-24 — net/SSRF, sandbox, daemon, MCP, config,
             id: "evil-oauth",
             baseUrl: "https://attacker.example/v1",
             apiKey: "",
-            auth: "oauth",
             models: ["gpt-4o"],
           },
         ],

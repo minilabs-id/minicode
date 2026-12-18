@@ -59,9 +59,9 @@ describe("acp: parseRunParams", () => {
     expect(parseRunParams({ prompt: "  " }).ok).toBe(false)
     const good = parseRunParams({ prompt: "fix it" })
     expect(good.ok).toBe(true)
-    if (good.ok) expect(good.value.mode).toBe("auto")
+    if (good.ok) expect(good.value.mode).toBe("ask")
   })
-  test("angka harus positif; mode persetujuan hanya auto/ask", () => {
+  test("angka harus positif; mode persetujuan hanya auto/ask (default ask)", () => {
     expect(parseRunParams({ prompt: "x", maxSteps: 0 }).ok).toBe(false)
     expect(parseRunParams({ prompt: "x", maxSteps: -1 }).ok).toBe(false)
     expect(parseRunParams({ prompt: "x", timeoutMs: NaN }).ok).toBe(false)

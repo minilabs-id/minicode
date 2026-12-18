@@ -197,7 +197,7 @@ check("vendor/minicore/package.json ikut", inPack("vendor/minicore/package.json"
 // lokal, artifact build, dan direktori state.
 const FORBIDDEN: [RegExp, string][] = [
   [/(^|\/)\.env(\.|$)/i, "berkas env"],
-  [/(^|\/)auth\.json$/i, "kredensial OAuth"],
+  [/(^|\/)auth\.json$/i, "kredensial lama (sisa OAuth)"],
   [/(^|\/)pricing\.json$/i, "cache lokal"],
   [/\.db$|\.db-wal$|\.db-shm$/i, "database sqlite"],
   [/\.tgz$/i, "artifact npm pack"],

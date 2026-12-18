@@ -922,24 +922,26 @@ export function inspectBashCommand(
       // SATU-SATUNYA yang masih dilarang = skrip hook (audit 2026-11-12):
       // hook dieksekusi otomatis saat MINICODE_HOOKS=1, jadi tak boleh ditanam
       // lewat shell menyiasati kunci hook di permission.ts.
+      if (isSensitive(t) || isSensitive(abs) || isSensitiveReal(abs, containmentRoot!))
+        return { denied: true, reason: "sensitive file access" }
+      if (isOwnedHook(t) || isOwnedHook(abs) || isOwnedHookReal(abs, containmentRoot!))
+        return { denied: true, reason: "hook file write" }
       if (
-        isRealPathOutsideRoot(abs, containmentRoot!) ||
-        isSensitive(t) ||
-        isSensitive(abs) ||
-        isSensitiveReal(abs, containmentRoot!) ||
-        isOwnedHook(t) ||
-        isOwnedHook(abs) ||
-        isOwnedHookReal(abs, containmentRoot!) ||
         isOwnedCriticalState(t) ||
         isOwnedCriticalState(abs) ||
         isOwnedCriticalStateReal(abs, containmentRoot!)
       )
+        return { denied: true, reason: "owned critical state write" }
+      if (isRealPathOutsideRoot(abs, containmentRoot!))
         return { denied: true, reason: "redirect outside workspace" }
+    } else if (isSensitive(t)) {
+      return { denied: true, reason: "sensitive file access" }
+    } else if (isOwnedHook(t)) {
+      return { denied: true, reason: "hook file write" }
+    } else if (isOwnedCriticalState(t)) {
+      return { denied: true, reason: "owned critical state write" }
     } else if (
-      /(^|[\\/])\.\.(?:[\\/]|$)|\b[a-zA-Z]:[\\/]|^\/(?!dev\/null$)|^~(?:[\\/]|$)/.test(t) ||
-      isSensitive(t) ||
-      isOwnedHook(t) ||
-      isOwnedCriticalState(t)
+      /(^|[\\/])\.\.(?:[\\/]|$)|\b[a-zA-Z]:[\\/]|^\/(?!dev\/null$)|^~(?:[\\/]|$)/.test(t)
     ) {
       return { denied: true, reason: "redirect outside workspace" }
     }
@@ -1072,8 +1074,10 @@ export function inspectBashCommand(
       if (t.includes("*") || (pathLike && /[*?[]/.test(t))) {
         // Wildcard di READER bisa mengembang ke .env/.minicode — tolak bila
         // cwd tersedia (butuh path eksplisit). Tanpa cwd, heuristik sensitif.
-        if (cwd != null) return { denied: true, reason: "reader wildcard" }
-        if (isSensitive(t) || isOwnedState(t)) return { denied: true, reason: "reader wildcard" }
+        const hint =
+          "reader wildcard — pass explicit paths, or use the glob/grep tool for pattern reads"
+        if (cwd != null) return { denied: true, reason: hint }
+        if (isSensitive(t) || isOwnedState(t)) return { denied: true, reason: hint }
       }
       // Nama target yang dihitung shell tak bisa dipastikan statis:
       // `cat$(printf ' ')` membaca `.env` tanpa pernah menampakkan nama itu.

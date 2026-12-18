@@ -43,9 +43,11 @@ Options:
   --model <name>      override model (provider::model)
   --provider <id>     force provider id
   --session <id>      session id (default random)
-  -y, --allow-all     allow all tools (privileged access profile; hard jail/guard still apply)
-  --ask               ask per tool (y/n/a) — human-supervised execution
-  --allowlist         bash allowlist only (see MINICODE_BASH_ALLOWLIST)
+  -y, --allow-all     deprecated legacy access profile (ASK/AUTO already use the full-access base;
+                      hard-denies still apply)
+  --ask               ASK mode (default): normal/gated actions run directly; elevated actions ask approval
+  --auto              AUTO mode: autonomous full access; elevated actions run directly, hard denies still apply
+  --allowlist         deprecated legacy bash allowlist policy (see MINICODE_BASH_ALLOWLIST)
   --max-steps <n>     max tool steps (default ${LIMITS.DEFAULT_MAX_STEPS})
   --context-window <n> context window tokens
   --timeout <ms>      inactivity timeout in ms (default 3600000 = 1h idle, 0 = off)
@@ -73,10 +75,12 @@ Options:
                       journal built, turns still run the legacy way. owned = every turn is
                       admitted through the runtime (kernel + durable journal); a rejected
                       admission runs nothing. Unknown value = off.
+  --json              JSON output (exec --json / --help --json).
 
-TUI: /help /provider /model /context /status /logs /sessions /init /update /exit /mode /undo /redo /clear /copy /view /lang /scheduler
-Keys: Enter submit · Tab work-mode (empty prompt) · Shift+Tab permission · Up/Down history · Mouse wheel/PgUp/PgDn scroll (Shift = half page)
-      Home/End jump to transcript top/tail · Ctrl+R search · Ctrl+C copy/abort/clear · Esc abort turn (twice = quit) · Ctrl+D exit
+TUI: /help /provider /model /context /mcp /status /logs /sessions /init /shell /update /exit /mode /undo /redo /clear /copy /view /lang /scheduler
+Keys: Enter submit · Tab work-mode · Shift+Tab permission · Up/Down history · Mouse wheel/PgUp/PgDn scroll (Shift = half page)
+      Home/End jump to transcript top/tail · Ctrl+Z undo draft · Ctrl+Y yank · Shift+arrows select · Ctrl+R search
+      Ctrl+C copy/abort/clear · Esc abort turn (twice = quit) · Esc Esc clears draft · Ctrl+D exit
 Subcommand flags (config/mcp/sessions/skills/doctor/exec/...): see 'minicode <cmd> --help'.
 `
 
@@ -95,7 +99,8 @@ export function buildHelpJson(): object {
       "minicode openwork — cross-session unfinished work portfolio (P14)",
     ],
     options: [
-      { flag: "--version", desc: "show version" },
+      { flag: "-h, --help", desc: "show help" },
+      { flag: "-v, --version", desc: "show version" },
       { flag: "--verbose", desc: "show reasoning & usage" },
       { flag: "--cwd <dir>", desc: "workspace root" },
       {
@@ -148,9 +153,23 @@ export function buildHelpJson(): object {
         flag: "--takeover",
         desc: "allow taking over a session lease left by a dead process",
       },
-      { flag: "-y, --allow-all", desc: "allow all tools (privileged access profile)" },
-      { flag: "--ask", desc: "ask per tool (human-supervised)" },
-      { flag: "--allowlist", desc: "bash allowlist only" },
+      {
+        flag: "--standalone",
+        desc: "run interactive TUI in-process without attaching to minicode daemon",
+      },
+      {
+        flag: "-y, --allow-all",
+        desc: "deprecated legacy access profile (ASK/AUTO already use the full-access base)",
+      },
+      {
+        flag: "--ask",
+        desc: "ASK (default): normal/gated actions run directly; elevated actions ask approval",
+      },
+      {
+        flag: "--auto",
+        desc: "AUTO: autonomous full access; elevated actions run directly, hard denies still apply",
+      },
+      { flag: "--allowlist", desc: "deprecated legacy bash allowlist policy (restrictBash)" },
       { flag: "--interactive", desc: "interactive TUI" },
       { flag: "--verify", desc: "auto-verify + self-heal" },
       { flag: "--sandbox <docker|os>", desc: "bash sandbox" },
@@ -162,6 +181,7 @@ export function buildHelpJson(): object {
         flag: "--work-mode <DISCUSS|BUILD>",
         desc: "operating mode: DISCUSS (default, read-only), BUILD (alias --mode)",
       },
+      { flag: "--mode <DISCUSS|BUILD>", desc: "alias for --work-mode" },
       {
         flag: "--runtime <off|constructed|owned>",
         desc: "execution architecture (default: off)",

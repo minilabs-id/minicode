@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from "node:path"
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path"
 import { issueCapabilityFromEndpoint } from "../../../src/daemon/capability.ts"
 import { DaemonClient, probeDaemon } from "../../../src/daemon/client.ts"
 import {
@@ -31,11 +31,7 @@ import {
   terminateStuckDaemonProcess,
   terminateVerifiedCliProcess,
 } from "../../../src/daemon/discovery.ts"
-import {
-  DEFAULT_AUTO_DAEMON_IDLE_MS,
-  ensureDaemonRunning,
-  resolveGlobalCliSpawn,
-} from "../../../src/daemon/launcher.ts"
+import { ensureDaemonRunning, resolveDaemonSpawnCommand } from "../../../src/daemon/launcher.ts"
 import type { DaemonScope, ServerMessage } from "../../../src/daemon/protocol.ts"
 import { isProcessAlive } from "../../../src/session/authority.ts"
 import { loadLocalWorkspaceMeta } from "../../../src/session/local-meta.ts"
@@ -45,10 +41,13 @@ import {
   listRunningSessionsReadOnly,
   listSessionSummariesReadOnly,
   setSessionFlags,
+  setSessionTitle,
 } from "../../../src/session/persistence.ts"
+import { normalizeUserSessionTitle } from "../../../src/session/title.ts"
 import { clearWorkspaceFilesCache } from "../../../src/session/workspace-files.ts"
 import { readActiveSessionAuthoritiesReadOnly } from "../../../src/task/store.ts"
 import { formatFriendlyError } from "../shared/errors.ts"
+import { canReuseHistory, historyCacheKey, trimHistoryCache, type SessionHistoryEntry } from "./session-history-cache.ts"
 import {
   type DesktopPhase,
   recordDesktopMetric,
@@ -178,6 +177,10 @@ interface DesktopPersistedState {
   windowFrame?: DesktopWindowFrame
   sidebarWidth?: number
   sidebarOpen?: boolean
+  /** Notifikasi OS saat ada dialog tertunda (default aktif hanya saat unfokus). */
+  notificationsEnabled?: boolean
+  /** Epoch ms; notifikasi dijeda sampai waktu ini. */
+  notificationsPausedUntil?: number
   lastReportedUpdateTxId?: string
 }
 
@@ -508,28 +511,44 @@ export function saveWindowFrame(frame: DesktopWindowFrame): void {
   writeDesktopState({ windowFrame: cleaned })
 }
 
-export function loadDesktopUiPrefs(): { sidebarWidth?: number; sidebarOpen?: boolean } {
+export interface DesktopUiPrefs {
+  sidebarWidth?: number
+  sidebarOpen?: boolean
+  notificationsEnabled?: boolean
+  notificationsPausedUntil?: number
+}
+
+export function loadDesktopUiPrefs(): DesktopUiPrefs {
   const s = readDesktopState()
-  const out: { sidebarWidth?: number; sidebarOpen?: boolean } = {}
+  const out: DesktopUiPrefs = {}
   if (typeof s.sidebarWidth === "number" && Number.isFinite(s.sidebarWidth)) {
     out.sidebarWidth = Math.max(180, Math.min(440, Math.round(s.sidebarWidth)))
   }
   if (typeof s.sidebarOpen === "boolean") {
     out.sidebarOpen = s.sidebarOpen
   }
+  if (typeof s.notificationsEnabled === "boolean") {
+    out.notificationsEnabled = s.notificationsEnabled
+  }
+  if (typeof s.notificationsPausedUntil === "number" && Number.isFinite(s.notificationsPausedUntil)) {
+    out.notificationsPausedUntil = Math.max(0, Math.round(s.notificationsPausedUntil))
+  }
   return out
 }
 
-export function saveDesktopUiPrefs(patch: {
-  sidebarWidth?: number
-  sidebarOpen?: boolean
-}): void {
+export function saveDesktopUiPrefs(patch: DesktopUiPrefs): void {
   const next: Partial<DesktopPersistedState> = {}
   if (typeof patch.sidebarWidth === "number" && Number.isFinite(patch.sidebarWidth)) {
     next.sidebarWidth = Math.max(180, Math.min(440, Math.round(patch.sidebarWidth)))
   }
   if (typeof patch.sidebarOpen === "boolean") {
     next.sidebarOpen = patch.sidebarOpen
+  }
+  if (typeof patch.notificationsEnabled === "boolean") {
+    next.notificationsEnabled = patch.notificationsEnabled
+  }
+  if (typeof patch.notificationsPausedUntil === "number" && Number.isFinite(patch.notificationsPausedUntil)) {
+    next.notificationsPausedUntil = Math.max(0, Math.round(patch.notificationsPausedUntil))
   }
   if (Object.keys(next).length > 0) writeDesktopState(next)
 }
@@ -613,86 +632,8 @@ export function resolveDaemonCommand(
   cwd: string,
   opts?: { execPath?: string; moduleDir?: string },
 ): { cmd: string; argsPrefix: string[] } {
-  const envEntry = process.env.MINICODE_CLI_ENTRY?.trim()
-  const execPath = opts?.execPath ?? process.execPath
-  const modDir = opts?.moduleDir ?? import.meta.dir
-  const execDir = dirname(execPath)
-  const bunName = process.platform === "win32" ? "bun.exe" : "bun"
-  const siblingBunCandidates = [
-    join(execDir, bunName),
-    join(execDir, "..", "bin", bunName),
-    join(modDir, "..", "..", "..", "bin", bunName),
-  ]
-  const siblingBun = siblingBunCandidates.find((p) => existsSync(p)) ?? null
-  const isDevBuildPath = (p: string): boolean => /[\\/]build[\\/]dev-[^\\/]+(?:[\\/]|$)/i.test(p)
-  const safePath = (process.env.PATH ?? "")
-    .split(delimiter)
-    .filter((entry) => entry.trim() && !isDevBuildPath(entry))
-    .join(delimiter)
-  const rawSystemBun = Bun.which("bun", { PATH: safePath, cwd: homedir() }) ?? Bun.which("bun")
-  const homeBun = join(homedir(), ".bun", "bin", bunName)
-  const systemBun =
-    rawSystemBun && !isDevBuildPath(rawSystemBun)
-      ? rawSystemBun
-      : existsSync(homeBun)
-        ? homeBun
-        : null
-  // Pada dev build (`desktop/build/dev-*`), hindari menjalankan daemon latar memakai
-  // `build/dev-*/MiniCode-dev/bin/bun.exe` yang akan mengunci berkas di Windows (`AccessDenied` saat `electrobun dev`).
-  const isDevBuildExec = isDevBuildPath(execDir) || isDevBuildPath(modDir)
-  const fallbackSelfBun = basename(execPath).toLowerCase().includes("bun") ? execPath : null
-  const bunBin = isDevBuildExec
-    ? (systemBun ?? siblingBun ?? fallbackSelfBun)
-    : (siblingBun ?? systemBun ?? fallbackSelfBun)
-
-  if (envEntry && existsSync(envEntry) && bunBin) {
-    return { cmd: bunBin, argsPrefix: [envEntry] }
-  }
-
-  // Cari ke atas dari direktori modul, binary app, & cwd saat ini (termasuk app/Resources/app/minicode-core).
-  const starts = [modDir, execDir, process.cwd(), cwd]
-  if (isDevBuildExec && bunBin) {
-    // Pada mode dev, utamakan sumber `cli/index.ts` repo (di luar folder `build/dev-*`) agar build bisa ditimpa ulang tanpa lock.
-    for (const start of starts) {
-      let dir = resolve(start)
-      for (let i = 0; i < 12; i++) {
-        const candidate = join(dir, "cli", "index.ts")
-        if (existsSync(candidate) && !isDevBuildPath(candidate)) {
-          return { cmd: bunBin, argsPrefix: [candidate] }
-        }
-        const parent = dirname(dir)
-        if (parent === dir) break
-        dir = parent
-      }
-    }
-  }
-  for (const start of starts) {
-    let dir = resolve(start)
-    for (let i = 0; i < 12; i++) {
-      for (const candidate of [
-        join(dir, "cli", "index.ts"),
-        join(dir, "minicode-core", "cli", "index.ts"),
-        join(dir, "Resources", "app", "minicode-core", "cli", "index.ts"),
-      ]) {
-        if (existsSync(candidate) && bunBin) {
-          return { cmd: bunBin, argsPrefix: [candidate] }
-        }
-      }
-      const parent = dirname(dir)
-      if (parent === dir) break
-      dir = parent
-    }
-  }
-
-  const globalBin = Bun.which("minicode")
-  if (globalBin) {
-    // Di Windows, coba ekstrak target JS/TS langsung dari shim `.cmd`/`.bat` sebelum fallback cmd.exe.
-    return resolveGlobalCliSpawn(globalBin, { bunBin })
-  }
-
-  throw new Error(
-    "Tidak menemukan `cli/index.ts` maupun binary `minicode` di PATH untuk menjalankan minicode daemon.",
-  )
+  // moduleDir default harus menunjuk bundle Desktop, bukan folder launcher.
+  return resolveDaemonSpawnCommand(cwd, { ...opts, moduleDir: opts?.moduleDir ?? import.meta.dir })
 }
 
 function sleep(ms: number): Promise<void> {
@@ -964,8 +905,13 @@ export class DaemonManager {
   readonly #idleReapTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** Kegagalan reap berturut-turut; polling tak boleh berputar selamanya. */
   readonly #idleReapAttempts = new Map<string, number>()
-  readonly #crossProjectCache = new Map<string, { stamp: string; snap: DesktopSessionListDto }>()
+  readonly #crossProjectCache = new Map<
+    string,
+    { stamp: string; snap: DesktopSessionListDto; at: number }
+  >()
   readonly #workspaceMetaCache = new Map<string, { at: number; meta: DesktopWorkspaceMetaDto }>()
+  /** Histori sesi terakhir per sid (main process) untuk pindah-sesi bolak-balik. */
+  readonly #sessionHistoryCache = new Map<string, SessionHistoryEntry>()
   readonly #workspaceSessionsCache = new Map<string, { at: number; list: DesktopSessionListDto }>()
   readonly #touchedCwds = new Set<string>()
   readonly #pooledIdleReapMs: number
@@ -1361,7 +1307,11 @@ export class DaemonManager {
       cwd,
       spawnCommand: resolveDaemonCommand(cwd),
       waitMs: DAEMON_SPAWN_WAIT_MS,
-      idleTimeoutMs: DEFAULT_AUTO_DAEMON_IDLE_MS,
+      // Keputusan 2026-12: daemon desktop STAY ALIVE setelah app ditutup (tanpa
+      // auto-exit idle-koneksi). Minimalisasi resource ditangani rilis berbasis
+      // kerja di dalam daemon (LSP dilepas pasca 2 menit idle kerja) + Stop
+      // Daemon manual dari Settings.
+      idleTimeoutMs: 0,
       consumer: "desktop",
       restartOutdatedIfIdle: true,
     })
@@ -1723,7 +1673,9 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       case "approval": {
         this.#sink.approvalRequested({
           ...msg.approval,
-          canAlways: msg.approval.tool !== "delegate_task",
+          // Otoritas policy dari broker; undefined (daemon lama/restart) =
+          // jangan tawarkan Always (fail-closed).
+          canAlways: msg.approval.canAlways === true,
         })
         break
       }
@@ -1919,7 +1871,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
         sid: this.#activeSid ?? "",
         cwd,
         workMode: "DISCUSS",
-        permissionMode: "auto",
+        permissionMode: "ask",
         model: "",
         contextTokens: 0,
         contextWindow: 0,
@@ -1942,7 +1894,16 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     const parts: string[] = []
     // `tasks.db` ikut: authority/lease sesi hidup di sana, jadi watcher peek
     // perlu melihat perpindahan pemilik yang tidak menyentuh sessions.db.
-    for (const file of ["sessions.db", "sessions.db-wal", "daemon-lease.json", "tasks.db"]) {
+    // `tasks.db-wal` wajib ikut: authority/lease ditulis ke WAL sehingga
+    // `tasks.db` utama tidak berubah sampai checkpoint. Tanpa ini pelepasan
+    // authority (CLI tutup) tak terdeteksi dan snapshot lintas-proyek basi.
+    for (const file of [
+      "sessions.db",
+      "sessions.db-wal",
+      "daemon-lease.json",
+      "tasks.db",
+      "tasks.db-wal",
+    ]) {
       try {
         const st = statSync(join(mini, file))
         parts.push(`${st.mtimeMs}:${st.size}`)
@@ -1968,13 +1929,19 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       try {
         const cacheKey = poolKeyForCwd(rw.cwd)
         const stamp = this.#workspaceFilesStamp(rw.cwd)
+        // Cache juga dibatasi TTL: snapshot menyimpan fakta hidup (`alive`,
+        // `running`) yang bisa basi tanpa perubahan file (proses di-kill paksa,
+        // lease kedaluwarsa karena waktu). Tanpa TTL, Live hantu bertahan
+        // selamanya sampai kebetulan ada tulisan DB.
+        const CROSS_PROJECT_SNAPSHOT_TTL_MS = 5_000
         const cached = this.#crossProjectCache.get(cacheKey)
+        const now = Date.now()
         const snap =
-          cached && cached.stamp === stamp
+          cached && cached.stamp === stamp && now - cached.at < CROSS_PROJECT_SNAPSHOT_TTL_MS
             ? cached.snap
             : (() => {
-                const fresh = readWorkspaceSessionsSnapshotReadOnly(rw.cwd)
-                this.#crossProjectCache.set(cacheKey, { stamp, snap: fresh })
+                const fresh = readWorkspaceSessionsSnapshotReadOnly(rw.cwd, now)
+                this.#crossProjectCache.set(cacheKey, { stamp, snap: fresh, at: now })
                 return fresh
               })()
         for (const h of snap.hosted) {
@@ -2040,7 +2007,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       ...(storedEntry?.title ? { title: storedEntry.title } : {}),
       cwd: storedEntry?.cwd || targetCwd,
       workMode: metaDto?.live?.workMode ?? "DISCUSS",
-      permissionMode: metaDto?.live?.permissionMode ?? "auto",
+      permissionMode: metaDto?.live?.permissionMode ?? "ask",
       model: metaDto?.live?.model ?? "",
       contextTokens: 0,
       contextWindow: 0,
@@ -2179,6 +2146,8 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       }
     }
 
+    const switchStartedAt = opts.resumeId || opts.sid ? performance.now() : null
+    const openStartedAt = performance.now()
     const opened = await client.interactive(
       "session.open",
       {
@@ -2254,7 +2223,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
             sid: "",
             cwd: targetCwd,
             workMode: "DISCUSS",
-            permissionMode: "auto",
+            permissionMode: "ask",
             model: "",
             contextTokens: 0,
             contextWindow: 0,
@@ -2286,6 +2255,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     }
     this.#activeSid = live.sid
 
+    const openMs = roundMetricMs(performance.now() - openStartedAt)
     // Jalankan history + meta cepat (pakai cache segar lintas-klik sesi di proyek yang sama
     // agar klik sidebar tidak mengulang scan file workspace / buka SQLite proyek lain setiap kali).
     const cwdCacheKey = poolKeyForCwd(targetCwd)
@@ -2313,26 +2283,69 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       !listDto ||
       (!listDto.hosted.some((h) => h.sid === live.sid) &&
         !listDto.stored.some((s) => s.sid === live.sid))
+    const stateStartedAt = performance.now()
+    // Bolak-balik pindah sesi tidak perlu membaca ulang seluruh histori bila
+    // stempel sesi (updatedAt + turnCount) sama: isi `messages`/`turns` identik.
+    const storedRow = listDto?.stored.find((s) => s.sid === live.sid) ?? null
+    const historyKey = historyCacheKey(cwdCacheKey, live.sid)
+    const cachedHistory = this.#sessionHistoryCache.get(historyKey)
+    const reuseHistory = canReuseHistory(
+      cachedHistory,
+      storedRow
+        ? { updatedAt: storedRow.updatedAt, turnCount: storedRow.turnCount }
+        : null,
+      now,
+    )
+    if (reuseHistory) {
+      // Segarkan urutan LRU: sesi yang sering dibuka tidak boleh terbuang.
+      this.#sessionHistoryCache.delete(historyKey)
+      this.#sessionHistoryCache.set(historyKey, cachedHistory)
+    }
     const [histRes, metaRes, postListRes] = await Promise.all([
-      client.interactive("session.history", { sid: live.sid }),
+      reuseHistory ? Promise.resolve(null) : client.interactive("session.history", { sid: live.sid }),
       metaCacheValid
         ? Promise.resolve(null)
         : client.interactive("workspace.meta", { fast: true }),
       needListRefresh ? client.interactive("session.listAll", {}) : Promise.resolve(null),
     ])
     if (isStale()) return this.#supersededState(targetCwd)
-    const hist = histRes.ok
-      ? (histRes.result as {
-          messages: unknown[]
-          turns: DesktopTurnRecord[]
-          usageSummary: DesktopSessionStateDto["usageSummary"]
-          live?: DesktopLiveSummary
-        })
-      : {
-          messages: [],
-          turns: [],
-          usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null },
-        }
+    const hist =
+      reuseHistory && cachedHistory
+        ? {
+            messages: cachedHistory.messages,
+            turns: cachedHistory.turns,
+            usageSummary: cachedHistory.usageSummary,
+            ...(cachedHistory.live ? { live: cachedHistory.live } : {}),
+          }
+        : histRes?.ok
+          ? (histRes.result as {
+              messages: unknown[]
+              turns: DesktopTurnRecord[]
+              usageSummary: DesktopSessionStateDto["usageSummary"]
+              live?: DesktopLiveSummary
+            })
+          : {
+              messages: [],
+              turns: [],
+              usageSummary: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: null },
+            }
+    if (!reuseHistory && storedRow && typeof storedRow.updatedAt === "number") {
+      this.#sessionHistoryCache.set(historyKey, {
+        at: Date.now(),
+        updatedAt: storedRow.updatedAt,
+        turnCount: storedRow.turnCount ?? 0,
+        messages: hist.messages ?? [],
+        turns: hist.turns ?? [],
+        usageSummary: hist.usageSummary ?? {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          cost: null,
+        },
+        ...("live" in hist && hist.live ? { live: hist.live } : {}),
+      })
+      trimHistoryCache(this.#sessionHistoryCache)
+    }
 
     let metaDto: DesktopWorkspaceMetaDto | undefined
     if (metaRes?.ok) {
@@ -2352,9 +2365,25 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     this.#setPhase("live", phaseBeforeOpen === "peek" ? "owner-live" : "open")
     this.#recordBoot("live", live.sid)
 
+    if (switchStartedAt !== null) {
+      // Instrumentasi pindah sesi: tanpa angka ini, "lemot" hanya tebakan.
+      // Nyalakan dengan MINICODE_DESKTOP_METRICS=1 lalu lihat desktop-metrics.jsonl.
+      recordDesktopMetric({
+        metric: "switch_ms",
+        ms: roundMetricMs(performance.now() - switchStartedAt),
+        sid: live.sid,
+        openMs,
+        stateMs: roundMetricMs(performance.now() - stateStartedAt),
+        messages: hist.messages?.length ?? 0,
+        turns: hist.turns?.length ?? 0,
+      })
+    }
+
     return {
       daemon: this.#buildInfoFromDiscovery(this.#cwd, !client.closed),
-      live: hist.live ?? live,
+      // Saat memakai cache histori, `live` dari `session.open` (baru dimount)
+      // lebih segar daripada salinan cache (approval/ask bisa sudah berubah).
+      live: reuseHistory ? live : (hist.live ?? live),
       messages: hist.messages ?? [],
       turns: hist.turns ?? [],
       usageSummary: hist.usageSummary ?? {
@@ -2391,7 +2420,9 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
   async manageSession(params: {
     sid: string
     cwd?: string
-    action: "pin" | "unpin" | "archive" | "unarchive" | "delete"
+    action: "pin" | "unpin" | "archive" | "unarchive" | "delete" | "rename"
+    /** Wajib untuk `rename`: nama sesi baru dari operator. */
+    title?: string
   }): Promise<{
     ok: boolean
     error?: string
@@ -2401,6 +2432,14 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     return this.#withOpLock(async () => {
       try {
         const targetCwd = params.cwd?.trim() ? resolve(params.cwd.trim()) : this.#cwd
+        // Rename divalidasi di main process juga: cabang proyek asing menulis DB
+        // langsung tanpa melewati daemon, jadi jalur itu tak boleh menerima judul
+        // kosong/placeholder.
+        const renameTitle =
+          params.action === "rename" ? normalizeUserSessionTitle(params.title ?? "") : ""
+        if (params.action === "rename" && !renameTitle) {
+          return { ok: false, error: "Nama sesi tidak valid (kosong atau placeholder)." }
+        }
         const isForeignProject = !sameWorkspacePath(targetCwd, this.#cwd)
         if (isForeignProject) {
           // Aksi klik kanan pada sesi milik proyek latar: gunakan koneksi pool proyek
@@ -2410,6 +2449,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
             const remoteRes = await pooled.client.interactive("session.manage", {
               sid: params.sid,
               action: params.action,
+              ...(renameTitle ? { title: renameTitle } : {}),
             })
             if (!remoteRes.ok) return this.#failResult(remoteRes.refusal, "Gagal memperbarui sesi")
             if (params.action === "delete") removeSessionAttachmentDir(targetCwd, params.sid)
@@ -2429,7 +2469,11 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
                 }
               }
             }
-            if (params.action === "pin" || params.action === "unpin") {
+            if (params.action === "rename") {
+              if (!setSessionTitle(params.sid, renameTitle, targetCwd, { source: "user" })) {
+                return { ok: false, error: "Sesi tidak ditemukan untuk diperbarui." }
+              }
+            } else if (params.action === "pin" || params.action === "unpin") {
               if (!setSessionFlags(params.sid, { pinned: params.action === "pin" }, targetCwd)) {
                 return { ok: false, error: "Sesi tidak ditemukan untuk diperbarui." }
               }
@@ -2452,6 +2496,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
         const res = await client.interactive("session.manage", {
           sid: params.sid,
           action: params.action,
+          ...(renameTitle ? { title: renameTitle } : {}),
         })
         if (!res.ok) return this.#failResult(res.refusal, "Gagal memperbarui sesi")
         if (params.action === "delete") removeSessionAttachmentDir(this.#cwd, params.sid)
@@ -2981,6 +3026,35 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     return { ok: true }
   }
 
+  /**
+   * Rekonsiliasi dialog tertunda. Sumber kebenaran tetap broker daemon: event
+   * approval/ask bersifat ephemeral (tidak di-replay), jadi snapshot ulang ini
+   * mencegah dialog hantu (masih tampil padahal sudah diputuskan klien lain)
+   * dan dialog hilang (event terlewat saat koneksi putus).
+   */
+  async getPendingRuntime(params: {
+    sid: string
+  }): Promise<{ approvals: DesktopApprovalDto[]; asks: DesktopAskDto[]; error?: string }> {
+    try {
+      const client = await this.#ensureClient(this.#cwd, "control")
+      const res = await client.interactive("runtime.pending", { sid: params.sid })
+      if (!res.ok) {
+        return {
+          approvals: [],
+          asks: [],
+          ...this.#failResult(res.refusal, "Gagal membaca dialog tertunda"),
+        }
+      }
+      const data = res.result as
+        | { approvals?: DesktopApprovalDto[]; asks?: DesktopAskDto[] }
+        | null
+        | undefined
+      return { approvals: data?.approvals ?? [], asks: data?.asks ?? [] }
+    } catch (e) {
+      return { approvals: [], asks: [], error: (e as Error)?.message ?? String(e) }
+    }
+  }
+
   async rewindTurn(params: {
     sid: string
     action: "undo" | "redo"
@@ -3036,7 +3110,6 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       baseUrl: string
       apiKey?: string
       models?: string[]
-      auth?: "apikey" | "apiKey" | "oauth"
     }
   }): Promise<{
     ok: boolean

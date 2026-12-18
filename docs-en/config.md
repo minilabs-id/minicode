@@ -21,7 +21,7 @@ Where MiniCode settings and data live, how untrusted local files are treated, an
 ```
 
 - `providers` — can also be filled via the wizard/`minicode config add`/`/provider`; see the preset list below.
-- `providers[].contextWindows` — the context limit in tokens per model; an exact model ID wins, then the `"*"` key acts as the provider fallback. The value may be a **number** (`128000`) or a **preset string** (`"128k"`, `"1m"`, `"1024x1024"`, `"auto"`); `"auto"` means remove the value and return to automatic detection. Because gateways use model aliases, MiniCode uses a **conservative 128K default** for generic aliases (`auto`/`best`/...) and **32K** for other unknown models; exact windows come from the built-in catalogue (common families), the `minicode pricing sync` overlay (models.dev), and **on-demand precise tokenizers** from HuggingFace for open models. `--context-window` overrides the config value for that session.
+- `providers[].contextWindows` — the context limit in tokens per model; an exact model ID wins, then the `"*"` key acts as the provider fallback. The value may be a **number** (`128000`) or a **preset string** (`"128k"`, `"1m"`, `"1024x1024"`, `"auto"`); `"auto"` means remove the value and return to automatic detection. Because gateways use model aliases, MiniCode uses a **conservative 128K default** for generic aliases (`auto`/`best`/...) and **131,072 tokens (128K)** for other unknown models; exact windows come from the built-in catalogue (common families), the `minicode pricing sync` overlay (models.dev), and **on-demand precise tokenizers** from HuggingFace for open models. `--context-window` overrides the config value for that session.
 
   **Providers that do not report capacity** (local gateways, compatible endpoints, aliases): set it manually — the stored value is labelled `user` so `minicode sync` does **not** overwrite it:
 
@@ -50,8 +50,10 @@ Where MiniCode settings and data live, how untrusted local files are treated, an
 
   Accepted choices follow sizes actually used by production models: `16K`, `32K`, `64K`, `128K`, `200K`, `256K`, `400K`, `500K`, `1M`, `1M (1024^2)`, `1.05M`, `2M`, `4M`, `10M`, plus exact numbers. The **three 1M variants** are deliberate because they really differ: `1000000` (Anthropic/DeepSeek/Qwen), `1048576` (Google/Gemini, Kimi, GLM), `1050000` (OpenAI) — a gap of up to ~50K tokens.
 - `mcpServers` — two forms: stdio (`command`+`args`) and HTTP (`url`+optional `headers`). Transport details in [MCP & LSP](mcp-lsp.md).
-- `verifyCommand` — used by `--verify` when auto-detection finds nothing (detection order: `typecheck` -> `test` -> `tsconfig`).
-- `bashAllowlist` — comma/glob patterns of bash commands considered safe (`allowlist` mode). Precedence: env `MINICODE_BASH_ALLOWLIST` > `bashAllowlist` (config) > built-in defaults. It **replaces the entire** narrow list (it adds to the developer list), so when an override is active the built-in additions (e.g. `tree`/`du`/`df`/`date`/`uname`) are not used — include the patterns you need yourself.
+- `verifyCommand` — used by `--verify` when auto-detection finds nothing (detection order: `typecheck` -> `lint` -> `test` -> `tsconfig`, then `pyproject`/`pytest.ini`/`tox.ini` -> pytest, `Cargo.toml` -> cargo, `go.mod` -> go, `composer.json` -> composer, `Makefile` target `check`/`test`). The old single-string form still works.
+- `verifyCommands` — chain of verify commands (additive), either `string[]` or `[{ "id": "typecheck", "run": "bun x tsc --noEmit", "timeoutMs": 180000, "parser": "bun" }]`. Precedence: env `MINICODE_VERIFY_CMD` > `verifyCommands` > `verifyCommand` > auto-detect (auto-detect only in a trusted repo / with `--allow-local-config`). Max 8 commands.
+- `verifyMode` — `fail-fast` (default; stop at the first failure) or `always` (run everything for a full report).
+- `bashAllowlist` — comma/glob patterns of bash commands considered safe (narrow legacy `--allowlist` list and developer `restrictBash` list). Precedence: env `MINICODE_BASH_ALLOWLIST` > `bashAllowlist` (config) > built-in defaults. In the narrow list a config pattern set **replaces the entire** built-in list; in the developer list (no-sandbox fallback, `restrictBash`) config patterns are **added**. So when an override is active, the built-in additions (e.g. `tree`/`du`/`df`/`date`/`uname`) are not used in the narrow list — include the patterns you need yourself.
 
 ## Direct provider setup (Base URL + API key)
 
@@ -59,22 +61,15 @@ There is no pre-registered provider list: both the first-time setup wizard and `
 
 Flow: wizard / `/provider` -> enter `Base URL` & masked `API key` -> auto-detect models via `GET /models` with a 4 s timeout -> the provider switches automatically when you pick a model from a different provider (no restart, via `reloadProviders()`).
 
-## Two authentication paths
+## Authentication: Base URL + API key
 
 ```bash
-# 1. API key
+# The only login path: Base URL + API key
 minicode config add --baseUrl https://api.openai.com/v1 --apiKey sk-...
-
-# 2. OAuth device-code (no API key, no credit card) — RFC 8628
-minicode auth list            # providers that support it
-minicode auth login qwen      # short code -> open the URL -> wait for approval
-minicode auth status          # credentials + when they expire
-minicode auth logout qwen
+minicode config set-key openrouter   # keep the key in the OS keyring, config keeps only a reference
 ```
 
-Tokens live in `~/.minicode/auth.json` (chmod 600), not `config.json`. Automatic refresh with a 60 s margin. An OAuth provider that is not yet logged in is dropped from the list with a warning rather than sent with an empty header.
-
-> Honesty: the device flow is fully tested against a local OAuth server (pending/slow_down/denied/expired/clamp), but not every provider endpoint/clientId has been confirmed live. `auth login chatgpt` fails fast on non-TTY. Do not read another person's desktop app token — that is credential theft.
+OAuth device-code login is gone. Every provider needs an API key: an entry without one is not built at runtime and is reported as a warning, rather than sent with an empty `Authorization` header.
 
 ## OS keyring (replace plaintext config)
 
@@ -83,7 +78,7 @@ minicode config set-key openrouter      # move the API key to the OS store, conf
 minicode config delete-key openrouter   # forget it (the provider is inactive until set again)
 ```
 
-Windows uses user-scoped DPAPI (only this user can open it); elsewhere it is a chmod 600 file with the honest label `plain-file` (not a keyring). A missing/corrupt reference means the provider is skipped with a warning (fail-closed, like OAuth). Force-disable with `MINICODE_KEYSTORE_DISABLE=1`.
+Windows uses user-scoped DPAPI (only this user can open it); elsewhere it is a chmod 600 file with the honest label `plain-file` (not a keyring). A missing/corrupt reference means the provider is skipped with a warning (fail-closed). Force-disable with `MINICODE_KEYSTORE_DISABLE=1`.
 
 ## Models & thinking effort
 
@@ -93,7 +88,7 @@ Enter             -> select the model (+ effort picker when the model supports i
 Esc               -> cancel entirely
 ```
 
-Effort is stored in `ProviderEntry.reasoningEffort`, applies to the next session, and shows a `[low|medium|high]` badge. **Universal default = omit** (no thinking param): each model's own default is tuned by its vendor. The knob is only sent to proven families, in their native language: OpenAI reasoning (`o1`/`o3`/`o4`, `gpt-5`/`gpt-6` -> `reasoning_effort`, with levels validated per model — pro = high only); Claude <=4.5 -> budget `1024/2048/4096`; Claude >=4.6/5 -> adaptive + `output_config.effort`. **Everything else is never sent a thinking param** (DeepSeek, Gemini, Groq, Ollama, free tier, custom). If a model rejects the param (400/500), the request is retried once without it, remembered per session, and logged as `[thinking]` on stderr. The effort picker only appears for supported models; others select directly without touching the stored effort. `detectAndSave`/`auth login` preserve effort (no silent reset). Mutations are written to the scope file they came from (not the merged result) to avoid duplication/shadowing.
+Effort is stored in `ProviderEntry.reasoningEffort`, applies to the next session, and shows a `[low|medium|high]` badge. **Universal default = omit** (no thinking param): each model's own default is tuned by its vendor. The knob is only sent to proven families, in their native language: OpenAI reasoning (`o1`/`o3`/`o4`, `gpt-5`/`gpt-6` -> `reasoning_effort`, with levels validated per model — pro = high only); Claude <=4.5 -> budget `1024/2048/4096`; Claude >=4.6/5 -> adaptive + `output_config.effort`. **Everything else is never sent a thinking param** (DeepSeek, Gemini, Groq, Ollama, free tier, custom). If a model rejects the param (400/500), the request is retried once without it, remembered per session, and logged as `[thinking]` on stderr. The effort picker only appears for supported models; others select directly without touching the stored effort. `detectAndSave` preserves effort (no silent reset). Mutations are written to the scope file they came from (not the merged result) to avoid duplication/shadowing.
 
 One-off model override:
 
@@ -132,16 +127,15 @@ Merged with **local taking priority**. Mutations (add/update provider, MCP, LSP)
 
 **Why local config is ignored by default:** `.minicode/config.json` is often committed; a repo you clone could register MCP servers or hijack the prompt through config. Trust it only in a workspace you own.
 
-## OAuth tokens are not in config
+## Credentials never live in local config
 
-OAuth credentials live in `~/.minicode/auth.json` (chmod 600) — separate from config because local config is prone to being committed while secret tokens are short-lived. An OAuth provider stores `apiKey: ""` in config and fetches the token at runtime.
+Providers take the API key directly in global config or a `keystore:<name>` reference. Local config (inside a repo) never stores a raw secret: the key goes to the OS keystore and only a `local-keystore:<token>` reference is written.
 
 ## Data locations
 
 | Path | Contents |
 |---|---|
 | `~/.minicode/config.json` | Global config |
-| `~/.minicode/auth.json` | OAuth tokens (chmod 600) |
 | `.minicode/config.json` | Local config (ignored by default) |
 | `.minicode/sessions.db` or `~/.minicode/sessions.db` | Sessions SQLite (WAL, capped + busy-retry); the location is chosen by `resolveDbPath` based on the presence of the workspace `.minicode/` |
 | `.minicode/vector.db` or `~/.minicode/vector.db` | Hybrid vector memory index; uses the same database-location rule as sessions |

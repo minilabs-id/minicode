@@ -170,11 +170,6 @@ export const EXECUTION_PATHS: Readonly<Record<string, RegisteredPath>> = {
     entry: "stream (fetch)",
     note: "Adapter provider OpenAI Responses.",
   },
-  "src/providers/oauth.ts": {
-    cls: "external-integration",
-    entry: "getValidAccessToken (fetch)",
-    note: "Refresh token; retry transport, bukan eksekusi ulang.",
-  },
   "src/providers/detect.ts": {
     cls: "external-integration",
     entry: "detectModels (fetch)",
@@ -356,10 +351,15 @@ function trackedFiles(): string[] {
     timeout: 30_000,
   })
   if (r.status !== 0) return []
-  return r.stdout
-    .split("\n")
-    .map((s) => s.trim())
-    .filter((s) => s.endsWith(".ts"))
+  return (
+    r.stdout
+      .split("\n")
+      .map((s) => s.trim())
+      .filter((s) => s.endsWith(".ts"))
+      // Berkas yang sudah dihapus dari working tree tetapi masih tercatat di index
+      // (perubahan belum di-commit) tidak bisa dipindai — lewati, bukan crash.
+      .filter((s) => existsSync(join(repoRoot, s)))
+  )
 }
 
 // ── T0: discovery generik mencakup berkas top-level (anti regresi glob F1a) ──

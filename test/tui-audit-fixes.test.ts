@@ -81,9 +81,15 @@ describe("TUI-002: Home/End jump + Shift+PgUp/PgDn half-page", () => {
     await tty!.send(KEY.home)
     const top = tty!.screen().join("\n")
     expect(top).toContain("baris-0")
-    // End = kembali ke ekor.
+    // End = kembali ke ekor. Periksa layar SAAT INI, bukan buffer output
+    // kumulatif (buffer sudah memuat baris-29 dari sebelum Home sehingga
+    // waitForOutput lama bisa lolos palsu tanpa lompatan).
     await tty!.send(KEY.end, 60)
-    await tty!.waitForOutput((o) => o.includes("baris-29"))
+    const endDeadline = Date.now() + 2_000
+    while (Date.now() < endDeadline && !tty!.screen().join("\n").includes("baris-29")) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    expect(tty!.screen().join("\n")).toContain("baris-29")
     await tty!.send(KEY.ctrlD)
     await runP
   })

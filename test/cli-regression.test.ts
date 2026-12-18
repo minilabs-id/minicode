@@ -131,7 +131,7 @@ describe("B3 — permission mode bisa diubah saat runtime", () => {
     expect(ctl!.getMode()).toBe("plan")
   })
 
-  test("workspace roots runtime grant reaches live file permission checks and revoke clears it", async () => {
+  test("workspace roots runtime grant reaches live file permission checks and explicit revoke clears it", async () => {
     const primary = await mkdtemp(join(tmpdir(), "mc-root-live-primary-"))
     const extra = await mkdtemp(join(tmpdir(), "mc-root-live-extra-"))
     let ctl: PermissionControl | undefined
@@ -191,7 +191,10 @@ describe("B3 — permission mode bisa diubah saat runtime", () => {
       expect(executionResults[0]).toMatchObject({ content: expect.stringContaining("wrote") })
       expect(await readFile(join(extra, "ok.txt"), "utf8")).toBe("ok")
       expect(await ctl!.getMode()).toBe("unrestricted")
+      // AUTO modern juga full-access: root runtime dipertahankan sampai dicabut eksplisit.
       ctl!.setMode("auto")
+      expect(ctl!.getWorkspaceRoots!()).toHaveLength(1)
+      await ctl!.setWorkspaceRoots!([])
       expect(ctl!.getWorkspaceRoots!()).toHaveLength(0)
     } finally {
       await rmRetry(primary)
@@ -199,7 +202,7 @@ describe("B3 — permission mode bisa diubah saat runtime", () => {
     }
   })
 
-  test("workspace roots runtime grant requires unrestricted EXECUTE and revoke wins validation race", async () => {
+  test("workspace roots runtime grant requires full-access EXECUTE and revoke wins validation race", async () => {
     const primary = await mkdtemp(join(tmpdir(), "mc-root-primary-"))
     const extra = await mkdtemp(join(tmpdir(), "mc-root-extra-"))
     let ctl: PermissionControl | undefined
@@ -209,7 +212,7 @@ describe("B3 — permission mode bisa diubah saat runtime", () => {
         provider: fakeProvider,
         tools: [],
         cwd: primary,
-        permissionMode: "auto",
+        permissionMode: "plan",
         onPermissions: (control) => {
           ctl = control
         },
@@ -217,16 +220,17 @@ describe("B3 — permission mode bisa diubah saat runtime", () => {
           setWorkMode = control.setWorkMode
         },
       })
+      // Profil legacy non-full-access ditolak.
       await expect(ctl!.setWorkspaceRoots!([{ id: "extra", path: extra }])).rejects.toThrow(
-        "require unrestricted",
+        /require full-access/,
       )
-      ctl!.setMode("unrestricted")
+      ctl!.setMode("auto")
       setWorkMode!("EXECUTE")
       await ctl!.setWorkspaceRoots!([{ id: "extra", path: extra }])
       expect(ctl!.getWorkspaceRoots!()).toHaveLength(1)
 
       const late = ctl!.setWorkspaceRoots!([{ id: "extra", path: extra }])
-      ctl!.setMode("auto")
+      ctl!.setMode("readonly")
       await expect(late).rejects.toThrow("mode changed")
       expect(ctl!.getWorkspaceRoots!()).toHaveLength(0)
     } finally {

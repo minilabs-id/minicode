@@ -246,33 +246,44 @@ test("05 anthropic maps retry-after cap", async () => {
 })
 
 // ── 06 Policy ────────────────────────────────────────────────────────────────
-test("06 permission: traversal + sensitive + variable home", async () => {
-  const h = createPermissionHandler({ mode: "auto", root: process.cwd() })
+test("06 permission: traversal elevated di ASK/AUTO; sensitif + hard-deny tetap ditolak", async () => {
+  const auto = createPermissionHandler({ mode: "auto", root: process.cwd() })
+  const askHeadless = createPermissionHandler({ mode: "ask", root: process.cwd() })
+  const strict = createPermissionHandler({ mode: "allowlist", root: process.cwd() })
+  // Path luar workspace elevated: AUTO allow, ASK headless deny.
   expect(
-    await h.check(
+    await auto.check(
+      { id: "1", name: "read_file", args: { path: "a/../../etc/passwd" } } as any,
+      {} as any,
+    ),
+  ).toBe("allow")
+  expect(
+    await askHeadless.check(
       { id: "1", name: "read_file", args: { path: "a/../../etc/passwd" } } as any,
       {} as any,
     ),
   ).toBe("deny")
+  // Sensitif tetap hard-deny di semua mode.
   expect(
-    await h.check(
+    await auto.check(
       { id: "1", name: "write_file", args: { path: ".env.prod", content: "x" } } as any,
       {} as any,
     ),
   ).toBe("deny")
   expect(
+    await auto.check({ id: "1", name: "bash", args: { cmd: "cat .env" } } as any, {} as any),
+  ).toBe("deny")
+  // Perintah destruktif tetap ditolak bash-guard di profil ketat (allowlist).
+  for (const cmd of [
     // biome-ignore lint/suspicious/noTemplateCurlyInString: perintah serangan yang diuji guard, bukan template
-    await h.check({ id: "1", name: "bash", args: { cmd: "rm -rf ${HOME}/x" } } as any, {} as any),
-  ).toBe("deny")
-  expect(
-    await h.check(
-      { id: "1", name: "bash", args: { cmd: "truncate -s 0 /dev/sda" } } as any,
-      {} as any,
-    ),
-  ).toBe("deny")
-  expect(
-    await h.check({ id: "1", name: "bash", args: { cmd: "mv x /etc/x" } } as any, {} as any),
-  ).toBe("deny")
+    "rm -rf ${HOME}/x",
+    "truncate -s 0 /dev/sda",
+    "mv x /etc/x",
+  ]) {
+    expect(await strict.check({ id: "1", name: "bash", args: { cmd } } as any, {} as any)).toBe(
+      "deny",
+    )
+  }
 })
 
 // ── 07 Context / Compaction ──────────────────────────────────────────────────
@@ -653,7 +664,10 @@ test("23 event on() detach works", () => {
 
 // ── 24 Security ──────────────────────────────────────────────────────────────
 test("24 security denylist bypass variants", async () => {
-  const h = createPermissionHandler({ mode: "auto" })
+  // Profil ketat (allowlist) menegakkan seluruh deny-list bash-guard.
+  const h = createPermissionHandler({ mode: "allowlist" })
+  // AUTO modern hanya hard-deny subset sensitif/rahasia/environment.
+  const auto = createPermissionHandler({ mode: "auto" })
   const denied = [
     "rm -rf /",
     "rm -rf /*",
@@ -687,6 +701,12 @@ test("24 security denylist bypass variants", async () => {
       `should deny: ${cmd}`,
     ).toBe("deny")
   }
+  for (const cmd of ["cat .env", "grep -r sk- .env", "printenv"]) {
+    expect(
+      await auto.check({ id: "1", name: "bash", args: { cmd } } as any, {} as any),
+      `hard-deny AUTO: ${cmd}`,
+    ).toBe("deny")
+  }
   // allow-controls: legitimate commands must NOT be denied
   const allowed = [
     "echo hi && ls",
@@ -697,7 +717,7 @@ test("24 security denylist bypass variants", async () => {
   ]
   for (const cmd of allowed) {
     expect(
-      await h.check({ id: "1", name: "bash", args: { cmd } } as any, {} as any),
+      await auto.check({ id: "1", name: "bash", args: { cmd } } as any, {} as any),
       `should allow: ${cmd}`,
     ).toBe("allow")
   }

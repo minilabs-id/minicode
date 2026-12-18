@@ -12,6 +12,7 @@ import {
   paintPermissionMode,
   paintWorkMode,
   renderFooter,
+  renderFooterWithRegions,
   shortenPath,
   shortModel,
 } from "../src/ui/footer.ts"
@@ -226,16 +227,18 @@ describe("footer render", () => {
     expect(stripAnsi(plain!)).toContain("●")
   })
 
-  test("unrestricted: hanya titik terbuka (○ merah) tanpa label permission", () => {
+  test("unrestricted: label merah + titik terbuka (○) — status tetap terbaca tanpa warna", () => {
     tty = installFakeTty({ columns: 80 })
     // Titik jadi ○ (terbuka) merah saat unrestricted aktif.
     expect(stripAnsi(paintBashStrict(false, true))).toBe("○")
     expect(stripAnsi(paintBashStrict(true, true))).toBe("○")
     expect(paintBashStrict(true, true)).toContain(c.red("○"))
-    // Label permission disembunyikan (cukup titik terbuka).
-    expect(paintPermissionMode("unrestricted")).toBe("")
+    // Label permission TIDAK lagi disembunyikan: status keamanan harus terbaca
+    // walau warna/glif hilang (NO_COLOR). Label default merah.
+    expect(stripAnsi(paintPermissionMode("unrestricted"))).toBe("Unrestricted")
+    expect(paintPermissionMode("unrestricted")).toContain(c.red("Unrestricted"))
     const [line] = renderFooter({ mode: "unrestricted", model: "m1", cwd: "cwd" }, 80)
-    expect(stripAnsi(line!)).not.toContain("Unrestricted")
+    expect(stripAnsi(line!)).toContain("Unrestricted")
     expect(stripAnsi(line!)).toContain("○")
   })
 
@@ -498,5 +501,42 @@ describe("footer render", () => {
       if (prevMinicodeColor === undefined) delete process.env.MINICODE_COLOR
       else process.env.MINICODE_COLOR = prevMinicodeColor
     }
+  })
+
+  test("region WorkMode menunjuk label yang tampil di semua gaya kompaksi", () => {
+    for (const [cols, labels] of [
+      [90, ["Discuss"]],
+      [46, ["Discuss", "Disc"]],
+      [26, ["Disc", "Di"]],
+      [16, ["Di"]],
+    ] as const) {
+      tty = installFakeTty({ columns: cols })
+      const { line, workMode } = renderFooterWithRegions(
+        { mode: "auto", workMode: "DISCUSS", model: "m1", cwd: "cwd", context: "1k" },
+        cols,
+      )
+      expect(workMode).not.toBeNull()
+      const plain = stripAnsi(line)
+      const hit = plain.slice(workMode!.start, workMode!.start + workMode!.width).trimEnd()
+      expect((labels as readonly string[]).includes(hit)).toBe(true)
+      // Region selalu mulai tepat di label WorkMode yang terlihat.
+      expect(plain.indexOf(hit)).toBe(workMode!.start)
+    }
+  })
+
+  test("region WorkMode: cache menyajikan offset sama dan objek tidak bocor", () => {
+    tty = installFakeTty({ columns: 90 })
+    const status = { mode: "auto", workMode: "DISCUSS", model: "m1", cwd: "cwd", context: "1k" }
+    const a = renderFooterWithRegions(status, 90)
+    const b = renderFooterWithRegions(status, 90)
+    expect(b.line).toBe(a.line)
+    expect(b.workMode).toEqual(a.workMode)
+    const expected = { ...a.workMode! }
+    a.workMode!.start = 999
+    b.workMode!.start = 888
+    const c = renderFooterWithRegions(status, 90)
+    expect(c.workMode).toEqual(expected)
+    // renderFooter tetap mengembalikan array baru tanpa region.
+    expect(renderFooter(status, 90)).toEqual([c.line])
   })
 })

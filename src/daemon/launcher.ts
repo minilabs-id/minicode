@@ -421,7 +421,11 @@ export async function ensureDaemonRunning(
       "start",
       "--cwd",
       cwd,
-      ...(idleTimeoutMs > 0 ? ["--idle-timeout-ms", String(idleTimeoutMs)] : []),
+      // Selalu dikirim eksplisit (termasuk "0" = never auto-exit): tanpa flag,
+      // daemon memakai default internal (30 menit) dan tetap mati sendiri —
+      // daemon yang di-spawn Desktop harus tetap hidup pasca app ditutup.
+      "--idle-timeout-ms",
+      String(idleTimeoutMs),
       ...(opts.extraDaemonArgs ?? []),
     ]
 

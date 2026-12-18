@@ -18,11 +18,10 @@ Semua cara menjalankan Minicode: interaktif, sekali jalan, pipe, dan otomasi CI 
 | `minicode config mcp add <id> --command <cmd> --args "<a1,a2>"` | Daftarkan MCP server stdio |
 | `minicode config mcp add <id> --url <https://…>` | Daftarkan MCP server HTTP |
 | `minicode config lsp add <ext> --command <cmd> --args "<a1,a2>"` | Daftarkan LSP server |
-| `minicode auth login [provider]` | Login OAuth device-code |
-| `minicode auth status\|logout\|list` | Kelola kredensial OAuth |
 | `minicode pricing status\|sync\|show <model>\|clear` | Tabel harga estimasi biaya |
 | `minicode skills list` | Daftar skill terpasang |
 | `minicode sessions list` | Riwayat sesi |
+| `minicode sessions rename <id> <nama>` | Ganti nama sesi (nama yang dilihat sidebar & model) |
 | `minicode memory status [--json]` | Statistik vector RAG (rows, size, hit-rate) |
 | `minicode memory reconcile [--json] [--cwd PATH]` | Samakan `vector.db` ↔ `.minicode/MEMORY.md` (adopsi entri vector-only, tambah baris file-only, bersihkan baris superseded; hierarki `MEMORY.md` root/`CLAUDE.md` tak disentuh) |
 | `minicode doctor [--json]` | Diagnosis lokal |
@@ -44,19 +43,20 @@ Subcommand di-route di `cli/router.ts` (`stats`, `sessions`, `mcp`, `config`, `s
 | `--budget <usd>` | Batas biaya sesi; warn 80%, exit/break bila lewat; cost tak dikenal + pemakaian = over (fail-closed default) |
 | `--budget-strict` | Penegasan eksplisit fail-closed di atas (back-compat) |
 | `--tool-scope <s>` | `full` (default) \| `explore` = subset read-only 17 tool |
-| `--allowlist` | Bash hanya perintah aman (tool-access policy warisan) |
-| `--ask` | Minta persetujuan untuk pemanggilan yang digate (human-supervised) |
-| `--allow-all` | Profil akses privileged (path jail + bash-guard tetap aktif) |
+| `--allowlist` | Profil akses warisan/deprecated: mengaktifkan `restrictBash`; di ASK miss allowlist menjadi elevated (prompt), di AUTO shell tidak dibatasi allowlist |
+| `--ask` | **ASK (default)**: akses dasar penuh. Aksi normal/gated langsung boleh; hanya aksi elevated (path luar/extra root, bash-guard non-hard-deny, allowlist miss, install `agent-browser`) yang meminta izin |
+| `--auto` | **AUTO**: akses penuh otonom; aksi normal/gated/elevated langsung jalan, hard-deny tetap menolak. Saling eksklusif dengan `--ask` |
+| `--allow-all` | Profil akses warisan/deprecated; tidak menambah mode pengawasan — ASK/AUTO sudah berjalan di atas akses dasar penuh. Hard-deny tetap berlaku |
 | `--model <name>` | Override model (`providerId::model` paksa provider) |
 | `--provider <id>` | Paksa provider id agnostik |
-| `--resume <id>` | Lanjutkan history yang tersimpan; setelah kompaksi, bagian lama dapat berupa ringkasan + tail. Permission tersimpan hanya dipulihkan untuk `auto`/`ask`/`readonly`/`plan`; `allow-all`/`allowlist` harus flag eksplisit |
+| `--resume <id>` | Lanjutkan history yang tersimpan; setelah kompaksi, bagian lama dapat berupa ringkasan + tail. Permission tersimpan dinormalisasi ke ASK/AUTO saat dipulihkan (profil legacy `readonly`/`plan`/`allowlist` → `ASK`, `allow-all`/`unrestricted` → `AUTO`) |
 | `--timeout <ms>` | Hard deadline per prompt (default 3600000 = 1 jam; `0` = Infinity; jalur `exec` tetap 15 menit). Sesi yang idle tidak menghabiskan deadline prompt berikutnya. |
 | `--cwd <path>` | Workspace root untuk tool file & jail |
 | `--allow-local-config` | Percayai `.minicode/config.json` + allowlist lokal (default: diabaikan) |
 | `--max-steps <n>` | Batas langkah tool (default 200; angka 600 adalah hard-cap langkah sub-agent, bukan default global) |
 | `--context-window <n>` | Ukuran jendela konteks (token) |
 | `--session <id>` | ID sesi (default random, disanitasi) |
-| `--work-mode <m>` | `DISCUSS` \| `BUILD` (default: `DISCUSS`). **Work Mode**: `DISCUSS` = investigasi & perencanaan read-only, `BUILD` = implementasi. Persetujuan hanya `AUTO`/`ASK` (default `AUTO`). Lihat [TUI](repl.md) untuk `/mode` |
+| `--work-mode <m>` | `DISCUSS` \| `BUILD` (default: `DISCUSS`). **Work Mode**: `DISCUSS` = investigasi & perencanaan read-only + jail, `BUILD` = implementasi. Persetujuan hanya `AUTO`/`ASK` (default `ASK`): keduanya berakses dasar penuh; `ASK` minta izin hanya untuk aksi elevated, `AUTO` otonom lewat `--auto`; hard-deny (sensitif/hooks/state kritis/`code_run` tanpa sandbox) tetap. Lihat [TUI](repl.md) untuk `/mode` |
 | `--enable-scheduler` | Opt-in scheduler otonom (default **off**). Tanpa flag ini, scheduler tidak dibangun sama sekali dan `/scheduler` menjawab "not enabled". Eksekusi manual saja lewat `/scheduler run` — tidak ada timer; turn otonom bersifat read-only. Lihat `/scheduler status` dan `/scheduler stop` |
 | `--runtime <mode>` | `off` (default) \| `constructed` \| `owned`. Arsitektur eksekusi: `off` = perilaku sekarang, tak berubah; `constructed` = runtime + jurnal durable dibangun, turn masih jalan jalur lama; `owned` = setiap turn di-admit lewat runtime (kernel + jurnal durable) dan admission yang ditolak menjalankan tak apa pun. Nilai tak dikenal = `off` |
 
@@ -76,11 +76,11 @@ Di TUI, **Tab** meng-toggle Work Mode (`Discuss` ↔ `Build`) dan **Shift+Tab** 
 
 | Tujuan | Pakai |
 |---|---|
-| Memahami repo / menyusun rencana tanpa perubahan | Default (`DISCUSS` + `AUTO`) — investigasi & perencanaan read-only |
-| Meminta perubahan | `--work-mode BUILD` (`AUTO` default untuk persetujuan) — tool tulis/eksekusi tetap tunduk pada policy |
-| Repo asing / perintah belum dipahami | `--ask` (atau `--work-mode BUILD --ask` untuk eksekusi berpersetujuan); jawab `always` hanya untuk pasangan tool+args yang sudah dinilai |
-| CI tanpa manusia | `exec --json` + `--budget`/`--max-steps`; `AUTO` menolak `ask_user` deterministik |
-| Otonom penuh di mesin sendiri | `--work-mode BUILD` + `AUTO`; isolasi tambahan `--sandbox docker` (atau OS) + `--budget` |
+| Memahami repo / menyusun rencana tanpa perubahan | Default (`DISCUSS` + `ASK`) — investigasi & perencanaan read-only |
+| Meminta perubahan | `--work-mode BUILD` (default `ASK`) — aksi normal/gated langsung boleh; aksi elevated meminta izin; tambahkan `--auto` untuk otonom penuh; hard-deny tetap berlaku |
+| Repo asing / perintah belum dipahami | `--work-mode BUILD` (default `ASK`) atau `--ask`: aksi normal/gated langsung boleh; hanya aksi elevated (path luar, extra root, bash-guard/allowlist, install browser) yang meminta izin; jawab `always` hanya untuk aksi/path/args yang sudah dinilai |
+| CI tanpa manusia | `exec --json` + `--budget`/`--max-steps`; dengan `--auto` tidak ada prompt yang menggantung (default `ASK` menolak elevasi headless), `ask_user` headless ditolak, MCP tak-terkonfigurasi deny |
+| Otonom penuh di mesin sendiri | `--work-mode BUILD --auto`; isolasi tambahan `--sandbox docker` (atau OS) + `--budget`; hard-deny sensitif/hooks/state kritis tetap |
 | Model mahal tak terkendali | `--budget 0.50` + `--budget-strict` + `pricing sync` |
 
 Detail alasan tiap mode di [Memilih Mode](choosing-mode.md).

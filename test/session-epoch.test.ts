@@ -568,18 +568,16 @@ test("P4-M12: mid-turn budget abort terklasifikasi budget_exceeded di live turn"
 
 // P4-E09 — successful host execution menghasilkan durable run COMPLETED.
 //
-// Desain run host (setup.ts:760-778): satu invokasi = satu Run; penandaan
-// terminal DITUNDA — markPreviousRunTerminal di awal turn berikut (:1747)
-// atau di close() (:2372-2386) — lalu completeRun. Tanpa test ini, regresi
-// pada cabang completed (salah klasifikasi outcome, penandaan terlewat)
-// akan diam: turn resolve "sukses" sementara baris Run tertinggal RUNNING
-// dan dikubur INTERRUPTED saat resume (sukses dilaporkan sebagai interupsi).
-// Cermin jalur-gagal sudah dibuktikan run-foundation.test.ts:407 (FAILED
-// saat close); DB-level completeRun (:174/:190) tak menyentuh host.
-// Dua turn + close di sini membuktikan KEDUA jalur host (next-turn dan
-// close) lewat runPromptWithVerify/close produksi, diamati dari tabel
-// runs durable (readonly) — bukan return value semata.
-test("P4-E09: turn sukses menutup run COMPLETED di kedua jalur host", async () => {
+// Desain run host (setup.ts): satu invokasi = satu Run; penandaan terminal
+// dilakukan tepat setelah persistCurrent sukses (setelah seluruh langkah
+// persist durable selesai) — persist tetap mendahului penandaan. Turn
+// berikutnya/close hanya jaring pengaman. Sebelum perbaikan Live hantu, baris
+// Run baru ditutup di awal turn berikut (:1747) atau close, sehingga selama
+// sesi idle baris `runs` tetap RUNNING dan pembaca DB mengira sesi masih kerja.
+// Dua turn + close di sini membuktikan KEDUA jalur host lewat
+// runPromptWithVerify/persistCurrent/close produksi, diamati dari tabel runs
+// durable (readonly) — bukan return value semata.
+test("P4-E09: turn sukses menutup run COMPLETED tepat setelah persist", async () => {
   const cwd = ws()
   const sid = "p04e09"
   await saveSession(
@@ -603,30 +601,31 @@ test("P4-E09: turn sukses menutup run COMPLETED di kedua jalur host", async () =
     // Nol baris Run sebelum turn pertama: seed hanya menulis messages,
     // sehingga baris Run di bawah murni buatan host (anti-false-positive).
     expect(runRows(cwd, sid)).toHaveLength(0)
-    // Turn 1 sukses: tepat satu Run, masih RUNNING (penandaan ditunda
-    // by design — menandai eager di sini justru regresi yang wajib gagal).
+    // Turn 1 sukses: tepat satu Run, langsung COMPLETED setelah persist
+    // (bukan RUNNING tertunda — baris RUNNING saat idle adalah regresi Live
+    // hantu yang wajib gagal).
     await cli.runPromptWithVerify("D")
     await persist()
     expect(provider.requestCount()).toBe(1)
     let runs = runRows(cwd, sid)
     expect(runs).toHaveLength(1)
-    expect(runs[0]!.status).toBe("RUNNING")
-    expect(runs[0]!.ended_at).toBeNull()
-    // Turn 2 sukses: R1 ditutup COMPLETED oleh markPreviousRunTerminal
-    // (cabang completed :775), R2 dibuka RUNNING.
+    expect(runs[0]!.status).toBe("COMPLETED")
+    expect(typeof runs[0]!.ended_at).toBe("number")
+    expect(cli.runState().status).toBe("COMPLETED")
+    // Turn 2 sukses: R1 tetap COMPLETED, R2 dibuat lalu ditutup COMPLETED
+    // setelah persist.
     await cli.runPromptWithVerify("F")
     await persist()
     expect(provider.requestCount()).toBe(2)
     runs = runRows(cwd, sid)
     expect(runs).toHaveLength(2)
     expect(runs[0]!.status).toBe("COMPLETED")
-    expect(typeof runs[0]!.ended_at).toBe("number")
-    expect(runs[1]!.status).toBe("RUNNING")
-    expect(runs[1]!.ended_at).toBeNull()
+    expect(runs[1]!.status).toBe("COMPLETED")
+    expect(typeof runs[1]!.ended_at).toBe("number")
     expect(runs[0]!.run_id).not.toBe(runs[1]!.run_id)
     // Kanonik memuat kedua turn yang sukses.
     expect(messageContents(cwd, sid)).toEqual(["A", "B", "D", "C", "F", "E"])
-    // Close: R2 ditutup COMPLETED (jalur close :2378); R1 tak tersentuh.
+    // Close idempoten: R1/R2 tetap COMPLETED (tak ada run RUNNING tersisa).
     await cli.close()
     runs = runRows(cwd, sid)
     expect(runs).toHaveLength(2)

@@ -239,7 +239,11 @@ describe("Fase 1 & 2 regressions: context projection, budget, calibration, compa
     const { home, ws } = await makeTempEnv("perm-global")
     const repoRoot = join(import.meta.dir, "..")
     const permMod = JSON.stringify(join(repoRoot, "src", "policy", "permission.ts"))
+    // Elevated (path luar workspace) memicu approval di ASK; jawaban always
+    // disimpan ke allowlist global karena allowLocalConfig=false.
+    const outside = `${ws}.out.txt`
     const script = `
+      Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true })
       const { createPermissionHandler } = await import(${permMod})
       const h = createPermissionHandler({
         mode: "ask",
@@ -248,7 +252,7 @@ describe("Fase 1 & 2 regressions: context projection, budget, calibration, compa
         ask: async () => "always",
       })
       const res = await h.check(
-        { id: "c1", name: "write_file", args: { path: "a.txt", content: "x" } },
+        { id: "c1", name: "write_file", args: { path: ${JSON.stringify(outside)}, content: "x" } },
         { signal: new AbortController().signal },
       )
       console.log(res)

@@ -72,13 +72,6 @@ minicode
 
 Bila belum ada provider, wizard setup muncul. Isi berurutan: pilih gateway → tempel API key (ter-masking) → auto-detect models. Wizard memakai picker (panah + filter), bukan `readline` nomor — mengetik di luar rentang tidak lagi diam-diam memilih `[0]`.
 
-Alternatif tanpa API key:
-
-```bash
-minicode auth login          # device-code: kode singkat + URL, setujui di browser
-minicode auth status         # lihat kredensial + kapan kedaluwarsa
-```
-
 ## 2. Prompt pertama (2 menit)
 
 ```bash
@@ -110,7 +103,7 @@ Sebelum agen jalan, baseline diuji dulu. Bila baseline sudah merah, catatan Heal
 ## Contoh pola harian
 
 ```bash
-minicode --ask "deploy script"          # human-in-loop confirmation card
+minicode --ask "deploy script"          # ASK (default): aksi normal langsung jalan; aksi elevated minta izin
 minicode --sandbox docker "task"        # bash di container ephemeral
 minicode --budget 0.50 "task besar"     # warn 80%; pagu lewat → prompt baru ditolak + turn berjalan digugurkan
 minicode exec "prompt" --json           # headless CI: JSONL stream + summary
@@ -121,9 +114,9 @@ minicode "/review src/a.ts"             # skill slash-command
 
 | OS | Sandbox otomatis | Default permission | Catatan |
 |---|---|---|---|
-| Linux + bubblewrap | Ya, tanpa flag | `auto` | Paling terisolasi untuk `bash` |
-| macOS + seatbelt | Ya, tanpa flag | `auto` | Sama, via seatbelt |
-| Windows (semua) / tanpa bwrap-seatbelt | Tidak tersedia | `auto` (bash `restrictBash` allow-list otomatis) | Lebih baik membatasi perintah daripada label aman palsu. Pilih sendiri dengan `--allow-all` / `--ask`, matikan dengan `--sandbox none`, atau pakai `--sandbox docker` |
+| Linux + bubblewrap | Ya, tanpa flag | `ask` | Paling terisolasi untuk `bash` |
+| macOS + seatbelt | Ya, tanpa flag | `ask` | Sama, via seatbelt |
+| Windows (semua) / tanpa bwrap-seatbelt | Tidak tersedia | `ask` (bash di host dengan guard `restrictBash`; ASK minta izin saat miss, `--auto` meloloskan) | Tanpa label aman palsu: bash berjalan di host, hard-deny tetap berlaku. Default ASK sudah meminta izin aksi elevated; pakai `--auto` untuk otonom, atau `--sandbox docker` untuk isolasi |
 
 Docker **tidak** dipakai otomatis meski tersedia — menarik image tanpa diminta terlalu invasif untuk default.
 
@@ -174,7 +167,7 @@ Uninstall = `bun remove -g minicode-ai` (atau hapus clone + `bun unlink` bila me
 ## Lokasi data
 
 - Config global `~/.minicode/config.json` + lokal `.minicode/config.json` (merge, lokal menang, tulis atomik + chmod 600).
-- Token OAuth di `~/.minicode/auth.json` (chmod 600) — **bukan** di `config.json`, karena config lokal sering ikut ter-commit.
+- API key di keystore OS atau config global — **bukan** di `config.json` lokal, karena config lokal sering ikut ter-commit.
 - Sessions `.minicode/sessions.db` (WAL), vector memory `vector.db`, repo-map `.minicode/repomap.json`, traces `.minicode/traces.jsonl`, checkpoint `.minicode/checkpoints/`, trash `.minicode/.trash/`.
 - Override home untuk DB dengan `MINICODE_HOME` (berguna agar test hermetic di POSIX).
 

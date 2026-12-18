@@ -39,12 +39,11 @@ bun run dev
 ```bash
 minicode                         # interactive TUI
 minicode "review this change"   # one-shot task
-minicode auth login              # authenticate with a supported provider
 minicode providers               # inspect configured providers
 minicode exec "task" --json      # machine-readable event stream
 ```
 
-WorkMode controls how the agent works (`DISCUSS` or `BUILD`); permission settings and tool access policy control which actions require approval or are available. Read [Choosing a mode](docs/choosing-mode.md) before granting write or execution access. `--sandbox docker` requests an isolated container for shell execution; the [security guide](docs/security.md) explains the remaining boundaries.
+WorkMode controls how the agent works (`DISCUSS` is read-only + jailed; `BUILD` is full implementation). PermissionMode is `ASK` (default) or `AUTO` (opt-in via `--auto`): both run on a full-access base, and `ASK` only asks approval for elevated actions (outside paths, extra roots, non-hard-deny bash-guard/allowlist, browser install). Sensitive files, hooks/critical state, and unsandboxed `code_run` stay hard-denied in both. Read [Choosing a mode](docs/choosing-mode.md) before granting write or execution access. `--sandbox docker` requests an isolated container for shell execution; the [security guide](docs/security.md) explains the remaining boundaries.
 
 ## Documentation
 

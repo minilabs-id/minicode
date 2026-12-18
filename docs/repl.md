@@ -27,14 +27,16 @@ bahasa user (`/lang`).
 | `/provider [sync]` | Kelola provider: popup — tambah (`a`, langsung form Base URL/API key/cakupan), hapus (`d`, menyebut jumlah model yang ikut hilang), ubah (`e`). `sync` = segarkan daftar model semua provider (hanya bilang restart bila benar ada model baru) |
 | `/model [cari]` | Popup semua `provider::model` (argumen = filter awal; di dalam ketik langsung cari live, Ctrl+U clear, Esc keluar filter). Del = hapus (konfirmasi). Enter = pilih + atur thinking effort (`default/low/medium/high`, tersimpan di provider, berlaku sesi berikutnya; Esc = batal total). Effort non-default tampil badge `[low|medium|high]` |
 | `/context [nilai]` | Tabel jendela konteks efektif tiap model + asal angkanya (`manual`/`endpoint`/`katalog`/`models.dev`/`flag`/`default aman`). Dengan argumen: setel untuk model aktif (`128k`, `1m`, `1024x1024`, `auto`) — langsung berlaku turn berikutnya. Detail di [Konfigurasi](config.md) |
-| `/undo [n\|list]` | Undo percakapan **dan** berkas sampai sebelum turn `n` (tanpa argumen: picker terbaru-dulu; `last`: turn terakhir). Sesi lama tetap utuh; prompt target dibuka sebagai draft di sesi cabang. `list` menampilkan nomor turn. Di DISCUSS, undo yang menyentuh berkas ditolak; undo percakapan-saja tetap boleh |
-| `/redo` | Kembali ke sesi asal setelah `/undo` dan pulihkan workspace ke keadaan sebelum undo; ditolak bila sudah ada turn baru di cabang |
-| `/sessions [id\|history\|branches]` | Tanpa argumen = popup picker resume; `<id>` = langsung resume; `history` = 20 riwayat prompt; `branches` = daftar cabang undo |
+| `/undo [n\|list]` | Undo percakapan **dan** berkas sampai sebelum turn `n` (tanpa argumen: picker terbaru-dulu; `last`: turn terakhir). Sesi lama tetap utuh tetapi diarsipkan otomatis sehingga tak tampil ganda; cabang mewarisi judul sumber dan prompt target dibuka sebagai draft di sesi cabang. `list` menampilkan nomor turn. Di DISCUSS, undo yang menyentuh berkas ditolak; undo percakapan-saja tetap boleh. Bila turn target sudah dipadatkan/dipangkas, cabang direkonstruksi dari prefix tersimpan dan UI menampilkan peringatan |
+| `/redo` | Kembali ke sesi asal sebagai sesi aktif setelah `/undo` (cabang diarsipkan) dan pulihkan workspace ke keadaan sebelum undo; ditolak bila sudah ada turn baru di cabang |
+| `/sessions [id\|history\|branches\|archived\|all]` | Tanpa argumen = popup picker resume; `<id>` = langsung resume; `history` = 20 riwayat prompt; `branches` = daftar cabang undo; `archived` = hanya sesi terarsip; `all` = ikut sertakan sesi terarsip |
 | `/logs` | Tampilkan log error runtime & turn sesi aktif dalam popup |
+| `/mcp` | Status koneksi server MCP yang dikonfigurasi (terhubung + jumlah tool, gagal + alasan, atau belum terhubung) — penjelasan bila tool MCP tidak muncul |
 | `/status` | Runtime + pemakaian & biaya **kumulatif sesi** |
-| `/mode [discuss\|build\|auto\|ask]` | Tanpa argumen = popup dua sumbu: WorkMode (`discuss`/`build`) + PermissionMode (`auto`/`ask`). WorkMode membatasi cara agent bekerja: `DISCUSS` investigasi/perencanaan read-only (+ artefak rencana), `BUILD` tidak menambah ceiling (identitas internal `EXECUTE`). Nilai invalid ditolak dan mode aktif tidak berubah. Tab/Shift+Tab tetap pintasan cepat. |
+| `/mode [discuss\|build\|auto\|ask]` | Tanpa argumen = popup dua sumbu: WorkMode (`discuss`/`build`) + PermissionMode (`ask` default / `auto`). WorkMode membatasi cara agent bekerja: `DISCUSS` investigasi/perencanaan read-only + jail, `BUILD` tidak menambah ceiling (identitas internal `EXECUTE`). PermissionMode `ASK` (default) / `AUTO` berjalan di atas akses dasar penuh: `ASK` minta izin hanya untuk aksi elevated (path luar/extra root, bash-guard/allowlist, install browser); `AUTO` otonom; hard-deny sensitif/hooks/state kritis/`code_run` tanpa sandbox tetap. Nilai invalid ditolak dan mode aktif tidak berubah. Tab/Shift+Tab tetap pintasan cepat. |
 | `/lang [en|id]` | Bahasa UI; tanpa argumen = tampilkan aktif |
 | `/init` | Buat `AGENTS.md` proyek ini |
+| `/shell` | Buka shell interaktif (handoff PTY); kembali ke TUI saat keluar. Butuh TTY interaktif (non-TTY ditolak) |
 | `/copy [n]` | Salin `n` turn terakhir (default `1`, maksimal `10`) via OSC 52 — yang tersalin adalah **yang benar-benar dirender** di transkrip: narasi asisten + rekap/laporan, bukan output tool mentah; gema prompt, baris ledger, diagnostic, dan error tak ikut |
 | `/clear` | Kosongkan transkrip (viewport kembali kosong) |
 | `/view [thinking]` | Hanya menerima `thinking`: tanpa argumen = picker satu aksi (`thinking`), `thinking` = tampil/sembunyikan baris `+ thinking` di chat. Aksi lama `compact`/`minimize`/`fold`/`expand` DITOLAK — reasoning penuh tetap di jurnal, bukan panel samping |
@@ -44,7 +46,7 @@ bahasa user (`/lang`).
 
 Alias (jalan, tidak diiklankan di `/help`): `/models` → `/model`, `/providers` → `/provider`, `/usage` & `/cost` → `/status`, `/resume [id]` → `/sessions [id]`, `/quit`. Nama lama `/sync`, `/work-mode`, `/history`, `/compact`, `/thinking`, `/expand`, `/minimize`, dan `/fold` sudah pensiun (tidak ada alias) — `/help` dan pesan did-you-mean menuntun ke penggantinya.
 
-Perintah tersembunyi (sengaja tak tampil di `/help`/dropdown, per-sesi): `/unrestric` mengaktifkan `UNRESTRICTED + EXECUTE`. Shell dipercaya penuh di host dan melewati bash-guard/allowlist; tool file/search/Git dapat memakai path absolut atau relatif `..` untuk mengakses repo/folder lain tanpa grant tambahan. Tool file tetap menolak file sensitif (`.env`/`auth.json`/kredensial daemon) dan `.minicode/hooks/**`; `code_run` tetap membutuhkan backend sandbox. Root tambahan (maksimal 4) opsional sebagai alias. Gerbang = kepercayaan operator; footer menampilkan `○` merah. Detail di [Policy & Sandbox](policy-sandbox.md#unrestricted-dan-workspace-roots-tambahan).
+Perintah tersembunyi (alias kompatibilitas, sengaja tak tampil di `/help`/dropdown): `/unrestric [on|off]` kini **bukan mode khusus lagi** — akses dasar penuh sudah menjadi baseline `ASK`/`AUTO`. `on` memilih `AUTO` (elevated langsung jalan), `off` memilih `ASK` (elevated minta izin); tanpa argumen dianggap `on`. Hard-deny sensitif/hooks/state kritis/`code_run` tanpa sandbox tetap berlaku di kedua mode. Detail di [Policy & Sandbox](policy-sandbox.md#akses-penuh-askauto-dan-workspace-roots-tambahan).
 
 Did-you-mean: typo `/sessoons` → `Did you mean /sessions?` (jarak ≤ 2).
 
@@ -54,7 +56,7 @@ Did-you-mean: typo `/sessoons` → `Did you mean /sessions?` (jarak ≤ 2).
 |---|---|
 | `enter` | Kirim prompt (di picker/form: pilih/simpan; kosong = batal di picker) |
 | `tab` | Toggle WorkMode (`DISCUSS` ↔ `BUILD`) |
-| `shift+tab` | Toggle PermissionMode (`AUTO` ↔ `ASK`) |
+| `shift+tab` | Toggle PermissionMode (`ASK` default ↔ `AUTO`) |
 | `↑` / `↓` | Riwayat prompt, atau navigasi item di picker/manager/form. Di draft panjang/multi-baris: pindah antar-baris visual memakai `composerWidth()` (jendela geser, benar di terminal ≥120 kolom) lalu ke histori di baris pertama/terakhir |
 | `pgup` / `pgdn` | Gulir transkrip satu halaman; dengan `shift`: setengah halaman (di picker/manager: gulir daftar) |
 | `mouse drag` | Select teks transkrip; `Ctrl+C` menyalin selection app-level |
@@ -69,9 +71,13 @@ Did-you-mean: typo `/sessoons` → `Did you mean /sessions?` (jarak ≤ 2).
 | `ctrl+w` / `alt+backspace` | Hapus satu kata (atau token paste) sebelum kursor |
 | `ctrl+k` | Hapus dari kursor sampai akhir baris |
 | `ctrl+u` | Kosongkan baris (di filter: kosongkan query) |
+| `ctrl+z` | Batalkan perubahan draft (undo) |
+| `ctrl+y` | Tempel kembali teks terakhir yang dihapus (yank) |
+| `shift+←` / `shift+→` | Perluas seleksi teks composer |
+| `shift+home` / `shift+end` | Perluas seleksi sampai awal/akhir baris |
 | `ctrl+o` | Tanpa binding sejak v0.34 (modal detail Live dihapus bersama sidebar) |
 | `ctrl+t` | Tanpa binding (dulu toggle thinking; kini tidak ada aksi) |
-| `esc` | Tutup dropdown/picker atau batalkan seleksi aktif; dua-tahap di form/wizard; saat busy = batalkan turn (`Esc` dua kali dalam 1,5 dtk bila macet; ter-reset otomatis setelah turn selesai); saat `ctrl+r` = pulihkan draft awal |
+| `esc` | Tutup dropdown/picker atau batalkan seleksi aktif; dua-tahap di form/wizard; saat busy = batalkan turn (`Esc` dua kali dalam 1,5 dtk bila macet; ter-reset otomatis setelah turn selesai); saat `ctrl+r` = pulihkan draft awal. Draft berisi: Esc kedua dalam 1 dtk menyimpan draft ke riwayat lalu mengosongkan composer (bisa dipulihkan via Ctrl+Z); prompt kosong = tidak melakukan apa-apa |
 | `ctrl+c` | Salin selection (termasuk saat drag aktif) → bila tidak ada selection saat busy: batalkan turn → bila idle & draft berisi: bersihkan draft → bila draft kosong: tampilkan toast hint keluar (`/exit` / `Ctrl+D`) |
 | `paste` (multi-baris) | Bracketed paste aktif sejak v0.37: `?2004h` saat masuk, `?2004l` saat keluar — TUI, `askLine`/`askSecret`, dan output-window. Sequence ditulis **di luar frame** (I1: satu `write` per frame tetap utuh). CR di dalam paste dibaca sebagai newline draft, **bukan submit** — tidak ada submit bertingkat |
 | `ctrl+d` | Keluar saat baris kosong; saat busy baris-kosong = abort turn lalu keluar |

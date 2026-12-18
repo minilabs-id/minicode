@@ -1,9 +1,12 @@
 import type { UiBus } from "../contract.ts"
+import { t } from "../i18n/locale.ts"
 import { sanitizeAnsiLine } from "../render/sanitize.ts"
 import { cErr, glyphs } from "../render/theme.ts"
 import { displayWidth, truncateToWidth } from "../render/width.ts"
 import { motionReduced } from "../runtime/motion.ts"
 import { acquireTransientPaint, paintWrite, registerStatusLine } from "../runtime/statusline.ts"
+
+const thinkingLabel = (): string => t("status.thinking")
 
 // Turn status line — satu baris transient di stderr, hidup hanya pada fase
 // turn yang TIDAK memproduksi teks (berpikir / tool berjalan). Teks model
@@ -104,7 +107,7 @@ export function attachTurnStatus(
   // tapi keheningan total >250ms terasa macet — tampilkan Thinking bila belum
   // ada event kerja. Turn cepat (<250ms) tak pernah nge-flash.
   let graceTimer: ReturnType<typeof setTimeout> | undefined
-  let label = "Thinking"
+  let label = thinkingLabel()
   // Kecepatan reasoning: diukur dari frekuensi chunk reasoning yang masuk.
   // Interval animasi mengikuti — cepat bila model berpikir cepat.
   let intervalMs = 150
@@ -140,14 +143,14 @@ export function attachTurnStatus(
     // satu sumber agar tak ada dua denyut. Thinking = titik saja; tool line
     // tetap pakai spinner braille (itu progres, bukan spark).
     let elapsedText = ""
-    if (label !== "Thinking" && toolStartMs !== null) {
+    if (label !== thinkingLabel() && toolStartMs !== null) {
       const elapsed = Date.now() - toolStartMs
       if (elapsed >= 2000) {
         elapsedText = ` ${cErr.faint(`(${formatElapsed(elapsed)})`)}`
       }
     }
     const body =
-      label === "Thinking"
+      label === thinkingLabel()
         ? `${dots}`
         : `${cErr.info(glyphs.spinnerFrames[fi % glyphs.spinnerFrames.length]!)} ${label}  ${dots}${elapsedText}`
     const full = body + extra
@@ -229,7 +232,7 @@ export function attachTurnStatus(
     textOn = false
     textSeen = false
     toolStartMs = null
-    label = "Thinking"
+    label = thinkingLabel()
     intervalMs = 150
     lastReasoningMs = null
     recentDeltas.length = 0
@@ -292,7 +295,7 @@ export function attachTurnStatus(
       turnOn = true
       textOn = false
       textSeen = false
-      label = "Thinking"
+      label = thinkingLabel()
       // Sengaja tidak langsung melukis — jendela sebelum event pertama (mis.
       // catatan [router] di awal stream) dibiarkan polos agar tidak ada tulis
       // asing yang bisa tertimpa/terhapus garis ini. Grace 250ms menutup
@@ -302,7 +305,7 @@ export function attachTurnStatus(
         graceTimer = undefined
         // Hanya bila belum ada yang melukis (tool duluan menang) dan masih
         // dalam fase sunyi — jangan timpa label tool / fase teks.
-        if (!intervalId && shouldPaint() && label === "Thinking") startPaint("Thinking")
+        if (!intervalId && shouldPaint() && label === thinkingLabel()) startPaint(thinkingLabel())
       }, 250)
     }),
     bus.on("provider:text", () => {
@@ -334,7 +337,7 @@ export function attachTurnStatus(
         }
         lastReasoningMs = now
         textOn = false
-        startPaint("Thinking")
+        startPaint(thinkingLabel())
       } else if (e.kind === "error") stopPaint()
     }),
     bus.on("execution:started", (e: { execution: { call: { name: string; args?: unknown } } }) => {
@@ -348,7 +351,7 @@ export function attachTurnStatus(
       // Tool selesai: kembali ke "Thinking" selama model belum mengeluarkan teks.
       toolStartMs = null
       textSeen = false
-      if (shouldPaint()) startPaint("Thinking")
+      if (shouldPaint()) startPaint(thinkingLabel())
     }),
     bus.on("turn:completed", resetTurn),
   ]

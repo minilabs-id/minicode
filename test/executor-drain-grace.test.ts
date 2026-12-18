@@ -1,8 +1,8 @@
 // Drain grace (kunci anti-wedge paralel): bila caller pertama membatalkan
 // sementara tool mengabaikan abort, batch berikutnya menunggu drain dengan
-// grace terbatas. Bila grace habis, executor menolak dengan pesan "restart the
-// session" DAN mengunci; bila tool yang menggantung akhirnya selesai, batch
-// berikutnya boleh jalan lagi TANPA restart (reset latch).
+// grace terbatas. Bila grace habis, executor menolak dengan pesan sementara
+// ("no restart needed") DAN mengunci; bila tool yang menggantung akhirnya
+// selesai, batch berikutnya boleh jalan lagi TANPA restart (reset latch).
 // `drainGraceMs` di-inject agar jalur timeout teruji tanpa menunggu 30 detik.
 import { expect, test } from "bun:test"
 import { createEventBus, createToolRegistry } from "#minicore"
@@ -16,7 +16,7 @@ function deferred() {
   return { promise, resolve }
 }
 
-test("drain grace habis -> batch berikutnya menolak 'restart the session', pulih setelah drain", async () => {
+test("drain grace habis -> batch berikutnya menolak dengan pesan temporary, pulih setelah drain", async () => {
   const started = deferred()
   const release = deferred()
   let executions = 0

@@ -88,18 +88,23 @@ test("permission auto", async () => {
       {} as any,
     ),
   ).toBe("allow")
+  // AUTO modern: aksi elevated (bash-guard non-hard-deny, path luar) langsung
+  // boleh; hard-deny (file sensitif) tetap menolak.
   expect(
     await h.check({ id: "1", name: "bash", args: { cmd: "rm -rf /" } } as any, {} as any),
-  ).toBe("deny")
+  ).toBe("allow")
   expect(await h.check({ id: "1", name: "bash", args: { cmd: "echo hi" } } as any, {} as any)).toBe(
     "allow",
   )
+  expect(
+    await h.check({ id: "1", name: "bash", args: { cmd: "cat .env" } } as any, {} as any),
+  ).toBe("deny")
   expect(
     await h.check(
       { id: "1", name: "write_file", args: { path: "../outside.txt", content: "x" } } as any,
       {} as any,
     ),
-  ).toBe("deny")
+  ).toBe("allow")
 })
 
 test("permission readonly", async () => {

@@ -122,13 +122,12 @@ describe("allowlist: cd hanya di dalam workspace", () => {
   })
 })
 
-describe("allowlist: AUTO + restrictBash memakai aturan yang sama", () => {
-  test("pipeline lolos, perintah asing ditolak", async () => {
+describe("allowlist: AUTO + restrictBash — miss adalah elevated (AUTO meloloskan)", () => {
+  test("pipeline lolos; perintah asing diloloskan AUTO", async () => {
     const h = autoRestricted()
     expect((await decide(h, "bun test 2>&1 | tail -20")).decision).toBe("allow")
-    const denied = await decide(h, "curl http://example.com")
-    expect(denied.decision).toBe("deny")
-    expect(denied.reason).toContain("no matching pattern")
+    const missed = await decide(h, "curl http://example.com")
+    expect(missed.decision).toBe("allow")
   })
 })
 
@@ -151,13 +150,13 @@ describe("allowlist: reader inventaris/sistem (tree, du, df, date, uname)", () =
     }
   })
 
-  test("tree / dan du / tetap ditolak bash-guard (ROOT_SCAN)", async () => {
-    for (const h of [allowlistMode(), autoRestricted()]) {
-      for (const cmd of ["tree /", "du /"]) {
-        const r = await decide(h, cmd)
-        expect({ cmd, decision: r.decision }).toEqual({ cmd, decision: "deny" })
-        expect(r.reason).toContain("bash-guard: filesystem-root scan")
-      }
+  test("tree / dan du / ditolak di allowlist; AUTO modern meloloskan sebagai elevated", async () => {
+    for (const cmd of ["tree /", "du /"]) {
+      const narrow = await decide(allowlistMode(), cmd)
+      expect({ cmd, decision: narrow.decision }).toEqual({ cmd, decision: "deny" })
+      expect(narrow.reason).toContain("bash-guard: filesystem-root scan")
+      const auto = await decide(autoRestricted(), cmd)
+      expect({ cmd, decision: auto.decision }).toEqual({ cmd, decision: "allow" })
     }
   })
 })
@@ -200,23 +199,28 @@ describe("allowlist: agent-browser (keputusan owner 2026-11-23, ditinjau ulang)"
     }
   })
 
-  test("--auto-connect dicabut: deny di semua mode,termasuk celah `npx *`", async () => {
+  test("--auto-connect: ditolak di allowlist; AUTO modern elevated (allow)", async () => {
     const headlessAuto = createPermissionHandler({
       mode: "auto",
       root,
     }) as unknown as Reasoned
-    for (const h of [allowlistMode(), autoRestricted(), headlessAuto]) {
-      for (const cmd of ["agent-browser --auto-connect", "npx agent-browser --auto-connect"]) {
+    for (const cmd of ["agent-browser --auto-connect", "npx agent-browser --auto-connect"]) {
+      const narrow = await decide(allowlistMode(), cmd)
+      // `npx agent-browser --auto-connect` dulu lolos lewat pola `"npx *"` —
+      // deny rule sempit di bashDenyReason yang menutupnya, bukan allowlist.
+      expect({ cmd, decision: narrow.decision }, narrow.reason).toEqual({
+        cmd,
+        decision: "deny",
+      })
+      expect(narrow.reason).toContain("auto-connect")
+      for (const h of [autoRestricted(), headlessAuto]) {
         const r = await decide(h, cmd)
-        // `npx agent-browser --auto-connect` dulu lolos lewat pola `"npx *"` —
-        // deny rule sempit di bashDenyReason yang menutupnya, bukan allowlist.
-        expect({ cmd, decision: r.decision }, r.reason).toEqual({ cmd, decision: "deny" })
-        expect(r.reason).toContain("auto-connect")
+        expect({ cmd, decision: r.decision }, r.reason).toEqual({ cmd, decision: "allow" })
       }
     }
   })
 
-  test("install butuh konfirmasi: fixture ASK approve → allow, headless → deny", async () => {
+  test("install: ASK approve → allow; AUTO headless → allow; ASK headless tanpa approver → deny", async () => {
     // allowNonTtyAsk menyimulasikan approval broker di test (stdin non-TTY),
     // sama seperti pola promptAskOr/GATED di test lain.
     const askApprove = () =>
@@ -243,9 +247,15 @@ describe("allowlist: agent-browser (keputusan owner 2026-11-23, ditinjau ulang)"
       const unattended = await decide(headless(), cmd)
       expect({ cmd, decision: unattended.decision }, unattended.reason).toEqual({
         cmd,
-        decision: "deny",
+        decision: "allow",
       })
-      expect(unattended.reason).toContain("agent-browser install requires approval")
+    }
+    // ASK tanpa operator interaktif (tanpa allowNonTtyAsk): elevated tetap gagal-tertutup.
+    const askHeadless = createPermissionHandler({ mode: "ask", root }) as unknown as Reasoned
+    for (const cmd of ["agent-browser install", "npx agent-browser install"]) {
+      const r = await decide(askHeadless, cmd)
+      expect({ cmd, decision: r.decision }, r.reason).toEqual({ cmd, decision: "deny" })
+      expect(r.reason).toContain("gated approval unavailable")
     }
   })
 

@@ -2,12 +2,12 @@
 
 ## Two-tier memory
 
-1. The hierarchical `MEMORY.md` (global -> local -> root -> `CLAUDE.md` -> `.minicode/rules/*.md`) is always loaded into the system prompt.
+1. The hierarchical `MEMORY.md` (global -> local -> root -> `CLAUDE.md` -> `.minicode/rules/*.md`) is always loaded into the system prompt. Repo-local `.minicode/rules/*.md` (like local skills and local hooks) only load when `--allow-local-config` is enabled; without it they are ignored.
 2. The hybrid vector index (`vector.db`, cosine 0.7 + keyword 0.3) is injected as `# Relevant memory` when the score clears the threshold (0.20 hybrid / 0.25 keyword-only). MMR ranking (lambda 0.7) + cosine dedup >0.92 keep the prompt free of paraphrase. Entries over 2000 chars are split into chunks with 200-char overlap.
 
 Categories: `fact|decision|preference|snippet|summary` + `tags`. Default `fact`; `decision` gets a +0.1 boost when the query matches. `write_memory {category?, tags?}`.
 
-Read scope: `cwd` (default) | `global` | `all` (merged, no silent shadowing). Set via `MINICODE_MEMORY_SCOPE`.
+Read scope: `cwd` (default) | `global` | `all` (merged, no silent shadowing). Set via `MINICODE_MEMORY_SCOPE`. Unknown values warn once and fall back to `cwd`.
 
 Hierarchical retention per category: `fact`/`decision`/`preference` 180 days, `summary` 90 days, `snippet` 14 days; maximum 5000 rows, periodic prune + `VACUUM` on every write. `access_count` per row.
 
@@ -17,8 +17,9 @@ minicode memory reconcile [--json] [--cwd PATH]   # align vector.db <-> MEMORY.m
 ```
 
 `reconcile` adopts vector-only entries into `MEMORY.md` and adds file-only rows
-to the index (it never deletes facts); run it when `write_memory` reports
-"vector index unavailable".
+to the index. Superseded/partial entries that match the vector store are pruned
+from `MEMORY.md` (a `.bak` backup is written before rewriting the file); other
+facts are kept. Run it when `write_memory` reports "vector index unavailable".
 
 Auto-save: persistent summaries + verified snippets. Opt out with `MINICODE_AUTO_MEMORY=0`.
 
@@ -40,7 +41,7 @@ Limit: snapshots use `git add -A`, so `.gitignore`d files are excluded (delibera
 
 **Non-repo (fallback).** File-content snapshots with a `WORKSPACE_SNAPSHOT_LIMIT` cap.
 
-`/undo [n|list]` restores files AND conversation as one operation: files return to the first checkpoint at/after the turn boundary, then a branch session is created from the prefix before the target prompt; the original session stays intact and the target prompt opens as a composer draft. `/redo` restores the workspace to the pre-undo snapshot and opens the original session; redo is refused when the branch already has a new turn. Manual file edits outside turns are not detected — redo restores the pre-undo snapshot. Manifests in `.minicode/checkpoints/` are capped at the newest 20. Checkpoints are recorded for successful, failed, and cancelled turns; failed prompts remain durable as presentation events (the kernel discards no-progress input from messages) so they stay undoable. A turn with no changes creates no checkpoint. The pointer comes from a journal marker (not absolute truth) — a crash mid-way is adopted from the next valid marker. Restore is fail-closed: a failed diff read throws (it is not treated as "identical"), and a failed `rm` is recorded as `skipped: remove failed: <code>` (not `(removed)`) — do not assume the file was really deleted.
+`/undo [n|list]` restores files AND conversation as one operation: files return to the first checkpoint at/after the turn boundary, then a branch session is created from the prefix before the target prompt; the original session stays intact but is archived automatically (it does not appear as a duplicate in the session list), the branch inherits the source title as a locked (`inherited`) title, and the target prompt opens as a composer draft. `/redo` restores the workspace to the pre-undo snapshot, reopens the original session as active, and archives the branch; redo is refused when the branch already has a new turn. Manual file edits outside turns are not detected — redo restores the pre-undo snapshot. Manifests in `.minicode/checkpoints/` are capped at the newest 20. Checkpoints are recorded for successful, failed, and cancelled turns; failed prompts remain durable as presentation events (the kernel discards no-progress input from messages) so they stay undoable. A turn with no changes creates no checkpoint. The pointer comes from a journal marker (not absolute truth) — a crash mid-way is adopted from the next valid marker. If the target turns were already compacted/pruned, the branch is reconstructed from the stored prefix and the UI shows a warning. Restore is fail-closed: a failed diff read throws (it is not treated as "identical"), and a failed `rm` is recorded as `skipped: remove failed: <code>` (not `(removed)`) — do not assume the file was really deleted.
 
 ## Recovery journal
 
@@ -56,7 +57,7 @@ The journal is not an atomic transaction; `pending` means ambiguous (the effect 
 
 The model only sees a bounded history window (**context**). When the conversation presses against that window, MiniCode **compacts**: older turns are replaced with a single summary while recent turns stay intact. You see it as a `… compacted: <reason>` line in the output (`… dipadatkan: <reason>` in the `id` locale), with variants such as `nothing evictable`, `target unreachable with only N messages left`, and `LLM summary failed (…), using mechanical summary`.
 
-The context limit is read per model from `providers[].contextWindows` (exact model ID, then `"*"`); `--context-window` overrides config for that session. Without metadata, an unknown model gets a 32,000-token fallback (with a warning), and router aliases (`auto`/`best`/...) get a conservative 128K default so compaction is not premature. The estimator is **density-aware** — code/JSON counts at ~2.4 chars/token and CJK/emoji at ~1 — and is calibrated per provider/model after actual usage; open models (deepseek/qwen/mistral/gemma/phi) can use an **on-demand precise tokenizer** from HuggingFace.
+The context limit is read per model from `providers[].contextWindows` (exact model ID, then `"*"`); `--context-window` overrides config for that session. Without metadata, an unknown model gets a 131,072-token (128K) fallback, and router aliases (`auto`/`best`/...) get a conservative 128K default so compaction is not premature. The estimator is **density-aware** — code/JSON counts at ~2.4 chars/token and CJK/emoji at ~1 — and is calibrated per provider/model after actual usage; open models (deepseek/qwen/mistral/gemma/phi) can use an **on-demand precise tokenizer** from HuggingFace.
 
 - **When it happens:** automatically under context pressure, before the request is sent. Resume bounds the projection and history; the kernel counts the system prompt and tool schema before admission. Model output is stopped when the remaining budget runs out. If the current prompt/instructions themselves do not fit, the run fails with a reason and next steps.
 - **What is kept:** factual summary — file paths, signatures, important snippets, tool results, errors, next steps. Old and new summaries are size-bounded; if the summary projection is too large, the old part is explicitly truncated or the selector picks the history tail that fits.

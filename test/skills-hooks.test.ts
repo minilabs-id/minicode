@@ -339,7 +339,7 @@ test("F4.1: disable-model-invocation keluar katalog tapi tetap via /nama", async
   }
 })
 
-test("F4.1: aset scripts/references sibling terdaftar sebagai petunjuk baca", async () => {
+test("F4.1: aset scripts/references terdeteksi; katalog tetap ringkas (level 3 di tool)", async () => {
   const dir = ".tmp-skills-assets"
   await mkdir(`${dir}/.minicode/skills/review/scripts`, { recursive: true })
   await mkdir(`${dir}/.minicode/skills/review/references`, { recursive: true })
@@ -353,10 +353,15 @@ test("F4.1: aset scripts/references sibling terdaftar sebagai petunjuk baca", as
     invalidateSkillCache()
     const all = await loadSkills(dir, { allowLocal: true })
     const review = all.find((s) => s.name === "review")!
+    // Kontrak progresif (2026-12-14): aset adalah level 3 — TIDAK ikut katalog
+    // prompt (agar katalog tetap ~1 baris/skill), melainkan disebut tool `skill`
+    // saat body dimuat. Yang diuji di sini: aset terdeteksi & katalog tidak
+    // membengkak karenanya.
     expect(review.assets.scripts).toEqual(["check.sh"])
     expect(review.assets.references).toEqual(["guide.md"])
-    // Aset hanya petunjuk (bukan eksekusi): muncul di katalog sebagai teks.
-    expect(skillsToSystemPrompt(all)).toContain("scripts: check.sh")
+    const catalog = skillsToSystemPrompt(all)
+    expect(catalog).toContain("/review")
+    expect(catalog).not.toContain("scripts: check.sh")
     // references/guide.md TIDAK boleh menjadi skill "guide" (polusi katalog).
     // Difilter ke skill proyek ini: ~/.minicode/skills global milik operator
     // bisa berisi apa saja dan tak boleh membuat test flaky.

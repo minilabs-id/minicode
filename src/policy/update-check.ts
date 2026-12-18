@@ -16,6 +16,8 @@ function cacheFilePath(): string {
   return join(homeDir(), ".minicode", "update-check.json")
 }
 const TTL_MS = 24 * 60 * 60 * 1000
+/** Cache offline (fetch gagal) tidak dipakai tanpa batas — lewati bila > 7 hari. */
+const MAX_OFFLINE_CACHE_AGE_MS = 7 * TTL_MS
 const FETCH_TIMEOUT_MS = 2000
 /**
  * Batas mati per perintah bun (update -g, add -g, pm ls -g).
@@ -62,7 +64,7 @@ function clearLastUpdateFailure(): void {
   lastFailure = null
 }
 
-function errorMessage(err: unknown): string {
+export function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message
   if (typeof err === "string") return err
   try {
@@ -82,9 +84,15 @@ function shouldSkip(): boolean {
 /** Opt-out yang dipakai runManualUpdate (/update) — sama dengan gate auto-update. */
 function isUpdateOptedOut(env: NodeJS.ProcessEnv = process.env): boolean {
   if (env.NO_UPDATE_CHECK === "1") return true
-  if (env.CI === "1") return true
+  if (isCiEnv(env.CI)) return true
   const off = (env.MINICODE_AUTO_UPDATE ?? "").trim().toLowerCase()
   return off === "0" || off === "false" || off === "off"
+}
+
+/** Banyak CI menyetel `CI=true` (bukan hanya `1`) — perlakukan semua truthy umum sebagai CI. */
+function isCiEnv(raw: string | undefined): boolean {
+  const v = (raw ?? "").trim().toLowerCase()
+  return v === "1" || v === "true" || v === "yes"
 }
 
 interface ParsedSemver {
@@ -199,7 +207,8 @@ export async function checkForUpdate(currentVersion: string): Promise<string | n
   } else {
     latest = await fetchLatest()
     if (latest) await writeCache(latest)
-    else if (cached) latest = cached.latest // offline: pakai cache lama
+    else if (cached && Date.now() - cached.checkedAt <= MAX_OFFLINE_CACHE_AGE_MS)
+      latest = cached.latest // offline: cache yang belum basi
   }
   if (!latest) return null
   if (semverLt(currentVersion, latest)) return latest
@@ -332,7 +341,7 @@ export function shouldAutoUpdate(
 ): AutoUpdateDecision {
   const env = opts.env ?? process.env
   if (env.NO_UPDATE_CHECK === "1") return { run: false, reason: "no-update-check" }
-  if (env.CI === "1") return { run: false, reason: "ci" }
+  if (isCiEnv(env.CI)) return { run: false, reason: "ci" }
   const off = (env.MINICODE_AUTO_UPDATE ?? "").trim().toLowerCase()
   if (off === "0" || off === "false" || off === "off") return { run: false, reason: "opt-out" }
   if (env[UPDATE_GUARD_ENV] != null) return { run: false, reason: "already-restarted" }
@@ -365,7 +374,10 @@ export async function checkForUpdateFresh(
   const latest = await fetchLatest(signal)
   if (signal?.aborted) return null
   if (latest) await writeCache(latest)
-  const eff = latest ?? (await readCache())?.latest ?? null
+  const cached = latest ? null : await readCache()
+  const eff =
+    latest ??
+    (cached && Date.now() - cached.checkedAt <= MAX_OFFLINE_CACHE_AGE_MS ? cached.latest : null)
   if (!eff) return null
   return isNewer(currentVersion, eff) ? eff : null
 }

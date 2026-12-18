@@ -92,3 +92,45 @@ test("runRunHooks: onNotice menerima notice hook tanpa menulis ke stderr mentah"
     else process.env.MINICODE_HOOKS = prev
   }
 })
+
+test("runRunHooks: hook exit non-zero memberi notice, bukan senyap", async () => {
+  const base = join(dir, "fail-notice")
+  const hooks = join(base, ".minicode", "hooks")
+  mkdirSync(hooks, { recursive: true })
+  writeFileSync(join(hooks, "pre-fail.js"), "process.exit(3)\n")
+  const prev = process.env.MINICODE_HOOKS
+  process.env.MINICODE_HOOKS = "1"
+  const notices: string[] = []
+  try {
+    await runRunHooks("pre", { phase: "pre", cwd: base }, undefined, {
+      allowLocal: true,
+      onNotice: (line) => notices.push(line),
+    })
+    expect(notices).toContain("[hooks] pre: pre-fail.js")
+    expect(notices.some((n) => n.includes("pre-fail.js") && n.includes("exit 3"))).toBe(true)
+  } finally {
+    if (prev === undefined) delete process.env.MINICODE_HOOKS
+    else process.env.MINICODE_HOOKS = prev
+  }
+})
+
+test("runRunHooks: hook timeout memberi notice, bukan senyap", async () => {
+  const base = join(dir, "timeout-notice")
+  const hooks = join(base, ".minicode", "hooks")
+  mkdirSync(hooks, { recursive: true })
+  writeFileSync(join(hooks, "pre-hang.js"), "setInterval(() => {}, 1000)\n")
+  const prev = process.env.MINICODE_HOOKS
+  process.env.MINICODE_HOOKS = "1"
+  const notices: string[] = []
+  try {
+    await runRunHooks("pre", { phase: "pre", cwd: base }, undefined, {
+      allowLocal: true,
+      timeoutMs: 150,
+      onNotice: (line) => notices.push(line),
+    })
+    expect(notices.some((n) => n.includes("pre-hang.js") && n.includes("timeout"))).toBe(true)
+  } finally {
+    if (prev === undefined) delete process.env.MINICODE_HOOKS
+    else process.env.MINICODE_HOOKS = prev
+  }
+})

@@ -10,6 +10,8 @@
 // gagal. Hermetic: fake bus lokal, tanpa TTY/jaringan/API key.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { createPermissionHandler } from "../src/policy/permission.ts"
 import {
   createPresentationAdapter,
@@ -735,9 +737,10 @@ test("permission: headless gated (tanpa TTY) → requested+settled(deny system),
     },
     onApprovalEvent: (e) => events.push(e),
   })
-  // git_commit = GATED → promptAskOr (bukan read_file yang auto-allow).
+  // Aksi elevated di ASK: bash-guard non-hard-deny memicu promptElevated
+  // (git_commit kini berjalan tanpa prompt di ASK/AUTO).
   const decision = await h.check(
-    { id: "g1", name: "git_commit", args: { message: "m" } } as never,
+    { id: "g1", name: "bash", args: { cmd: "rm -rf /" } } as never,
     {} as never,
   )
   expect(decision).toBe("deny")
@@ -759,7 +762,7 @@ test("permission: prompt TTY allow → requested+settled(allow user), keputusan 
     onApprovalEvent: (e) => events.push(e),
   })
   const decision = await h.check(
-    { id: "g2", name: "git_commit", args: { message: "m" } } as never,
+    { id: "g2", name: "bash", args: { cmd: "rm -rf /" } } as never,
     {} as never,
   )
   expect(decision).toBe("allow")
@@ -778,7 +781,7 @@ test("permission: prompt TTY deny → outcome deny by user (alasan tetap decline
     onApprovalEvent: (e) => events.push(e),
   })
   const decision = await h.check(
-    { id: "g3", name: "git_commit", args: { message: "m" } } as never,
+    { id: "g3", name: "bash", args: { cmd: "rm -rf /" } } as never,
     {} as never,
   )
   expect(decision).toBe("deny")
@@ -819,7 +822,7 @@ test("permission: abort di tengah prompt → cancelled + deny (late approval ter
     onApprovalEvent: (e) => events.push(e),
   })
   const early = await hAbort.check(
-    { id: "g0", name: "git_commit", args: {} } as never,
+    { id: "g0", name: "bash", args: { cmd: "rm -rf /" } } as never,
     { signal: abortedFirst.signal } as never,
   )
   expect(early).toBe("deny")
@@ -844,7 +847,7 @@ test("permission: abort di tengah prompt → cancelled + deny (late approval ter
     onApprovalEvent: (e) => mid.push(e),
   })
   const p = h.check(
-    { id: "g5", name: "git_commit", args: {} } as never,
+    { id: "g5", name: "bash", args: { cmd: "rm -rf /" } } as never,
     {
       signal: ctl.signal,
     } as never,
@@ -879,7 +882,8 @@ test("permission: gatedPrompt emits diffPreview ter-scrub + riskTier dari kontra
     {
       id: "w1",
       name: "write_file",
-      args: { path: "a.txt", content: `const TOKEN = "${secret}"` },
+      // Di luar root workspace = aksi elevated di ASK → memicu prompt.
+      args: { path: join(tmpdir(), "mc-preview-a.txt"), content: `const TOKEN = "${secret}"` },
     } as never,
     {} as never,
   )
@@ -910,12 +914,15 @@ test("permission: ask (view) menerima riskTier + diffPreview yang sama (F-APPROV
     },
     onApprovalEvent: (e) => events.push(e),
   })
-  await h.check(
+  // Seam gated yang sama dengan promptElevated: view harus menerima bukti yang
+  // SAMA dengan yang di-emit (bukan ringkasan terpisah yang bisa menyimpang).
+  const gated = h as unknown as {
+    __promptGated(call: unknown, deps?: unknown): Promise<"allow" | "deny">
+  }
+  await gated.__promptGated(
     { id: "c1", name: "git_commit", args: { message: "feat: init" } } as never,
     {} as never,
   )
-  // View menerima bukti yang SAMA dengan yang di-emit (bukan ringkasan terpisah
-  // yang bisa menyimpang dari operasi yang benar dieksekusi).
   expect(seen.riskTier).toBe("EXTERNAL_IRREVERSIBLE")
   expect(seen.diffPreview).toBe("commit feat: init")
 })
@@ -930,9 +937,16 @@ test("permission: tool tanpa kontrak → riskTier UNKNOWN + preview generic ter-
     onApprovalEvent: (e) => events.push(e),
   })
   // Tool non-MCP yang sama sekali tak dikenal (tanpa kontrak + tanpa titik):
-  // riskTier UNKNOWN (jelas, bukan tebakan) + preview generic ter-scrub —
-  // keputusan gate tak berubah.
-  await h.check({ id: "m1", name: "mystery_tool", args: { query: "hi" } } as never, {} as never)
+  // riskTier UNKNOWN (jelas, bukan tebakan) + preview generic ter-scrub.
+  // Jalur modern menolaknya lebih dulu (fail-closed), jadi gatedPrompt diuji
+  // lewat seam gated yang sama.
+  const gated = h as unknown as {
+    __promptGated(call: unknown, deps?: unknown): Promise<"allow" | "deny">
+  }
+  await gated.__promptGated(
+    { id: "m1", name: "mystery_tool", args: { query: "hi" } } as never,
+    {} as never,
+  )
   const req = events.find((e) => e.kind === "requested")
   expect(req?.kind === "requested" && req.riskTier).toBe("UNKNOWN")
 })
@@ -947,7 +961,11 @@ test("permission: bash preview dibasuh — perintah rahasia tak bocor (F-APPROVA
     ask: async () => "allow",
     onApprovalEvent: (e) => events.push(e),
   })
-  await h.check({ id: "b1", name: "bash", args: { cmd: `echo ${secret}` } } as never, {} as never)
+  // Elevated (rm -rf /) agar bash di ASK memicu prompt; secret ikut dibasuh.
+  await h.check(
+    { id: "b1", name: "bash", args: { cmd: `echo ${secret} && rm -rf /` } } as never,
+    {} as never,
+  )
   const req = events.find((e) => e.kind === "requested")
   const dp = req?.kind === "requested" ? req.diffPreview : undefined
   expect(dp).toContain("$ echo")

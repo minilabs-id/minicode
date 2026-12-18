@@ -60,20 +60,11 @@ kegagalan.
 | `cancel` | — | `{cancelled:true/false}` (menggugurkan run berjalan) |
 | `shutdown` | — | keluar 0 |
 
-Batasan v1 yang jujur: tiap `run` = sesi BARU (tanpa thread/resume); SATU run dalam terbang (run kedua ditolak, bukan antre); tool gated DITOLAK tanpa TTY (fail-closed, sama seperti CI) — IDE yang butuh tulis/eksekusi memakai mode auto dengan allowlist atau prompt yang self-contained.
+Batasan v1 yang jujur: tiap `run` = sesi BARU (tanpa thread/resume); SATU run dalam terbang (run kedua ditolak, bukan antre); di non-TTY tidak ada dialog persetujuan: aksi elevated di `ASK` (default) ditolak fail-closed, `AUTO` (`--auto`) meloloskan elevated, capability gated authorized (`git_commit`/`delegate_task`/MCP terdaftar) langsung jalan, `ask_user` ditolak dan diarahkan ke `submit_result.blocked_on_user`.
 
-## Delegasi di non-TTY: ditolak, fail-closed
+## Delegasi di non-TTY: langsung boleh bila terotorisasi
 
-`delegate_task` termasuk tool gated. Di non-TTY (one-shot via pipe, `exec`, ACP,
-atau daemon) delegasi **selalu ditolak** tanpa prompting, apakah PermissionMode
-`ASK` atau bukan. Pengecualian broker persetujuan daemon (`allowNonTtyAsk`,
-yaitu `permissionAsk` yang di-inject) **hanya berlaku untuk tool non-gated**
-(mis. `web_fetch`); ia tidak boleh mengubah `delegate_task` maupun tool gated
-lainnya menjadi jalur persetujuan. Alasannya: efek samping anak tetap ada
-walau turn parent gagal, sehingga persetujuan tanpa operator yang hadir bisa
-menggandakan kerja. Satu persetujuan ASK hanya mencakup **satu** delegasi —
-opsi "Always" sengaja tidak tersedia untuk `delegate_task`. Lihat
-[Sub-Agents](agents.md) untuk batas anak dan peringatan recovery.
+`delegate_task` termasuk capability gated. Di ASK/AUTO modern ia langsung boleh tanpa prompt (termasuk di one-shot via pipe, `exec`, ACP, daemon) selama capability terotorisasi; tidak ada approval per delegasi sehingga opsi "Always" tidak relevan dan tetap tidak disediakan. Anak mewarisi WorkMode parent; `DISCUSS` membatasi tool anak ke subset eksplorasi baca-saja; profil legacy `readonly`/`plan`/`allowlist` dan nilai tak dikenal memaksa anak ke `explore`. Lihat [Sub-Agents](agents.md) untuk batas anak dan peringatan recovery.
 
 ```bash
 printf '%s\n' '{"id":1,"method":"initialize"}' '{"id":2,"method":"shutdown"}' | minicode acp
@@ -87,7 +78,7 @@ Mode `--json` memakai envelope lifecycle dan summary yang dijelaskan di atas ser
 
 ## Klarifikasi mid-run: `ask_user`
 
-`ask_user` menanyakan manusia di tengah run. Gated + dirender lewat injeksi `promptAskText`; **fail-closed di non-TTY** — di CI tanpa TTY, pertanyaan tidak akan menggantung build tanpa jejak, tool ditolak dengan pesan jelas. Desain CI: jangan bergantung pada `ask_user`; tulis prompt yang self-contained.
+`ask_user` menanyakan manusia di tengah run. Ini kanal pertanyaan operator terpisah dari approval eksekusi; tersedia di ASK/AUTO bila operator interaktif terhubung (TTY/daemon, maks 5 pertanyaan per turn). Di non-TTY/CI headless tool ditolak fail-closed dengan arahan `submit_result.blocked_on_user`; pertanyaan tidak akan menggantung build tanpa jejak. Desain CI: jangan bergantung pada `ask_user`; tulis prompt yang self-contained.
 
 ## Batas runtime
 
@@ -95,6 +86,7 @@ Mode `--json` memakai envelope lifecycle dan summary yang dijelaskan di atas ser
 |---|---|---|
 | `--max-steps <n>` | 200 (`LIMITS.DEFAULT_MAX_STEPS`) | Batas langkah tool per run, dengan auto-escalation; angka 600 adalah hard-cap sub-agent (`SUB_AGENT_MAX_STEPS`), bukan default runtime ini — bantuan CLI memakai angka yang sama dari `LIMITS.DEFAULT_MAX_STEPS` |
 | `--timeout <ms>` | 900000 (15 menit) | Hard deadline per run; `0` = Infinity |
+| `--ask` / `--auto` | ASK | Mode persetujuan; `--auto` otonom penuh, saling eksklusif |
 | `--ratelimit <rpm>` | — | Token bucket request LLM per menit |
 | `--budget <usd>` | — | Warn 80%; lewat → one-shot `exit(1)`, TUI break loop; `exec` menegakkan sama seperti one-shot |
 
@@ -117,8 +109,8 @@ minicode exec "$(cat task.md)" --json
 ## Catatan keamanan untuk CI
 
 - Config lokal `.minicode/config.json` **diabaikan secara default** (`--allow-local-config` untuk percayai) — repo clone-an tidak bisa men-spawn MCP atau menyedot prompt. Di runner yang Anda kendalikan penuh, boleh diaktifkan.
-- `git_commit`, `delegate_task`, dan semua tool MCP **di-gate**: di non-TTY selalu ditolak, termasuk bila broker persetujuan daemon di-inject. CI yang butuh commit atau delegasi harus lewat jalur lain (mis. workflow git, bukan agent).
-- Env kredensial di-scrub dari subprocess; `GITHUB_TOKEN` dkk. tidak bocor ke tool `bash`. Detail di [Keamanan](security.md).
+- `git_commit`, `delegate_task`, dan tool MCP terdaftar adalah capability gated yang authorized: di ASK/AUTO modern ia langsung jalan (termasuk non-TTY), MCP tak-terkonfigurasi/tak dikenal deny. CI yang butuh commit/delegasi tetap membutuhkannya tersedia terotorisasi; profil legacy menolaknya di non-TTY.
+- Env non-git di-scrub dari subprocess; kredensial git sempit (`GH_TOKEN`/`GITHUB_TOKEN`/`SSH_AUTH_SOCK`) diteruskan di `EXECUTE` dengan akses penuh (`ASK`/`AUTO`) ke shell/git child. Jangan mengandalkan scrub untuk ketiga nama itu; gunakan sandbox/secret terpisah bila CI tak boleh melihatnya. Detail di [Keamanan](security.md).
 
 ## Lanjut
 

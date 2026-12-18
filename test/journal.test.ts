@@ -104,8 +104,8 @@ const completed = (name: string, args: unknown, id = "c1", isError = false) => (
 
 // ── 1. Closed-set classifier vs registry tool ──
 
-test("journal: seluruh 42 tool terklasifikasi; unknown fail-loud di test", () => {
-  expect(allTools.map((t) => t.name).sort()).toHaveLength(42)
+test("journal: seluruh 45 tool terklasifikasi; unknown fail-loud di test", () => {
+  expect(allTools.map((t) => t.name).sort()).toHaveLength(45)
   for (const t of allTools) {
     const c = classifyTool(t.name)
     if (c === "unknown") throw new Error(`tool belum diklasifikasikan: ${t.name}`)
@@ -130,7 +130,7 @@ test("journal: unknown fail-closed → terjurnal sebagai mutasi (F-14)", () => {
   expect(isMutationTool("write_file")).toBe(true)
 })
 
-test("journal: daftar MUTATION persis 16 + dotted", () => {
+test("journal: daftar MUTATION persis 18 + dotted", () => {
   const names = allTools
     .map((t) => t.name)
     .filter((n) => isMutationTool(n))
@@ -149,6 +149,8 @@ test("journal: daftar MUTATION persis 16 + dotted", () => {
       "git_restore",
       "git_checkout",
       "lsp_rename",
+      "lsp_format",
+      "lsp_code_action",
       "mcp_call",
       "move_file",
       "write_file",

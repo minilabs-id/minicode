@@ -68,5 +68,5 @@ SWE-bench Lite: `bench/swebench.ts` + `bench/swebench_lite_20.jsonl` (20 real in
 Adversarial experiments (separate from the default gate):
 
 ```bash
-bun experiments/bash-bypass-probe.ts  # denylist posture (0 bypass = pass)
+bun experiments/bash-bypass-probe.ts  # full posture (default ask; 0 hard-deny bypass = pass)
 ```

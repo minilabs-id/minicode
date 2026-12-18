@@ -5,30 +5,22 @@ import type { Message } from "#minicore/core/types.ts"
 import { LIMITS } from "../constants.ts"
 import { DEFAULT_FALLBACK_CONTEXT_WINDOW_TOKENS } from "../policy/context-window.ts"
 import { type RateLimiter, waitAbortable } from "../policy/ratelimit.ts"
-
-const STREAM_ACTIVITY_SYMBOL = Symbol.for("minicode.streamActivity")
-
-function notifyCallerActivity(signal: AbortSignal): void {
-  try {
-    const fn = (signal as unknown as Record<symbol, unknown>)[STREAM_ACTIVITY_SYMBOL]
-    if (typeof fn === "function") (fn as () => void)()
-  } catch {}
-}
+import { notifyStreamActivity } from "./sse-bounds.ts"
 
 /** Tunggu `waitMs` secara abort-aware sambil memberi denyut aktivitas ke watchdog pemanggil. */
 async function waitRateLimitWithActivity(waitMs: number, signal: AbortSignal): Promise<void> {
   if (waitMs <= 0) return
-  notifyCallerActivity(signal)
+  notifyStreamActivity(signal)
   let pulse: ReturnType<typeof setInterval> | undefined
   if (waitMs > 5_000) {
-    pulse = setInterval(() => notifyCallerActivity(signal), 5_000)
+    pulse = setInterval(() => notifyStreamActivity(signal), 5_000)
     pulse.unref?.()
   }
   try {
     await waitAbortable(waitMs, signal)
   } finally {
     if (pulse !== undefined) clearInterval(pulse)
-    notifyCallerActivity(signal)
+    notifyStreamActivity(signal)
   }
 }
 

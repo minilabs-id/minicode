@@ -1072,7 +1072,7 @@ export const grepTool: Tool = {
   name: "grep",
   // v7.33 (wire contract): tag family untuk grouping di model.
   description:
-    "FILE SEARCH: Regex search across files, `path`, or `paths` with `contextLines` (0-10). Caps at 100/500 matches; skips .git, node_modules, dotfiles, symlinks. Prefer over bash grep/sed.",
+    "FILE SEARCH: Regex search across files, `path`, or `paths` with `contextLines` (0-10). Use `include` for file globs (e.g. **/*.ts); wildcards in `path` are NOT expanded. Caps at 100/500 matches; skips .git, node_modules, dotfiles, symlinks. Prefer over bash grep/sed.",
   parameters: {
     type: "object",
     properties: {

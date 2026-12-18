@@ -110,14 +110,13 @@ test("e. allowlist decisions are unchanged after adaptive denials", async () => 
   expect((await decide(h, "bash", { cmd: "curl http://example.com" })).decision).toBe("deny")
 })
 
-test("f. AUTO + restrictBash path teaches the same alternative and counter", async () => {
+test("f. AUTO + restrictBash: allowlist miss adalah elevated (diloloskan, tanpa deny)", async () => {
   const h = handler({ mode: "auto", restrictBash: true })
   expect((await decide(h, "bash", { cmd: "bun test 2>&1 | tail -20" })).decision).toBe("allow")
   const first = await decide(h, "bash", { cmd: "curl http://example.com" })
   const second = await decide(h, "bash", { cmd: "curl http://example.org" })
-  expect(first.decision).toBe("deny")
-  expect(second.decision).toBe("deny")
-  expect(first.reason).toContain("dir /b")
-  expect(first.reason).not.toContain("#2")
-  expect(second.reason).toContain("#2")
+  expect(first.decision).toBe("allow")
+  expect(second.decision).toBe("allow")
+  expect(first.reason).toBe("")
+  expect(second.reason).toBe("")
 })

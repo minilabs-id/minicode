@@ -87,6 +87,44 @@ export function setBashIdleTimeoutForTest(ms: number | null): void {
  *    (mis. `awk 'NR>=340'` membuat berkas sampah `340` dan `awk` hang menunggu stdin).
  *  - Heredoc POSIX (`<<EOF`, `<<'PY'`) tidak didukung `cmd.exe`.
  */
+/**
+ * Petunjuk SETELAH gagal, khusus sintaks POSIX yang tidak berlaku di cmd.exe.
+ *
+ * Kenapa perlu: aturan "pakai double quotes / &&" ada di deskripsi, tetapi
+ * tetap dilanggar di beberapa sesi berbeda (`'x' is not recognized`,
+ * `Unknown compiler option '--noEmit;'`). Pesan error mentah cmd.exe tidak
+ * mengajarkan apa pun; hint ini menempel pada hasil yang GAGAL saja sehingga
+ * model tahu langkah berikutnya tanpa percobaan buta.
+ */
+export function cmdShellHint(
+  cmd: string,
+  output: string,
+  code: number | null,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (platform !== "win32" || code === null || code === 0) return null
+  if (/is not recognized as an internal or external command/i.test(output) && /'[^']+'/.test(cmd)) {
+    return 'hint: cmd.exe does not use single quotes for quoting — use "..." or write a script file and run it (node file.js).'
+  }
+  if (
+    /Unknown compiler option '[^']*;'/.test(output) ||
+    /was unexpected at this time/i.test(output)
+  ) {
+    return "hint: cmd.exe does not split commands on ';' — chain with && or run separate calls."
+  }
+  return null
+}
+
+/** Bentuk hasil bash: `exit N` saat gagal, lalu output ter-cap, lalu hint. */
+function formatBashResult(cmd: string, text: string, code: number | null): string {
+  const capped = /… \[(?:output )?truncated/.test(text)
+    ? text
+    : capMarked(text, LIMITS.BASH_OUTPUT_MAX_CHARS)
+  const body = code !== 0 ? `exit ${code ?? "unknown"}\n${capped}` : capped
+  const hint = cmdShellHint(cmd, text, code)
+  return hint ? `${body}\n${hint}` : body
+}
+
 export function detectWindowsCmdQuotingHazard(
   cmd: string,
   platform: NodeJS.Platform = process.platform,
@@ -401,14 +439,14 @@ function makeBashTool(ownerSid: string | null): Tool {
     // tool; yang HARUS tetap ada adalah aturan "jangan retry buta" (penting
     // untuk command ber-efek samping) dan petunjuk Windows (dipindah ke `cmd`).
     description:
-      "SHELL: Run command (30s timeout, 20k cap); background:true returns job id for bash_output/bash_kill. Prefer dedicated file/grep/glob/edit/apply_patch and git_status/git_diff tools. On denial do NOT retry blindly.",
+      "SHELL: Run command (default 30s timeout in restricted paths, 30 min in ASK/AUTO full access, up to 4h total while output keeps flowing; silent commands cut after 10 min without output; 20k cap); background:true returns job id for bash_output/bash_kill. Prefer dedicated file/grep/glob/edit/apply_patch and git_status/git_diff tools. On denial do NOT retry blindly.",
     parameters: {
       type: "object",
       properties: {
         cmd: {
           type: "string",
           description:
-            "shell command (Windows: cmd.exe — use double quotes \"...\", NOT single quotes '...' around >/<|& or <<). Alias: `command`.",
+            "shell command (Windows: cmd.exe — use double quotes \"...\", NOT single quotes '...' around >/<|&; chain with && not ;; inline -e/-c is denied, write a script file; reader commands reject wildcards, use the glob/grep tools). Alias: `command`.",
         },
         command: {
           type: "string",
@@ -417,9 +455,13 @@ function makeBashTool(ownerSid: string | null): Tool {
         cwd: {
           type: "string",
           description:
-            "working dir relative to workspace (default root); unrestricted accepts an absolute path or ../",
+            "working dir relative to workspace (default root); ASK/AUTO full access accepts an absolute path or ../",
         },
-        timeoutMs: { type: "number", description: "timeout ms (default 30000)" },
+        timeoutMs: {
+          type: "number",
+          description:
+            "timeout ms (default 30000 restricted, 1800000 in ASK/AUTO full access; total cap 4h while output keeps flowing)",
+        },
         background: {
           type: "boolean",
           description: "run async and return job id",
@@ -528,10 +570,7 @@ function makeBashTool(ownerSid: string | null): Tool {
             allowGitCredentials: relaxed,
           })
           ctx.signal.throwIfAborted()
-          const text = scrubSecrets(res.output)
-          if (res.code !== 0)
-            return `exit ${res.code ?? "unknown"}\n${capMarked(text, LIMITS.BASH_OUTPUT_MAX_CHARS)}`
-          return capMarked(text, LIMITS.BASH_OUTPUT_MAX_CHARS)
+          return formatBashResult(shellCmd, scrubSecrets(res.output), res.code)
         }
         if (sandboxStrict() || !sandboxExplicitFallbackAllowed()) {
           throw new Error(
@@ -557,10 +596,7 @@ function makeBashTool(ownerSid: string | null): Tool {
             // flag ini OS sandbox menghapus kredensial git lagi saat unrestricted.
             allowGitCredentials: relaxed,
           })
-          const text = scrubSecrets(res.output)
-          if (res.code !== 0)
-            return `exit ${res.code ?? "unknown"}\n${capMarked(text, LIMITS.BASH_OUTPUT_MAX_CHARS)}`
-          return capMarked(text, LIMITS.BASH_OUTPUT_MAX_CHARS)
+          return formatBashResult(shellCmd, scrubSecrets(res.output), res.code)
         }
         if (sandboxStrict() || !sandboxExplicitFallbackAllowed()) {
           throw new Error(
@@ -690,7 +726,7 @@ function makeBashTool(ownerSid: string | null): Tool {
           }
           // Pertahankan teks hasil agar job controller menyelesaikan lifecycle
           // proses; presentation adapter mengklasifikasikan `exit N` sebagai gagal.
-          resolveOut(code !== 0 ? `exit ${code}\n${text}` : text)
+          resolveOut(formatBashResult(shellCmd, text, code))
         }
         const triggerKill = () => {
           if (cleanedUp || settled) return

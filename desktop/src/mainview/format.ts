@@ -2,8 +2,9 @@
 // - Ekstraksi nama website ringkas untuk provider (mis. `providerkita.com` -> `providerkita`).
 // - Pemformatan label model + provider di footer/dropdown/Settings.
 // - Perhitungan prioritas elemen footer satu baris saat jendela menyempit.
-import { deriveFallbackSessionTitle, normalizeSessionTitle } from "../../../src/session/title.ts"
-import type { DesktopLang } from "../shared/rpc.ts"
+import { resolveSessionDisplayName } from "../../../src/session/title.ts"
+import { formatUsd } from "../../../src/ui/render/money.ts"
+import type { DesktopLang, DesktopLiveSummary } from "../shared/rpc.ts"
 import {
   type CompactToolCategory,
   compactDesktopCategory,
@@ -186,15 +187,14 @@ export interface FooterMeasureItem {
   width: number
 }
 
-/** Urutan item footer yang disembunyikan satu per satu saat lebar jendela menyusut. */
-export const FOOTER_HIDE_ORDER = [
-  "f-bg",
-  "f-context",
-  "f-permmode",
-  "f-model",
-  "f-workmode",
-  "f-timer",
-] as const
+/**
+ * Urutan item footer yang disembunyikan satu per satu saat lebar jendela
+ * menyusut. Hanya item teks footer yang boleh hilang — `.composer-actions`
+ * (tombol +/➤) tidak pernah masuk daftar ini karena harus selalu bisa diklik.
+ * Urutannya: label model (paling panjang) → konteks → mode kerja (paling penting,
+ * karena itu indikator mode yang sedang aktif).
+ */
+export const FOOTER_HIDE_ORDER = ["f-model", "f-context", "f-workmode"] as const
 
 /**
  * Pilih ID elemen footer yang harus disembunyikan agar baris footer tetap satu baris
@@ -277,6 +277,29 @@ export function shouldShowHostedSidebarSession(input: {
   return input.currentSid === input.sid && input.currentHasPrompt
 }
 
+/**
+ * Sesi dianggap live HANYA bila ada turn/run aktif yang terkonfirmasi:
+ * - hosted daemon dengan `runStatus === "RUNNING"` (bukan sekadar daemon hidup/mounted);
+ * - pemilik CLI yang prosesnya hidup dan sedang menjalankan run;
+ * - sesi aktif yang status turn live-nya RUNNING (atau watch CLI aktif).
+ * Aktivitas daemon tanpa turn (daemon idle, background job, sisa lease) tidak dihitung.
+ */
+export function sessionHasActiveTurn(input: {
+  isCurrent: boolean
+  currentRunning: boolean
+  watchRunning?: boolean
+  hosted?: boolean
+  hostedRunStatus?: string | null
+  owner?: { alive?: boolean; running?: boolean; source?: "daemon" | "cli" } | null
+}): boolean {
+  if (input.isCurrent) return input.currentRunning || input.watchRunning === true
+  if (input.hosted === true && input.hostedRunStatus === "RUNNING") return true
+  const owner = input.owner
+  // Sumber `daemon` hanya sah bila ada hosted RUNNING di atas; jangan percaya
+  // activeOwner daemon tanpa sesi hosted (itu daemon hidup tanpa turn).
+  return Boolean(owner?.alive && owner.source === "cli" && owner.running)
+}
+
 export interface SidebarSessionGroup {
   key: string
   label: string
@@ -296,17 +319,15 @@ export function resolveSidebarSessionTitle(input: {
   fallbackPrompt?: string
   lang?: DesktopLang
 }): string {
-  const curated = input.title ? normalizeSessionTitle(input.title, "") : ""
-  if (curated) return curated
-
-  const fromPreview = deriveFallbackSessionTitle(input.preview)
-  if (fromPreview) return fromPreview
-
-  const fromLive = deriveFallbackSessionTitle(input.fallbackPrompt)
-  if (fromLive) return fromLive
-
-  const cleanRaw = input.preview ? normalizeSessionTitle(input.preview, "") : ""
-  return cleanRaw || (input.lang === "en" ? "New session" : "Sesi baru")
+  // Rumus tunggal dengan host (`src/session/title.ts`): sidebar, tray, CLI, dan
+  // system prompt model selalu menampilkan nama yang SAMA. Default label netral
+  // tetap milik UI karena hanya UI yang tahu bahasanya.
+  const name = resolveSessionDisplayName({
+    title: input.title,
+    preview: input.preview,
+    fallbackPrompt: input.fallbackPrompt,
+  })
+  return name || (input.lang === "en" ? "New session" : "Sesi baru")
 }
 
 /** Hitung jumlah sesi yang sedang diarsipkan di sidebar. */
@@ -321,6 +342,33 @@ export function countArchivedSessions(sessions: ReadonlyArray<SidebarSessionInpu
 export interface SidebarArchivedItem extends SidebarSessionInput {
   projectLabel: string
   projectPath: string
+}
+
+/** Rapikan satu kata: kapital di awal, kecuali akronim kapital pendek (≤3). */
+function properProjectWord(word: string): string {
+  const hasLower = /\p{Ll}/u.test(word)
+  if (!hasLower && /\p{Lu}/u.test(word)) {
+    if (word.length <= 3) return word
+    return word.charAt(0) + word.slice(1).toLowerCase()
+  }
+  return word.charAt(0).toUpperCase() + word.slice(1)
+}
+
+/**
+ * Nama proyek yang enak dibaca dari path workspace — folder adalah identitas,
+ * bukan nama variabel: `minicode-core` → `Minicode Core`, `myApp` → `MyApp`,
+ * `OPENAI_API` → `OpenAI API`, `desktop` → `Desktop`. Segmen dipisah pada
+ * spasi/titik/garis bawah/strip; akronim kapital ≤3 huruf dibiarkan utuh
+ * supaya "UI"/"API" tidak jadi "Ui"/"Api".
+ */
+export function projectDisplayName(path: string): string {
+  const normalized = path.trim().replace(/\\/g, "/").replace(/\/+$/, "")
+  const segment = normalized.split("/").filter(Boolean).pop() ?? ""
+  // Akar drive ("D:") bukan nama proyek: biarkan pemanggil yang memberi fallback.
+  if (/^[a-zA-Z]:$/.test(segment)) return ""
+  const words = segment.split(/[\s._-]+/).filter(Boolean)
+  if (words.length === 0) return ""
+  return words.map(properProjectWord).join(" ")
 }
 
 /** Pisahkan sesi arsip untuk bagian khusus "Diarsipkan" di bawah sidebar tanpa mencampurnya ke folder proyek. */
@@ -347,11 +395,10 @@ export function listArchivedSidebarSessions(
     .map((item) => {
       const path = (item.cwd ?? "").trim() || opts?.currentCwd?.trim() || ""
       const normalized = normalizeSidebarWorkspacePath(path)
-      const parts = normalized.split("/").filter(Boolean)
       return {
         ...item,
         projectPath: normalized,
-        projectLabel: parts[parts.length - 1] || (isEn ? "Other workspace" : "Workspace lain"),
+        projectLabel: projectDisplayName(normalized) || (isEn ? "Other workspace" : "Workspace lain"),
       }
     })
 }
@@ -405,10 +452,10 @@ export function groupSidebarSessions(
     const key = normalized.toLowerCase() || "__unknown_workspace__"
     let group = groups.get(key)
     if (!group) {
-      const parts = normalized.split("/").filter(Boolean)
       group = {
         key,
-        label: parts[parts.length - 1] || (isEn ? "Other workspace" : "Workspace lain"),
+        // Nama tampil dirapikan dari path; folder proyek bukan nama variabel.
+        label: projectDisplayName(normalized) || (isEn ? "Other workspace" : "Workspace lain"),
         path: normalized,
         current: Boolean(currentPath && normalized.toLowerCase() === currentPath.toLowerCase()),
         items: [],
@@ -457,10 +504,17 @@ export function groupSidebarSessions(
   for (const group of result) {
     if ((labelCounts.get(group.label.toLowerCase()) ?? 0) < 2 || !group.path) continue
     const parts = group.path.split("/").filter(Boolean)
-    if (parts.length > 1) group.label = group.label + " · " + parts[parts.length - 2]
+    if (parts.length > 1) group.label = group.label + " · " + projectDisplayName(parts.slice(0, -1).join("/"))
   }
 
   return result.sort((a, b) => {
+    // Proyek bersesi tampil lebih dulu (recency), proyek kosong (baru/aktif)
+    // menyusul sesuai urutan insert knownWorkspaces — tidak merebut posisi atas
+    // hanya karena menjadi proyek aktif.
+    const aHas = a.items.length > 0 ? 1 : 0
+    const bHas = b.items.length > 0 ? 1 : 0
+    if (aHas !== bHas) return bHas - aHas
+    if (aHas === 0) return 0
     if (a.current !== b.current) return a.current ? -1 : 1
     return (b.items[0]?.updatedAt ?? 0) - (a.items[0]?.updatedAt ?? 0)
   })
@@ -880,4 +934,749 @@ export function resolveRunningBannerView(input: {
     }
   }
   return { kind: "hidden" }
+}
+
+// ── Kerja nyata, section Live, order proyek, dan ringkasan status ───────────
+// Bagian ini dipulihkan ulang dari kontrak pemakaian (index.ts) + test desktop.
+
+export interface RealWorkHostedSession {
+  sid: string
+  hosted?: boolean
+  runStatus?: string | null
+  backgroundJobs?: number
+  schedulerActive?: boolean
+  cwd?: string
+  title?: string
+}
+
+export interface RealWorkCount {
+  current: number
+  background: number
+  backgroundSessions: number
+  total: number
+}
+
+/** Satu sumber kebenaran indikator kerja: turn aktif + sesi latar (bukan heartbeat). */
+export function countRealWork(input: {
+  curSid: string
+  currentRunning: boolean
+  hosted: readonly RealWorkHostedSession[]
+  externalRunning?: readonly string[]
+}): RealWorkCount {
+  let background = 0
+  let backgroundSessions = 0
+  const seen = new Set<string>()
+  for (const h of input.hosted) {
+    if (h.hosted === false) continue
+    if (!h.sid || h.sid === input.curSid || seen.has(h.sid)) continue
+    const units =
+      (h.runStatus === "RUNNING" ? 1 : 0) +
+      ((h.backgroundJobs ?? 0) > 0 ? 1 : 0) +
+      (h.schedulerActive === true ? 1 : 0)
+    if (units > 0) {
+      // Tandai sudah dihitung HANYA bila sesi ini benar-benar bekerja: sesi
+      // hosted yang idle tidak boleh menelan sid yang sama di externalRunning
+      // (audit 2026-12-14 H4).
+      seen.add(h.sid)
+      background += units
+      backgroundSessions++
+    }
+  }
+  for (const sid of input.externalRunning ?? []) {
+    if (!sid || sid === input.curSid || seen.has(sid)) continue
+    seen.add(sid)
+    background++
+    backgroundSessions++
+  }
+  const current = input.currentRunning ? 1 : 0
+  return { current, background, backgroundSessions, total: current + background }
+}
+
+/**
+ * Guard hotkey dialog runtime (audit 2026-12-14 H1): ketikan pengguna di kontrol
+ * teks tidak boleh dibaca sebagai keputusan izin. Fokus di dalam dialog
+ * runtime dikecualikan karena di sanalah hotkey memang berlaku.
+ *
+ * Dipisah sebagai predikat murni supaya bisa diuji tanpa DOM.
+ */
+export interface RuntimeHotkeyFocus {
+  tag: string
+  isContentEditable: boolean
+  insideRuntimeDialog: boolean
+}
+
+export function shouldIgnoreRuntimeHotkey(focus: RuntimeHotkeyFocus): boolean {
+  if (focus.insideRuntimeDialog) return false
+  const tag = focus.tag.toUpperCase()
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || focus.isContentEditable
+}
+
+/**
+ * Quick-pick angka (1–9) untuk dialog Ask User: aktif hanya bila fokus tidak
+ * berada di textarea jawaban kustom, kecuali Alt ditekan. Tanpa ini jawaban
+ * kustom yang diawali angka ("2 jam lagi") langsung terkirim sebagai opsi.
+ * Predikat murni agar bisa diuji tanpa DOM.
+ */
+export interface AskQuickPickKey {
+  key: string
+  altKey: boolean
+  focusOnAskInput: boolean
+}
+
+export function isAskQuickPickKey(input: AskQuickPickKey): boolean {
+  if (input.key.length !== 1 || input.key < "1" || input.key > "9") return false
+  return input.altKey || !input.focusOnAskInput
+}
+
+export interface ProviderDraftLike {
+  baseUrl: string
+  apiKey: string
+}
+
+/** Form provider "kotor": baseUrl/apiKey berubah dari nilai baseline (baru maupun edit). */
+export function isProviderDraftDirty(
+  baseline: ProviderDraftLike,
+  draft: ProviderDraftLike,
+): boolean {
+  return draft.baseUrl !== baseline.baseUrl || draft.apiKey !== baseline.apiKey
+}
+
+/** Maksimum model yang ditampilkan di daftar "terakhir dipakai" pada tab Models. */
+export const MAX_RECENT_MODELS = 5
+
+/** Dorong model ke urutan teratas daftar terakhir-dipakai (dedupe, cap 5). */
+export function pushRecentModel(
+  list: readonly string[],
+  model: string,
+  max = MAX_RECENT_MODELS,
+): string[] {
+  const m = model.trim()
+  const clean = list.map((x) => x.trim()).filter(Boolean)
+  if (!m) return clean.slice(0, max)
+  return [m, ...clean.filter((x) => x !== m)].slice(0, max)
+}
+
+/** Parse daftar model terakhir-dipakai dari JSON localStorage; rusak = []. */
+export function parseRecentModels(raw: string | null): string[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    const out: string[] = []
+    for (const item of parsed) {
+      if (typeof item !== "string") continue
+      const m = item.trim()
+      if (!m || out.includes(m)) continue
+      out.push(m)
+      if (out.length >= MAX_RECENT_MODELS) break
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Teks status pembaruan untuk baris "Versi aplikasi" (audit V1–V4).
+ *
+ * Empat fakta berbeda tidak boleh tampil sama: sudah terbaru, ada pembaruan,
+ * gagal memeriksa, dan paket ditolak pin keamanan. `tone` dipakai UI untuk
+ * warna teks (bukan satu-satunya kanal: teksnya juga berbeda).
+ */
+export interface UpdateStatusLike {
+  state: "checking" | "available" | "updating" | "none" | "error"
+  version?: string
+  phase?: "checking" | "downloading" | "installing"
+  lastCheckedAt?: number
+  lastCheckError?: string
+  trustRejected?: boolean
+  lastFailure?: { phase?: string; message?: string }
+  progress?: number
+  bytesDownloaded?: number
+  totalBytes?: number
+}
+
+export type UpdateStatusTone = "muted" | "ok" | "warn" | "err"
+
+export type UpdateInstallMode = "hidden" | "install" | "choice" | "pending"
+
+/**
+ * Aksi pemasangan di baris versi (keputusan pemilik 2026-12-14 K1):
+ * - tidak ada turn berjalan → "install" (langsung, tanpa dialog);
+ * - ada turn berjalan → "install" dulu, lalu "choice" (Restart sekarang / Nanti);
+ * - "Nanti" sudah dipilih → "pending" (dipasang otomatis saat turn selesai).
+ */
+export function resolveUpdateInstallMode(input: {
+  state: UpdateStatusLike["state"]
+  running: boolean
+  pendingAfterIdle: boolean
+  choiceOpen: boolean
+}): UpdateInstallMode {
+  if (input.pendingAfterIdle) {
+    return input.state === "available" || input.state === "updating" ? "pending" : "hidden"
+  }
+  if (input.state !== "available") return "hidden"
+  if (input.running && input.choiceOpen) return "choice"
+  return "install"
+}
+
+export interface UpdateStatusDescription {
+  /** Baris kedua di bawah versi terpasang. */
+  meta: string
+  tone: UpdateStatusTone
+  /** true = UI boleh menawarkan "Periksa sekarang". */
+  canCheck: boolean
+}
+
+function formatCheckedAt(ts: number | undefined, isEn: boolean): string {
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return ""
+  const time = new Date(ts).toLocaleTimeString(isEn ? "en-US" : "id-ID", {
+    hour: "2-digit",
+    minute: "2-digit",
+  })
+  return isEn ? ` · checked ${time}` : ` · dicek ${time}`
+}
+
+/** Ukuran paket untuk label update; cukup MB, tanpa presisi byte. */
+function formatUpdateMegabytes(bytes: number): string {
+  const mb = bytes / (1024 * 1024)
+  return `${mb >= 100 ? Math.round(mb) : Math.round(mb * 10) / 10} MB`
+}
+
+export function describeUpdateStatus(
+  status: UpdateStatusLike,
+  isEn: boolean,
+): UpdateStatusDescription {
+  const checked = formatCheckedAt(status.lastCheckedAt, isEn)
+  const failure = status.lastFailure
+    ? [status.lastFailure.phase, status.lastFailure.message].filter(Boolean).join(": ")
+    : ""
+  if (status.state === "error") {
+    const reason = status.lastCheckError ?? failure
+    if (status.trustRejected) {
+      return {
+        meta: `${isEn ? "Update rejected: security pin mismatch" : "Pembaruan ditolak: pin keamanan tidak cocok"}${reason ? ` — ${reason}` : ""}${checked}`,
+        tone: "err",
+        canCheck: true,
+      }
+    }
+    return {
+      meta: `${isEn ? "Could not check for updates" : "Gagal memeriksa pembaruan"}${reason ? ` — ${reason}` : ""}${checked}`,
+      tone: "err",
+      canCheck: true,
+    }
+  }
+  if (status.state === "available") {
+    const next = status.version ? ` v${status.version.replace(/^v/i, "")}` : ""
+    const rejected = status.trustRejected ? (isEn ? " (pin rejected)" : " (pin ditolak)") : ""
+    return {
+      meta: `${isEn ? `Update${next} available` : `Pembaruan${next} tersedia`}${rejected}${status.lastCheckError ? ` — ${status.lastCheckError}` : ""}${checked}`,
+      tone: status.trustRejected || status.lastCheckError ? "err" : "warn",
+      canCheck: false,
+    }
+  }
+  if (status.state === "updating") {
+    const phase =
+      status.phase === "installing"
+        ? isEn ? "installing" : "memasang"
+        : status.phase === "downloading"
+          ? isEn ? "downloading" : "mengunduh"
+          : isEn ? "checking" : "memeriksa"
+    // Progres terukur dari updater (progress/bytes) → tampilkan angka. Fase pasang
+    // tidak punya angka, jadi cukup label fase: jangan berpura-pura mengukur.
+    // Number.isFinite wajib: progres dari sidecar/bridge bisa NaN (mis. total 0),
+    // dan tanpa guard label menampilkan "NaN%" serta aria-valuenow="NaN".
+    const pct =
+      typeof status.progress === "number" && Number.isFinite(status.progress)
+        ? Math.round(Math.min(1, Math.max(0, status.progress)) * 100)
+        : null
+    const size =
+      typeof status.bytesDownloaded === "number" &&
+      Number.isFinite(status.bytesDownloaded) &&
+      typeof status.totalBytes === "number" &&
+      Number.isFinite(status.totalBytes) &&
+      status.totalBytes > 0
+        ? ` · ${formatUpdateMegabytes(status.bytesDownloaded)}/${formatUpdateMegabytes(status.totalBytes)}`
+        : ""
+    const detail = pct === null ? "" : ` · ${pct}%${size}`
+    return {
+      meta: `${isEn ? "Updating" : "Memperbarui"}${status.version ? ` v${status.version.replace(/^v/i, "")}` : ""} · ${phase}${detail}`,
+      tone: "warn",
+      canCheck: false,
+    }
+  }
+  if (status.state === "none") {
+    return {
+      meta: `${isEn ? "Up to date" : "Sudah versi terbaru"}${checked}`,
+      tone: "ok",
+      canCheck: true,
+    }
+  }
+  const stale = failure ? ` — ${failure}` : ""
+  return {
+    meta: `${isEn ? "Checking for updates…" : "Memeriksa pembaruan…"}${checked}${stale}`,
+    tone: "muted",
+    canCheck: false,
+  }
+}
+
+export type BackgroundWorkKind = "turn" | "job" | "scheduler"
+
+export interface BackgroundWorkItem {
+  sid: string
+  title: string
+  cwd: string
+  projectLabel: string
+  cliOwned: boolean
+  kinds: BackgroundWorkKind[]
+}
+
+export interface BackgroundWorkStoredSession {
+  sid: string
+  cwd?: string
+  title?: string
+  preview?: string
+  activeOwner?: { alive?: boolean; running?: boolean; source?: "daemon" | "cli" } | null
+}
+
+/** Daftar kerja latar untuk popover chip footer (sesi aktif & idle dilewati). */
+export function deriveBackgroundWorkItems(input: {
+  curSid: string
+  currentCwd?: string
+  lang?: DesktopLang
+  hosted: readonly RealWorkHostedSession[]
+  stored: readonly BackgroundWorkStoredSession[]
+}): BackgroundWorkItem[] {
+  const isEn = input.lang === "en"
+  const items: BackgroundWorkItem[] = []
+  const seen = new Set<string>([input.curSid])
+  for (const h of input.hosted) {
+    if (h.hosted === false) continue
+    if (!h.sid || seen.has(h.sid)) continue
+    const kinds: BackgroundWorkKind[] = []
+    if (h.runStatus === "RUNNING") kinds.push("turn")
+    if ((h.backgroundJobs ?? 0) > 0) kinds.push("job")
+    if (h.schedulerActive === true) kinds.push("scheduler")
+    if (kinds.length === 0) continue
+    seen.add(h.sid)
+    const stored = input.stored.find((s) => s.sid === h.sid)
+    items.push({
+      sid: h.sid,
+      title: resolveSidebarSessionTitle({
+        ...(stored?.title ? { title: stored.title } : {}),
+        ...(stored?.preview ? { preview: stored.preview } : {}),
+        lang: input.lang,
+      }) || (isEn ? "Background session" : "Sesi latar"),
+      cwd: h.cwd ?? stored?.cwd ?? "",
+      projectLabel: liveSidebarProjectLabel(h.cwd ?? stored?.cwd ?? "", input.currentCwd),
+      cliOwned: false,
+      kinds,
+    })
+  }
+  for (const s of input.stored) {
+    if (!s.sid || seen.has(s.sid)) continue
+    const owner = s.activeOwner
+    if (!owner?.alive || !owner.running) continue
+    seen.add(s.sid)
+    items.push({
+      sid: s.sid,
+      title: resolveSidebarSessionTitle({
+        ...(s.title ? { title: s.title } : {}),
+        ...(s.preview ? { preview: s.preview } : {}),
+        lang: input.lang,
+      }) || (isEn ? "Background session" : "Sesi latar"),
+      cwd: s.cwd ?? "",
+      projectLabel: liveSidebarProjectLabel(s.cwd, input.currentCwd),
+      cliOwned: owner.source === "cli",
+      kinds: ["turn"],
+    })
+  }
+  return items
+}
+
+export interface LiveSidebarItem {
+  sid: string
+  title: string
+  cwd: string
+  projectLabel: string
+  isCurrent: boolean
+  cliOwned: boolean
+}
+
+const normalizePathForCompare = (p: string): string =>
+  p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+
+/** Label proyek di baris Live hanya saat run berasal dari proyek lain. */
+export function liveSidebarProjectLabel(cwd: string | undefined, currentCwd?: string): string {
+  const path = (cwd ?? "").trim()
+  const cur = (currentCwd ?? "").trim()
+  if (!path || !cur) return ""
+  if (normalizePathForCompare(path) === normalizePathForCompare(cur)) return ""
+  return projectDisplayName(path)
+}
+
+/** Derivasikan sesi yang berjalan untuk section Live (sesi aktif default dikecualikan). */
+export function deriveLiveSidebarItems(
+  items: readonly SidebarSessionInput[],
+  opts: {
+    curSid: string
+    currentCwd?: string
+    lang?: DesktopLang
+    includeCurrent?: boolean
+    liveFallbackPrompt?: string
+  },
+): LiveSidebarItem[] {
+  const rows = items
+    .filter(
+      (s) =>
+        s.running === true &&
+        !s.archived &&
+        (opts.includeCurrent === true || s.sid !== opts.curSid),
+    )
+    .slice()
+    .sort((a, b) => {
+      const ac = a.sid === opts.curSid ? 0 : 1
+      const bc = b.sid === opts.curSid ? 0 : 1
+      if (ac !== bc) return ac - bc
+      return b.updatedAt - a.updatedAt
+    })
+  return rows.map((s) => ({
+    sid: s.sid,
+    title: resolveSidebarSessionTitle({
+      ...(s.title ? { title: s.title } : {}),
+      ...(s.preview ? { preview: s.preview } : {}),
+      ...(s.sid === opts.curSid && opts.liveFallbackPrompt
+        ? { fallbackPrompt: opts.liveFallbackPrompt }
+        : {}),
+      lang: opts.lang,
+    }),
+    cwd: s.cwd ?? "",
+    projectLabel: liveSidebarProjectLabel(s.cwd, opts.currentCwd),
+    isCurrent: s.sid === opts.curSid,
+    cliOwned: s.ownerSource === "cli",
+  }))
+}
+
+/** Urutan proyek persisten: proyek baru di atas, proyek lama tidak berpindah. */
+export function reconcileProjectOrder(
+  inputKeys: readonly string[],
+  prevKeys: readonly string[] | null,
+): { keys: string[]; added: string[] } {
+  const input = [...new Set(inputKeys.filter((k) => k.length > 0))]
+  if (!prevKeys) return { keys: input, added: [] }
+  const inputSet = new Set(input)
+  const prevSet = new Set(prevKeys)
+  const added = input.filter((k) => !prevSet.has(k))
+  const kept = prevKeys.filter((k) => inputSet.has(k))
+  return { keys: [...added, ...kept], added }
+}
+
+/** Urutkan grup sesuai daftar kunci; kunci tak dikenal ditempel di bawah. */
+export function orderSidebarGroupsByKeys<T extends { key: string }>(
+  groups: readonly T[],
+  keys: readonly string[],
+): T[] {
+  const byKey = new Map(groups.map((g) => [g.key, g]))
+  const out: T[] = []
+  for (const key of keys) {
+    const g = byKey.get(key)
+    if (!g) continue
+    out.push(g)
+    byKey.delete(key)
+  }
+  for (const g of groups) if (byKey.has(g.key)) out.push(g)
+  return out
+}
+
+/** Pindahkan satu kunci dengan clamp indeks (drag folder). */
+export function moveKeyInOrder(keys: readonly string[], from: number, to: number): string[] {
+  const out = [...keys]
+  if (out.length === 0) return out
+  const f = Math.max(0, Math.min(out.length - 1, Math.trunc(from)))
+  const t = Math.max(0, Math.min(out.length - 1, Math.trunc(to)))
+  const [item] = out.splice(f, 1)
+  if (item === undefined) return out
+  out.splice(t, 0, item)
+  return out
+}
+
+/** Kunci urutan proyek dari path workspace (Windows case-insensitive). */
+export function normalizeProjectOrderKey(path: string): string {
+  const trimmed = path.trim().replace(/\\/g, "/").replace(/\/+$/, "")
+  if (!trimmed) return ""
+  return /^[a-z]:/i.test(trimmed) || process.platform === "win32" ? trimmed.toLowerCase() : trimmed
+}
+
+export interface SidebarOrderState {
+  currentKey: string | null
+  groups: Array<{ key: string; items: Array<{ sid: string; pinned: boolean }> }>
+}
+
+function sidebarOrderStructureEqual(
+  prev: SidebarOrderState,
+  groups: readonly SidebarSessionGroup[],
+): boolean {
+  if (prev.groups.length !== groups.length) return false
+  const prevByKey = new Map(prev.groups.map((g) => [g.key, g]))
+  return groups.every((g) => {
+    const p = prevByKey.get(g.key)
+    if (!p || p.items.length !== g.items.length) return false
+    const pins = new Map(p.items.map((i) => [i.sid, i.pinned]))
+    return g.items.every((i) => pins.get(i.sid) === Boolean(i.pinned))
+  })
+}
+
+/**
+ * Bekukan urutan item di dalam grup; grup sendiri mengikuti urutan input
+ * (order proyek persisten/drag). Re-beku hanya saat struktur/pin/current berubah,
+ * sehingga polling & toggle running tidak membuat baris naik-turun.
+ */
+export function stabilizeSidebarOrder(
+  groups: readonly SidebarSessionGroup[],
+  prev: SidebarOrderState | null,
+): { groups: SidebarSessionGroup[]; state: SidebarOrderState } {
+  const currentKey = groups.find((g) => g.current)?.key ?? null
+  const nextState: SidebarOrderState = {
+    currentKey,
+    groups: groups.map((g) => ({
+      key: g.key,
+      items: g.items.map((i) => ({ sid: i.sid, pinned: Boolean(i.pinned) })),
+    })),
+  }
+  if (!prev || prev.currentKey !== currentKey || !sidebarOrderStructureEqual(prev, groups)) {
+    return { groups: [...groups], state: nextState }
+  }
+  const orderByKey = new Map(prev.groups.map((g) => [g.key, g.items.map((i) => i.sid)]))
+  const ordered = groups.map((g) => {
+    const order = orderByKey.get(g.key)
+    if (!order) return g
+    const bySid = new Map(g.items.map((i) => [i.sid, i]))
+    const items = order.flatMap((sid) => {
+      const it = bySid.get(sid)
+      return it ? [it] : []
+    })
+    return { ...g, items }
+  })
+  return { groups: ordered, state: nextState }
+}
+
+export interface StatusUsageMetric {
+  text: string
+}
+
+export interface StatusUsageView {
+  unknown: boolean
+  contextPct: number | null
+  contextLevel: "ok" | "warn" | "err"
+  contextLine: string
+  input: StatusUsageMetric
+  output: StatusUsageMetric
+  total: StatusUsageMetric
+  cost: StatusUsageMetric
+  cacheRead: StatusUsageMetric
+  cacheWrite: StatusUsageMetric
+  cacheVisible: boolean
+}
+
+
+/**
+ * Angka ribuan di halaman Status memakai pengelompokan penuh sesuai bahasa UI
+ * (bukan `83k`/`1.0M`): footer dan teks diagnostik sudah menulis `83.343`, dan
+ * satu layar tidak boleh memakai dua gaya angka untuk nilai yang sama.
+ */
+function formatUsageCount(n: number | null | undefined, lang: DesktopLang): string {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "—"
+  return Math.trunc(n).toLocaleString(lang === "en" ? "en-US" : "id-ID")
+}
+
+/**
+ * Biaya memakai formatter bersama CLI (`formatUsd`): di bawah $1 tampil 4 desimal,
+ * karena biaya per-run memang sekecil itu dan `toFixed(2)` akan menampilkannya
+ * sebagai `$0.00`.
+ */
+function formatUsageCost(n: number | null | undefined): string {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "—"
+  return formatUsd(n)
+}
+export function resolveStatusUsage(input: {
+  live: DesktopLiveSummary | null
+  kernelKnown: boolean
+  lang?: DesktopLang
+}): StatusUsageView {
+  const isEn = input.lang === "en"
+  const lang: DesktopLang = input.lang === "en" ? "en" : "id"
+  const live = input.live
+  const unknown = !input.kernelKnown || !live
+  if (unknown) {
+    const dash = { text: "—" }
+    return {
+      unknown: true,
+      contextPct: null,
+      contextLevel: "ok",
+      contextLine: isEn ? "Context unknown" : "Konteks tidak diketahui",
+      input: dash,
+      output: dash,
+      total: dash,
+      cost: dash,
+      cacheRead: dash,
+      cacheWrite: dash,
+      cacheVisible: false,
+    }
+  }
+  const used = typeof live.contextTokens === "number" ? live.contextTokens : null
+  const windowSize = typeof live.contextWindow === "number" ? live.contextWindow : 0
+  const pct = used !== null && windowSize > 0 ? Math.round((used / windowSize) * 100) : null
+  const level: StatusUsageView["contextLevel"] =
+    pct === null ? "ok" : pct >= 90 ? "err" : pct >= 70 ? "warn" : "ok"
+  const cacheReadTokens = live.usage?.cacheReadTokens ?? 0
+  const cacheWriteTokens = live.usage?.cacheWriteTokens ?? 0
+  return {
+    unknown: false,
+    contextPct: pct,
+    contextLevel: level,
+    contextLine:
+      pct === null
+        ? isEn
+          ? "Context size unknown"
+          : "Ukuran konteks tidak diketahui"
+        : `${formatUsageCount(used, lang)} / ${formatUsageCount(windowSize, lang)} ${isEn ? "tokens" : "token"} (${pct}%)`,
+    input: { text: formatUsageCount(live.usage?.inputTokens, lang) },
+    output: { text: formatUsageCount(live.usage?.outputTokens, lang) },
+    total: { text: formatUsageCount(live.usage?.totalTokens, lang) },
+    cost: { text: formatUsageCost(live.usage?.cost) },
+    cacheRead: { text: formatUsageCount(cacheReadTokens, lang) },
+    cacheWrite: { text: formatUsageCount(cacheWriteTokens, lang) },
+    cacheVisible: cacheReadTokens > 0 || cacheWriteTokens > 0,
+  }
+}
+
+export interface ApprovalDisplay {
+  title: string
+  subject: string
+  detail: string
+  tier: string | null
+}
+
+function parseApprovalJson(text: string): Record<string, unknown> | null {
+  if (!text.trim().startsWith("{")) return null
+  try {
+    const parsed: unknown = JSON.parse(text)
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+function approvalStringField(obj: Record<string, unknown> | null, ...keys: string[]): string {
+  for (const key of keys) {
+    const value = obj?.[key]
+    if (typeof value === "string" && value.trim()) return value.trim()
+  }
+  return ""
+}
+
+function approvalShortLine(text: string, max = 96): string {
+  const line = text.split("\n")[0]?.trim() ?? ""
+  return line.length > max ? `${line.slice(0, Math.max(0, max - 1))}…` : line
+}
+
+function approvalUrlHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host
+  } catch {
+    // Bukan URL absolut: tampilkan apa adanya (sudah di-scrub), jangan mengarang host.
+    return rawUrl.trim()
+  }
+}
+
+/**
+ * Ringkasan approval yang manusiawi. Input = ringkasan broker `[TIER] body`
+ * (sudah di-scrub policy); fungsi ini hanya menata tampilan.
+ */
+export function describeApproval(
+  tool: string,
+  summary: string,
+  lang?: DesktopLang,
+): ApprovalDisplay {
+  const isEn = lang === "en"
+  const tierMatch = summary.match(/^\[([A-Z_]+)\]\s*([\s\S]*)$/)
+  const tier = tierMatch?.[1] ?? null
+  const body = (tierMatch ? (tierMatch[2] ?? "") : summary).trim()
+  const obj = parseApprovalJson(body)
+
+  if (tool === "web_fetch") {
+    const url = approvalStringField(obj, "url") || body.match(/https?:\/\/[^\s"']+/)?.[0] || ""
+    const host = url ? approvalUrlHost(url) : ""
+    return {
+      title: host
+        ? isEn
+          ? `Allow web access to ${host}?`
+          : `Izinkan akses web ke ${host}?`
+        : isEn
+          ? "Allow web access?"
+          : "Izinkan akses web?",
+      subject: url ? `web_fetch · GET ${url}` : "web_fetch",
+      detail: body,
+      tier,
+    }
+  }
+  if (tool === "web_search") {
+    const query = approvalStringField(obj, "query", "q")
+    return {
+      title: isEn ? "Allow a web search?" : "Izinkan pencarian web?",
+      subject: query ? `web_search · “${approvalShortLine(query, 80)}”` : "web_search",
+      detail: body,
+      tier,
+    }
+  }
+  if (tool === "bash") {
+    const command = approvalShortLine(body.replace(/^\$\s*/, ""), 96)
+    return {
+      title: isEn ? "Run this command?" : "Jalankan perintah ini?",
+      subject: command ? `bash · ${command}` : "bash",
+      detail: body,
+      tier,
+    }
+  }
+  if (tool === "edit" || tool === "write_file" || tool === "multi_edit" || tool === "apply_patch") {
+    const path = approvalStringField(obj, "path", "file_path")
+    const base = path ? (path.split(/[\\/]/).pop() ?? path) : ""
+    return {
+      title: base
+        ? isEn
+          ? `Apply changes to ${base}?`
+          : `Terapkan perubahan ke ${base}?`
+        : isEn
+          ? "Apply these changes?"
+          : "Terapkan perubahan ini?",
+      subject: base ? `${tool} · ${base}` : tool,
+      detail: body,
+      tier,
+    }
+  }
+  const fallback = approvalShortLine(body)
+  return {
+    title: isEn ? `Allow ${tool}?` : `Izinkan ${tool}?`,
+    subject: fallback ? `${tool} · ${fallback}` : tool,
+    detail: body,
+    tier,
+  }
+}
+
+/**
+ * Keputusan mengikuti dasar transkrip saat snapshot sesi diterapkan.
+ * Pin hanya untuk sesi baru, transkrip kosong, atau saat user memang sudah di
+ * dasar — poll berkala tidak boleh menarik user yang sedang membaca riwayat.
+ */
+export function shouldPinTranscriptBottom(input: {
+  prevSid: string | undefined
+  nextSid: string
+  hasTurns: boolean
+  wasNearBottom: boolean
+}): boolean {
+  if (!input.prevSid || input.prevSid !== input.nextSid) return true
+  if (!input.hasTurns) return true
+  return input.wasNearBottom
 }

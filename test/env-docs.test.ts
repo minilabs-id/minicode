@@ -6,7 +6,7 @@
 // Pengecualian eksplisit (disertai alasan) ada di EXEMPT, bukan diam-diam.
 import { expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
 const repoRoot = process.cwd()
@@ -31,7 +31,8 @@ test("env MINICODE_* di kode produksi terdokumentasi di docs/environment.md", ()
   for (const f of r.stdout
     .split("\n")
     .map((s) => s.trim())
-    .filter((s) => s.endsWith(".ts"))) {
+    .filter((s) => s.endsWith(".ts"))
+    .filter((s) => existsSync(join(repoRoot, s)))) {
     const src = readFileSync(join(repoRoot, f), "utf8")
     for (const m of src.matchAll(re)) used.add(m[1]!)
   }

@@ -612,7 +612,7 @@ describe("7. command /mode (TUI end-to-end)", () => {
     await runP
   })
 
-  test("/mode ask saat unrestricted hanya mengubah izin", async () => {
+  test("/mode ask saat alias /unrestric (auto) hanya mengubah izin", async () => {
     const control = makeControl("DISCUSS")
     const session = fakeSession(control)
     tty = installFakeTty({ columns: 80, rows: 24 })
@@ -621,8 +621,8 @@ describe("7. command /mode (TUI end-to-end)", () => {
     await tty.waitForOutput((o) => o.includes("00.00.00"))
     await tty.send("/unrestric on")
     await tty.send(KEY.enter)
-    await tty.waitForOutput(() => session.permissions?.getMode() === "unrestricted")
-    // Unrestricted hanya mengubah izin; WorkMode tetap DISCUSS.
+    await tty.waitForOutput(() => session.permissions?.getMode() === "auto")
+    // Alias /unrestric hanya mengubah izin; WorkMode tetap DISCUSS.
     expect(control.getWorkMode()).toBe("DISCUSS")
     await tty.send("/mode ask")
     await tty.send(KEY.enter)
@@ -633,7 +633,7 @@ describe("7. command /mode (TUI end-to-end)", () => {
     await runP
   })
 
-  test("/unrestric off mempertahankan BUILD yang dipilih operator", async () => {
+  test("/unrestric off memilih ASK dan mempertahankan BUILD yang dipilih operator", async () => {
     const control = makeControl("DISCUSS")
     const session = fakeSession(control)
     tty = installFakeTty({ columns: 80, rows: 24 })
@@ -645,12 +645,12 @@ describe("7. command /mode (TUI end-to-end)", () => {
     await tty.waitForOutput(() => control.getWorkMode() === "EXECUTE")
     await tty.send("/unrestric on")
     await tty.send(KEY.enter)
-    await tty.waitForOutput(() => session.permissions?.getMode() === "unrestricted")
+    await tty.waitForOutput(() => session.permissions?.getMode() === "auto")
     expect(control.getWorkMode()).toBe("EXECUTE")
     await tty.send("/unrestric off")
     await tty.send(KEY.enter)
-    await tty.waitForOutput(() => session.permissions?.getMode() === "auto")
-    expect(session.permissions?.getMode()).toBe("auto")
+    await tty.waitForOutput(() => session.permissions?.getMode() === "ask")
+    expect(session.permissions?.getMode()).toBe("ask")
     expect(control.getWorkMode()).toBe("EXECUTE")
     await tty.send("/exit")
     await tty.send(KEY.enter)

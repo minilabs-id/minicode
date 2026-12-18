@@ -47,6 +47,7 @@ import {
   buildTurnDisplayBlocks,
   resolveRunningBannerView,
   resolveSidebarSessionTitle,
+  resolveStatusUsage,
   resolveSidebarAutoOpen,
   selectHiddenFooterIds,
   sidebarAutoThresholds,
@@ -72,7 +73,9 @@ import {
   dropOptimisticUserTurn,
   findLatestRunningTurn,
   findTurnActivity,
+  parseLogLine,
   hydrateFromSessionState,
+  logTextOf,
   markDaemonDisconnectedInStore,
   pruneEmptyFailedTurnsAfterReplay,
   pushOptimisticUserTurn,
@@ -172,6 +175,8 @@ describe("Webview store reducer", () => {
   test("deduplikasi eventSeq, delta live, status tool, dan rekap", () => {
     const st = createInitialDesktopStore()
     resetForReplay(st, "live")
+    // Delta live hanya diterima untuk sesi yang sudah dipilih (audit H5).
+    st.pendingSid = "x"
     applyDomainEventToStore(st, 1, "LIVE", {
       type: "user.message",
       turnId: 1,
@@ -225,6 +230,7 @@ describe("Webview store reducer", () => {
   test("menjaga urutan segmen kronologis narasi -> tool -> narasi -> tool -> jawaban akhir", () => {
     const st = createInitialDesktopStore()
     resetForReplay(st, "live")
+    st.pendingSid = "x"
     applyDomainEventToStore(st, 1, "LIVE", { type: "user.message", turnId: 1, ts: 1000, text: "cek file" })
     applyDomainEventToStore(st, 2, "LIVE", { type: "turn.started", turnId: 1, ts: 1001 })
 
@@ -376,6 +382,7 @@ describe("Webview store reducer", () => {
   test("chunk thinking berselang-seling tidak membelah narasi dalam satu step", () => {
     const st = createInitialDesktopStore()
     resetForReplay(st, "live")
+    st.pendingSid = "x"
     applyDomainEventToStore(st, 1, "LIVE", { type: "user.message", turnId: 1, ts: 100, text: "tes" })
     applyDomainEventToStore(st, 2, "LIVE", { type: "turn.started", turnId: 1, ts: 101 })
     applyLiveDeltaToStore(st, { sid: "x", turnId: 1, thinkingDelta: "pikir A " })
@@ -492,11 +499,13 @@ describe("Webview store reducer", () => {
     expect(diffHtml).toContain("diff-line add")
   })
 
-  test("styles.css memakai scrollbar garis tipis rata tepi pinggir tanpa override scrollbar-width", () => {
+  test("styles.css memakai scrollbar area cengkeram 6px bergaris visual 2px tanpa override scrollbar-width", () => {
     const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
     expect(css).toContain("*::-webkit-scrollbar")
-    expect(css).toContain("width: 2px;")
-    expect(css).toContain("height: 2px;")
+    expect(css).toContain("width: 6px;")
+    expect(css).toContain("height: 6px;")
+    // Garis visual tetap 2px: border transparan 2px + background-clip content-box.
+    expect(css).toMatch(/\*::-webkit-scrollbar-thumb\s*\{[^}]*border:\s*2px solid transparent;[^}]*background-clip:\s*content-box;/s)
     expect(css).toContain("*::-webkit-scrollbar-button")
     expect(css).toContain(".transcript > *")
     expect(css).not.toMatch(/\bscrollbar-width\s*:/)
@@ -529,7 +538,7 @@ describe("Webview store reducer", () => {
     expect(cssClean).toMatch(/\.user-prompt-actions\s*\{[^}]*display:\s*flex;/s)
     expect(cssClean).not.toMatch(/\.user-row:hover \.user-prompt-actions/)
     expect(cssClean).toMatch(/\.user-prompt-action:focus-visible\s*\{[^}]*color:\s*var\(--text-strong\);/s)
-    expect(cssClean).toMatch(/\.user-text\s*\{[^}]*color:\s*var\(--text-strong\);/s)
+    expect(cssClean).toMatch(/\.user-text\s*\{[^}]*color:\s*var\(--text-prompt\);/s)
     expect(cssClean).not.toMatch(/\.user-line\s*\{[^}]*background:/s)
     expect(cssClean).toMatch(/\.user-row\s*\{[^}]*justify-content:\s*flex-start;/s)
     expect(cssClean).toMatch(/\.composer-box:focus-within\s*\{[^}]*outline:\s*none;/s)
@@ -560,15 +569,46 @@ describe("Webview store reducer", () => {
     const tabBuilder = mainTs.slice(mainTs.indexOf("function getSettingsTabs"), mainTs.indexOf("function restoreFocusAfterModal"))
     const tabs = tabBuilder.match(/id: "(workspace|models|providers|help)"/g) ?? []
     expect(tabs).toHaveLength(4)
+    const orderedTabs = [...tabBuilder.matchAll(/id: "(workspace|models|providers|sessions|status|help)"/g)].map(
+      (m) => m[1],
+    )
+    expect(orderedTabs).toEqual(["workspace", "models", "providers", "sessions", "status", "help"])
+    expect(tabBuilder).toContain('group: "workspace"')
+    expect(tabBuilder).toContain('group: "system"')
+    expect(tabBuilder).toContain('group: "help"')
+    expect(mainTs).toContain('class="settings-side-group"')
+    expect(mainTs).toContain('class="settings-side-label"')
+    expect(mainTs).toContain('isEn ? "Active session" : "Sesi aktif"')
+    expect(mainTs).toContain('isEn ? "Application" : "Aplikasi"')
+    expect(mainTs).toContain('isEn ? "Keyboard shortcuts" : "Pintasan keyboard"')
+    expect(css).toContain(".settings-side-group")
+    expect(css).toContain(".settings-side-label")
+    expect(mainTs).toContain('<span class="settings-title">')
+    expect(mainTs).not.toContain('settings-title">${biIcon("gear")}')
+    expect(css).toMatch(/\.settings-pane \.input-box \{[^}]*background: var\(--surface-inset\)/)
+    expect(css).toMatch(/\.model-search-control \{[^}]*background: var\(--surface-inset\)/)
+    expect(css).toMatch(/\.provider-form \{[^}]*max-width: 560px/)
+    expect(css).toContain(".settings-card .pane-section-title,")
+    expect(css).toMatch(/\.settings-pane \.f-meta \{[^}]*font-size: var\(--font-xs\)/)
+    expect(css).toMatch(/\.settings-pane \.field-row strong \{[^}]*font-weight: 500/)
+    expect(css).toMatch(/\.provider-info strong \{[^}]*font-size: var\(--font-sm\)/)
+    expect(css).toMatch(/\.model-option-text strong \{[^}]*font-size: var\(--font-sm\)/)
+    expect(mainTs).toContain("model-list-title")
+    expect(mainTs).toContain("kbd-group-title")
+    expect(mainTs).toContain('class="settings-card kbd-group"')
+    expect(mainTs).toContain('isEn ? "All models" : "Semua model"')
     expect(mainTs).toContain('role="tablist" aria-orientation="${settingsNavOrientation}"')
     expect(mainTs).toContain('role="tabpanel" aria-labelledby="settings-tab-${tab}"')
     expect(mainTs).toContain('window.matchMedia("(max-width: 680px)").matches ? "horizontal" : "vertical"')
 
     expect(mainTs).toContain("data-toggle-model-search")
-    expect(mainTs).toContain("modelSearchOpen = !modelSearchOpen")
+    // Search kini tombol di kanan judul; klik membuka field tanpa tombol X,
+    // keluar lewat blur/klik area lain/Esc tanpa re-render pane.
+    expect(mainTs).toContain("modelSearchOpen = true")
+    expect(mainTs).toContain("modelSearchOpen = false")
     expect(mainTs).toContain("modelFilterQuery = \"\"")
     expect(mainTs).toContain('renderSettingsPane("models", true)')
-    expect(mainTs).toContain('id="model-active-pinned"')
+    expect(mainTs).toContain('id="model-recent"')
     expect(mainTs).toContain("a.provider.localeCompare(b.provider)")
     expect(mainTs).toContain("contextWindowTokens")
     expect(mainTs).toContain("reasoningOptions")
@@ -581,15 +621,28 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain('id="p-key"')
     expect(mainTs).toContain('for="p-url">Base URL</label>')
     expect(mainTs).toContain('for="p-key">API Key</label>')
-    expect(mainTs).toContain('auth: "apikey"')
+    // DTO provider tidak lagi membawa `auth` (dihapus di shared/rpc.ts); payload
+    // simpan cukup id/baseUrl/apiKey/models.
+    expect(mainTs).toContain('action: "provider.save"')
+    expect(mainTs).not.toContain('auth: "apikey"')
     expect(mainTs).toContain("const isProviderFormVisible = providerFormOpen || Boolean(editingProviderId)")
     expect(mainTs).not.toContain("data-p-auth")
     expect(mainTs).not.toContain('id="p-id"')
     expect(mainTs).not.toContain('id="p-models"')
-    expect(mainTs).toContain('isEn ? `Remove provider ${provLabel}?` : `Hapus provider ${provLabel}?`')
+    expect(mainTs).toContain("inlineConfirm(btn, {")
+    expect(mainTs).toContain("`Remove ${provLabel}?")
     expect(mainTs).toContain('data-rm-prov=')
+    // Meta baris provider menyertakan jumlah model (dihitung dari daftar models).
+    expect(mainTs).toContain("modelCountLabel")
+    expect(mainTs).toContain(
+      `<span class="provider-meta">\${escapeHtml(p.baseUrl)} · \${modelCountLabel} · \${keyStatus}</span>`,
+    )
+    expect(mainTs).toContain('data-model-count="${modelCount}"')
     expect(css).toContain(".model-search-control")
     expect(css).toContain(".model-search-toggle")
+    expect(css).toContain(".model-search-slot")
+    expect(css).not.toContain(".model-search-clear")
+    expect(mainTs).not.toContain("model-search-clear")
     expect(css).toContain(".settings-version-value")
     expect(css).toContain(".provider-form")
     expect(css).toContain(".provider-field")
@@ -621,8 +674,15 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain('isEn ? "App version" : "Versi aplikasi"')
     expect(mainTs).toContain('id="settings-app-version"')
     expect(mainTs).toContain('id="settings-app-version-meta"')
-    // Mode Bebas (unrestricted) langsung aktif 1 klik tanpa wizard konfirmasi/tambah folder.
-    expect(mainTs).toContain('if (permissionMode === "unrestricted") {\n          await applyUnrestrictedMode()')
+    // Permukaan izin modern hanya AUTO/ASK: toggle footer bergantian auto↔ask
+    // (mode legacy unrestricted diarahkan ke ask), tanpa wizard Mode Bebas.
+    expect(mainTs).toContain("async function togglePermissionMode()")
+    expect(mainTs).toContain('if (current === "auto") next = "ask"')
+    expect(mainTs).toContain('else if (current === "ask") next = "auto"')
+    expect(mainTs).toContain('else if (current === "unrestricted") next = "ask"')
+    expect(mainTs).not.toContain("applyUnrestrictedMode")
+    expect(mainTs).toContain("normalizeDesktopPermissionMode(pm) === \"ask\"")
+    expect(mainTs).toContain('tr("Tanya", "Ask") : tr("Otomatis", "Auto")')
     expect(mainTs).not.toContain("data-activate-unrestricted")
     expect(mainTs).not.toContain("data-continue-unrestricted")
     expect(mainTs).not.toContain("data-grant-access")
@@ -645,6 +705,9 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain("buildContextMenuItems")
     expect(mainTs).toContain("attachClipboardImageBlob")
     expect(mainTs).toContain("insertComposerPastedText")
+    expect(mainTs).toContain("findPasteHitAtCaret")
+    expect(mainTs).toContain("findPasteHitForSelection")
+    expect(mainTs).toContain("expandComposerPasteHit")
     expect(css).toContain(".ctx-menu")
     expect(css).toMatch(/\.ctx-menu\s*\{[^}]*z-index:\s*80;/s)
     expect(css).toContain(".ctx-menu-item")
@@ -845,8 +908,12 @@ describe("Webview store reducer", () => {
     expect(indexHtml).toContain('stop-color="#ff6eb8"')
     expect(indexHtml).toContain('class="boot-splash-wordmark"')
     const cssText = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
-    expect(cssText).toContain("@keyframes boot-logo-levitate")
-    expect(cssText).toContain("@keyframes boot-cell-wave")
+    expect(cssText).toContain("@keyframes boot-cell-assemble")
+    // Boot tidak lagi memakai animasi loop: 62 anak SVG dianimasikan sebagai paint,
+    // bukan compositor (audit motion R3). Ganti wave/levitate dengan kontrak reveal.
+    expect(cssText).not.toContain("@keyframes boot-cell-wave")
+    expect(cssText).not.toContain("@keyframes boot-logo-levitate")
+    expect(cssText).toContain(".boot-splash.is-revealed")
     expect(cssText).toContain(".boot-splash-copy")
     expect(cssText).toContain("@keyframes scroll-bottom-pop")
     expect(cssText).toContain(".modal-backdrop.closing")
@@ -925,16 +992,32 @@ describe("Webview store reducer", () => {
     // Muat penuh saat lebar lega, lalu sembunyikan satu per satu sesuai urutan prioritas.
     expect(selectHiddenFooterIds(800, footerItems, 6)).toEqual(new Set())
     const h1 = selectHiddenFooterIds(520, footerItems, 6)
-    expect(h1).toEqual(new Set(["f-bg"]))
+    expect(h1).toEqual(new Set(["f-model"]))
     const h2 = selectHiddenFooterIds(370, footerItems, 6)
-    expect(h2).toEqual(new Set(["f-bg", "f-context", "f-permmode"]))
+    expect(h2).toEqual(new Set(["f-model", "f-context"]))
     const hMin = selectHiddenFooterIds(50, footerItems, 6)
     expect([...hMin]).toEqual([...FOOTER_HIDE_ORDER])
+    // Tombol aksi komposer tidak pernah ikut disembunyikan.
+    expect([...FOOTER_HIDE_ORDER]).not.toContain("composer-actions")
 
     const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
     const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
+    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
     expect(css).toMatch(/\.footer\s*\{[^}]*flex-wrap:\s*nowrap;/s)
     expect(css).toContain(".f-hidden-item")
+    // Responsif bertahap lewat container query: model → konteks → mode kerja,
+    // dan tombol aksi tidak pernah ikut disembunyikan.
+    expect(css).toMatch(/@container \(max-width: 520px\)[\s\S]*?\.f-model\s*\{\s*display:\s*none;/)
+    expect(css).toMatch(/@container \(max-width: 430px\)[\s\S]*?\.f-ctx\s*\{\s*display:\s*none;/)
+    expect(css).toMatch(/@container \(max-width: 300px\)[\s\S]*?\.f-workmode\s*\{\s*display:\s*none;/)
+    expect(css).not.toMatch(/@container[^{]*\{[^}]*composer-actions[^}]*display:\s*none/s)
+    // Indikator sesi latar responsif: angka dulu lalu ikon (N + ikon), label lengkap di aria/title.
+    const fBgStart = html.indexOf('id="f-bg"')
+    const fBgHtml = html.slice(fBgStart, html.indexOf("</button>", fBgStart))
+    expect(fBgHtml).toContain('id="f-bg-count"')
+    expect(fBgHtml.indexOf('id="f-bg-count"')).toBeLessThan(fBgHtml.indexOf("bi-arrow-repeat"))
+    expect(mainTs).toContain('id="f-bg-count"')
+    expect(mainTs).not.toContain("f-bg-label")
 
     // Top bar berisi kontrol jendela; daftar proyek/sesi dan pencarian berada di sidebar.
     expect(html).toContain('id="sidebar"')
@@ -964,7 +1047,7 @@ describe("Webview store reducer", () => {
       "",
       now,
     )
-    expect(grouped.map((g) => g.label)).toEqual(["project-a", "project-b"])
+    expect(grouped.map((g) => g.label)).toEqual(["Project A", "Project B"])
     expect(grouped.map((g) => g.items.map((item) => item.sid))).toEqual([["s1", "s2"], ["s3"]])
     const filtered = groupSidebarSessions(
       [
@@ -975,7 +1058,7 @@ describe("Webview store reducer", () => {
       now,
     )
     expect(filtered).toHaveLength(1)
-    expect(filtered[0]!.label).toBe("project-a")
+    expect(filtered[0]!.label).toBe("Project A")
     expect(filtered[0]!.items.map((i) => i.sid)).toEqual(["s1"])
   })
 
@@ -1089,7 +1172,9 @@ describe("Webview store reducer", () => {
     expect(css).toContain("@media (max-width: 680px)")
     expect(css).toContain("@container (max-width: 560px)")
     expect(css).toContain("@container (max-width: 420px)")
-    expect(css).toMatch(/\.sidebar-resizer::after\s*\{[^}]*width:\s*1px;[^}]*background:\s*var\(--text-strong\);/s)
+    // Garis indikator resizer dihapus (keputusan "tanpa garis"); area seret tetap.
+    expect(css).toContain(".sidebar-resizer {")
+    expect(css).not.toMatch(/\.sidebar-resizer::after\s*\{/)
     expect(css).toMatch(/\.modal-backdrop\s*\{[^}]*top:\s*36px;/s)
 
     expect(mainTs).toContain("STORAGE_SIDEBAR_WIDTH")
@@ -1141,6 +1226,23 @@ describe("Webview store reducer", () => {
     expect(html).toContain('id="btn-scroll-bottom"')
     expect(mainTs).toContain("updateScrollBottomBtn")
     expect(mainTs).toContain('class="input-box mono"')
+
+    // Tombol scroll-to-latest berada di .app-main (bukan di dalam .dock):
+    // absolut di luar tepi kanan kolom chat, lurus ke bawah dekat dasar.
+    const appMainIdx = html.indexOf('<div class="app-main shell">')
+    const scrollBtnIdx = html.indexOf('id="btn-scroll-bottom"')
+    const dockIdx = html.indexOf('<section class="dock">')
+    expect(appMainIdx).toBeGreaterThan(-1)
+    expect(scrollBtnIdx).toBeGreaterThan(appMainIdx)
+    expect(scrollBtnIdx).toBeLessThan(dockIdx)
+    const scrollClosingIdx = css.indexOf(".scroll-bottom-btn.closing")
+    const scrollRuleStart = css.lastIndexOf(".scroll-bottom-btn {", scrollClosingIdx)
+    const scrollRule = css.slice(scrollRuleStart, scrollClosingIdx)
+    expect(scrollRule).toContain("position: absolute;")
+    expect(scrollRule).toContain("bottom: clamp(14px, 2.6vh, 22px);")
+    expect(scrollRule).not.toContain("top:")
+    expect(scrollRule).toMatch(/left:\s*min\(/)
+    expect(scrollRule).not.toContain("translateX(-50%)")
   })
 
   test("ikon tool polos tanpa lingkaran serta summarizeToolGroup melipat tool sukses bergaya CLI", () => {
@@ -1233,8 +1335,21 @@ describe("Webview store reducer", () => {
     expect(css).toMatch(/\.act-chip\s*\{[^}]*background:\s*transparent;[^}]*border:\s*none;[^}]*white-space:\s*normal;/s)
     expect(css).toContain(".act-chip:not(:disabled):hover")
     expect(css).toMatch(/\.turn-expand-panel\s*\{[^}]*scrollbar-gutter:\s*stable;[^}]*overflow-anchor:\s*none;/s)
-    expect(css).toMatch(/\.send-btn\s*\{[^}]*background:\s*transparent;[^}]*border:\s*none;[^}]*color:\s*var\(--text-strong\);/s)
-    expect(css).toMatch(/\.composer-input\s*\{[^}]*min-height:\s*28px;[^}]*line-height:\s*20px;/s)
+    expect(css).toMatch(/\.send-btn\s*\{[^}]*background:\s*transparent;[^}]*border:\s*none;[^}]*color:\s*var\(--text\);/s)
+    expect(css).toMatch(/\.composer-input\s*\{[^}]*min-height:\s*40px;[^}]*line-height:\s*20px;/s)
+    // Composer melebar otomatis maksimal 5 baris (5 × 20px + padding 4px = 104px).
+    expect(css).toMatch(/\.composer-input\s*\{[^}]*max-height:\s*104px;/s)
+    expect(mainTs).toContain("const COMPOSER_MAX_LINES = 5")
+    expect(mainTs).toContain("const COMPOSER_MAX_HEIGHT = COMPOSER_MAX_LINES * COMPOSER_LINE_HEIGHT + 4")
+    // Token skala tipe & radius tunggal.
+    expect(css).toContain("--font-xs: 13px;")
+    expect(css).toContain("--font-sm: 14px;")
+    expect(css).toContain("--font-md: 16px;")
+    expect(css).toContain("--font-lg: 18px;")
+    expect(css).toContain("--radius-sm: 6px;")
+    expect(css).toContain("--radius-md: 8px;")
+    expect(css).toContain("--radius-lg: 12px;")
+    expect(css).toContain("--radius-pill: 999px;")
     expect(mainTs).not.toContain("tool-recap-pinned")
     expect(css).toMatch(/\.user-row\s*\{[^}]*justify-content:\s*flex-start;/s)
 
@@ -1442,15 +1557,15 @@ describe("Webview store reducer", () => {
 
     // Default menyembunyikan arsip; pin hanya mengubah urutan dalam proyek.
     const defaultGroups = groupSidebarSessions(list, "", now)
-    expect(defaultGroups.map((g) => g.label)).toEqual(["project"])
+    expect(defaultGroups.map((g) => g.label)).toEqual(["Project"])
     expect(defaultGroups[0]!.items.map((item) => item.sid)).toEqual(["p", "n"])
 
     // Dengan includeArchived atau pencarian query, arsip muncul bersih di bawah.
     const withArchived = groupSidebarSessions(list, "", now, { includeArchived: true })
-    expect(withArchived.map((g) => g.label)).toEqual(["project"])
+    expect(withArchived.map((g) => g.label)).toEqual(["Project"])
     expect(withArchived[0]!.items.map((item) => item.sid)).toEqual(["p", "n", "a"])
     const searched = groupSidebarSessions(list, "lama", now)
-    expect(searched.map((g) => g.label)).toEqual(["project"])
+    expect(searched.map((g) => g.label)).toEqual(["Project"])
     expect(searched[0]!.items.map((item) => item.sid)).toEqual(["a"])
     const englishGroup = groupSidebarSessions(
       [{ sid: "en-1", updatedAt: now, cwd: "C:/work/english", title: "Today" }],
@@ -1458,7 +1573,7 @@ describe("Webview store reducer", () => {
       now,
       { lang: "en" },
     )
-    expect(englishGroup.map((g) => g.label)).toEqual(["english"])
+    expect(englishGroup.map((g) => g.label)).toEqual(["English"])
 
     // knownWorkspaces memastikan proyek baru/aktif yang belum bersesi tetap muncul di sidebar.
     const withEmptyProjects = groupSidebarSessions(list, "", now, {
@@ -1466,16 +1581,16 @@ describe("Webview store reducer", () => {
       knownWorkspaces: ["C:/work/baru", "C:/work/project", "C:/work/kosong-lain"],
     })
     expect(withEmptyProjects.map((g) => [g.label, g.current, g.items.length])).toEqual([
-      ["baru", true, 0],
-      ["project", false, 2],
-      ["kosong-lain", false, 0],
+      ["Project", false, 2],
+      ["Baru", true, 0],
+      ["Kosong Lain", false, 0],
     ])
     // Saat ada query pencarian, proyek kosong tidak ikut mengotori hasil cari.
     const searchWithKnown = groupSidebarSessions(list, "baru", now, {
       currentCwd: "C:/work/baru",
       knownWorkspaces: ["C:/work/baru", "C:/work/kosong-lain"],
     })
-    expect(searchWithKnown.map((g) => g.label)).toEqual(["project"])
+    expect(searchWithKnown.map((g) => g.label)).toEqual(["Project"])
 
     // Hidden menyaring tampilan default, tetapi pencarian & proyek aktif menembusnya.
     const hiddenDefault = groupSidebarSessions(list, "", now, {
@@ -1485,18 +1600,18 @@ describe("Webview store reducer", () => {
     const hiddenSearched = groupSidebarSessions(list, "Tugas", now, {
       hiddenWorkspaces: ["C:/work/project"],
     })
-    expect(hiddenSearched.map((g) => g.label)).toEqual(["project"])
+    expect(hiddenSearched.map((g) => g.label)).toEqual(["Project"])
     const hiddenCurrent = groupSidebarSessions(list, "", now, {
       currentCwd: "C:/work/project",
       hiddenWorkspaces: ["C:/work/project"],
     })
-    expect(hiddenCurrent.map((g) => g.label)).toEqual(["project"])
+    expect(hiddenCurrent.map((g) => g.label)).toEqual(["Project"])
     const hiddenKnown = groupSidebarSessions(list, "", now, {
       currentCwd: "C:/work/baru",
       knownWorkspaces: ["C:/work/baru", "C:/work/kosong-lain"],
       hiddenWorkspaces: ["C:/work/kosong-lain"],
     })
-    expect(hiddenKnown.map((g) => g.label)).toEqual(["baru", "project"])
+    expect(hiddenKnown.map((g) => g.label)).toEqual(["Project", "Baru"])
 
     // Sesi tanpa isi tidak pernah muncul sebagai baris sidebar (hex sid),
     // baik lewat daftar stored maupun proyek yang baru dikenali.
@@ -1522,7 +1637,7 @@ describe("Webview store reducer", () => {
       now,
       { currentCwd: "C:/work/baru", knownWorkspaces: ["C:/work/baru"] },
     )
-    expect(emptyOnlyProject.map((g) => [g.label, g.items.length])).toEqual([["baru", 0]])
+    expect(emptyOnlyProject.map((g) => [g.label, g.items.length])).toEqual([["Baru", 0]])
     expect(
       listArchivedSidebarSessions([
         { sid: "arsip-kosong", updatedAt: now, archived: true },
@@ -1552,7 +1667,7 @@ describe("Webview store reducer", () => {
 
     // Sesi arsip dipisahkan tersendiri dengan nama proyeknya.
     const archivedOnly = listArchivedSidebarSessions(list, { lang: "id" })
-    expect(archivedOnly.map((s) => [s.sid, s.projectLabel])).toEqual([["a", "project"]])
+    expect(archivedOnly.map((s) => [s.sid, s.projectLabel])).toEqual([["a", "Project"]])
 
     // Proyek non-aktif yang semua sesinya diarsipkan tidak tampil sebagai proyek kosong "0" di atas.
     const archivedOnlyProject = groupSidebarSessions(
@@ -1561,7 +1676,7 @@ describe("Webview store reducer", () => {
       now,
       { currentCwd: "C:/work/aktif", knownWorkspaces: ["C:/work/aktif", "C:/work/arsip-saja"] },
     )
-    expect(archivedOnlyProject.map((g) => g.label)).toEqual(["aktif"])
+    expect(archivedOnlyProject.map((g) => g.label)).toEqual(["Aktif"])
 
     // Durasi sub-detik tidak tampil `0s`.
     expect(formatToolDuration(42)).toBe("42ms")
@@ -1579,13 +1694,15 @@ describe("Webview store reducer", () => {
     expect(html).not.toContain('class="sb-menu repo-menu')
     expect(html).not.toContain('id="tb-repo"')
     expect(mainTs).not.toContain("sb-sess-actions")
-    expect(mainTs).toContain('biIcon("pin-angle-fill", "sb-sess-pin")')
+    expect(mainTs).toContain('class="sb-sess-pin" data-sb-unpin-sid=')
+    expect(mainTs).toContain("runSessionManageAction(unpinBtn.dataset.sbUnpinSid, \"unpin\"")
     expect(mainTs).toContain("sb-archived-section")
     expect(mainTs).toContain("sb-archived-list")
     expect(mainTs).toContain("setProjectHidden")
     expect(mainTs).not.toContain("removeRecentWorkspace")
     expect(mainTs).toContain("minicode.desktop.collapsedProjects")
-    expect(mainTs).toContain("openConfirmModal")
+    expect(mainTs).toContain("inlineConfirm(")
+    expect(mainTs).not.toContain("openConfirmModal")
     expect(mainTs).not.toContain("window.confirm(")
     expect(mainTs).toContain("rpc.request.openWorkspace({ cwd: sessionCwd, resumeId: sid })")
     expect(mainTs).toContain('label: isEn ? "Open this project" : "Buka proyek ini"')
@@ -1593,23 +1710,42 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain("activeSwitchEpoch")
     expect(mainTs).toContain("setSidebarLoadingTarget")
     expect(mainTs).toContain("schedulePostSnapshotTranscriptRender")
-    expect(html).toContain('id="confirm-backdrop"')
-    expect(css).toContain("-webkit-text-fill-color: transparent;")
+    expect(mainTs).toContain("beginSidebarSessionLoad(sid)")
+    expect(mainTs).toContain("markSidebarSessionLoadSnapshotApplied(dto.live.sid)")
+    expect(mainTs).toContain("notifyTranscriptRenderedForSidebarLoad(transcriptRenderedSid)")
+    expect(mainTs).toContain("finishSidebarSessionLoad")
+    expect(mainTs).toContain("if (!switchApplied) abortSidebarSessionLoad(sid)")
+    expect(mainTs).toContain("const lightSwitch = switched && state.turns.length <= LIGHT_SWITCH_RENDER_TURNS")
+    expect(mainTs).toContain("sb-sess-loading")
+    expect(mainTs).toContain("aria-valuenow")
+    expect(html).not.toContain('id="confirm-backdrop"')
+    // Kilau turn = gradien warna folder (bukan halo teks), nama folder putih +
+    // tint 5%, dan sesi terpilih selalu putih bold tanpa kilau.
+    expect(css).toContain("background-image: linear-gradient(")
+    expect(css).toContain("var(--proj-accent, var(--accent))")
+    expect(css).toContain("color: var(--proj-label, var(--text-strong));")
+    expect(css).toContain(".sb-sess-item.active .sb-sess-title")
+    expect(css).not.toContain("--proj-glow")
     expect(css).toContain(".sb-sess-item.loading")
+    expect(css).toContain(".sb-sess-loading-fill")
+    expect(css).toContain("--sess-load-progress")
+    expect(css).toMatch(/\.sb-sess-item\.loading \.sb-sess-open > :not\(\.sb-sess-loading\)/)
     expect(mainTs).toContain('data-project-toggle="${escapeHtml(g.key)}"')
     expect(mainTs).toContain('data-project-add="${escapeHtml(g.path)}"')
-    expect(mainTs).toContain("if (sessions) sessions.hidden = collapsed")
+    expect(mainTs).toContain("setProjectSessionsCollapsed(sessions, collapsed, true)")
     expect(mainTs).toContain('projectBtn.setAttribute("aria-expanded", String(!collapsed))')
     expect(mainTs).toContain("const currentHasPrompt =")
-    expect(mainTs).toContain("if (!hasPrompt && !(s.sid === curSid && currentHasPrompt)) continue")
+    expect(mainTs).toContain("if (!hasPrompt && !(isCur && currentHasPrompt)) continue")
     expect(mainTs).toContain("shouldShowHostedSidebarSession({")
     expect(mainTs).not.toContain("Proses berjalan")
     expect(mainTs).not.toContain("Berjalan di latar")
     expect(css).toMatch(/\.sb-settings-btn\s*\{[^}]*background:\s*transparent;/s)
     expect(css).toMatch(/\.sb-settings-btn:hover \.bi-icon\s*\{[^}]*color:\s*var\(--text-strong\);/s)
-    expect(css).toMatch(/\.sb-sess-item\.active\s*\{[^}]*background:\s*var\(--surface\);[^}]*color:\s*var\(--text-strong\);/s)
+    // Seleksi sesi tanpa latar (keputusan 2026-12-12): hanya warna teks + judul tebal.
+    expect(css).toMatch(/\.sb-sess-item\.active\s*\{[^}]*color:\s*var\(--text-strong\);/s)
+    expect(css).not.toMatch(/\.sb-sess-item\.active\s*\{[^}]*background:/s)
     expect(css).toMatch(/\.sb-project-sessions\s*\{[^}]*padding-left:\s*16px;/s)
-    expect(css).toContain(".sb-sess-item.running .sb-sess-title")
+    expect(css).toContain(".sb-sess-item.running:not(.active) .sb-sess-title")
     expect(css).not.toContain("#sb-add-project {")
     expect(css).not.toContain(".sb-sess-actions")
     expect(mainTs).toContain('s.running ? "running" : ""')
@@ -1654,8 +1790,8 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain("data-daemon-action")
     expect(mainTs).toContain("Background service")
     expect(mainTs).toContain("Layanan latar")
-    expect(mainTs).toContain("Hentikan daemon latar?")
-    expect(mainTs).toContain("Stop the background daemon?")
+    expect(mainTs).toContain("Hentikan daemon?")
+    expect(mainTs).toContain("Stop the daemon?")
     expect(mainTs).not.toContain("side-daemon")
     expect(css).toContain(".sb-archived-section")
     expect(css).toContain(".sb-archived-list")
@@ -1668,7 +1804,11 @@ describe("Webview store reducer", () => {
     expect(css).not.toContain(".sb-sess-dot")
     expect(css).not.toContain(".f-daemon")
     const cleanCss = css.replace(/\/\*[\s\S]*?\*\//g, "")
-    const borderDecls = [...cleanCss.matchAll(/\b(border(?:-(?:top|right|bottom|left|width|style|color))?)\s*:\s*([^;\}]+)/gi)]
+    // Thumb scrollbar memakai border transparan 2px + background-clip content-box
+    // untuk area cengkeram 6px dengan garis visual 2px — border ini tidak terlihat,
+    // bukan bingkai UI, jadi tidak ikut dipindai aturan flat-border.
+    const cleanCssUiBorders = cleanCss.replace(/\*::-webkit-scrollbar-thumb\s*\{[^}]*\}/gs, "")
+    const borderDecls = [...cleanCssUiBorders.matchAll(/\b(border(?:-(?:top|right|bottom|left|width|style|color))?)\s*:\s*([^;\}]+)/gi)]
     expect(
       borderDecls.every((m) => {
         const property = m[1]!
@@ -1906,6 +2046,7 @@ describe("Rekap tool & footer turn tunggal", () => {
   test("tool.started mengunci waktu narasi sebelumnya", () => {
     const st = createInitialDesktopStore()
     resetForReplay(st, "live")
+    st.pendingSid = "x"
     applyDomainEventToStore(st, 1, "LIVE", { type: "turn.started", turnId: 1, ts: 1000 })
     applyLiveDeltaToStore(st, { sid: "x", turnId: 1, textDelta: "langkah satu" })
     applyDomainEventToStore(st, 2, "LIVE", {
@@ -2440,15 +2581,415 @@ describe("Rekap tool & footer turn tunggal", () => {
     expect(st.live.runState.status).toBeNull()
   })
 
-  test("pemilih model memiliki 1 kartu aktif ter-pin di atas, sorotan lebih cerah, dan tanpa jitter ke atas saat diklik", () => {
+  test("pemilih model: model aktif terselect di list, 5 terakhir dipakai di atas, tanpa kartu pinned, heading menetap", () => {
     const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
     const css = readFileSync(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
-    expect(mainTs).toContain('id="model-active-pinned"')
-    expect(mainTs).toContain("model-pinned-card")
-    expect(mainTs).not.toContain("Number(b.active) - Number(a.active)")
+    expect(mainTs).not.toContain('id="model-active-pinned"')
+    expect(mainTs).not.toContain("model-pinned-card")
+    expect(mainTs).toContain('id="model-recent"')
+    expect(mainTs).toContain("MAX_RECENT_MODELS")
+    expect(mainTs).toContain("pushRecentModel")
+    expect(mainTs).not.toContain("!entry.active")
+    expect(mainTs).toContain("a.provider.localeCompare(b.provider)")
     expect(mainTs).toContain("paintModels(false)")
-    expect(css).toContain(".model-pinned-card")
-    expect(css).toContain(".model-entry.active")
+    // Model aktif tidak lagi dipisah ke slot pinned: ia tetap di list dengan
+    // centang + aria-pressed, dan slot atas menampilkan 5 model terakhir dipakai.
+    expect(mainTs).not.toContain("model-pinned-badge")
+    expect(css).toContain(".model-recent")
+    expect(css).not.toContain(".model-pinned-card")
+    expect(css).not.toContain(".model-entry.active")
+    // Header halaman menetap (2026-12): judul + search tidak ikut ter-scroll
+    // karena berada di .settings-page-head, sedangkan daftar ada di
+    // .settings-page-body yang scroll sendiri (bukan sticky di dalam scroll).
+    expect(mainTs).toContain("settingsPageShell")
+    expect(mainTs).toContain("settingsPageHead")
+    expect(css).toContain(".settings-page-head")
+    expect(css).toMatch(/\.settings-page-body \{[^}]*overflow-y: auto/)
+    expect(css).not.toMatch(/\.model-picker-heading \{[^}]*position: sticky/)
     expect(css).toContain(".model-option.active .model-option-text strong")
+  })
+
+  test("search model: tombol di kanan judul membuka field dengan transisi halus, tanpa tombol X, dan semua subjudul halaman Pengaturan dihapus", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
+    // Tombol search sejajar judul di kanan; klik membuka field (tanpa X),
+    // keluar lewat blur/klik area lain/Esc, dan tutup setelah model dipilih.
+    expect(mainTs).toContain('class="model-search-slot')
+    expect(mainTs).toContain("const syncModelSearchUi = ")
+    expect(mainTs).toContain("const openModelSearch = ")
+    expect(mainTs).toContain("const closeModelSearch = ")
+    expect(mainTs).toContain("pane.onpointerdown = (e) =>")
+    expect(mainTs).not.toContain("model-search-clear")
+    expect(mainTs).not.toContain("Close model search")
+    expect(css).toMatch(/\.model-picker-heading \{[^}]*flex-direction: row/)
+    expect(css).toMatch(/\.model-search-slot \{[^}]*transition: width/)
+    expect(css).toMatch(/\.model-search-slot\.is-open \{[^}]*width: min\(280px, 100%\)/)
+    expect(css).toMatch(/\.model-search-bar \{[^}]*opacity: 0/)
+    expect(css).not.toContain(".model-search-clear")
+    // Header settings tanpa baris keterangan di bawah judul.
+    const headFn = mainTs.slice(mainTs.indexOf("function settingsPageHead("), mainTs.indexOf("function settingsPageShell("))
+    expect(headFn).not.toContain("f-meta")
+    for (const desc of [
+      "Models reported by each connected provider.",
+      "Model yang dilaporkan tiap provider terhubung.",
+      "Connect API endpoints with a Base URL and API key.",
+      "Hubungkan endpoint API dengan Base URL dan API key.",
+      "Name and models are detected automatically from the endpoint.",
+      "Nama dan daftar model terdeteksi otomatis dari endpoint.",
+      "Active repository, work mode, and interface preferences.",
+      "Repositori aktif, mode kerja, dan preferensi antarmuka.",
+      "Session health, context, cost, and logs.",
+      "Kesehatan sesi, konteks, biaya, dan log.",
+      "Default shortcuts available in this window.",
+      "Pintasan bawaan di jendela ini.",
+    ]) {
+      expect(mainTs).not.toContain(desc)
+    }
+  })
+
+  test("peringatan di Pengaturan tampil di atas modal (#toast-layer di atas backdrop)", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
+    const html = readFileSync(resolve(import.meta.dir, "../src/mainview/index.html"), "utf8")
+    expect(html).toContain('id="toast-layer"')
+    expect(mainTs).toContain("function syncToastLayer()")
+    const showToastFn = mainTs.slice(mainTs.indexOf("function showToast("), mainTs.indexOf("function toastError("))
+    expect(showToastFn).toContain("syncToastLayer()")
+    const block = (sel: string) => {
+      const i = css.indexOf(`${sel} {`)
+      return i >= 0 ? css.slice(i, css.indexOf("}", i)) : ""
+    }
+    const z = (sel: string) => Number(/z-index:\s*(\d+)/.exec(block(sel))?.[1] ?? 0)
+    expect(z(".toast-layer")).toBeGreaterThan(z(".modal-backdrop"))
+    expect(z(".toast-layer")).toBeGreaterThan(z(".modal-backdrop.runtime"))
+    expect(css).toMatch(/\.toast-layer \{[^}]*position: fixed/)
+  })
+
+  test("semua status/peringatan di atas composer memakai satu pola datar yang seragam", () => {
+    const css = readFileSync(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
+    const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+    const base = /\.running-banner,\s*\.outage-banner,\s*\.watch-banner,\s*\.failure-banner\s*\{([^}]*)\}/s.exec(css)?.[1] ?? ""
+    expect(base).toContain("justify-content: space-between;")
+    expect(base).toContain("margin-bottom: var(--space-2);")
+    expect(base).toContain("padding: 2px 4px;")
+    expect(base).not.toContain("background")
+    expect(base).not.toContain("border")
+    const block = (sel: string) => {
+      const i = css.indexOf(`${sel} {`)
+      return i >= 0 ? css.slice(i, css.indexOf("}", i)) : ""
+    }
+    for (const sel of [".outage-banner", ".watch-banner", ".failure-banner"]) {
+      expect(block(sel)).not.toContain("background")
+      expect(block(sel)).not.toContain("border")
+    }
+    expect(css).toMatch(/\.running-banner-notice \.bi-icon\s*\{[^}]*font-size:\s*14px;/s)
+    expect(css).toMatch(/\.watch-banner-main \.bi-icon,\s*\.failure-banner-main \.bi-icon,\s*\.outage-banner-main \.bi-icon\s*\{[^}]*font-size:\s*14px;/s)
+    expect(css).toMatch(/\.banner-action-btn \.bi-icon,\s*\.banner-dismiss-btn \.bi-icon\s*\{[^}]*font-size:\s*14px;/s)
+    expect(mainTs).toContain("outage-banner-main")
+    expect(mainTs).not.toContain('<span class="inline-flex-row">${biIcon("exclamation-triangle")}')
+  })
+
+  test("peringatan turn gagal & banner kegagalan tanpa frame — cukup teks berwarna", () => {
+    const css = readFileSync(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
+    const block = (sel: string) => {
+      const i = css.indexOf(`${sel} {`)
+      return i >= 0 ? css.slice(i, css.indexOf("}", i)) : ""
+    }
+    expect(block(".turn-error")).not.toContain("background")
+    expect(block(".turn-error")).not.toContain("border")
+    expect(block(".failure-banner")).not.toContain("background")
+    expect(block(".failure-banner")).not.toContain("border")
+  })
+
+  test("standar header halaman settings: setiap tab memakai header menetap + body scroll sendiri", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
+    // 5 cabang tab (workspace, models/providers, sessions, status, help) + 1 definisi helper.
+    const shells = mainTs.match(/settingsPageShell\(/g)?.length ?? 0
+    expect(shells).toBeGreaterThanOrEqual(6)
+    expect(mainTs).toContain("function settingsPageHead(")
+    expect(css).toMatch(/\.settings-pane \{[^}]*overflow: hidden/)
+    expect(css).toMatch(/\.settings-page-head \{[^}]*flex: 0 0 auto/)
+    expect(css).toMatch(/\.settings-page-body \{[^}]*flex: 1 1 auto/)
+    expect(css).toMatch(/\.settings-page-body \{[^}]*overflow-y: auto/)
+  })
+
+  test("halaman Status: kartu per topik, baris label-nilai, aksi kontekstual, dan log scrollable", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
+    const html = readFileSync(resolve(import.meta.dir, "../src/mainview/index.html"), "utf8")
+    expect(mainTs).toContain("const statusRow")
+    expect(mainTs).toContain('id="s-copy-diag"')
+    expect(mainTs).toContain('id="s-copy-logs"')
+    // Fase 2: aksi transkrip pindah ke area transkrip, bukan tab Status.
+    expect(mainTs).not.toContain('id="s-copy-last"')
+    expect(mainTs).not.toContain('id="s-clear-view"')
+    // Tidak ada tombol aksi transkrip melayang: salin sudah per-turn (data-copy-turn),
+    // membersihkan tampilan cukup lewat Ctrl+L. Dua duplikat itu pernah ditambahkan
+    // lalu dibuang atas keputusan pemilik.
+    expect(mainTs).not.toContain('id="btn-copy-answer"')
+    expect(mainTs).not.toContain('id="btn-clear-view"')
+    expect(html).not.toContain('id="transcript-actions"')
+    expect(mainTs).toContain("data-copy-turn")
+    // Dum teks mentah lama dihapus; nilai per baris + log scrollable menggantikannya.
+    expect(mainTs).not.toContain("Copy Diagnostics")
+    expect(mainTs).not.toContain("Clear View")
+    expect(mainTs).toContain('class="ctx-bar"')
+    expect(mainTs).toContain("settings-version-value")
+    // Log scrollable kini class (bukan inline style) dan dibangun per baris bergaya mono.
+    expect(css).toMatch(/\.log-view \{[^}]*max-height: 200px/)
+    expect(css).toMatch(/\.log-line \{[^}]*font-family: var\(--mono\)/)
+    expect(mainTs).toContain("renderLogLines(")
+    expect(mainTs).toContain('class="act-detail log-view"')
+  })
+
+  test("halaman Sesi settings: baris flat tanpa preview, aksi ikon hover, hapus terkonfirmasi, dan empty-state pencarian model jujur", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
+    // Baris sesi: judul + meta repo · turn · jam · tanggal; baris preview dihapus.
+    expect(mainTs).toContain("fmtClock")
+    expect(mainTs).toContain("fmtDay")
+    expect(mainTs).not.toContain("hist-preview f-meta")
+    // Aksi ikon-saja: buka + hapus, muncul saat hover baris; selalu tampil di layar sentuh.
+    expect(mainTs).toContain('class="sess-open-btn')
+    expect(mainTs).toContain("data-del-sid")
+    expect(mainTs).toContain('runSessionManageAction(sid, "delete", storedSession?.cwd)')
+    expect(css).toContain(".sess-open-btn")
+    expect(css).toContain(".sess-del-btn")
+    // Seluruh baris/judul sesi clickable (bukan cuma ikon), dan tombol ikon
+    // tanpa frame saat hover — cukup ikonnya yang menyala (pola semua tombol ikon).
+    expect(mainTs).toContain("data-open-row")
+    expect(css).toMatch(/\.sess-row \{[^}]*cursor: pointer/)
+    expect(css).not.toMatch(/\.sess-(?:open|del)-btn:hover[^{]*\{[^}]*background:/)
+    // Hover baris: judul & meta menyala lebih terang, tanpa frame.
+    expect(css).toContain(".sess-row:hover .sess-row-title strong")
+    expect(css).toMatch(/\.sess-row:hover \.sess-row-title strong \{\s*color: var\(--text-strong\)/)
+    // Tanpa kartu pinned: model aktif ada di list; pesan kosong tidak menyesatkan.
+    expect(mainTs).not.toContain("pinned above")
+    expect(mainTs).not.toContain("Model aktif ditampilkan di atas")
+    expect(mainTs).toContain("No matching models")
+  })
+})
+
+describe("halaman Status Settings: angka jujur & hidup", () => {
+  const live = (over: Record<string, unknown> = {}) =>
+    ({
+      sid: "s1",
+      cwd: "D:/kerja",
+      workMode: "DISCUSS",
+      permissionMode: "auto",
+      model: "prov::m",
+      contextTokens: 1_200,
+      contextWindow: 128_000,
+      usage: { inputTokens: 4_000, outputTokens: 800, totalTokens: 4_800, cost: 0.0123 },
+      runState: { runId: null, status: null },
+      toolsCount: 12,
+      openApprovals: [],
+      openAsks: [],
+      startupNotices: [],
+      ...over,
+    }) as never
+
+  test("peek/meta parsial: angka 'tidak diketahui', bukan 0", () => {
+    const v = resolveStatusUsage({ live: live(), kernelKnown: false, lang: "id" })
+    expect(v.unknown).toBe(true)
+    expect(v.contextPct).toBeNull()
+    expect(v.input.text).toBe("—")
+    expect(v.output.text).toBe("—")
+    expect(v.total.text).toBe("—")
+    expect(v.cost.text).toBe("—")
+    expect(v.cacheVisible).toBe(false)
+    // Sesi yang sedang berjalan tidak boleh tampil sebagai "0 token".
+    expect(v.contextLine).not.toContain("0 /")
+  })
+
+  test("jendela konteks tak diketahui → pct null, bukan 0%", () => {
+    const v = resolveStatusUsage({
+      live: live({ contextWindow: 0, contextTokens: 0 }),
+      kernelKnown: true,
+      lang: "en",
+    })
+    expect(v.unknown).toBe(false)
+    expect(v.contextPct).toBeNull()
+    expect(v.contextLine).not.toContain("0%")
+  })
+
+  test("ambang bar: 70% = warn, 90% = err, dan pct di atas jendela tidak dipotong diam-diam", () => {
+    const warn = resolveStatusUsage({
+      live: live({ contextTokens: 70, contextWindow: 100 }),
+      kernelKnown: true,
+      lang: "id",
+    })
+    expect(warn.contextPct).toBe(70)
+    expect(warn.contextLevel).toBe("warn")
+    const err = resolveStatusUsage({
+      live: live({ contextTokens: 90, contextWindow: 100 }),
+      kernelKnown: true,
+      lang: "id",
+    })
+    expect(err.contextLevel).toBe("err")
+    // Resolver melaporkan apa adanya; clamp 0-100 adalah tanggung jawab render (aria).
+    const over = resolveStatusUsage({
+      live: live({ contextTokens: 150, contextWindow: 100 }),
+      kernelKnown: true,
+      lang: "id",
+    })
+    expect(over.contextPct).toBe(150)
+  })
+
+  test("baris cache disembunyikan saat provider tidak melaporkan aktivitas cache", () => {
+    const off = resolveStatusUsage({ live: live(), kernelKnown: true, lang: "id" })
+    expect(off.cacheVisible).toBe(false)
+    const on = resolveStatusUsage({
+      live: live({
+        usage: {
+          inputTokens: 1,
+          outputTokens: 1,
+          totalTokens: 2,
+          cost: 0,
+          cacheReadTokens: 900,
+          cacheWriteTokens: 0,
+        },
+      }),
+      kernelKnown: true,
+      lang: "id",
+    })
+    expect(on.cacheVisible).toBe(true)
+    expect(on.cacheRead.text).not.toBe("—")
+  })
+
+  test("render & sinkronisasi live memakai hook yang sama (tanpa bangun ulang DOM)", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
+    // Nilai punya pegangan stabil untuk pembaruan di tempat.
+    expect(mainTs).toContain("function syncStatusPaneLive(")
+    expect(mainTs).toContain('data-status-value="sid"')
+    expect(mainTs).toContain('data-status-value="ctx-text"')
+    expect(mainTs).toContain("data-status-bar")
+    expect(mainTs).toContain('data-status-row="cache"')
+    expect(mainTs).toContain("data-status-logs")
+    // Progressbar aksesibel, dan lebar bar dibatasi 0-100.
+    expect(mainTs).toContain('role="progressbar"')
+    expect(mainTs).toContain("aria-valuenow")
+    expect(mainTs).toMatch(/Math\.min\(100, Math\.max\(0, view\.contextPct \?\? 0\)\)/)
+    // Tab Status ikut disegarkan dari delta live, state sesi, dan status daemon.
+    const calls = mainTs.match(/syncStatusPaneLive\(\)/g)?.length ?? 0
+    expect(calls).toBeGreaterThanOrEqual(4)
+    // Pola lama yang menampilkan 0 sebagai "tidak diketahui" sudah hilang.
+    expect(mainTs).not.toContain("(u?.inputTokens ?? 0)")
+    expect(mainTs).not.toContain("const costStr")
+    // Ambang warna bar tersedia untuk kedua kosakata level.
+    expect(css).toContain('.ctx-bar[data-level="warn"]')
+    expect(css).toContain('.ctx-bar[data-level="err"]')
+  })
+
+  test("Fase 1: kartu Kesehatan, Alat vs Server, dan Tugas berbasis keadaan nyata", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+    const css = readFileSync(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
+    const healthTs = readFileSync(resolve(import.meta.dir, "../src/mainview/status-health.ts"), "utf8")
+    // Kartu Kesehatan memakai resolver murni yang sama dengan sinkronisasi live.
+    expect(mainTs).toContain("resolveStatusHealth(")
+    expect(mainTs).toContain('data-status-value="health-')
+    expect(healthTs).toContain("reconnect menyerah")
+    expect(healthTs).toContain("CLI memegang sesi")
+    // Provider, mode kerja, dan akses alat tampil di kartu Sesi.
+    expect(mainTs).toContain('data-status-value="workmode"')
+    expect(mainTs).toContain('data-status-value="permission"')
+    expect(mainTs).toContain("providerLabel")
+    // Jumlah alat dan jumlah server tidak lagi digabung jadi satu angka.
+    expect(mainTs).not.toContain('"Alat & server"} (${mcp.length + lsp.length})')
+    expect(mainTs).toContain('"Alat aktif"')
+    expect(mainTs).toContain(', "tools")')
+    expect(mainTs).toContain('data-status-value="servers"')
+    // Tugas: batas tampil, label bahasa UI, alasan terblokir, judul jujur.
+    expect(mainTs).toContain("STATUS_TASK_LIMIT")
+    expect(mainTs).toContain("taskStatusLabel(t.status, state.lang)")
+    expect(mainTs).toContain("blockedReason")
+    expect(mainTs).toContain('data-status-value="task-title"')
+    // Baris tugas memakai list rapat (bukan .field-row + <strong> yang terbaca
+    // seperti heading dengan jarak antar-baris lebar).
+    expect(mainTs).toContain("status-task-list")
+    expect(mainTs).toContain("status-task-row")
+    expect(mainTs).toContain("status-task-title")
+    expect(css).toContain(".status-task-row")
+    expect(css).toContain(".status-task-title")
+    expect(css).toContain("font-weight: 400")
+    // Level warna ikut diperbarui saat nilai disegarkan di tempat.
+    expect(mainTs).toContain("el.dataset.level = row.level")
+  })
+
+  test("Fase 2: log berstempel jam lokal, bersihkan terkonfirmasi, salin log sendiri", () => {
+    const storeTs = readFileSync(resolve(import.meta.dir, "../src/mainview/store.ts"), "utf8")
+    const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+
+    // Jam disematkan saat kejadian masuk, bukan saat render.
+    expect(storeTs).toContain("formatLogClock(Date.now())")
+    expect(parseLogLine("[13:07:09] halo")).toEqual({ time: "13:07:09", text: "halo" })
+    expect(parseLogLine("baris lama tanpa jam")).toEqual({ time: "", text: "baris lama tanpa jam" })
+
+    const st = createInitialDesktopStore()
+    st.pendingSid = "x"
+    applyLiveDeltaToStore(st, { sid: "x", notice: "daemon siap" })
+    expect(st.logs).toHaveLength(1)
+    expect(st.logs[0]).toMatch(/^\[\d{2}:\d{2}:\d{2}\] /)
+    expect(parseLogLine(st.logs[0]!).time).toMatch(/^\d{2}:\d{2}:\d{2}$/)
+
+    // Menghapus log harus lewat konfirmasi; menyalin log punya jalur sendiri.
+    const clearAt = mainTs.indexOf('const clearLogsBtn = $("s-clear-logs")')
+    const confirmAt = mainTs.indexOf("inlineConfirm(clearLogsBtn", clearAt)
+    const wipeAt = mainTs.indexOf("state.logs = []", clearAt)
+    expect(clearAt).toBeGreaterThan(-1)
+    expect(confirmAt).toBeGreaterThan(clearAt)
+    expect(wipeAt).toBeGreaterThan(confirmAt)
+    expect(mainTs).toContain('$("s-copy-logs").onclick')
+    expect(mainTs).toContain('state.logs.join("\\n")')
+
+    // Pesan identik berurutan dilipat dengan penghitung, bukan memenuhi panel.
+    applyLiveDeltaToStore(st, { sid: "x", notice: "daemon siap" })
+    expect(st.logs).toHaveLength(1)
+    expect(st.logs[0]).toContain("(\u00D72)")
+    applyLiveDeltaToStore(st, { sid: "x", notice: "daemon siap" })
+    expect(st.logs).toHaveLength(1)
+    expect(st.logs[0]).toContain("(\u00D73)")
+    expect(logTextOf(st.logs[0]!)).toBe("daemon siap")
+    // Pesan berbeda tetap jadi baris baru.
+    applyLiveDeltaToStore(st, { sid: "x", notice: "sesi dipulihkan" })
+    expect(st.logs).toHaveLength(2)
+  })
+
+  test("Fase 3: penjaga render mencegah kedip (Settings, dialog runtime, banner, log)", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+    // Settings: sidik isi pane + lewati render saat datanya sama.
+    expect(mainTs).toContain("function settingsPaneSig(tab: SettingsTab): string")
+    expect(mainTs).toContain("skipIfSame && sig === lastSettingsPaneSig")
+    // Pemicu event memakai skipIfSame; aksi pengguna tetap repaint paksa.
+    expect(mainTs).toContain("renderSettingsPane(tab, true, true)")
+    expect(mainTs).toContain('renderSettingsPane("workspace", true, true)')
+    // Cache kosong: data dimuat dulu, baru satu paint.
+    expect(mainTs).toContain("async function loadSettingsData(): Promise<void>")
+    expect(mainTs).toContain("if (!wasSameSettings && (!cachedMeta || !cachedSessions))")
+    // Dialog runtime: guard signature supaya bar TTL & caret tidak restart.
+    expect(mainTs).toContain("dialogSig === lastRuntimeDialogSig")
+    // Banner gangguan: shell sekali, teks per tick.
+    expect(mainTs).toContain("dataset.outageShell")
+    expect(mainTs).toContain("data-outage-main")
+    // Log Status: baris baru disisipkan, bukan 60 baris ditulis ulang.
+    expect(mainTs).toContain('logBody.insertAdjacentHTML("beforeend"')
+  })
+
+  test("Tab WorkMode Desktop tetap bekerja saat composer berisi dan klik footer tetap terpasang", () => {
+    const mainTs = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+    const html = readFileSync(resolve(import.meta.dir, "../src/mainview/index.html"), "utf8")
+    // Guard lama yang menolak Tab saat draft berisi sudah dilepas.
+    expect(mainTs).not.toContain('if (elComposer.value === "") void toggleWorkMode()')
+    expect(mainTs).not.toContain("Tab memutar WorkMode saat composer kosong")
+    expect(mainTs).toContain("if (!e.isComposing) void toggleWorkMode()")
+    expect(mainTs).toContain("if (e.ctrlKey || e.metaKey || e.altKey) return")
+    // Tooltip/aria tidak lagi menjanjikan syarat composer kosong.
+    expect(mainTs).not.toContain("Tab saat composer kosong")
+    expect(mainTs).not.toContain("Tab when composer is empty")
+    // Klik kiri tombol footer WorkMode tetap terpasang dan memakai toggle yang sama.
+    expect(html).toContain('id="f-workmode"')
+    expect(mainTs).toContain('$("f-workmode").onclick = () => void toggleWorkMode()')
   })
 })

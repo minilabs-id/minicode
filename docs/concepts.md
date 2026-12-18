@@ -38,7 +38,7 @@ Detail lengkap + kontrak FROZEN-nya di [Kontrak Terminal](TERMINAL_CONTRACT.md).
 Beberapa keputusan desain lahir dari tidak mau berpura-pura:
 
 - **Angka tidak ditulis permanen** di dokumentasi — jalankan `bun test` / `bun run gate:coverage` / lihat CI. Halaman yang mengklaim jumlah test akan usang begitu dipush.
-- **Kegagalan dilaporkan apa adanya**: `auth login` menampilkan error server tanpa dipercantik; `minicode sync`/`/provider sync` jujur `{updated, failed}`; sandbox yang tidak tersedia **tidak** dilabeli aman — default turun ke `allowlist` dengan alasan dicetak sekali.
+- **Kegagalan dilaporkan apa adanya**: `minicode sync`/`/provider sync` jujur `{updated, failed}`; sandbox yang tidak tersedia **tidak** dilabeli aman — bash lalu berjalan di host dengan guard allowlist `restrictBash` (ASK bertanya saat miss, AUTO meloloskan) dan hard-deny tetap berlaku.
 - **Ukur, bukan klaim**: bash-guard divalidasi korpus serangan + perintah sah (jalankan `bun run gate:bash`). Lihat [Keamanan](security.md).
 - **Skor benchmark dilaporkan apa adanya** beserta batas validitasnya (lingkungan, ukuran sampel). Lihat [Verify & Benchmark](verify-benchmark.md).
 
@@ -62,11 +62,11 @@ istilah teknis English — tabel ini mengunci maknanya.
 | **Tool** | Kemampuan yang dipilih model dalam loop ReAct; tool MCP dapat ditambahkan dinamis sebagai `serverId.toolName` |
 | **Tool scope** | `full` atau subset read-only `explore` — flag `--tool-scope` |
 | **WorkMode** | Cara agent bekerja: `DISCUSS` atau `BUILD` (alias produk untuk identitas internal `EXECUTE`). Nilai `PLAN` adalah legacy dan dinormalkan ke `DISCUSS` |
-| **PermissionMode** | Pilihan pengawasan: `AUTO` menjalankan capability yang diotorisasi; `ASK` meminta persetujuan untuk aksi yang digate |
-| **Tool Access Policy** | Batas capability yang tersedia, seperti read-only, allowlist, atau profil akses warisan `--allow-all` |
-| **Gate** | Tool wajib persetujuan manusia saat TTY; non-TTY selalu tolak (mis. `git_commit`, MCP, `delegate_task`) |
-| **Path jail** | Pembatasan akses file ke workspace (realpath + symlink; `O_NOFOLLOW` pada POSIX dan pencocokan identitas handle `dev+ino` pada semua platform); aktif bahkan `--allow-all` |
-| **Bash-guard** | Tokenizer shell sadar-platform + denylist kata kerja mutasi: normalisasi + blokir pola bash berbahaya sebelum eksekusi (quote-split, indirection, wrapper) |
+| **PermissionMode** | Pilihan pengawasan di atas akses dasar penuh (full-unrestricted): `ASK` (default) hanya meminta izin untuk aksi elevated (path luar/extra root, bash-guard non-hard-deny, allowlist miss, install browser); `AUTO` menjalankan aksi normal/elevated/gated tanpa prompt. Hard-deny berlaku di keduanya |
+| **Tool Access Policy** | Batas capability yang tersedia (scope, MCP/LSP terkonfigurasi, tool gated). Profil internal `readonly`/`plan`/`allowlist`/`allow-all`/`unrestricted` adalah warisan/kompatibilitas, bukan pilihan pengawasan user-facing |
+| **Gate** | Capability/tool yang butuh otorisasi (mis. `git_commit`, `delegate_task`, MCP terkonfigurasi). Di ASK/AUTO modern yang terotorisasi langsung boleh tanpa prompt; `ask_user` adalah kanal pertanyaan terpisah, bukan approval eksekusi |
+| **Path jail** | Pembatasan akses file ke workspace (realpath + symlink; `O_NOFOLLOW` pada POSIX dan pencocokan identitas handle `dev+ino` pada semua platform). Di ASK/AUTO + BUILD, path luar adalah elevated (ASK minta izin, AUTO allow); jail keras berlaku di WorkMode `DISCUSS` dan profil legacy. File sensitif/hooks/state kritis tetap hard-deny di semua mode |
+| **Bash-guard** | Tokenizer shell sadar-platform + denylist kata kerja mutasi: normalisasi + blokir pola bash berbahaya sebelum eksekusi (quote-split, indirection, wrapper). Di ASK/AUTO hasil non-hard-deny menjadi elevated; hard-deny tetap ditolak |
 | **Sandbox OS** | bubblewrap (Linux) / seatbelt (macOS) — otomatis bila tersedia |
 | **Sandbox Docker** | Container ephemeral `--network none`, 512m, 1 CPU, `node:22-alpine` |
 | **Checkpoint** | Snapshot per turn via shadow-git: SHA tree di `refs/minicode/…` (O(delta), HEAD/index tak tersentuh) |
@@ -76,7 +76,7 @@ istilah teknis English — tabel ini mengunci maknanya.
 | **RAG hybrid** | Pencarian memory cosine 0.7 + keyword 0.3, ranking MMR (λ 0.7), dedup >0.92 |
 | **Repo-map** | Simbol per file (regex 9 bahasa, fallback LSP) disuntik ke system prompt |
 | **Skill** | Prompt terpaket `.minicode/skills/*.md` dengan frontmatter `name`/`description` |
-| **Hook** | Skrip `pre/post-run` dari `~/.minicode/hooks` + `.minicode/hooks`; mati default, `MINICODE_HOOKS=1` |
+| **Hook** | Skrip `pre/post-run` dan `tool-pre/tool-post-<tool>` dari `~/.minicode/hooks` + `.minicode/hooks`; mati default, `MINICODE_HOOKS=1`. Hook tool-pre exit 2 memblokir tool (alasan = stderr), tool-post hanya menambah alasan |
 | **Env scrub** | `sanitizeSpawnEnv` menghapus kata-kunci kredensial dari env subprocess |
 | **Secret scrubber** | Redaksi `sk-`/`ghp_`/`AKIA`/PEM/JWT/Bearer sebelum teks ke LLM |
 | **Ledger** | Jejak aksi agent: di jalur non-interaktif berupa baris `  › name target` / `  › name: …` di stderr; di TUI interaktif baris ringkas dan rekap kategori keduanya ada di chat |

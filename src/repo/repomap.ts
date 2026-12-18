@@ -81,40 +81,6 @@ const MAX_FILE_BYTES = LIMITS.REPOMAP_MAX_FILE_BYTES
 const MAX_REPOMAP_CHARS = LIMITS.REPOMAP_MAX_CHARS
 const MAX_SYMBOLS_PER_FILE = LIMITS.REPOMAP_MAX_SYMBOLS_PER_FILE
 
-function langFor(file: string): string {
-  const ext = file.slice(file.lastIndexOf(".")).toLowerCase()
-  switch (ext) {
-    case ".ts":
-    case ".tsx":
-    case ".js":
-    case ".jsx":
-    case ".mjs":
-    case ".cjs":
-      return "ts"
-    case ".py":
-      return "py"
-    case ".go":
-      return "go"
-    case ".rs":
-      return "rs"
-    case ".java":
-      return "java"
-    case ".c":
-    case ".cpp":
-    case ".h":
-    case ".hpp":
-      return "c"
-    case ".cs":
-      return "cs"
-    case ".rb":
-      return "rb"
-    case ".php":
-      return "php"
-    default:
-      return ""
-  }
-}
-
 interface LinePattern {
   re: RegExp
   render: (m: RegExpExecArray) => string
@@ -577,7 +543,7 @@ function buildRepoMapFromGraph(
     if (shown >= maxOutputFiles) break
     const content = byPath.get(f)
     if (content == null) continue
-    let symbols = extractSymbols(content, langFor(f))
+    let symbols = extractSymbols(content, detectLang(f))
     if (symbols.length === 0 && lspExtras?.has(f)) {
       symbols = lspExtras.get(f)!
     }
