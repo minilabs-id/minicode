@@ -84,7 +84,7 @@ export interface DesktopTurnView {
   startedAt: number
   endedAt?: number
   durationMs?: number
-  status: "running" | "completed" | "failed" | "cancelled" | "interrupted"
+  status: "running" | "completed" | "failed" | "cancelled" | "interrupted" | "continued"
   /** Urutan kronologis step-by-step: thinking / narasi / tool saling bergantian. */
   segments: DesktopTurnSegment[]
   /** Tool anak subagent (ditaut lewat `parentToolCallId`). */
@@ -100,6 +100,13 @@ export interface DesktopTurnView {
   revision: number
   recapText?: string
   errorText?: string
+  /** Penanda rollover non-error saat host melanjutkan turn setelah step limit. */
+  continued?: {
+    stepLimit: number
+    stepsUsed: number
+    segmentIndex: number
+    nextStepLimit: number
+  }
   /** Pemulihan lokal Desktop setelah turn gagal/batal tanpa keluaran yang bisa dipertahankan. */
   promptRestored?: boolean
 }
@@ -676,6 +683,26 @@ export function pushOptimisticUserTurn(state: DesktopStoreState, prompt: string)
     }
   }
   return turn
+}
+
+/**
+ * Pindahkan turn lama yang id-nya bentrok ke id sintetis unik. Dipakai saat
+ * `user.message` baru tiba dengan turnId yang sudah dipakai turn terminal lain
+ * (mis. event lama setelah resume/drift): turn lama tetap di histori, tetapi id
+ * kanonik bebas untuk prompt + respons turn baru.
+ */
+function rekeyCollidingTurn(
+  state: DesktopStoreState,
+  turn: DesktopTurnView,
+  reservedTurnId: number,
+): void {
+  const idx = getTurnIndex(state)
+  let fresh = -Date.now()
+  while (fresh === reservedTurnId || idx.byId.has(fresh) || fresh === turn.turnId) fresh -= 1
+  idx.byId.delete(turn.turnId)
+  turn.turnId = fresh
+  turn.revision++
+  idx.byId.set(fresh, turn)
 }
 
 /** Hapus placeholder optimistik bila RPC submitPrompt ditolak sebelum turn dimulai. */
@@ -1348,6 +1375,7 @@ export function reconcileSettledRunAfterReplay(
       runState: { runId: state.live.runState.runId, status },
     }
   }
+  if (last.status === "continued") return null
   if (last.status === "completed") {
     setStatus("COMPLETED")
     return { status: "completed", turnId: last.turnId }
@@ -1417,29 +1445,46 @@ export function applyDomainEventToStore(
     case "user.message": {
       const last = state.turns[state.turns.length - 1]
       const opt = last?.optimistic ? last : state.turns.find((t) => t.optimistic)
+      const incoming = typeof ev.text === "string" ? ev.text : ""
       if (opt) {
         // Guard identitas duplikat: bila turn dengan `turnId` ini SUDAH ada,
         // mengadopsi placeholder ke id tersebut menghasilkan DUA turn berkunci
         // sama — renderer (kunci DOM = turnId) saling menimpa dan menyembunyikan
-        // narasi satu turn sampai rebuild penuh. Buang placeholder yatim dan
-        // terapkan event ke turn yang sudah ada.
+        // narasi satu turn sampai rebuild penuh. Untuk turn lama ber-prompt beda
+        // (atau terminal), pindahkan turn lama ke id sintetis: prompt baru TIDAK
+        // boleh dibuang / menumpang turn lama (gejala prompt hilang seperti steer).
         const idxCheck = getTurnIndex(state)
         const existing = idxCheck.byId.get(turnId)
         if (existing && existing !== opt) {
-          removeTurnById(state, opt.turnId)
-          const turn = ensureTurn(state, turnId, ts)
-          if (typeof ev.text === "string" && ev.text && !turn.userPrompt.trim()) {
-            turn.userPrompt = ev.text
+          const incomingPrompt = incoming.trim()
+          const existingPrompt = existing.userPrompt.trim()
+          const differentPrompt = Boolean(
+            incomingPrompt && existingPrompt && incomingPrompt !== existingPrompt,
+          )
+          const terminalSamePrompt = Boolean(
+            incomingPrompt &&
+              existingPrompt === incomingPrompt &&
+              existing.status !== "running" &&
+              existing.status !== "continued",
+          )
+          if (differentPrompt || terminalSamePrompt) {
+            rekeyCollidingTurn(state, existing, opt.turnId)
+          } else {
+            removeTurnById(state, opt.turnId)
+            const turn = ensureTurn(state, turnId, ts)
+            if (incoming && !turn.userPrompt.trim()) turn.userPrompt = incoming
+            if (isReplay) {
+              turn.provenance = provenance === "RECONSTRUCTED" ? "reconstructed" : "replay"
+            }
+            turn.revision++
+            break
           }
-          if (isReplay) turn.provenance = provenance === "RECONSTRUCTED" ? "reconstructed" : "replay"
-          turn.revision++
-          break
         }
         const prevTurnId = opt.turnId
         opt.turnId = turnId
         opt.optimistic = false
         opt.startedAt = ts
-        if (typeof ev.text === "string" && ev.text) opt.userPrompt = ev.text
+        if (incoming) opt.userPrompt = incoming
         if (isReplay) opt.provenance = provenance === "RECONSTRUCTED" ? "reconstructed" : "replay"
         opt.revision++
         const idx = getTurnIndex(state)
@@ -1448,7 +1493,7 @@ export function applyDomainEventToStore(
         break
       }
       const turn = ensureTurn(state, turnId, ts)
-      turn.userPrompt = typeof ev.text === "string" ? ev.text : ""
+      turn.userPrompt = incoming
       if (isReplay) turn.provenance = provenance === "RECONSTRUCTED" ? "reconstructed" : "replay"
       turn.revision++
       break
@@ -1623,6 +1668,42 @@ export function applyDomainEventToStore(
         item.tsEnd = ts
         item.outcome = "cancelled"
         turn.revision++
+      }
+      break
+    }
+    case "turn.continued": {
+      const turn = ensureTurn(state, turnId, ts)
+      finalizeLastNarrative(turn, ts)
+      turn.status = "continued"
+      turn.endedAt = ts
+      turn.durationMs = Math.max(0, ts - turn.startedAt)
+      turn.recapText = buildRecapLine(turn.activities, turn.durationMs)
+      if (
+        typeof ev.stepLimit === "number" &&
+        typeof ev.stepsUsed === "number" &&
+        typeof ev.segmentIndex === "number" &&
+        typeof ev.nextStepLimit === "number"
+      ) {
+        turn.continued = {
+          stepLimit: ev.stepLimit,
+          stepsUsed: ev.stepsUsed,
+          segmentIndex: ev.segmentIndex,
+          nextStepLimit: ev.nextStepLimit,
+        }
+      }
+      turn.revision++
+      state.retryToast = null
+      if (!isReplay) {
+        state.failureBanner = null
+        state.pendingApprovals = []
+        state.pendingAsks = []
+        clearTerminalRuntimePending(state)
+        if (state.live) {
+          state.live = {
+            ...state.live,
+            runState: { runId: state.live.runState.runId, status: "RUNNING" },
+          }
+        }
       }
       break
     }

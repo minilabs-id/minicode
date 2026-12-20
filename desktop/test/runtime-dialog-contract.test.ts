@@ -153,6 +153,18 @@ describe("Fase 2: ringkasan manusiawi, canAlways, dialog ringan, race", () => {
   })
 })
 
+describe("overflow render chat", () => {
+  test("blok kode dan tabel membungkus teks panjang di dalam frame", () => {
+    const preStart = css.indexOf(".md-code-block pre {")
+    expect(preStart).toBeGreaterThan(-1)
+    const preBlock = css.slice(preStart, css.indexOf("}", preStart) + 1)
+    expect(preBlock).toContain("white-space: pre-wrap")
+    expect(preBlock).toContain("overflow-wrap: anywhere")
+    expect(preBlock).not.toContain("overflow-x: auto")
+    expect(css).toMatch(/\.md-table th,\s*\.md-table td\s*\{[^}]*overflow-wrap: anywhere/s)
+  })
+})
+
 describe("notifikasi attention minimalis", () => {
   test("renderer mengirim ringkasan dan menangani buka-sesi dari tray", () => {
     expect(indexSrc).toContain("deriveAttentionItems(")
@@ -165,7 +177,22 @@ describe("notifikasi attention minimalis", () => {
 
   test("main process memakai judul/tray/toast tanpa auto-focus", () => {
     expect(bunIndex).toContain("new DesktopAttention({")
-    expect(bunIndex).toContain("attention.update(params)")
+    expect(bunIndex).toContain("desktopAttention?.update(params)")
+    expect(bunIndex).toContain("desktopAttention?.setPrefs(params)")
+    expect(sharedRpc).toContain("uiPrefsChanged: DesktopUiPrefsDto")
+    expect(bunIndex).toContain("rpcRef?.send.uiPrefsChanged(patch)")
+    expect(indexSrc).toContain("uiPrefsChanged: (prefs) =>")
+    expect(indexSrc).toContain("notice-cards")
+    expect(indexSrc).toContain("pushNoticeCard")
+    expect(indexSrc).toContain("attentionSessionViewed(")
+    expect(indexSrc).toContain("data-set-notify")
+    expect(attentionShared).toContain("title: \"minicode\"")
+    expect(attentionShared).not.toContain("MiniCode butuh kamu")
+    expect(indexSrc).toContain('<span class="notice-card-head">minicode</span>')
+    expect(indexSrc).not.toContain('icon: "check-circle"')
+    expect(indexSrc).not.toContain("tone-${spec.tone}")
+    expect(css).not.toContain(".notice-card-head .bi-icon")
+    expect(css).not.toContain(".notice-card.tone-")
     expect(attentionSrc).toContain("Utils.showNotification({")
     expect(attentionSrc).toContain("new Tray({")
     expect(attentionSrc).toContain("formatAttentionTitle(")

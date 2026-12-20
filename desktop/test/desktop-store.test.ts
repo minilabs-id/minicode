@@ -153,6 +153,26 @@ describe("Webview markdown renderer (XSS-safe)", () => {
     expect(html).toContain('data-external-url="https://example.com/a_(b)"')
   })
 
+  test("item bernomor yang dipisah paragraf/bullet tetap memakai nomor aslinya", () => {
+    const md = [
+      "Temuan:",
+      "",
+      "1. Kritis — pertama",
+      "Penjelasan paragraf.",
+      "- bullet a",
+      "- bullet b",
+      "",
+      "2. Kritis — kedua",
+      "Penjelasan dua.",
+      "",
+      "3. Kritis — ketiga",
+    ].join("\n")
+    const html = renderMarkdownHtml(md)
+    expect(html).toContain('<ol class="md-list"><li>Kritis — pertama</li></ol>')
+    expect(html).toContain('<ol class="md-list" start="2"><li>Kritis — kedua</li></ol>')
+    expect(html).toContain('<ol class="md-list" start="3"><li>Kritis — ketiga</li></ol>')
+  })
+
   test("menjaga daftar bernomor yang dipisah baris kosong tetap satu urutan", () => {
     const html = renderMarkdownHtml(["1. Langkah satu", "", "1. Langkah dua", "", "1. Langkah tiga"].join("\n"))
     expect(html.match(/<ol class="md-list">/g)).toHaveLength(1)
@@ -572,14 +592,34 @@ describe("Webview store reducer", () => {
     const orderedTabs = [...tabBuilder.matchAll(/id: "(workspace|models|providers|sessions|status|help)"/g)].map(
       (m) => m[1],
     )
-    expect(orderedTabs).toEqual(["workspace", "models", "providers", "sessions", "status", "help"])
+    expect(orderedTabs).toEqual(["workspace", "models", "providers", "help"])
+    expect(tabBuilder).not.toContain('id: "sessions"')
+    expect(tabBuilder).not.toContain('id: "status"')
     expect(tabBuilder).toContain('group: "workspace"')
-    expect(tabBuilder).toContain('group: "system"')
+    expect(tabBuilder).not.toContain('group: "system"')
     expect(tabBuilder).toContain('group: "help"')
+    expect(tabBuilder).toContain('key: "4"')
+    expect(tabBuilder).not.toContain('key: "5"')
+    expect(tabBuilder).not.toContain('key: "6"')
+    expect(mainTs).not.toContain("Alt+1..6")
+    expect(mainTs).toContain("Alt+1..4")
     expect(mainTs).toContain('class="settings-side-group"')
     expect(mainTs).toContain('class="settings-side-label"')
-    expect(mainTs).toContain('isEn ? "Active session" : "Sesi aktif"')
-    expect(mainTs).toContain('isEn ? "Application" : "Aplikasi"')
+    expect(mainTs).toContain('isEn ? "Permission mode" : "Mode izin"')
+    expect(mainTs).toContain('isEn ? "Version" : "Versi"')
+    const workspaceStart = mainTs.indexOf(
+      'if (tab === "workspace") {',
+      mainTs.indexOf("function renderSettingsPane("),
+    )
+    const workspacePane = mainTs.slice(
+      workspaceStart,
+      mainTs.indexOf('} else if (tab === "models" || tab === "providers") {', workspaceStart),
+    )
+    expect(workspacePane).not.toContain("Active repository")
+    expect(workspacePane).not.toContain("Repositori aktif")
+    expect(workspacePane).not.toContain("Background service")
+    expect(workspacePane).not.toContain("Layanan latar")
+    expect(workspacePane).not.toContain("Tool access")
     expect(mainTs).toContain('isEn ? "Keyboard shortcuts" : "Pintasan keyboard"')
     expect(css).toContain(".settings-side-group")
     expect(css).toContain(".settings-side-label")
@@ -588,14 +628,17 @@ describe("Webview store reducer", () => {
     expect(css).toMatch(/\.settings-pane \.input-box \{[^}]*background: var\(--surface-inset\)/)
     expect(css).toMatch(/\.model-search-control \{[^}]*background: var\(--surface-inset\)/)
     expect(css).toMatch(/\.provider-form \{[^}]*max-width: 560px/)
+    expect(css).toMatch(/\.modal\.settings-modal \{[^}]*width: min\(640px, 100%\)[^}]*height: min\(480px, 100%\)/)
     expect(css).toContain(".settings-card .pane-section-title,")
     expect(css).toMatch(/\.settings-pane \.f-meta \{[^}]*font-size: var\(--font-xs\)/)
     expect(css).toMatch(/\.settings-pane \.field-row strong \{[^}]*font-weight: 500/)
     expect(css).toMatch(/\.provider-info strong \{[^}]*font-size: var\(--font-sm\)/)
     expect(css).toMatch(/\.model-option-text strong \{[^}]*font-size: var\(--font-sm\)/)
     expect(mainTs).toContain("model-list-title")
-    expect(mainTs).toContain("kbd-group-title")
-    expect(mainTs).toContain('class="settings-card kbd-group"')
+    expect(mainTs).not.toContain("kbd-group-title")
+    expect(mainTs).not.toContain('class="settings-card kbd-group"')
+    expect(mainTs).toContain('<section class="settings-card"><div class="kbd-grid">')
+    expect(css).toMatch(/\.settings-pane kbd \{[^}]*background: transparent/)
     expect(mainTs).toContain('isEn ? "All models" : "Semua model"')
     expect(mainTs).toContain('role="tablist" aria-orientation="${settingsNavOrientation}"')
     expect(mainTs).toContain('role="tabpanel" aria-labelledby="settings-tab-${tab}"')
@@ -621,6 +664,25 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain('id="p-key"')
     expect(mainTs).toContain('for="p-url">Base URL</label>')
     expect(mainTs).toContain('for="p-key">API Key</label>')
+    expect(mainTs).toContain('id="p-key-eye"')
+    expect(mainTs).toContain('biIcon(providerSaving ? "arrow-repeat spin" : "floppy2-fill")')
+    expect(mainTs).toContain('providerSaving ? (isEn ? "Saving…" : "Menyimpan…") : "Save"')
+    expect(mainTs).not.toContain("Save provider")
+    expect(mainTs).not.toContain("Simpan provider")
+    expect(mainTs).not.toContain("Save changes")
+    expect(mainTs).not.toContain("Simpan perubahan")
+    expect(css).toMatch(/\.provider-form-actions \{[^}]*justify-content: flex-end/)
+    expect(css).toMatch(/\.provider-key-eye \{[^}]*color: #fff/)
+    expect(mainTs).not.toContain("gsap")
+    expect(mainTs).not.toContain("Flip.getState")
+    expect(mainTs).toContain("providerFormMorph")
+    expect(mainTs).toContain('providerFormMorph = "enter"')
+    expect(mainTs).toContain('providerFormMorph = "leave"')
+    expect(mainTs).toContain("providerDrillClass")
+    expect(css).toContain(".provider-drill-enter")
+    expect(css).toContain(".provider-drill-leave")
+    expect(css).toContain("@keyframes provider-drill-enter")
+    expect(css).toContain("@keyframes provider-drill-leave")
     // DTO provider tidak lagi membawa `auth` (dihapus di shared/rpc.ts); payload
     // simpan cukup id/baseUrl/apiKey/models.
     expect(mainTs).toContain('action: "provider.save"')
@@ -629,14 +691,70 @@ describe("Webview store reducer", () => {
     expect(mainTs).not.toContain("data-p-auth")
     expect(mainTs).not.toContain('id="p-id"')
     expect(mainTs).not.toContain('id="p-models"')
-    expect(mainTs).toContain("inlineConfirm(btn, {")
+    expect(mainTs).toContain("pendingDeleteProviderId")
+    expect(mainTs).not.toContain("isProviderDeleteVisible")
+    expect(mainTs).not.toContain("provider-delete-card")
+    expect(mainTs).toContain("provider-row-confirming")
+    expect(mainTs).toContain("data-delete-cancel")
+    expect(mainTs).toContain("data-delete-confirm")
+    expect(mainTs).not.toContain('id="p-delete-cancel"')
+    expect(mainTs).not.toContain('id="p-delete-confirm"')
+    expect(mainTs).toContain("Menghapus…")
+    expect(mainTs).toMatch(/data-edit-prov=.*biIcon\("pen"\)/)
+    expect(mainTs).toContain("findSidebarSessionButtons")
+    expect(mainTs).toContain("provider-state provider-state-normal")
+    expect(mainTs).toContain("provider-state provider-state-confirm")
+    expect(mainTs).toContain("fillProviderRow")
+    expect(mainTs).not.toContain("morphProviderRow")
+    expect(mainTs).not.toContain("initialConfirmRow")
+    expect(mainTs).toContain('row.classList.toggle("provider-row-confirming", confirming)')
+    expect(mainTs).toContain('normalLayer.toggleAttribute("inert", confirming)')
+    expect(mainTs).toContain('confirmLayer.toggleAttribute("inert", !confirming)')
+    expect(mainTs).toContain("row.onkeydown = (e) =>")
+    expect(mainTs).not.toContain("opacity: 0.78")
+    expect(css).not.toContain(".provider-delete-card")
+    expect(css).not.toContain(".is-surface-morphing")
+    expect(css).toContain(".provider-state")
+    expect(css).toMatch(/\.provider-state \{[^}]*transition: transform var\(--dur-smooth\) var\(--ease-morph\)/)
+    expect(css).toMatch(/\.provider-row-confirming \.provider-state-normal \{[^}]*transform: translateY\(-100%\)/)
+    expect(css).toMatch(/\.provider-row-confirming \.provider-state-confirm \{[^}]*transform: translateY\(0\)/)
+    expect(css).toMatch(/\.provider-state-confirm \{[^}]*transform: translateY\(100%\)/)
+    expect(css).toContain("prefers-reduced-motion: reduce")
+    expect(css).toMatch(/\.provider-state \{\s*transition-duration: 0\.01ms/)
+    expect(css).toContain("--ease-morph: cubic-bezier(0.4, 0, 0.2, 1)")
+    expect(mainTs).toContain("MOTION_EASE_MORPH = \"cubic-bezier(0.4, 0, 0.2, 1)\"")
+    expect(mainTs).toContain("MOTION_DURATION_MORPH = 200")
+    expect(mainTs).toContain("sessionRowContentSig")
+    expect(mainTs).toContain("row.dataset.contentSig")
+    expect(mainTs).toContain("animateTranscriptSessionSwitch")
+    expect(mainTs).toContain("const sessionChanged = Boolean(")
+    expect(mainTs).toContain('[{ transform: "translateY(4px)" }, { transform: "translateY(0)" }]')
+    expect(mainTs).toContain("row.className = `sb-sess-item sb-live-item running")
+    expect(mainTs).toContain('if (it.isCurrent) openBtn.setAttribute("aria-current", "page")')
+    expect(css).toContain(".sb-live:not(.hidden)")
+    expect(css).toContain("@keyframes sb-live-enter")
+    expect(css).toContain("@keyframes sb-live-row-enter")
+    expect(css).toContain("position: absolute;\n  left: 8px;\n  right: 8px;\n  bottom: 1px;")
+    expect(css).not.toContain("filter: blur(1.5px)")
+    expect(css).toMatch(/\.settings-pane\[data-enter="1"\] \.settings-page-body > \* \{[^}]*var\(--ease-morph\)/)
+    expect(css).not.toContain("settings-pane-rise var(--dur-smooth) var(--ease-out) both")
+    expect(css).toMatch(/\.model-search-slot \{[^}]*transition: width[^;]*--ease-morph/)
+    expect(css).toMatch(/\.app-sidebar \{[\s\S]*?width var\(--dur-smooth\) var\(--ease-morph\)/)
+    expect(css).toContain("@keyframes toast-rise")
+    expect(css).toMatch(/\.ctx-bar-fill \{[^}]*transition: transform var\(--dur-smooth\) var\(--ease-morph\)/)
     expect(mainTs).toContain("`Remove ${provLabel}?")
     expect(mainTs).toContain('data-rm-prov=')
     // Meta baris provider menyertakan jumlah model (dihitung dari daftar models).
     expect(mainTs).toContain("modelCountLabel")
     expect(mainTs).toContain(
-      `<span class="provider-meta">\${escapeHtml(p.baseUrl)} · \${modelCountLabel} · \${keyStatus}</span>`,
+      `<span class="provider-meta">\${escapeHtml(p.baseUrl)} · \${modelCountLabel}</span>`,
     )
+    expect(mainTs).not.toContain("key ready")
+    expect(mainTs).toContain("let providerSyncing = false")
+    expect(mainTs).toContain('id="p-sync"')
+    expect(mainTs).toContain("providerSyncing ? \"spin\" : \"\"")
+    expect(mainTs).toContain("Menyinkronkan…")
+    expect(mainTs).toContain("aria-busy=")
     expect(mainTs).toContain('data-model-count="${modelCount}"')
     expect(css).toContain(".model-search-control")
     expect(css).toContain(".model-search-toggle")
@@ -671,9 +789,14 @@ describe("Webview store reducer", () => {
     expect(formatDesktopAppVersion("V0.70.4")).toBe("v0.70.4")
     expect(formatDesktopAppVersion("  ")).toBe("—")
     expect(formatDesktopAppVersion(undefined)).toBe("—")
-    expect(mainTs).toContain('isEn ? "App version" : "Versi aplikasi"')
+    expect(mainTs).toContain('isEn ? "Version" : "Versi"')
     expect(mainTs).toContain('id="settings-app-version"')
-    expect(mainTs).toContain('id="settings-app-version-meta"')
+    expect(mainTs).not.toContain('id="settings-app-version-meta"')
+    expect(mainTs).not.toContain("update-progress")
+    expect(mainTs).toContain("Memeriksa…")
+    expect(mainTs).toContain("Sudah versi terbaru")
+    expect(mainTs).toContain("Pembaruan${next} tersedia")
+    expect(mainTs).toContain("Update rejected: security pin mismatch")
     // Permukaan izin modern hanya AUTO/ASK: toggle footer bergantian auto↔ask
     // (mode legacy unrestricted diarahkan ke ask), tanpa wizard Mode Bebas.
     expect(mainTs).toContain("async function togglePermissionMode()")
@@ -711,6 +834,15 @@ describe("Webview store reducer", () => {
     expect(css).toContain(".ctx-menu")
     expect(css).toMatch(/\.ctx-menu\s*\{[^}]*z-index:\s*80;/s)
     expect(css).toContain(".ctx-menu-item")
+    expect(mainTs).toContain("animateContextMenuMorph")
+    expect(mainTs).toContain('elContextMenu.style.width = `${beforeRect.width}px`')
+    expect(mainTs).toContain("Delete this session?")
+    expect(mainTs).not.toContain("History is gone for good.")
+    expect(mainTs).not.toContain("Riwayatnya hilang permanen.")
+    expect(css).toContain(".inline-confirm-actions")
+    expect(css).toMatch(/#app-context-menu \.inline-confirm \{[^}]*flex-direction: column/)
+    expect(css).toContain(".ctx-menu.is-morphing")
+    expect(css).toContain("@keyframes ctx-confirm-soft")
     expect(clampContextMenuPosition(100, 120, 180, 140, 1280, 720)).toEqual({ left: 100, top: 120 })
     expect(clampContextMenuPosition(1250, 700, 180, 140, 1280, 720)).toEqual({ left: 1070, top: 560 })
     expect(clampContextMenuPosition(4, 4, 180, 140, 200, 160)).toEqual({ left: 8, top: 8 })
@@ -952,8 +1084,12 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain("btn.disabled = disabled")
     expect(mainTs).toContain('biIcon("hourglass-split")')
     expect(mainTs).toContain("karakter ditempel sebagai")
-    expect(mainTs).toContain('{ id: "sessions"')
-    expect(mainTs).toContain('{ id: "status"')
+    expect(mainTs).toContain('{ id: "workspace"')
+    expect(mainTs).toContain('{ id: "models"')
+    expect(mainTs).toContain('{ id: "providers"')
+    expect(mainTs).toContain('{ id: "help"')
+    expect(mainTs).not.toContain('{ id: "sessions"')
+    expect(mainTs).not.toContain('{ id: "status"')
     expect(mainTs).toContain("/^[1-9]$/.test(e.key)")
     expect(mainTs).toContain('select:not([disabled])')
     expect(css).toContain(".send-btn:disabled")
@@ -1018,6 +1154,16 @@ describe("Webview store reducer", () => {
     expect(fBgHtml.indexOf('id="f-bg-count"')).toBeLessThan(fBgHtml.indexOf("bi-arrow-repeat"))
     expect(mainTs).toContain('id="f-bg-count"')
     expect(mainTs).not.toContain("f-bg-label")
+    expect(mainTs).toContain('const projectLabels = new Set(items.map((it) => it.projectLabel).filter(Boolean))')
+    expect(mainTs).toContain("const showProject = projectLabels.size > 1")
+    expect(mainTs).toContain("backgroundWorkMenuLabel(it, showProject)")
+    expect(mainTs).toContain("function backgroundWorkMenuLabel(it: BackgroundWorkItem, showProject: boolean): string")
+    expect(mainTs).not.toContain("extraKinds")
+    expect(mainTs).not.toContain('? tr("turn", "turn")')
+    expect(mainTs).toContain("providerBackBtn")
+    expect(mainTs).not.toContain("Buang perubahan yang belum disimpan?")
+    expect(css).toMatch(/\.inline-confirm \{[^}]*max-width: 100%/)
+    expect(css).toMatch(/\.inline-confirm-q \{[^}]*overflow-wrap: anywhere/)
 
     // Top bar berisi kontrol jendela; daftar proyek/sesi dan pencarian berada di sidebar.
     expect(html).toContain('id="sidebar"')
@@ -1138,6 +1284,19 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain('bi bi-icon bi-layout-sidebar')
     expect(html).toContain('id="tb-new-session"')
     expect(html).toContain('id="tb-drag"')
+    // Settings ikut pindah ke titlebar (ikon saja) saat sidebar collapsed.
+    const tbSettingsStart = html.indexOf('id="tb-settings"')
+    expect(tbSettingsStart).toBeGreaterThan(-1)
+    const tbSettingsBtn = html.slice(tbSettingsStart, html.indexOf("</button>", tbSettingsStart))
+    expect(tbSettingsBtn).toContain("bi bi-gear bi-icon")
+    expect(tbSettingsBtn).not.toContain("<span")
+    expect(tbSettingsBtn).toContain("tb-btn hidden")
+    expect(tbSettingsStart).toBeGreaterThan(html.indexOf('id="sb-toggle"'))
+    expect(tbSettingsStart).toBeLessThan(html.indexOf('id="tb-new-session"'))
+    expect(mainTs).toContain('const elTbSettings = $<HTMLButtonElement>("tb-settings")')
+    expect(mainTs).toContain('elTbSettings.classList.toggle("hidden", expanded)')
+    expect(mainTs).toContain('elTbSettings.onclick = () => void openSettings("workspace")')
+    expect(mainTs).toContain('const tbSettings = document.getElementById("tb-settings")')
     expect(html).toContain('id="win-min"')
     expect(html).toContain('id="win-max"')
     expect(html).toContain('id="win-close"')
@@ -1227,22 +1386,30 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain("updateScrollBottomBtn")
     expect(mainTs).toContain('class="input-box mono"')
 
-    // Tombol scroll-to-latest berada di .app-main (bukan di dalam .dock):
-    // absolut di luar tepi kanan kolom chat, lurus ke bawah dekat dasar.
+    // Tombol scroll-to-latest mengambang di atas kolom composer (.dock), di tengah:
+    // ikut naik saat banner/lampiran tumbuh; tetap sebelum composer di urutan DOM
+    // supaya urutan fokus keyboard tidak berubah.
     const appMainIdx = html.indexOf('<div class="app-main shell">')
-    const scrollBtnIdx = html.indexOf('id="btn-scroll-bottom"')
     const dockIdx = html.indexOf('<section class="dock">')
+    const dockCloseIdx = html.indexOf("</section>", dockIdx)
+    const scrollBtnIdx = html.indexOf('id="btn-scroll-bottom"')
+    const composerBoxIdx = html.indexOf('id="composer-box"')
     expect(appMainIdx).toBeGreaterThan(-1)
-    expect(scrollBtnIdx).toBeGreaterThan(appMainIdx)
-    expect(scrollBtnIdx).toBeLessThan(dockIdx)
+    expect(dockIdx).toBeGreaterThan(appMainIdx)
+    expect(scrollBtnIdx).toBeGreaterThan(dockIdx)
+    expect(scrollBtnIdx).toBeLessThan(composerBoxIdx)
+    expect(composerBoxIdx).toBeLessThan(dockCloseIdx)
+    expect(html).toContain("bi bi-chevron-down bi-icon")
     const scrollClosingIdx = css.indexOf(".scroll-bottom-btn.closing")
     const scrollRuleStart = css.lastIndexOf(".scroll-bottom-btn {", scrollClosingIdx)
     const scrollRule = css.slice(scrollRuleStart, scrollClosingIdx)
     expect(scrollRule).toContain("position: absolute;")
-    expect(scrollRule).toContain("bottom: clamp(14px, 2.6vh, 22px);")
+    expect(scrollRule).toContain("bottom: calc(100% + var(--space-2));")
+    expect(scrollRule).toContain("left: 50%;")
+    expect(scrollRule).toContain("translate: -50% 0;")
     expect(scrollRule).not.toContain("top:")
-    expect(scrollRule).toMatch(/left:\s*min\(/)
-    expect(scrollRule).not.toContain("translateX(-50%)")
+    expect(css).toMatch(/\.scroll-bottom-btn \.bi-icon::before \{[^}]*animation:\s*sheen-sweep[^;]*infinite/)
+    expect(css).toMatch(/\.scroll-bottom-btn \.bi-icon::before \{\s*animation:\s*none/)
   })
 
   test("ikon tool polos tanpa lingkaran serta summarizeToolGroup melipat tool sukses bergaya CLI", () => {
@@ -1511,6 +1678,25 @@ describe("Webview store reducer", () => {
     expect(formatDiagnosticLogLine("context.compacted", "auto")).toContain("Riwayat diringkas")
   })
 
+  test("alasan stop autonomy dipetakan ke pesan spesifik, bukan 'kirim pesan lanjutan'", () => {
+    const cases: Array<[string, string]> = [
+      ["task stopped: no progress for 2 consecutive segments", "no visible progress"],
+      ["task stopped: step limit ceiling (6400) reached", "step ceiling"],
+      ["task stopped: context rollover failed: boom", "rollover failed"],
+      ["task stopped: context still above rollover target (200 > 100)", "still too large"],
+      ["task step budget reached (6400/6400)", "step budget"],
+      ["task token budget reached (1000/1000)", "token budget"],
+      ["task hourly cost budget reached ($9/h limit $8/h)", "hourly cost limit"],
+      ["task wall-clock budget reached (43200s/43200s)", "wall-clock limit"],
+      ["task cost budget reached ($25.00/$25.00)", "cost budget"],
+    ]
+    for (const [raw, needle] of cases) {
+      const out = formatFriendlyError(raw, { lang: "en" })
+      expect(out.summary.toLowerCase()).toContain(needle)
+      expect(out.summary).not.toContain("Send a follow-up message")
+    }
+  })
+
   test("judul sesi, grup per proyek, aksi pin/arsip/hapus, hover dan status layanan latar", () => {
     // Fallback judul membersihkan basa-basi, path attachment, dan mention panjang.
     expect(deriveFallbackSessionTitle("bro tolong audit performa desktop dong")).toBe(
@@ -1729,7 +1915,8 @@ describe("Webview store reducer", () => {
     expect(css).toContain(".sb-sess-item.loading")
     expect(css).toContain(".sb-sess-loading-fill")
     expect(css).toContain("--sess-load-progress")
-    expect(css).toMatch(/\.sb-sess-item\.loading \.sb-sess-open > :not\(\.sb-sess-loading\)/)
+    expect(css).toContain(".sb-sess-item.loading .sb-sess-loading")
+    expect(css).not.toContain(".sb-sess-item.loading .sb-sess-open > :not(.sb-sess-loading)")
     expect(mainTs).toContain('data-project-toggle="${escapeHtml(g.key)}"')
     expect(mainTs).toContain('data-project-add="${escapeHtml(g.path)}"')
     expect(mainTs).toContain("setProjectSessionsCollapsed(sessions, collapsed, true)")
@@ -1786,12 +1973,20 @@ describe("Webview store reducer", () => {
     expect(mainTs).toContain("Sematkan sesi")
     expect(mainTs).toContain("Arsipkan sesi")
     expect(mainTs).toContain("Hapus sesi")
-    // Status dan kontrol layanan latar tetap mudah dikenali.
-    expect(mainTs).toContain("data-daemon-action")
-    expect(mainTs).toContain("Background service")
-    expect(mainTs).toContain("Layanan latar")
-    expect(mainTs).toContain("Hentikan daemon?")
-    expect(mainTs).toContain("Stop the daemon?")
+    // Status layanan latar sudah dihapus dari tab Umum (hanya 4 baris inti).
+    const workspaceStart = mainTs.indexOf(
+      'if (tab === "workspace") {',
+      mainTs.indexOf("function renderSettingsPane("),
+    )
+    const workspacePane = mainTs.slice(
+      workspaceStart,
+      mainTs.indexOf('} else if (tab === "models" || tab === "providers") {', workspaceStart),
+    )
+    expect(workspacePane).not.toContain("data-daemon-action")
+    expect(workspacePane).not.toContain("Background service")
+    expect(workspacePane).not.toContain("Layanan latar")
+    expect(workspacePane).not.toContain("Hentikan daemon?")
+    expect(workspacePane).not.toContain("Stop the daemon?")
     expect(mainTs).not.toContain("side-daemon")
     expect(css).toContain(".sb-archived-section")
     expect(css).toContain(".sb-archived-list")
@@ -2607,6 +2802,17 @@ describe("Rekap tool & footer turn tunggal", () => {
     expect(css).toMatch(/\.settings-page-body \{[^}]*overflow-y: auto/)
     expect(css).not.toMatch(/\.model-picker-heading \{[^}]*position: sticky/)
     expect(css).toContain(".model-option.active .model-option-text strong")
+    expect(css).toMatch(/\.model-option\.active \.model-option-text strong \{[^}]*color: var\(--accent\)/)
+    expect(mainTs).not.toContain('<span>${isEn ? "Active" : "Aktif"}</span>')
+    // List model satu baris: provider → model → badge aktif; reasoning & konteks di kanan;
+    // hover/fokus hanya teks (tanpa latar), dropdown reasoning transparan tanpa frame.
+    expect(mainTs).toContain('class="model-active-flag"')
+    expect(mainTs).toContain('class="model-reasoning-select"')
+    expect(mainTs).toContain('data-model-row=')
+    expect(mainTs).toContain("const renderRecentRowHtml = (item: ModelOptionItem): string => renderModelRowHtml(item)")
+    expect(css).toMatch(/\.model-reasoning-select \{[^}]*background: transparent/)
+    expect(css).not.toContain(".model-entry.is-active {")
+    expect(css).toMatch(/\.model-entry:hover \.model-option-text strong/)
   })
 
   test("search model: tombol di kanan judul membuka field dengan transisi halus, tanpa tombol X, dan semua subjudul halaman Pengaturan dihapus", () => {
@@ -2619,6 +2825,14 @@ describe("Rekap tool & footer turn tunggal", () => {
     expect(mainTs).toContain("const openModelSearch = ")
     expect(mainTs).toContain("const closeModelSearch = ")
     expect(mainTs).toContain("pane.onpointerdown = (e) =>")
+    expect(mainTs).toContain("is-search-open")
+    expect(mainTs).toContain("focusModelSearchInput")
+    expect(mainTs).toContain("searchToggle.onpointerdown = (e) =>")
+    expect(mainTs).toContain("if (e.button !== 0 || modelSearchOpen) return")
+    expect(mainTs).toContain("if (!modelSearchOpen) openModelSearch()")
+    expect(mainTs).not.toContain("scheduleModelSearchClose")
+    expect(mainTs).not.toContain("onblur = (e) =>")
+    expect(css).toMatch(/\.model-picker-heading\.is-search-open \.settings-page-head-text \{[^}]*display: none/)
     expect(mainTs).not.toContain("model-search-clear")
     expect(mainTs).not.toContain("Close model search")
     expect(css).toMatch(/\.model-picker-heading \{[^}]*flex-direction: row/)
@@ -2663,6 +2877,17 @@ describe("Rekap tool & footer turn tunggal", () => {
     expect(z(".toast-layer")).toBeGreaterThan(z(".modal-backdrop"))
     expect(z(".toast-layer")).toBeGreaterThan(z(".modal-backdrop.runtime"))
     expect(css).toMatch(/\.toast-layer \{[^}]*position: fixed/)
+    expect(css).toContain(".toast-layer.is-modal-anchored")
+    expect(css).toMatch(/\.toast-layer\.is-modal-anchored \{[^}]*bottom: var\(--toast-bottom/)
+    expect(mainTs).toContain("function positionToastLayer(")
+    expect(mainTs).toContain("--toast-max-w")
+    expect(mainTs).toContain("if (overlayChanged) renderRunningBanner()")
+    const runningBannerFn = mainTs.slice(
+      mainTs.indexOf("function renderRunningBanner("),
+      mainTs.indexOf("function syncTurnTimer("),
+    )
+    expect(runningBannerFn).toContain("if (isModalOverlayOpen())")
+    expect(runningBannerFn).toContain('elRunningBanner.classList.add("hidden")')
   })
 
   test("semua status/peringatan di atas composer memakai satu pola datar yang seragam", () => {

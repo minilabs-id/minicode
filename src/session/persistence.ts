@@ -389,6 +389,21 @@ function isValidEventShape(value: Record<string, unknown>): boolean {
       )
     case "turn.completed":
       return !!value.summary
+    case "turn.continued":
+      return (
+        typeof value.stepLimit === "number" &&
+        Number.isSafeInteger(value.stepLimit) &&
+        value.stepLimit > 0 &&
+        typeof value.stepsUsed === "number" &&
+        Number.isSafeInteger(value.stepsUsed) &&
+        value.stepsUsed >= 0 &&
+        typeof value.segmentIndex === "number" &&
+        Number.isSafeInteger(value.segmentIndex) &&
+        value.segmentIndex >= 1 &&
+        typeof value.nextStepLimit === "number" &&
+        Number.isSafeInteger(value.nextStepLimit) &&
+        value.nextStepLimit > 0
+      )
     case "turn.failed":
     case "turn.cancelled":
     case "user.message":
@@ -1958,11 +1973,15 @@ export function loadThreadHistoryWithSeq(
   })
 }
 
+export type SessionTurnKind = "user" | "continuation" | "autonomous"
+
 export interface SessionTurnRecord {
   ordinal: number
   runId: string
   prompt: string
-  status: "RUNNING" | "COMPLETED" | "FAILED" | "INTERRUPTED"
+  status: "RUNNING" | "COMPLETED" | "FAILED" | "INTERRUPTED" | "CONTINUED"
+  kind: SessionTurnKind
+  continuedFrom: number | null
   beforeSeq: number
   beforeEventSeq: number
   beforeMessages: unknown[]
@@ -1978,70 +1997,48 @@ export function listSessionTurnMetadata(
   cwd?: string,
   opts?: { readOnly?: boolean },
 ): Omit<SessionTurnRecord, "beforeMessages" | "beforeMessagesPruned">[] {
+  const query =
+    "SELECT ordinal, run_id, prompt, status, before_seq, before_event_seq, checkpoint_id, started_at, ended_at, kind, continued_from FROM turn_ledger WHERE session_id = ? ORDER BY ordinal"
+  const mapRows = (
+    rows: {
+      ordinal: number
+      run_id: string
+      prompt: string
+      status: SessionTurnRecord["status"]
+      before_seq: number
+      before_event_seq: number
+      checkpoint_id: string | null
+      started_at: number
+      ended_at: number | null
+      kind: SessionTurnKind
+      continued_from: number | null
+    }[],
+  ) =>
+    rows.map((row) => ({
+      ordinal: row.ordinal,
+      runId: row.run_id,
+      prompt: row.prompt,
+      status: row.status,
+      kind: row.kind ?? "user",
+      continuedFrom: row.continued_from ?? null,
+      beforeSeq: row.before_seq,
+      beforeEventSeq: row.before_event_seq,
+      checkpointId: row.checkpoint_id,
+      startedAt: row.started_at,
+      endedAt: row.ended_at,
+    }))
   if (opts?.readOnly) {
     return withReadOnlyDb(
       cwd,
-      (db) => {
-        const rows = db
-          .prepare(
-            "SELECT ordinal, run_id, prompt, status, before_seq, before_event_seq, checkpoint_id, started_at, ended_at FROM turn_ledger WHERE session_id = ? ORDER BY ordinal",
-          )
-          .all(id) as {
-          ordinal: number
-          run_id: string
-          prompt: string
-          status: SessionTurnRecord["status"]
-          before_seq: number
-          before_event_seq: number
-          checkpoint_id: string | null
-          started_at: number
-          ended_at: number | null
-        }[]
-        return rows.map((row) => ({
-          ordinal: row.ordinal,
-          runId: row.run_id,
-          prompt: row.prompt,
-          status: row.status,
-          beforeSeq: row.before_seq,
-          beforeEventSeq: row.before_event_seq,
-          checkpointId: row.checkpoint_id,
-          startedAt: row.started_at,
-          endedAt: row.ended_at,
-        }))
-      },
+      (db) => mapRows(db.prepare(query).all(id) as Parameters<typeof mapRows>[0]),
       [],
     )
   }
   return execBusyRetryOrThrow(
     () =>
-      withSessionDb(cwd, (db) => {
-        const rows = db
-          .prepare(
-            "SELECT ordinal, run_id, prompt, status, before_seq, before_event_seq, checkpoint_id, started_at, ended_at FROM turn_ledger WHERE session_id = ? ORDER BY ordinal",
-          )
-          .all(id) as {
-          ordinal: number
-          run_id: string
-          prompt: string
-          status: SessionTurnRecord["status"]
-          before_seq: number
-          before_event_seq: number
-          checkpoint_id: string | null
-          started_at: number
-          ended_at: number | null
-        }[]
-        return rows.map((row) => ({
-          ordinal: row.ordinal,
-          runId: row.run_id,
-          prompt: row.prompt,
-          status: row.status,
-          beforeSeq: row.before_seq,
-          beforeEventSeq: row.before_event_seq,
-          checkpointId: row.checkpoint_id,
-          startedAt: row.started_at,
-          endedAt: row.ended_at,
-        }))
-      }),
+      withSessionDb(cwd, (db) =>
+        mapRows(db.prepare(query).all(id) as Parameters<typeof mapRows>[0]),
+      ),
     "listSessionTurnMetadata",
   )
 }
@@ -2051,83 +2048,64 @@ export function listSessionTurns(
   cwd?: string,
   opts?: { readOnly?: boolean },
 ): SessionTurnRecord[] {
+  type LedgerRow = {
+    ordinal: number
+    run_id: string
+    prompt: string
+    status: SessionTurnRecord["status"]
+    before_seq: number
+    before_event_seq: number
+    before_messages: string
+    checkpoint_id: string | null
+    started_at: number
+    ended_at: number | null
+    kind: SessionTurnKind
+    continued_from: number | null
+  }
+  const mapRows = (rows: LedgerRow[]) =>
+    rows.map((row) => {
+      let parsed: unknown[] = []
+      try {
+        const p = JSON.parse(row.before_messages)
+        if (Array.isArray(p)) parsed = p
+      } catch {}
+      return {
+        ordinal: row.ordinal,
+        runId: row.run_id,
+        prompt: row.prompt,
+        status: row.status,
+        kind: row.kind ?? "user",
+        continuedFrom: row.continued_from ?? null,
+        beforeSeq: row.before_seq,
+        beforeEventSeq: row.before_event_seq,
+        beforeMessages: parsed,
+        ...(row.before_seq > 0 && parsed.length === 0 ? { beforeMessagesPruned: true } : {}),
+        checkpointId: row.checkpoint_id,
+        startedAt: row.started_at,
+        endedAt: row.ended_at,
+      }
+    })
   if (opts?.readOnly) {
     return withReadOnlyDb(
       cwd,
       (db) =>
-        (
-          db.prepare("SELECT * FROM turn_ledger WHERE session_id = ? ORDER BY ordinal").all(id) as {
-            ordinal: number
-            run_id: string
-            prompt: string
-            status: SessionTurnRecord["status"]
-            before_seq: number
-            before_event_seq: number
-            before_messages: string
-            checkpoint_id: string | null
-            started_at: number
-            ended_at: number | null
-          }[]
-        ).map((row) => {
-          let parsed: unknown[] = []
-          try {
-            const p = JSON.parse(row.before_messages)
-            if (Array.isArray(p)) parsed = p
-          } catch {}
-          return {
-            ordinal: row.ordinal,
-            runId: row.run_id,
-            prompt: row.prompt,
-            status: row.status,
-            beforeSeq: row.before_seq,
-            beforeEventSeq: row.before_event_seq,
-            beforeMessages: parsed,
-            checkpointId: row.checkpoint_id,
-            startedAt: row.started_at,
-            endedAt: row.ended_at,
-          }
-        }),
+        mapRows(
+          db
+            .prepare("SELECT * FROM turn_ledger WHERE session_id = ? ORDER BY ordinal")
+            .all(id) as LedgerRow[],
+        ),
       [],
     )
   }
   return execBusyRetryOrThrow(
     () =>
-      withSessionDb(cwd, (db) => {
-        const rows = db
-          .prepare("SELECT * FROM turn_ledger WHERE session_id = ? ORDER BY ordinal")
-          .all(id) as {
-          ordinal: number
-          run_id: string
-          prompt: string
-          status: SessionTurnRecord["status"]
-          before_seq: number
-          before_event_seq: number
-          before_messages: string
-          checkpoint_id: string | null
-          started_at: number
-          ended_at: number | null
-        }[]
-        return rows.map((row) => {
-          let parsed: unknown[] = []
-          try {
-            const p = JSON.parse(row.before_messages)
-            if (Array.isArray(p)) parsed = p
-          } catch {}
-          return {
-            ordinal: row.ordinal,
-            runId: row.run_id,
-            prompt: row.prompt,
-            status: row.status,
-            beforeSeq: row.before_seq,
-            beforeEventSeq: row.before_event_seq,
-            beforeMessages: parsed,
-            ...(row.before_seq > 0 && parsed.length === 0 ? { beforeMessagesPruned: true } : {}),
-            checkpointId: row.checkpoint_id,
-            startedAt: row.started_at,
-            endedAt: row.ended_at,
-          }
-        })
-      }),
+      withSessionDb(cwd, (db) =>
+        mapRows(
+          db
+            .prepare("SELECT * FROM turn_ledger WHERE session_id = ? ORDER BY ordinal")
+            .all(id) as LedgerRow[],
+        ),
+      ),
     "listSessionTurns",
   )
 }
@@ -2139,6 +2117,8 @@ export function beginSessionTurn(
     prompt: string
     beforeMessages: readonly unknown[]
     beforeEventSeq: number
+    kind?: SessionTurnKind
+    continuedFrom?: number | null
   },
   cwd: string,
   opts: { expectedEpoch: number },
@@ -2159,6 +2139,8 @@ export function beginSessionTurn(
       runId: info.runId,
       prompt: String(scrubStoredValue(info.prompt)),
       status: "RUNNING",
+      kind: info.kind ?? "user",
+      continuedFrom: info.continuedFrom ?? null,
       beforeSeq: info.beforeMessages.length,
       beforeEventSeq: info.beforeEventSeq,
       beforeMessages: [...info.beforeMessages],
@@ -2167,7 +2149,7 @@ export function beginSessionTurn(
       endedAt: null,
     }
     db.prepare(
-      "INSERT INTO turn_ledger (session_id, ordinal, run_id, prompt, status, before_seq, before_event_seq, before_messages, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO turn_ledger (session_id, ordinal, run_id, prompt, status, before_seq, before_event_seq, before_messages, started_at, kind, continued_from) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     ).run(
       id,
       ordinal,
@@ -2178,6 +2160,8 @@ export function beginSessionTurn(
       record.beforeEventSeq,
       JSON.stringify(scrubStoredValue(record.beforeMessages)),
       record.startedAt,
+      record.kind,
+      record.continuedFrom,
     )
     return record
   })
@@ -2216,6 +2200,11 @@ export function settleSessionTurn(
         }
       }
     }
+    // Segmen internal (continuation/autonomous) tidak ditampilkan sebagai turn user
+    // di rewind; snapshot before_messages-nya tidak perlu menahan ruang WAL.
+    db.prepare(
+      "UPDATE turn_ledger SET before_messages = '[]' WHERE session_id = ? AND kind != 'user' AND status != 'RUNNING' AND before_messages != '[]'",
+    ).run(id)
     // Pangkas payload JSON before_messages pada turn lama yang sudah selesai (sisakan 5 terbaru)
     // agar sesi ribuan turn tidak membengkakkan SQLite WAL/DB.
     db.prepare(
@@ -2226,7 +2215,7 @@ export function settleSessionTurn(
          AND before_messages != '[]'
          AND ordinal NOT IN (
            SELECT ordinal FROM turn_ledger
-           WHERE session_id = ? AND status != 'RUNNING'
+           WHERE session_id = ? AND status != 'RUNNING' AND kind = 'user'
            ORDER BY ordinal DESC LIMIT 5
          )`,
     ).run(id, id)
@@ -4685,7 +4674,7 @@ export async function branchSession(
     copied = branchRows.length
     if (opts?.beforeOrdinal !== undefined) {
       db.prepare(
-        "INSERT INTO turn_ledger SELECT ?, ordinal, run_id, prompt, status, before_seq, before_event_seq, before_messages, checkpoint_id, started_at, ended_at FROM turn_ledger WHERE session_id = ? AND ordinal < ?",
+        "INSERT INTO turn_ledger SELECT ?, ordinal, run_id, prompt, status, before_seq, before_event_seq, before_messages, checkpoint_id, started_at, ended_at, kind, continued_from FROM turn_ledger WHERE session_id = ? AND ordinal < ?",
       ).run(dstId, srcId, opts.beforeOrdinal)
     }
     // P2.4: baris Thread ikut disalin (identitas komposit membuat lineage

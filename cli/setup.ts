@@ -58,6 +58,7 @@ import {
   resolveNetworkProfile,
 } from "../src/policy/recovery-budget.ts"
 import { isDangerousShellVerb, splitShellSegments } from "../src/policy/shell-tokenize.ts"
+import { DEFAULT_SESSION_MAX_STEPS } from "../src/policy/step-escalation.ts"
 import { WRITE_TOOLS } from "../src/policy/tool-contract.ts"
 import {
   budgetExceededError,
@@ -537,6 +538,40 @@ export interface CliSessionOptions {
   onPhase?: (phase: string) => void
 }
 
+export interface RunPromptContinuationInfo {
+  stepLimit: number
+  stepsUsed: number
+  segmentIndex: number
+  nextStepLimit: number
+}
+
+export type StepLimitDecision =
+  | { action: "continue"; info: RunPromptContinuationInfo }
+  | { action: "stop"; error?: unknown }
+
+export interface RunPromptOptions {
+  /** `user` = prompt operator; `continuation`/`autonomous` = prompt internal host. */
+  kind?: "user" | "continuation" | "autonomous"
+  /** Ordinal turn_ledger segmen sebelumnya untuk rantai continuation. */
+  continuedFrom?: number | null
+  /** Host memutuskan lanjut/stop saat kernel melempar max_steps_exceeded. */
+  onStepLimit?: (info: {
+    error: unknown
+    ordinal: number | null
+    runId: string
+  }) => StepLimitDecision | Promise<StepLimitDecision>
+}
+
+export type RunPromptOutcome =
+  | { outcome: "completed" }
+  | { outcome: "skipped" }
+  | {
+      outcome: "continued"
+      ordinal: number | null
+      turnId: number
+      nextStepLimit: number
+    }
+
 export interface CliSession {
   session: Session
   cfg: MinicodeConfig
@@ -562,6 +597,8 @@ export interface CliSession {
   pendingCheckpointCount: () => number
   modelRef: { current?: string }
   effectiveInitialModel: string
+  /** Batas langkah efektif segmen ini (mengikuti eskalasi tangga sesi). */
+  effectiveMaxSteps: () => number
   effectiveTimeoutMs: number
   effectiveWallTimeoutMs?: number
   autonomous?: boolean
@@ -598,7 +635,11 @@ export interface CliSession {
    */
   uiState: UiSessionState
   persistCurrent: (usageData: unknown) => Promise<void>
-  runPromptWithVerify: (prompt: string, signal?: AbortSignal) => Promise<void>
+  runPromptWithVerify: (
+    prompt: string,
+    signal?: AbortSignal,
+    opts?: RunPromptOptions,
+  ) => Promise<RunPromptOutcome>
   /** Hasilkan judul ringkas 3-6 kata untuk sidebar lewat model aktif sesi (fail-soft). */
   suggestSessionTitle?: (
     firstPrompt: string,
@@ -1243,7 +1284,10 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     status: "COMPLETED" | "FAILED" | "INTERRUPTED"
     startedAt?: number
   } | null = null
-  let lastTurnOutcome: "completed" | "failed" | "interrupted" | null = null
+  let lastTurnOutcome: "completed" | "failed" | "interrupted" | "continued" | null = null
+  // Track eskalasi batas langkah (disinkronkan dari callback sesi) agar host
+  // dapat memutuskan kelanjutan tanpa mengintip state internal kernel.
+  let effectiveMaxStepLimit = maxSteps ?? DEFAULT_SESSION_MAX_STEPS
   // [Fase 1 / LOOP-INV-03] Handle jurnal yang dipakai barrier pre-efek.
   // Deklarasi SEBELUM session dibuat agar closure `beforeToolEffect` di bawah
   // menangkap binding yang sudah ada (tanpa TDZ), dan diisi tepat setelah
@@ -2621,6 +2665,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         }
       },
       onMaxStepsEscalated: (info) => {
+        effectiveMaxStepLimit = info.toSteps
         sessionEvents?.emit({
           type: "provider:extension",
           kind: "max-steps-escalated",
@@ -2881,7 +2926,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
    * tree saat finalisasi; turn tanpa perubahan tetap tidak membuat checkpoint.
    */
   const finalizeTurnCheckpoint = async (
-    outcome: "completed" | "failed" | "interrupted" | null,
+    outcome: "completed" | "failed" | "interrupted" | "continued" | null,
   ): Promise<string | null> => {
     try {
       let pre: TurnSnapshot | null = null
@@ -3614,7 +3659,11 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
    * Guard single-session: tolak run kedua dari sesi lain sebelum menyentuh
    * provider/jurnal. Release di finally — termasuk saat turn melempar.
    */
-  async function runPromptWithVerify(p: string, signal?: AbortSignal): Promise<void> {
+  async function runPromptWithVerify(
+    p: string,
+    signal?: AbortSignal,
+    runOpts?: RunPromptOptions,
+  ): Promise<RunPromptOutcome> {
     if (
       !opts.allowConcurrentSession &&
       activeAgentSessionId !== null &&
@@ -3656,6 +3705,8 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         ? AbortSignal.any([signal, deadline.signal])
         : deadline.signal
       : signal
+    const promptKind = runOpts?.kind ?? "user"
+    let continuationInfo: RunPromptContinuationInfo | null = null
     const settlePresentationOnExit = (error: unknown): void => {
       try {
         presentation?.noteRunSettled(error, {
@@ -3685,7 +3736,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
       }
       // P2.2: pagar pra-turn (lihat ensureWriterFresh). Basi → turn dilewati
       // sebelum provider dibelanjakan; histori tak tersentuh.
-      if (!ensureWriterFresh()) return
+      if (!ensureWriterFresh()) return { outcome: "skipped" }
 
       // Satu prompt user = tepat SATU Run + SATU logicalTurn + SATU user.message,
       // termasuk bila loop recovery melakukan auto-retry transien di dalamnya.
@@ -3717,6 +3768,8 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
               (row) => row.message,
             ),
             beforeEventSeq: presentationHead(sessionId, cwd) + 1,
+            kind: promptKind,
+            continuedFrom: runOpts?.continuedFrom ?? null,
           },
           cwd ?? process.cwd(),
           { expectedEpoch },
@@ -3731,12 +3784,26 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         throw error
       }
       turnStarted = true
+      // Satu id kanonik per logical turn (ordinal ledger - 1) untuk SELURUH event
+      // presentasi. Tanpa ini, adapter bisa memakai `e.turn` kernel yang melompat
+      // setelah resume sesi lama (sisa `turns` legacy) sehingga `user.message` dan
+      // `turn.started` berbeda id dan prompt hilang dari histori Desktop.
+      const presentationTurnId = logicalTurn
+        ? Math.max(0, logicalTurn.ordinal - 1)
+        : Math.max(0, session.state.turnCount)
       try {
-        presentation?.noteUserMessage({
-          text: p,
-          turnId: logicalTurn ? Math.max(0, logicalTurn.ordinal - 1) : session.state.turnCount,
-        })
+        presentation?.beginLogicalTurn(presentationTurnId)
       } catch {}
+      // Prompt internal (continuation/autonomous) bukan pesan operator: jangan
+      // diterbitkan sebagai user.message agar tidak mengotori turn/rewind user.
+      if (promptKind === "user") {
+        try {
+          presentation?.noteUserMessage({
+            text: p,
+            turnId: presentationTurnId,
+          })
+        } catch {}
+      }
       const { clearTurnActive, markTurnActive } = await import(
         "../src/session/turn-marker.ts"
       ).catch(() => ({}) as { clearTurnActive?: unknown; markTurnActive?: unknown })
@@ -3775,13 +3842,38 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
               throw new AgentError("aborted", "turn aborted", { cause: runSignal.reason })
             }
             lastTurnOutcome = "completed"
-            return
+            return { outcome: "completed" }
           } catch (error) {
             // Jangan retry atau tidur bila pengguna membatalkan atau batas waktu sudah habis.
             if (runSignal?.aborted) {
               lastTurnOutcome = classifyTurnError(error, true)
               settlePresentationOnExit(error)
               throw error
+            }
+            if (
+              (error as { kind?: unknown } | null)?.kind === "max_steps_exceeded" &&
+              runOpts?.onStepLimit
+            ) {
+              const decision = await runOpts.onStepLimit({
+                error,
+                ordinal: logicalTurn?.ordinal ?? null,
+                runId: created.run_id,
+              })
+              if (decision.action === "continue") {
+                continuationInfo = decision.info
+                lastTurnOutcome = "continued"
+                const ordinal = logicalTurn?.ordinal ?? null
+                return {
+                  outcome: "continued",
+                  ordinal,
+                  turnId: Math.max(0, (ordinal ?? 1) - 1),
+                  nextStepLimit: decision.info.nextStepLimit,
+                }
+              }
+              const stopError = decision.error ?? error
+              lastTurnOutcome = classifyTurnError(stopError, false)
+              settlePresentationOnExit(stopError)
+              throw stopError
             }
             const failure = classifyFailure(error, {
               userAborted: signal?.aborted === true && deadline.signal?.aborted !== true,
@@ -3897,16 +3989,24 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
           if (journalHandle !== null) {
             await journalHandle.flushPending().catch(() => {})
           }
-          const outcome = lastTurnOutcome
+          const outcome = lastTurnOutcome as
+            | "completed"
+            | "failed"
+            | "interrupted"
+            | "continued"
+            | null
           const checkpointId = await finalizeTurnCheckpoint(outcome)
           activeTurnOrdinal = null
+          const settledOrdinal = logicalTurn?.ordinal ?? null
           if (logicalTurn) {
             const status =
               outcome === "completed"
                 ? "COMPLETED"
                 : outcome === "interrupted"
                   ? "INTERRUPTED"
-                  : "FAILED"
+                  : outcome === "continued"
+                    ? "CONTINUED"
+                    : "FAILED"
             try {
               settleSessionTurn(
                 sessionId,
@@ -3933,6 +4033,14 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
             } catch (error) {
               warnLine(`failed-turn run finalize failed: ${(error as Error).message}`)
             }
+          }
+          if (outcome === "continued" && continuationInfo) {
+            try {
+              presentation?.noteTurnContinued({
+                ...continuationInfo,
+                ...(settledOrdinal !== null ? { turnId: Math.max(0, settledOrdinal - 1) } : {}),
+              })
+            } catch {}
           }
           detachUI()
           try {
@@ -5220,6 +5328,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
     pendingCheckpointCount: () => pendingCheckpointWork.size,
     modelRef,
     effectiveInitialModel,
+    effectiveMaxSteps: () => effectiveMaxStepLimit,
     effectiveTimeoutMs,
     ...(effectiveWallTimeoutMs !== undefined ? { effectiveWallTimeoutMs } : {}),
     ...(autonomous ? { autonomous: true } : {}),

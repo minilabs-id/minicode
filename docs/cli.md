@@ -9,7 +9,7 @@ Semua cara menjalankan Minicode: interaktif, sekali jalan, pipe, dan otomasi CI 
 | `minicode` | Mode interaktif (TUI fullscreen) + wizard bila belum ada provider |
 | `minicode "prompt"` | Sekali jalan (headless) |
 | `echo "prompt" \| minicode` | Via pipe |
-| `minicode exec "prompt" [--json] [--auto-continue] [--max-turns <n>]` | Headless CI — event JSONL + baris `{"type":"summary"}` di stdout |
+| `minicode exec [--json] [--auto-continue] [--max-turns <n>] "prompt"` | Headless CI — event JSONL + baris `{"type":"summary"}` di stdout |
 | `minicode acp` | Server JSON-RPC stdio untuk IDE (subset minimal: initialize/run/cancel/shutdown) |
 | `minicode daemon <start\|status\|stop\|issue\|sessions>` | Daemon lokal: host proses, status, hentikan, terbitkan perintah, daftar sesi anak |
 | `minicode --interactive` | Paksa TUI interaktif |
@@ -21,21 +21,21 @@ Semua cara menjalankan Minicode: interaktif, sekali jalan, pipe, dan otomasi CI 
 | `minicode pricing status\|sync\|show <model>\|clear` | Tabel harga estimasi biaya |
 | `minicode skills list` | Daftar skill terpasang |
 | `minicode sessions list` | Riwayat sesi |
-| `minicode sessions rename <id> <nama>` | Ganti nama sesi (nama yang dilihat sidebar & model) |
+| `minicode sessions rename <id> <nama>` | Ganti nama sesi (nama yang tampil di daftar/pemilih sesi dan dikirim ke model) |
 | `minicode memory status [--json]` | Statistik vector RAG (rows, size, hit-rate) |
 | `minicode memory reconcile [--json] [--cwd PATH]` | Samakan `vector.db` ↔ `.minicode/MEMORY.md` (adopsi entri vector-only, tambah baris file-only, bersihkan baris superseded; hierarki `MEMORY.md` root/`CLAUDE.md` tak disentuh) |
 | `minicode doctor [--json]` | Diagnosis lokal |
 | `minicode mcp serve` | Ekspos minicode sebagai MCP server |
 | `minicode openwork [inventory\|context\|export\|merge]` | Baca, susun konteks, ekspor, atau deduplikasi pekerjaan lintas sesi; aksi tidak menjalankan task |
 
-Subcommand di-route di `cli/router.ts` (`stats`, `sessions`, `mcp`, `config`, `skills`, `providers`/`models`/`sync`, `auth`, `pricing`, `exec`, `daemon`, `memory`, `doctor`, `acp`, `openwork`).
+Subcommand di-route di `cli/router.ts` (`stats`, `sessions`, `mcp`, `config`, `skills`, `providers`/`models`/`sync`, `pricing`, `exec`, `daemon`, `memory`, `doctor`, `acp`, `openwork`).
 
 ## Flags
 
 | Flag | Deskripsi |
 |---|---|
 | `--verbose` | Tampilkan reasoning & usage |
-| `--verify` | Auto-verify + self-heal (detect: typecheck → test → tsconfig) |
+| `--verify` | Auto-verify + self-heal (detect: typecheck → lint → test; tsconfig hanya bila tak ada script) |
 | `--sandbox docker` | Bash di container ephemeral (`--network none`) |
 | `--sandbox none` | Matikan sandbox otomatis (opt-out sadar) |
 | `--sandbox os` | Paksa OS-native (bwrap/seatbelt). Sudah otomatis bila tersedia |
@@ -46,11 +46,11 @@ Subcommand di-route di `cli/router.ts` (`stats`, `sessions`, `mcp`, `config`, `s
 | `--allowlist` | Profil akses warisan/deprecated: mengaktifkan `restrictBash`; di ASK miss allowlist menjadi elevated (prompt), di AUTO shell tidak dibatasi allowlist |
 | `--ask` | **ASK (default)**: akses dasar penuh. Aksi normal/gated langsung boleh; hanya aksi elevated (path luar/extra root, bash-guard non-hard-deny, allowlist miss, install `agent-browser`) yang meminta izin |
 | `--auto` | **AUTO**: akses penuh otonom; aksi normal/gated/elevated langsung jalan, hard-deny tetap menolak. Saling eksklusif dengan `--ask` |
-| `--allow-all` | Profil akses warisan/deprecated; tidak menambah mode pengawasan — ASK/AUTO sudah berjalan di atas akses dasar penuh. Hard-deny tetap berlaku |
+| `-y, --allow-all` | Profil akses warisan/deprecated; tidak menambah mode pengawasan — ASK/AUTO sudah berjalan di atas akses dasar penuh. Hard-deny tetap berlaku |
 | `--model <name>` | Override model (`providerId::model` paksa provider) |
 | `--provider <id>` | Paksa provider id agnostik |
 | `--resume <id>` | Lanjutkan history yang tersimpan; setelah kompaksi, bagian lama dapat berupa ringkasan + tail. Permission tersimpan dinormalisasi ke ASK/AUTO saat dipulihkan (profil legacy `readonly`/`plan`/`allowlist` → `ASK`, `allow-all`/`unrestricted` → `AUTO`) |
-| `--timeout <ms>` | Hard deadline per prompt (default 3600000 = 1 jam; `0` = Infinity; jalur `exec` tetap 15 menit). Sesi yang idle tidak menghabiskan deadline prompt berikutnya. |
+| `--timeout <ms>` | Watchdog inaktivitas per prompt (default 3600000 = 1 jam; `0` = Infinity; jalur `exec` tetap 15 menit). Batas waktu kalender keras tersedia lewat `--wall-timeout`. Sesi yang idle tidak menghabiskan deadline prompt berikutnya. |
 | `--cwd <path>` | Workspace root untuk tool file & jail |
 | `--allow-local-config` | Percayai `.minicode/config.json` + allowlist lokal (default: diabaikan) |
 | `--max-steps <n>` | Batas langkah tool (default 200; angka 600 adalah hard-cap langkah sub-agent, bukan default global) |
@@ -62,8 +62,8 @@ Subcommand di-route di `cli/router.ts` (`stats`, `sessions`, `mcp`, `config`, `s
 
 Tanpa flag, MiniCode memakai `providers[].contextWindows` dari konfigurasi.
 Jika model/gateway tidak punya metadata itu, MiniCode memakai fallback
-32.000 token (model tak dikenal) atau default konservatif 128K untuk alias
-router (`auto`/`best`/...), lalu memberi peringatan saat sesi mulai. Gunakan
+131.072 token (128K), sama untuk model tak dikenal maupun alias router
+(`auto`/`best`/...), lalu memberi peringatan saat sesi mulai. Gunakan
 batas model yang tepat pada config atau flag; batas yang terlalu kecil memicu
 kompaksi dini, sedangkan batas yang terlalu besar berisiko ditolak provider.
 Batas berubah otomatis saat `/model` mengganti model. MiniCode juga membatasi
@@ -104,7 +104,7 @@ Kepala tabel penuh ada di [Environment Variables](environment.md); yang paling s
 | `MINICODE_AUTO_MEMORY=0` | Matikan auto-simpan summary/snippet |
 | `MINICODE_TELEMETRY=0` | Matikan `traces.jsonl` |
 | `MINICODE_HOME` | Override home untuk DB lokal/global |
-| `TAVILY_API_KEY` | Tavily web_search (fallback keyless Firecrawl/Mwmbl/Marginalia bila kosong) |
+| `TAVILY_API_KEY` | Tavily web_search (bila kosong: rantai keyless Mwmbl → Bing RSS → Marginalia → Wikipedia; Firecrawl keyless hanya opt-in `MINICODE_ALLOW_FIRECRAWL_KEYLESS=1`) |
 | `MINICODE_ALLOW_DDG=1` | Aktifkan fallback DDG HTML (default mati; DDG diblokir di Indonesia) |
 | `NO_COLOR` | Matikan warna (menang atas TTY) |
 | `MINICODE_COLOR=0` | Paksa monokrom (identik `NO_COLOR`) |
@@ -112,7 +112,7 @@ Kepala tabel penuh ada di [Environment Variables](environment.md); yang paling s
 | `MINICODE_STATUSLINE=rich` | Spinner tampilkan token + biaya sesi |
 | `MINICODE_MINIMIZE_ACTIVITY=0` | Tampilkan detail aktivitas per-tool (bukan ringkasan lipat); toggle fold tetap berlaku di chat |
 | `MINICODE_SHOW_THINKING=1` | Tampilkan marker `+ thinking` di chat (default tersembunyi) |
-| `MINICODE_ACTIVITY_PANEL` | Legacy/deprecate (D3): diterima agar konfigurasi lama tidak error, tetapi tidak lagi mengubah tampilan — sidebar sudah dihapus di v0.34 |
+| `MINICODE_ACTIVITY_PANEL` | Panel/fold aktivitas: default ON di TUI, `=0` mematikannya. Sidebar kanan memang sudah dihapus di v0.34, tetapi variabel ini masih menggerbang fold aktivitas |
 | `MINICODE_SESSION_SUMMARY=0` | Matikan blok penutup sesi (model/mode/rincian tool/agent/token) |
 | `MINICODE_STARTUP_PROGRESS=0` | Matikan baris progres startup |
 | `MINICODE_SUB_AGENT_POOL_SIZE` | Slot sub-agent paralel (1..16, default 5) |

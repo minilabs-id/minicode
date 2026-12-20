@@ -70,6 +70,7 @@ const REQUIRED: Record<string, string[]> = {
     "migrated_compacted",
     "projection_note",
   ],
+  turn_ledger: ["kind", "continued_from"],
   daemon_approvals: ["args_hash", "invocation_id"],
   runs: ["takeover_epoch"],
   history_projections: ["anchor_event_id"],

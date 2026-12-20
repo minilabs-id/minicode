@@ -113,15 +113,20 @@ function firstUserPromptFromMessages(messages: readonly unknown[]): string {
 export function listUserTurns(
   sessionId: string,
   cwd?: string,
-  opts?: { includeMessages?: boolean; readOnly?: boolean },
+  opts?: { includeMessages?: boolean; readOnly?: boolean; includeInternal?: boolean },
 ): UserTurn[] {
   const includeMessages = opts?.includeMessages !== false
   // `readOnly` = jalur peek: loader tidak boleh membuat/menulis DB.
-  const ledger = includeMessages
+  const rawLedger = includeMessages
     ? listSessionTurns(sessionId, cwd, { readOnly: opts?.readOnly })
     : listSessionTurnMetadata(sessionId, cwd, { readOnly: opts?.readOnly })
+  // Segmen continuation/autonomous bukan "turn user" untuk rewind; tetap
+  // tersedia lewat includeInternal untuk kebutuhan diagnostik.
+  const ledger = opts?.includeInternal
+    ? rawLedger
+    : rawLedger.filter((turn) => turn.kind === "user")
   // Hindari memuat seluruh `presentation_events` bila `turn_ledger` sudah mencakup sejak awal sesi.
-  const legacyCutoff = ledger.length > 0 ? ledger[0]!.beforeEventSeq : Number.MAX_SAFE_INTEGER
+  const legacyCutoff = rawLedger.length > 0 ? rawLedger[0]!.beforeEventSeq : Number.MAX_SAFE_INTEGER
   const legacy =
     legacyCutoff > 1
       ? loadLegacyUserMessageEvents(sessionId, legacyCutoff, cwd, {
@@ -134,7 +139,7 @@ export function listUserTurns(
           eventSeq: event.eventSeq,
         }))
       : []
-  if (ledger.length)
+  if (rawLedger.length)
     return [
       ...legacy,
       ...ledger.map((turn) => {

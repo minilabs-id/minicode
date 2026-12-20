@@ -47,6 +47,7 @@ function loadUnreportedDesktopUpdateFailure(): DesktopUpdateStatusDto["lastFailu
 }
 
 let rpcRef: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> | null = null
+let desktopAttention: DesktopAttention | null = null
 // Fallback dari package.json agar versi selalu tersedia baik di dev maupun bundle terpasang.
 let desktopAppVersion = typeof desktopPkg.version === "string" ? desktopPkg.version.trim() : ""
 const pendingUpdateFailure = loadUnreportedDesktopUpdateFailure()
@@ -460,10 +461,11 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
       },
       saveUiPrefs: async (params) => {
         saveDesktopUiPrefs(params)
+        desktopAttention?.setPrefs(params)
         return { ok: true }
       },
       attentionUpdate: async (params) => {
-        attention.update(params)
+        desktopAttention?.update(params)
         return { ok: true }
       },
     },
@@ -518,14 +520,17 @@ setTimeout(refreshWindowIcon, 1_000)
 
 // Notifikasi minimalis: judul jendela, tray saat unfokus, dan toast singkat.
 // Preferensi notifikasi ikut tersimpan di desktop-state.json.
-const attention = new DesktopAttention({
+desktopAttention = new DesktopAttention({
   window: mainWindow,
   baseTitle: formatWindowTitle(daemon.cwd),
   prefs: loadDesktopUiPrefs(),
   onOpenSession: (sid) => {
     rpcRef?.send.attentionOpen({ sid })
   },
-  onPrefsChange: (patch) => saveDesktopUiPrefs(patch),
+  onPrefsChange: (patch) => {
+    saveDesktopUiPrefs(patch)
+    rpcRef?.send.uiPrefsChanged(patch)
+  },
 })
 
 if (initialFrame.maximized) {

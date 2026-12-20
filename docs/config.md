@@ -21,7 +21,7 @@ Di mana pengaturan dan data Minicode tinggal, bagaimana file lokal yang tak tepe
 ```
 
 - `providers` — bisa juga diisi lewat wizard/`minicode config add`/`/provider`; lihat daftar preset di bawah.
-- `providers[].contextWindows` — batas konteks dalam token per model; exact model ID menang, lalu key `"*"` menjadi fallback provider. Nilai boleh **angka** (`128000`) atau **string preset** (`"128k"`, `"1m"`, `"1024x1024"`, `"auto"`); `"auto"` berarti hapus nilai dan kembali ke deteksi otomatis. Karena gateway memakai alias model, MiniCode memakai **default konservatif 128K** untuk alias generik (`auto`/`best`/...) dan **131.072 token (128K)** untuk model tak dikenal lainnya; jendela eksak tersedia lewat katalog built-in (keluarga umum), overlay `minicode pricing sync` (models.dev), dan **tokenizer presisi on-demand** dari HuggingFace untuk model open. `--context-window` mengalahkan nilai config selama sesi itu.
+- `providers[].contextWindows` — batas konteks dalam token per model; exact model ID menang, lalu key `"*"` menjadi fallback provider. Nilai boleh **angka** (`128000`) atau **string preset** (`"128k"`, `"1m"`, `"1024x1024"`, `"auto"`); `"auto"` berarti hapus nilai dan kembali ke deteksi otomatis. Karena gateway memakai alias model, MiniCode memakai **fallback 131.072 token (128K)** untuk alias generik (`auto`/`best`/...) maupun model tak dikenal lainnya; jendela eksak tersedia lewat katalog built-in (keluarga umum), overlay `minicode pricing sync` (models.dev), dan **tokenizer presisi on-demand** dari HuggingFace untuk model open. `--context-window` mengalahkan nilai config selama sesi itu.
 
   **Provider yang tidak melaporkan kapasitas** (gateway lokal, endpoint kompatibel, alias): setel manual — nilai tersimpan berlabel `user` sehingga `minicode sync` **tidak** menimpanya:
 
@@ -45,7 +45,7 @@ Di mana pengaturan dan data Minicode tinggal, bagaimana file lokal yang tak tepe
   yang tampil tidak bisa berbeda dari yang benar-benar dipakai. Kolom **Asal**
   menyatakan siapa yang memutuskan: `manual` (pilihan Anda, dikunci terhadap
   `sync`), `endpoint` (metadata `/models`, boleh ditimpa), `katalog`,
-  `models.dev`, `flag` (`--context-window`), atau `default aman`. Perubahan
+  `models.dev`, `flag` (`--context-window`), `config` (nilai level provider tanpa asal spesifik), atau `default aman`. Perubahan
   `/context` langsung berlaku pada sesi yang sedang berjalan — tidak perlu
   restart.
 
@@ -115,7 +115,7 @@ lain (tagihan tak terduga). Model bare (tanpa `::`) tetap perilaku lama
 
 ## Build & router
 
-Build provider terpusat di `src/providers/build.ts`. Router fallback untuk rate_limit/server/network (clone-error + base64 fix + retryAfter cap). Deteksi wire dari probe path `/responses` → hint `responses`; substring host hanya fallback. `max_tokens` 8192; stop `length` = peringatan eksplisit, bukan teks sunyi.
+Build provider terpusat di `src/providers/build.ts`. Router fallback untuk rate_limit/server/network (clone-error + base64 fix + retryAfter cap). Deteksi wire dari probe path `/responses` → hint `responses`; substring host hanya fallback. `max_tokens` default adapter Anthropic 8192 (provider lain mengikuti default endpoint-nya); stop `length` = peringatan eksplisit, bukan teks sunyi.
 
 Responses API: `/v1/responses`, delta chaining via `previous_response_id` per model+prefix (otomatis reset saat kompaksi/rewind/perubahan cabang), `store:true`.
 

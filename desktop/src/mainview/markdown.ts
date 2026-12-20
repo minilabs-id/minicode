@@ -299,6 +299,7 @@ function splitTableRow(line: string): string[] {
 interface ParsedListItem {
   indent: number
   ordered: boolean
+  start: number | null
   lines: string[]
 }
 
@@ -312,9 +313,11 @@ function parseListBlock(lines: string[], start: number): { html: string; nextInd
     const line = lines[i]!
     const m = LIST_ITEM_RE.exec(line)
     if (m) {
+      const startNumber = m[3] ? Number(m[3]) : null
       items.push({
         indent: m[1]!.length,
-        ordered: Boolean(m[3]),
+        ordered: startNumber !== null,
+        start: startNumber,
         lines: [m[4]!],
       })
       i++
@@ -362,7 +365,14 @@ function parseListBlock(lines: string[], start: number): { html: string; nextInd
     if (idx >= items.length) return { html: "", next: idx }
     const ordered = items[idx]!.ordered
     const tag = ordered ? "ol" : "ul"
-    const chunks: string[] = [`<${tag} class="md-list">`]
+    // Hormati nomor awal markdown saat daftar terputus blok lain (mis. 2., 3.)
+    // agar penomoran tidak selalu kembali ke 1.
+    const startNumber = ordered ? items[idx]!.start : null
+    const startAttr =
+      typeof startNumber === "number" && Number.isFinite(startNumber) && startNumber !== 1
+        ? ` start="${startNumber}"`
+        : ""
+    const chunks: string[] = [`<${tag} class="md-list"${startAttr}>`]
     let k = idx
     while (k < items.length) {
       const it = items[k]!

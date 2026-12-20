@@ -140,6 +140,35 @@ test("continueCurrentTurn mempertahankan turnId saat auto-retry tanpa menerbitka
   a.dispose()
 })
 
+test("beginLogicalTurn mengunci turnId ledger walau e.turn kernel melompat setelah resume", () => {
+  const bus = fakeBus()
+  const a = createPresentationAdapter(bus, { sessionId: "s1", initialSeq: 12, initialTurn: 7 })
+  const events = collect(a)
+
+  a.beginLogicalTurn(8)
+  a.noteUserMessage({ text: "prompt baru", turnId: 8 })
+  // Retry sebelum kernel sempat memancarkan turn:started tetap harus memancarkan
+  // turn.started sekali dengan id kanonik (bukan id lompatan e.turn=12).
+  a.continueCurrentTurn()
+  bus.emit("turn:started", { turn: 12 })
+  a.continueCurrentTurn()
+  bus.emit("turn:started", { turn: 12 })
+  bus.emit("turn:completed", { result: { finalText: "selesai" } })
+
+  // Turn berikutnya tetap memakai id ledger eksplisit, bukan e.turn kernel.
+  a.beginLogicalTurn(9)
+  a.noteUserMessage({ text: "prompt lanjut", turnId: 9 })
+  bus.emit("turn:started", { turn: 13 })
+  bus.emit("turn:completed", { result: { finalText: "lanjut" } })
+
+  const started = events.filter((e) => e.type === "turn.started")
+  const completed = events.filter((e) => e.type === "turn.completed")
+  expect(started.map((e) => e.turnId)).toEqual([8, 9])
+  expect(completed.map((e) => e.turnId)).toEqual([8, 9])
+  expect(events.filter((e) => e.type === "user.message").map((e) => e.turnId)).toEqual([8, 9])
+  a.dispose()
+})
+
 // ── Lifecycle tool ──
 
 test("execution:started/completed → tool.started/completed (durasi ≥ 0)", () => {

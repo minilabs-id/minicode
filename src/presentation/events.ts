@@ -214,6 +214,18 @@ export interface TurnCancelledEvent extends Base {
   type: "turn.cancelled"
   reason: CancelReason
 }
+
+/**
+ * Segmen selesai karena batas langkah dan host memutuskan melanjutkan task.
+ * Bukan kegagalan: turn ditutup sebagai `continued`, bukan `failed`.
+ */
+export interface TurnContinuedEvent extends Base {
+  type: "turn.continued"
+  stepLimit: number
+  stepsUsed: number
+  segmentIndex: number
+  nextStepLimit: number
+}
 export interface ModelDeltaEvent extends Base {
   type: "model.delta"
   delta: string
@@ -615,6 +627,7 @@ export type DomainEvent =
   | TurnCompletedEvent
   | TurnFailedEvent
   | TurnCancelledEvent
+  | TurnContinuedEvent
   | ModelDeltaEvent
   | ModelCompletedEvent
   | ReasoningDeltaEvent
@@ -654,6 +667,7 @@ export const DURABILITY: Record<DomainEventType, { durable: boolean; replayable:
   "turn.completed": { durable: true, replayable: true },
   "turn.failed": { durable: true, replayable: true },
   "turn.cancelled": { durable: true, replayable: true },
+  "turn.continued": { durable: true, replayable: true },
   "model.delta": { durable: false, replayable: false },
   "model.completed": { durable: true, replayable: true },
   "reasoning.delta": { durable: false, replayable: false },

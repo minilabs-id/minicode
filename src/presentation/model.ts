@@ -15,7 +15,13 @@ import type {
 } from "./events.ts"
 
 export type ToolStatus = "running" | "completed" | "failed" | "denied" | "cancelled" | "interrupted"
-export type TurnStatus = "running" | "completed" | "failed" | "cancelled" | "interrupted"
+export type TurnStatus =
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "interrupted"
+  | "continued"
 export type PlanStatus = "open" | "completed" | "cancelled"
 export type ResultStatus = "completed" | "failed" | "cancelled"
 export type SystemKind = "context_compacted" | "recovery" | "checkpoint" | "notice"

@@ -6,7 +6,7 @@
 |---|---|
 | `minicode "prompt"` | One-shot; model text output + ledger to the terminal |
 | `echo "prompt" \| minicode` | The prompt comes from a pipeline/another tool |
-| `minicode exec "prompt" --json` | CI: `minicode.output.v1` JSONL envelope on stdout + a final versioned `{"type":"summary"}` line |
+| `minicode exec --json "prompt"` | CI: `minicode.output.v1` JSONL envelope on stdout + a final versioned `{"type":"summary"}` line |
 
 `exec --json` emits one JSON per canonical lifecycle event (tool step, output, error) with the `minicode.output.v1` envelope, including `source` and `visibility`; the full schema is in [Output Protocol Spec](../docs/OUTPUT_PROTOCOL_SPEC.md). A structured, versioned **summary** appears at the end. Even a *setup* failure (e.g. no provider) carries one `{"type":"summary","ok":false,...}` line on stdout — the stream is never empty; human messages stay on stderr, exit `1`. Model text flows as separate `{type:"text",delta}` records that are already scrubbed and ANSI-free.
 
@@ -84,12 +84,12 @@ The `submit_result` tool produces final structured JSON, called at most once per
 | Control | Default | Note |
 |---|---|---|
 | `--max-steps <n>` | 200 (`LIMITS.DEFAULT_MAX_STEPS`) | Tool step limit per run, with auto-escalation; 600 is the sub-agent hard cap (`SUB_AGENT_MAX_STEPS`), not this runtime default — the CLI help derives the same number from `LIMITS.DEFAULT_MAX_STEPS` |
-| `--timeout <ms>` | 900000 (15 minutes) | Hard deadline per run; `0` = Infinity |
+| `--timeout <ms>` | 900000 (15 minutes) | Inactivity watchdog per run (not a hard deadline — that is `--wall-timeout`); `0` = Infinity |
 | `--ask` / `--auto` | ASK | Approval mode; `--auto` is fully autonomous and mutually exclusive with `--ask` |
 | `--ratelimit <rpm>` | — | LLM request token bucket per minute |
 | `--budget <usd>` | — | Warn at 80%; exceeded -> one-shot `exit(1)`, TUI breaks the loop; `exec` enforces it the same way as one-shot |
 
-`MINICODE_TIMEOUT_MS` supplies the default when `--timeout` is not set.
+`MINICODE_TIMEOUT_MS` supplies the default for the interactive/one-shot session when `--timeout` is not set; the `exec` path always uses the 900000 ms default or the `--timeout` value.
 
 ## CI pipeline examples
 
@@ -99,10 +99,10 @@ minicode exec --work-mode BUILD --verify --json --budget 0.50 --budget-strict --
   "fix lint in src/ then run bun run lint"
 
 # use a specific provider without touching config
-minicode exec "summarise this diff" --json --provider openai --model gpt-4o
+minicode exec --json --provider openai --model gpt-4o "summarise this diff"
 
 # prompt from a file
-minicode exec "$(cat task.md)" --json
+minicode exec --json "$(cat task.md)"
 ```
 
 ## Security notes for CI

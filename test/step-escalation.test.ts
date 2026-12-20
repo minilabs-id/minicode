@@ -12,6 +12,7 @@ import {
   DEFAULT_SUB_AGENT_MAX_STEPS,
   nextStepLadderStep,
   nextStepLimit,
+  planStepLimitContinuation,
   STEP_LIMIT_CEILING,
   STEP_LIMIT_LADDER,
 } from "../src/policy/step-escalation.ts"
@@ -65,6 +66,31 @@ describe("T-008: tangga batas langkah", () => {
   test("di puncak: undefined (pemanggil wajib berhenti, bukan lanjut tanpa batas)", () => {
     expect(nextStepLimit(STEP_LIMIT_CEILING, STEP_LIMIT_CEILING)).toBeUndefined()
     expect(nextStepLimit(6_400, 10_000)).toBeUndefined()
+  })
+
+  test("rencana continuation: lanjut bila sesi menaikkan batas, null di ceiling/tanpa kenaikan", () => {
+    const err = (maxSteps: number, steps = maxSteps) => ({
+      kind: "max_steps_exceeded",
+      details: { maxSteps, steps },
+    })
+    expect(planStepLimitContinuation(err(200), 400)).toEqual({
+      stepLimit: 200,
+      stepsUsed: 200,
+      nextStepLimit: 400,
+    })
+    expect(planStepLimitContinuation(err(200, 200), 400)).toEqual({
+      stepLimit: 200,
+      stepsUsed: 200,
+      nextStepLimit: 400,
+    })
+    // Dampak pengamatan: error bisa datang dengan steps berbeda; field dipakai apa adanya.
+    expect(planStepLimitContinuation(err(200, 199), 400)?.stepsUsed).toBe(199)
+    // Tanpa kenaikan nyata / melewati ceiling = berhenti jujur, bukan lanjut tanpa batas.
+    expect(planStepLimitContinuation(err(200), 200)).toBeNull()
+    expect(planStepLimitContinuation(err(6_400), 6_400)).toBeNull()
+    expect(planStepLimitContinuation(err(6_400), 12_800)).toBeNull()
+    expect(planStepLimitContinuation({ kind: "max_steps_exceeded" }, 400)).toBeNull()
+    expect(planStepLimitContinuation(err(0), 400)).toBeNull()
   })
 
   test("eskalasi berulang berhenti tepat di ceiling (bounded)", () => {

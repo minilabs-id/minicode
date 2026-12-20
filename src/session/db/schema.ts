@@ -75,6 +75,7 @@ const SESSION_REQUIRED_COLUMNS: Record<string, readonly string[]> = {
     "migrated_compacted",
     "projection_note",
   ],
+  turn_ledger: ["kind", "continued_from"],
   daemon_approvals: ["args_hash", "invocation_id"],
   runs: ["takeover_epoch"],
   history_projections: ["anchor_event_id"],
@@ -383,9 +384,10 @@ export function openSessionHandle(cwd?: string, local = false): Database {
     CREATE TABLE IF NOT EXISTS turn_ledger (
       session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, run_id TEXT NOT NULL,
       prompt TEXT NOT NULL, status TEXT NOT NULL, before_seq INTEGER NOT NULL,
-      before_event_seq INTEGER NOT NULL, before_messages TEXT NOT NULL,
-      checkpoint_id TEXT NULL, started_at INTEGER NOT NULL, ended_at INTEGER NULL,
-      PRIMARY KEY(session_id, ordinal)
+       before_event_seq INTEGER NOT NULL, before_messages TEXT NOT NULL,
+       checkpoint_id TEXT NULL, started_at INTEGER NOT NULL, ended_at INTEGER NULL,
+       kind TEXT NOT NULL DEFAULT 'user', continued_from INTEGER NULL,
+       PRIMARY KEY(session_id, ordinal)
     );
     CREATE TABLE IF NOT EXISTS presentation_events (
       session_id TEXT NOT NULL,
@@ -650,6 +652,24 @@ export function openSessionHandle(cwd?: string, local = false): Database {
         if (!ddlError) ddlError = e as Error
         process.stderr.write(
           `[warn] persistence: daemon_approvals migration skipped: ${(e as Error).message}\n`,
+        )
+      }
+      try {
+        const ledgerCols = db.prepare("PRAGMA table_info(turn_ledger)").all() as {
+          name: string
+        }[]
+        if (ledgerCols.length > 0) {
+          if (!ledgerCols.some((c) => c.name === "kind")) {
+            execAlter(db, "ALTER TABLE turn_ledger ADD COLUMN kind TEXT NOT NULL DEFAULT 'user'")
+          }
+          if (!ledgerCols.some((c) => c.name === "continued_from")) {
+            execAlter(db, "ALTER TABLE turn_ledger ADD COLUMN continued_from INTEGER NULL")
+          }
+        }
+      } catch (e) {
+        if (!ddlError) ddlError = e as Error
+        process.stderr.write(
+          `[warn] persistence: turn_ledger migration skipped: ${(e as Error).message}\n`,
         )
       }
       // [Audit 2026-12-02] Isi ref dari marker lama sekali, setelah semua tabel

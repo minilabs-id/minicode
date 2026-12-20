@@ -21,7 +21,7 @@ Where MiniCode settings and data live, how untrusted local files are treated, an
 ```
 
 - `providers` — can also be filled via the wizard/`minicode config add`/`/provider`; see the preset list below.
-- `providers[].contextWindows` — the context limit in tokens per model; an exact model ID wins, then the `"*"` key acts as the provider fallback. The value may be a **number** (`128000`) or a **preset string** (`"128k"`, `"1m"`, `"1024x1024"`, `"auto"`); `"auto"` means remove the value and return to automatic detection. Because gateways use model aliases, MiniCode uses a **conservative 128K default** for generic aliases (`auto`/`best`/...) and **131,072 tokens (128K)** for other unknown models; exact windows come from the built-in catalogue (common families), the `minicode pricing sync` overlay (models.dev), and **on-demand precise tokenizers** from HuggingFace for open models. `--context-window` overrides the config value for that session.
+- `providers[].contextWindows` — the context limit in tokens per model; an exact model ID wins, then the `"*"` key acts as the provider fallback. The value may be a **number** (`128000`) or a **preset string** (`"128k"`, `"1m"`, `"1024x1024"`, `"auto"`); `"auto"` means remove the value and return to automatic detection. Because gateways use model aliases, MiniCode uses a **131,072-token fallback (128K)** for both generic aliases (`auto`/`best`/...) and other unknown models; exact windows come from the built-in catalogue (common families), the `minicode pricing sync` overlay (models.dev), and **on-demand precise tokenizers** from HuggingFace for open models. `--context-window` overrides the config value for that session.
 
   **Providers that do not report capacity** (local gateways, compatible endpoints, aliases): set it manually — the stored value is labelled `user` so `minicode sync` does **not** overwrite it:
 
@@ -45,7 +45,7 @@ Where MiniCode settings and data live, how untrusted local files are treated, an
   number shown cannot differ from the one actually used. The **Origin** column
   says who decided: `manual` (your choice, locked against `sync`), `endpoint`
   (metadata from `/models`, may be overwritten), `catalog`, `models.dev`, `flag`
-  (`--context-window`), or `safe default`. A `/context` change applies to the
+  (`--context-window`), `config` (provider-level value with no specific origin), or `safe default`. A `/context` change applies to the
   running session immediately — no restart needed.
 
   Accepted choices follow sizes actually used by production models: `16K`, `32K`, `64K`, `128K`, `200K`, `256K`, `400K`, `500K`, `1M`, `1M (1024^2)`, `1.05M`, `2M`, `4M`, `10M`, plus exact numbers. The **three 1M variants** are deliberate because they really differ: `1000000` (Anthropic/DeepSeek/Qwen), `1048576` (Google/Gemini, Kimi, GLM), `1050000` (OpenAI) — a gap of up to ~50K tokens.
@@ -88,7 +88,7 @@ Enter             -> select the model (+ effort picker when the model supports i
 Esc               -> cancel entirely
 ```
 
-Effort is stored in `ProviderEntry.reasoningEffort`, applies to the next session, and shows a `[low|medium|high]` badge. **Universal default = omit** (no thinking param): each model's own default is tuned by its vendor. The knob is only sent to proven families, in their native language: OpenAI reasoning (`o1`/`o3`/`o4`, `gpt-5`/`gpt-6` -> `reasoning_effort`, with levels validated per model — pro = high only); Claude <=4.5 -> budget `1024/2048/4096`; Claude >=4.6/5 -> adaptive + `output_config.effort`. **Everything else is never sent a thinking param** (DeepSeek, Gemini, Groq, Ollama, free tier, custom). If a model rejects the param (400/500), the request is retried once without it, remembered per session, and logged as `[thinking]` on stderr. The effort picker only appears for supported models; others select directly without touching the stored effort. `detectAndSave` preserves effort (no silent reset). Mutations are written to the scope file they came from (not the merged result) to avoid duplication/shadowing.
+Effort is stored in `ProviderEntry.reasoningEffort` (or per model in `ProviderEntry.reasoningEfforts`, which wins), applies to the next session, and shows a `[low|medium|high]` badge. **Universal default = omit** (no thinking param): each model's own default is tuned by its vendor. The knob is only sent to proven families, in their native language: OpenAI reasoning (`o1`/`o3`/`o4`, `gpt-5`/`gpt-6` -> `reasoning_effort`, with levels validated per model — pro = high only); Claude <=4.5 -> budget `1024/2048/4096`; Claude >=4.6/5 -> adaptive + `output_config.effort`. **Everything else is never sent a thinking param** (DeepSeek, Gemini, Groq, Ollama, free tier, custom). If a model rejects the param (400/500), the request is retried once without it, remembered per session, and logged as `[thinking]` on stderr. The effort picker only appears for supported models; others select directly without touching the stored effort. `detectAndSave` preserves effort (no silent reset). Mutations are written to the scope file they came from (not the merged result) to avoid duplication/shadowing.
 
 One-off model override:
 
@@ -112,7 +112,7 @@ provider (an unexpected bill). A bare model (no `::`) keeps the old behaviour
 
 ## Build & router
 
-Provider building is centralised in `src/providers/build.ts`. The fallback router covers rate_limit/server/network (clone-error + base64 fix + retryAfter cap). The wire protocol is detected from the `/responses` probe path -> `responses` hint; host substrings are only a fallback. `max_tokens` is 8192; a `length` stop is an explicit warning, not silent text.
+Provider building is centralised in `src/providers/build.ts`. The fallback router covers rate_limit/server/network (clone-error + base64 fix + retryAfter cap). The wire protocol is detected from the `/responses` probe path -> `responses` hint; host substrings are only a fallback. `max_tokens` defaults to 8192 in the Anthropic adapter (other providers follow their endpoint default); a `length` stop is an explicit warning, not silent text.
 
 Responses API: `/v1/responses`, delta chaining via `previous_response_id` per model+prefix (automatically reset on compaction/rewind/branch switch), `store:true`.
 

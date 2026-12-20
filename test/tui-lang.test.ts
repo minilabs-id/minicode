@@ -129,6 +129,7 @@ describe("/lang end-to-end", () => {
     session.cwd = cwd
     session.runPromptWithVerify = async (prompt) => {
       submitted.push(prompt)
+      return { outcome: "completed" as const }
     }
     tty = installFakeTty({ columns: 90, rows: 24 })
     let runP: Promise<void> | null = runTui(session)

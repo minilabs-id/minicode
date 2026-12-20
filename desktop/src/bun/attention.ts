@@ -85,6 +85,15 @@ export class DesktopAttention {
     this.#applyTitle()
   }
 
+  /** Sinkronkan preferensi notifikasi dari Settings tanpa restart. */
+  setPrefs(patch: DesktopAttentionPrefs): void {
+    if (typeof patch.notificationsEnabled === "boolean") this.#enabled = patch.notificationsEnabled
+    if (typeof patch.notificationsPausedUntil === "number") {
+      this.#pausedUntil = patch.notificationsPausedUntil > 0 ? patch.notificationsPausedUntil : null
+    }
+    this.#syncTray()
+  }
+
   update(payload: AttentionPayload): void {
     this.#focused = payload.focused
     this.#lang = payload.lang
@@ -109,7 +118,7 @@ export class DesktopAttention {
           id: toast.id,
           title: toast.title,
           body: toast.body,
-          silent: true,
+          silent: false,
           showWhenFocused: false,
         })
       } catch {
@@ -129,13 +138,15 @@ export class DesktopAttention {
     })
     this.#turnNotify = turnPlan.state
     for (const item of turnPlan.toasts) {
+      // Fokus: kartu in-app (ikon Bootstrap) yang tampil; OS toast hanya saat unfokus.
+      if (payload.focused) continue
       const toast = formatTurnToast(item, payload.lang)
       try {
         Utils.showNotification({
           id: toast.id,
           title: toast.title,
           body: toast.body,
-          silent: true,
+          silent: item.status === "completed",
           showWhenFocused: false,
         })
       } catch {

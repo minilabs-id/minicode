@@ -852,6 +852,8 @@ export async function createDaemonTuiSession(
           liveRunState = { runId: liveRunState.runId, status: "FAILED" }
         } else if (ev.type === "turn.cancelled") {
           liveRunState = { runId: liveRunState.runId, status: "INTERRUPTED" }
+        } else if (ev.type === "turn.continued") {
+          liveRunState = { runId: liveRunState.runId, status: "RUNNING" }
         }
         return
       }
@@ -888,6 +890,9 @@ export async function createDaemonTuiSession(
         settleTurnLifecycle({ kind: "cancelled", message: ev.reason || "turn cancelled" })
       } else if (ev.type === "turn.failed") {
         settleTurnLifecycle({ kind: "failed", message: ev.error?.message || "turn failed" })
+      } else if (ev.type === "turn.continued") {
+        liveRunState = { runId: liveRunState.runId, status: "RUNNING" }
+        uiHooks?.repaint()
       }
       return
     }
@@ -968,6 +973,11 @@ export async function createDaemonTuiSession(
       }
       case "turn.failed": {
         settleTurnLifecycle({ kind: "failed", message: ev.error?.message || "turn failed" })
+        break
+      }
+      case "turn.continued": {
+        liveRunState = { runId: liveRunState.runId, status: "RUNNING" }
+        uiHooks?.repaint()
         break
       }
     }
@@ -1617,6 +1627,7 @@ export async function createDaemonTuiSession(
     usage: usageCollector,
     modelRef,
     effectiveInitialModel: modelRef.current ?? "",
+    effectiveMaxSteps: () => 0,
     contextWindowTokens: liveContextWindow || undefined,
     getContextWindowTokens: () => liveContextWindow || 128_000,
     allowLocalConfig,
@@ -1705,6 +1716,7 @@ export async function createDaemonTuiSession(
         activeTurnWaiter = null
         turnStartedForWaiter = false
       }
+      return { outcome: "completed" as const }
     },
     runState: () => ({ ...liveRunState }),
     // Sengaja `undefined`: TUI thin client TIDAK memiliki run — tutup terminal = detach aman.

@@ -29,6 +29,8 @@ export interface AttentionItem {
   /** Nama tool untuk approval; kosong untuk ask. */
   label: string
   expiresAt: number | null
+  /** Identitas antrean (gabungan id approval/ask) untuk dedupe perubahan isi. */
+  key?: string
 }
 
 export interface AttentionPayload {
@@ -49,7 +51,7 @@ export interface AttentionToast {
 
 export interface AttentionNotifyState {
   /** Signature terakhir yang sudah dinotifikasi per sesi. */
-  seen: Record<string, { count: number; at: number }>
+  seen: Record<string, { count: number; at: number; key?: string }>
   lastAnyAt: number
 }
 
@@ -90,6 +92,7 @@ export function deriveAttentionItems(input: {
       kind: approvals.length > 0 ? "approval" : "ask",
       count,
       label: approvals.length === 1 ? approvals[0]!.tool : "",
+      key: [...approvals.map((a) => a.approvalId), ...asks.map((a) => a.askId)].sort().join("|"),
       expiresAt: expiries.length > 0 ? Math.min(...expiries) : null,
     })
   }
@@ -113,14 +116,10 @@ export function formatAttentionTitle(base: string, total: number, focused: boole
 export function formatAttentionToast(item: AttentionItem, lang: DesktopLang): AttentionToast {
   const isEn = lang === "en"
   const kind = item.kind === "approval" ? (isEn ? "Approval" : "Persetujuan") : isEn ? "Question" : "Pertanyaan"
-  const detail = item.label ? ` · ${item.label}` : ""
-  const more = item.count > 1 ? ` +${item.count - 1}` : ""
-  const where = item.title ? ` · ${item.title}` : ""
-  const body = `${kind}${detail}${more}${where}`.slice(0, 120)
   return {
     id: `mc-attention-${item.sid}`,
-    title: isEn ? "MiniCode needs you" : "MiniCode butuh kamu",
-    body,
+    title: "minicode",
+    body: kind,
   }
 }
 
@@ -155,12 +154,18 @@ export function planAttentionToasts(input: {
     .filter((item) => {
       const prev = input.state.seen[item.sid]
       if (!prev) return true
-      if (item.count <= prev.count) return false
+      const unchanged =
+        prev.key && item.key ? prev.key === item.key : item.count <= prev.count
+      if (unchanged) return false
       return input.now - prev.at >= PER_SESSION_COOLDOWN_MS
     })
     .sort((a, b) => (a.expiresAt ?? Number.POSITIVE_INFINITY) - (b.expiresAt ?? Number.POSITIVE_INFINITY))[0]
   if (!candidate) return { toasts: [], state: next }
-  next.seen[candidate.sid] = { count: candidate.count, at: input.now }
+  next.seen[candidate.sid] = {
+    count: candidate.count,
+    at: input.now,
+    ...(candidate.key ? { key: candidate.key } : {}),
+  }
   next.lastAnyAt = input.now
   return { toasts: [candidate], state: next }
 }
@@ -218,15 +223,12 @@ export function formatOutcomeDuration(ms: number | null, lang: DesktopLang): str
  */
 export function formatTurnToast(item: TurnOutcomeItem, lang: DesktopLang): TurnToast {
   const isEn = lang === "en"
-  const status = item.status === "failed" ? (isEn ? "Failed" : "Gagal") : isEn ? "Finished" : "Selesai"
-  const duration = formatOutcomeDuration(item.durationMs, lang)
-  const title = item.title.trim() || (isEn ? "MiniCode session" : "Sesi MiniCode")
+  const status = item.status === "failed" ? (isEn ? "Failed" : "Gagal") : isEn ? "Done" : "Selesai"
   return {
-    // ID toast dibatasi karakter aman: kunci bisa memuat `:` (`turn:3`), dan
-    // notification center Windows memakai ID sebagai identitas grup.
-    id: `mc-turn-${item.sid}-${item.key.replace(/[^a-zA-Z0-9_-]+/g, "-")}`,
-    title: title.slice(0, 80),
-    body: duration ? `${status} · ${duration}` : status,
+    // ID stabil per sesi: notifikasi baru menggantikan yang lama di Action Center.
+    id: `mc-turn-${item.sid.replace(/[^a-zA-Z0-9_-]+/g, "-")}`,
+    title: "minicode",
+    body: status,
   }
 }
 

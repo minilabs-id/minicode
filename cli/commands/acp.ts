@@ -177,6 +177,14 @@ function projectAcpLifecycle(
     }
   if (event.type === "turn.cancelled")
     return { ...base, ...(event.reason ? { reason: event.reason } : {}) }
+  if (event.type === "turn.continued")
+    return {
+      ...base,
+      ...(event.stepLimit !== undefined ? { stepLimit: event.stepLimit } : {}),
+      ...(event.stepsUsed !== undefined ? { stepsUsed: event.stepsUsed } : {}),
+      ...(event.segmentIndex !== undefined ? { segmentIndex: event.segmentIndex } : {}),
+      ...(event.nextStepLimit !== undefined ? { nextStepLimit: event.nextStepLimit } : {}),
+    }
   if (event.type === "approval.requested")
     return {
       ...base,

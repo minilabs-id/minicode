@@ -51,6 +51,7 @@ export const en = {
   "msg.unknownToolError": "Action failed · details in --verbose",
   "msg.intentFailed": "{label} failed",
   "msg.budgetStopped": "Turn stopped: budget limit reached",
+  "msg.segmentContinued": "Step limit {limit} reached — continuing segment {segment} automatically",
   "msg.providerDisruption": "… delayed by provider issue ({reason}, retried {n}×)",
   "tag.exit": "exit {code}",
   "tag.contextFull": "context full",

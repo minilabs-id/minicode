@@ -10,7 +10,12 @@
 // Bukti: kandidat v0.81.0 aktual 6.006 KiB (364 file) — pertumbuhan sah (warm system prompt/repo-map,
 // drain-grace eksekutor paralel, kunci state kritis, sinkronisasi CLI-daemon) seluruhnya source
 // runtime tanpa artefak. Margin ~194 KiB di atas aktual.
-export const PACK_SIZE_BUDGET_KIB = 6200
+// [Re-baseline 6.200 -> 6.400 KiB, disetujui pemilik 2026-12-20, rilis v0.91.0]
+// Bukti: kandidat v0.90.0 6.192 KiB; pertumbuhan sah v0.91.0 (auto-continue step limit:
+// `cli/setup.ts`, `src/presentation/*`, `src/session/*`; sinkronisasi docs + CHANGELOG)
+// membawa aktual ke 6.213 KiB (370 file; tanpa node_modules/test/artefak/rahasia).
+// Margin ~187 KiB di atas aktual.
+export const PACK_SIZE_BUDGET_KIB = 6400
 
 /**
  * True bila ukuran paket (KiB) masih di dalam budget.

@@ -24,6 +24,13 @@
             aria-label="Sembunyikan sidebar"
           ><i class="bi bi-layout-sidebar bi-icon" aria-hidden="true"></i></button>
           <button
+            id="tb-settings"
+            type="button"
+            class="icon-btn tb-btn hidden"
+            title="Pengaturan (Ctrl+,)"
+            aria-label="Pengaturan"
+          ><i class="bi bi-gear bi-icon" aria-hidden="true"></i></button>
+          <button
             id="tb-new-session"
             type="button"
             class="icon-btn tb-btn hidden"
@@ -149,15 +156,14 @@
           aria-atomic="true"
         ></div>
 
-        <button
-          id="btn-scroll-bottom"
-          type="button"
-          class="scroll-bottom-btn hidden"
-          title="Gulir ke pesan terbaru"
-          aria-label="Gulir ke pesan terbaru"
-        ><i class="bi bi-arrow-down bi-icon" aria-hidden="true"></i></button>
-
         <section class="dock">
+          <button
+            id="btn-scroll-bottom"
+            type="button"
+            class="scroll-bottom-btn hidden"
+            title="Gulir ke pesan terbaru"
+            aria-label="Gulir ke pesan terbaru"
+          ><i class="bi bi-chevron-down bi-icon" aria-hidden="true"></i></button>
           <div id="dropdown" class="dropdown hidden" role="listbox"></div>
           <div id="outage-banner" class="outage-banner hidden" aria-live="polite"></div>
           <div id="failure-banner" class="failure-banner hidden" role="alert" aria-live="polite"></div>
@@ -296,6 +302,7 @@
 
     <div id="modal-backdrop" class="modal-backdrop hidden"></div>
     <div id="runtime-backdrop" class="modal-backdrop runtime hidden"></div>
+    <div id="notice-cards" class="notice-cards" role="region" aria-label="Notifikasi" aria-live="polite"></div>
     <div id="toast-layer" class="toast-layer hidden" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="app-context-menu" class="ctx-menu hidden" role="menu" tabindex="-1"></div>
     <script type="module" src="./index.js"></script>

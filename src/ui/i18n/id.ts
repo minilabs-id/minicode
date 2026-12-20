@@ -54,6 +54,7 @@ export const id: Record<MsgKey, string> = {
   "msg.unknownToolError": "Tindakan gagal · detail di --verbose",
   "msg.intentFailed": "{label} mengalami kegagalan",
   "msg.budgetStopped": "Turn dihentikan: batas anggaran tercapai",
+  "msg.segmentContinued": "Batas langkah {limit} tercapai — lanjut segmen {segment} otomatis",
   "msg.providerDisruption": "… sempat terhambat gangguan penyedia ({reason}, dicoba ulang {n}×)",
   "tag.exit": "keluar {code}",
   "tag.contextFull": "context penuh",

@@ -72,23 +72,22 @@ describe("formatAttentionTitle", () => {
 })
 
 describe("formatAttentionToast", () => {
-  test("tanpa args/path mentah dan dipotong 120 karakter", () => {
+  test("header cukup minicode, body hanya jenis antrean", () => {
     const toast = formatAttentionToast(
       { sid: "s1", title: "Sesi panjang", kind: "approval", count: 2, label: "web_fetch", expiresAt: null },
       "id",
     )
     expect(toast.id).toBe("mc-attention-s1")
-    expect(toast.title).toBe("MiniCode butuh kamu")
-    expect(toast.body).toBe("Persetujuan · web_fetch +1 · Sesi panjang")
-    expect(toast.body.length).toBeLessThanOrEqual(120)
+    expect(toast.title).toBe("minicode")
+    expect(toast.body).toBe("Persetujuan")
   })
 
-  test("ask tidak menyebut pertanyaan mentah", () => {
+  test("ask tidak menyebut pertanyaan atau detail sesi", () => {
     const toast = formatAttentionToast(
       { sid: "s2", title: "X", kind: "ask", count: 1, label: "", expiresAt: null },
       "en",
     )
-    expect(toast.body).toBe("Question · X")
+    expect(toast).toEqual({ id: "mc-attention-s2", title: "minicode", body: "Question" })
   })
 })
 
@@ -151,6 +150,33 @@ describe("planAttentionToasts", () => {
       state: first.state,
     })
     expect(later.toasts).toHaveLength(1)
+  })
+
+  test("pertanyaan pengganti berjumlah sama dengan key baru tetap memicu toast setelah cooldown", () => {
+    const first = planAttentionToasts({
+      items: [{ ...item("s1"), key: "ask-1" }],
+      focused: false,
+      enabled: true,
+      now: NOW,
+      state: emptyState(),
+    })
+    expect(first.toasts).toHaveLength(1)
+    const same = planAttentionToasts({
+      items: [{ ...item("s1"), key: "ask-1" }],
+      focused: false,
+      enabled: true,
+      now: NOW + 21_000,
+      state: first.state,
+    })
+    expect(same.toasts).toEqual([])
+    const changed = planAttentionToasts({
+      items: [{ ...item("s1"), key: "ask-2" }],
+      focused: false,
+      enabled: true,
+      now: NOW + 21_000,
+      state: first.state,
+    })
+    expect(changed.toasts).toHaveLength(1)
   })
 
   test("sesi yang selesai dibersihkan dari state", () => {

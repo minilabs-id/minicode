@@ -42,6 +42,14 @@ const fixtures: Record<DomainEventType, DomainEvent> = {
     error: { cause: "provider", message: "rate limited" },
   },
   "turn.cancelled": { ...base(5), type: "turn.cancelled", reason: "user" },
+  "turn.continued": {
+    ...base(50),
+    type: "turn.continued",
+    stepLimit: 200,
+    stepsUsed: 200,
+    segmentIndex: 1,
+    nextStepLimit: 400,
+  },
   "model.delta": { ...base(6), type: "model.delta", delta: "halo" },
   "model.completed": {
     ...base(7),

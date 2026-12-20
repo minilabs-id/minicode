@@ -86,3 +86,33 @@ export function nextStepLimit(currentLimit: number, observedSteps: number): numb
   if (next === undefined || next <= base) return undefined
   return next
 }
+
+export interface StepLimitContinuationPlan {
+  /** Batas segmen yang baru saja gagal (dari error kernel). */
+  stepLimit: number
+  stepsUsed: number
+  /** Batas segmen berikutnya setelah eskalasi sesi (sudah dinaikkan). */
+  nextStepLimit: number
+}
+
+/**
+ * Rencana kelanjutan untuk error `max_steps_exceeded`. Host memanggil ini di
+ * `onStepLimit` setelah sesi menaikkan batas tangga; `null` berarti plafon
+ * tercapai / tidak ada kenaikan sah → berhenti sebagai kegagalan biasa.
+ */
+export function planStepLimitContinuation(
+  error: unknown,
+  effectiveMaxSteps: number,
+): StepLimitContinuationPlan | null {
+  const details = (error as { details?: { steps?: unknown; maxSteps?: unknown } } | null)?.details
+  if (typeof details?.maxSteps !== "number" || !Number.isFinite(details.maxSteps)) return null
+  const stepLimit = Math.floor(details.maxSteps)
+  if (stepLimit <= 0) return null
+  const stepsUsed =
+    typeof details.steps === "number" && Number.isFinite(details.steps) && details.steps >= 0
+      ? Math.floor(details.steps)
+      : stepLimit
+  const next = Number.isFinite(effectiveMaxSteps) ? Math.floor(effectiveMaxSteps) : 0
+  if (next <= stepLimit || next > STEP_LIMIT_CEILING) return null
+  return { stepLimit, stepsUsed, nextStepLimit: next }
+}

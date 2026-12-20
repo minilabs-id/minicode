@@ -158,7 +158,7 @@ export interface UiPresentationActivity {
 
 export interface UiPresentationTurn {
   turnId: number
-  status: "running" | "completed" | "failed" | "cancelled" | "interrupted"
+  status: "running" | "completed" | "failed" | "cancelled" | "interrupted" | "continued"
   summary?: UiTurnSummary
   provenance?: UiProvenance
 }
@@ -310,6 +310,7 @@ export interface UiPresentationEvent {
     | "turn.completed"
     | "turn.failed"
     | "turn.cancelled"
+    | "turn.continued"
     | "model.delta"
     | "model.completed"
     | "reasoning.delta"
@@ -371,6 +372,11 @@ export interface UiPresentationEvent {
   via?: "prompt" | "system"
   summary?: UiTurnSummary
   promptRef?: string
+  /** turn.continued: batas segmen yang dilanjutkan otomatis (bukan kegagalan). */
+  stepLimit?: number
+  stepsUsed?: number
+  segmentIndex?: number
+  nextStepLimit?: number
   delta?: string
   text?: string
   truncated?: boolean

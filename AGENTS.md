@@ -65,7 +65,7 @@ Roadmap arsitektur adalah milik pemilik repo. `ROADMAP.md` (dan `PLAN.md` legacy
 
 ## Status checkout
 
-Manifest kandidat pada checkout ini mencatat versi **0.90.0** di `package.json`, `desktop/package.json`, dan `desktop/electrobun.config.ts`. Ini metadata versi, bukan klaim gate hijau atau release-ready. Periksa `git status` dan hasil gate pada kandidat yang sama sebelum menyatakan keadaan efektif. Kontrak terminal aktif: [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md); working tree memuat catatan outcome `minicode stats` bertanggal 2026-12-07. Arsip lama dipindah ke `.audit/TERMINAL_CONTRACT_ARCHIVE.md`. `ROADMAP.md`, `PLAN.md`, `docs/ARCHITECTURE.html`, dan `docs/audit/` tidak ada; status roadmap belum tersedia. Catatan bertanggal di `.audit/` adalah bukti/snapshot, bukan status rilis atau roadmap saat ini.
+Manifest kandidat pada checkout ini mencatat versi **0.91.0** di `package.json`, `desktop/package.json`, dan `desktop/electrobun.config.ts`. Ini metadata versi, bukan klaim gate hijau atau release-ready. Periksa `git status` dan hasil gate pada kandidat yang sama sebelum menyatakan keadaan efektif. Kontrak terminal aktif: [docs/TERMINAL_CONTRACT.md](docs/TERMINAL_CONTRACT.md); working tree memuat catatan outcome `minicode stats` bertanggal 2026-12-07. Arsip lama dipindah ke `.audit/TERMINAL_CONTRACT_ARCHIVE.md`. `ROADMAP.md`, `PLAN.md`, `docs/ARCHITECTURE.html`, dan `docs/audit/` tidak ada; status roadmap belum tersedia. Catatan bertanggal di `.audit/` adalah bukti/snapshot, bukan status rilis atau roadmap saat ini.
 
 Peta dokumentasi aktif: [docs/README.md](docs/README.md), navigasi:
 [`docs/SUMMARY.md`](docs/SUMMARY.md), arsitektur: [docs/architecture.md](docs/architecture.md),

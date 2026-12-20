@@ -2,11 +2,11 @@
 
 ## Auto-verify & self-heal
 
-`--verify` auto-detects the command (`typecheck` -> `test` -> `tsconfig`) or uses `MINICODE_VERIFY_CMD` / `verifyCommand` from config.
+`--verify` auto-detects the command (`typecheck` -> `lint` -> `test`; `tsconfig` is used only when no scripts exist) or uses `MINICODE_VERIFY_CMD` / `verifyCommand` from config.
 
-Flow: the baseline is tested first (if red, a Health-Check note is attached to the initial prompt) -> main run -> verify -> on failure the agent fixes it (max 3 cycles). Error output is wrapped in a fence so it cannot become prompt injection.
+Flow: the baseline is tested first (if red, a Health-Check note is attached to the initial prompt) -> main run -> verify -> on failure the agent fixes it (max 3 cycles). Error output is wrapped in a fence so it cannot become prompt injection. The verifier caps captured output at 256 KiB (`VERIFY_MAX_CAPTURE_BYTES`); infrastructure failures (ENOENT, `maxBuffer` exceeded) are classified `infraFailure` and timeouts as `timedOut` — both treated as transient, not assertion failures, so environment trouble is not mistaken for a code bug.
 
-Shadow-git checkpoints: a per-turn snapshot as a tree SHA (O(delta), no file cap, `HEAD`/index untouched, refs point at *trees* so nothing appears in `git log`). `.gitignore` is honoured. Non-repo fallback snapshots files.
+Shadow-git checkpoints: a per-turn snapshot as a tree SHA (O(delta), no file cap, `HEAD`/index untouched, refs point at *trees* so nothing appears in `git log`). `.gitignore` is honoured. Non-repo fallback snapshots files. Restore is fail-closed: a failed diff read throws (instead of assuming the file is "identical") and a failed `rm` is marked `skipped: remove failed: <code>` (not `(removed)`), so a failure is never hidden as success.
 
 Repo-map: per-file symbols (regex, 9 languages) cached in `.minicode/repomap.json` and injected into the system prompt. Tree-sitter is not used — notes in `src/repo/repomap.ts`.
 
@@ -46,7 +46,7 @@ total step limit provided. This value comes from `usage.steps` when the run
 completes, or the `step:started` events if the run ends in error; the configured
 limit is no longer used as a substitute for actual steps.
 
-Metrics: resolve rate, steps, tokens, cost, duration, memoryHits + the delta vs the previous run. Results in `bench/results.json` (`--out` for another path). Each failed run carries a class (`VERIFY_FAIL`/`MAX_STEPS`/`NO_PROGRESS`/`ABORT`) + a global distribution at the end of the run; the methodology card + observation log live in `bench/HARNESS-CARD.md`.
+Metrics: resolve rate, steps, tokens, cost (`medianCostUsd`; null when the model price is unknown), duration, memoryHits + the delta vs the previous run. Results in `bench/results.json` (`--out` for another path) carry a `protocol` block (harness sha, model, provider, max-steps, `tasksHash`) so two artifacts are only comparable when their protocols match; `--only` selects a task subset, `--suite planning` runs the 3 planning-path tasks, and `bench/eval-gate.ts --baseline` is a paired regression gate. Each failed run carries a class (`VERIFY_FAIL`/`MAX_STEPS`/`NO_PROGRESS`/`ABORT`) + a global distribution at the end of the run; the methodology card + observation log live in `bench/HARNESS-CARD.md`.
 
 Every run uses its own hermetic `MINICODE_HOME` (no DB/memory/global session leaks between runs and no touching the operator's `~/.minicode`). A task may carry `seedMemory`: facts seeded into that run's memory — the `follow-convention` task only passes if the agent reads those facts, so `bun bench/runner.ts --memory on` vs `--memory off` measures the value of memory differentially (not as a claim).
 

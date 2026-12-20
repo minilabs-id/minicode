@@ -33,6 +33,31 @@ historical checkpoint and does not change when the kernel is edited on the host.
 - DI from the composition root (`cli/index.ts`, `cli/setup.ts`): `createProviderLayer -> loadLastModel -> createRagLayer -> resume presentation-events + planRecovery + reconcileUndoRedo -> setupToolLayer + setAskTextFn -> createMinicodeSession -> journal + checkpoint + semantic event sink + step-trace + runPromptWithVerify (baseline-first + 3-cycle self-heal + hooks) -> logger + turn-status + usage/pricing -> persist/finalize -> close (kill jobs, mcp/lsp close)`. `setSubAgentSessionFactory` before dispatch so TUI/one-shot/`mcp serve` are all covered. There is no `SidebarModel` DI any more: since v0.34 the sidebar is gone entirely, and the centred chat-column geometry is computed from the terminal width in `src/ui/render/chat-column.ts` and consumed by the TUI painter inside the same frame.
 - `providers -> config` one-way (`src/providers/provision.ts` provisioning, `src/config.ts` pure IO).
 
+## Runtime model context
+
+Every harness that produces a model turn meets at `createMinicodeSession` → `buildSystemPrompt`. `src/policy/context.ts` assembles the base rules, working directory, memory, `AGENTS.md`/steering, repo map, and extras; `src/app/session.ts` adds WorkMode, PermissionMode, the model's context limit, and the active workspace grants. One-shot `cli/index.ts`, TUI/daemon `cli/setup.ts`, Desktop through the daemon, sub-agents, and the autonomous factory use the same session path. `minicode mcp serve` is a tool server and builds no model prompt. The system-prompt budget follows the model window (`systemPromptCharsFor`): 8,000 chars (the old contract) for small windows, up to 16,000 on large ones. The live-hint reserve is measured from the actual hint text (~1.3k chars), not a 1,600 constant, and `fitSystemWithHints` keeps the total under the cap; `[tags: …]` provenance tags are stripped only when rendering MEMORY (the `MEMORY.md` file stays intact), so the same budget carries more entries.
+
+Action-specific instructions also come from the tool schema (e.g. the `todo_write` delta) and from user messages/attachments. Reasoning effort is chosen in the provider layer, not rewritten into the system prompt. `ToolOutcome` results are mostly execution/presentation metadata; an MCP transport-unknown message also carries text asking to verify state before retrying.
+
+The base prompt is bounded by the model window (8,000–16,000 chars, see above); the live-hint reserve is computed from the actual hint text (~1.3k chars), not a 1,600 constant. Conversation compaction cannot shrink fixed instructions or tool schemas. Memory, AGENTS, steering, repo map, and skills are labelled UNTRUSTED DATA and have no authority to override system policy; this context therefore does not automatically become a repo policy that must be followed.
+
+Auxiliary calls for compaction, session titles, and sub-agent titles use their own narrow prompts; they do not inherit the full project system prompt. This deliberately saves tokens and bounds the small models' task. When adding a new LLM call, audit the instructions and data fencing in its dedicated prompt.
+
+## Desktop client
+
+Desktop Electrobun is a separate client in `desktop/`, outside the CLI/TUI layer boundaries above.
+
+- `desktop/src/bun/` owns the window/native pickers, the daemon process and connection, and attachment staging. `desktop/src/shared/rpc.ts` is the typed RPC contract between host and WebView. `desktop/src/mainview/` only renders and manages UI state through `store.ts`, `format.ts`, and `markdown.ts`; never give the renderer filesystem or daemon authority.
+- A project folder is chosen through the native picker and sessions are grouped by workspace. Model/settings load from the daemon, including context window and per-model reasoning. Undo returns the target prompt to the composer; a failed or cancelled turn with no output restores the prompt and attachments.
+- Attachments can be picked through the native picker, pasted as images, or dropped on the composer. All three use a random host-owned ticket bound to `sid`; the WebView only receives ID/name/size and never sends a local path as proof of a grant. The host enforces 10 files, 15 MiB per file, 30 MiB total, stages files in `.minicode/attachments/<sid>/` before adding their internal paths to the prompt. Pending tickets expire after 1 hour; the session attachment directory is deleted when the session is permanently deleted. Images are marked for `read_image`; reading PDFs, archives, and other binary formats is not yet guaranteed by the tools.
+- The transcript stays static for screen readers; a separate accessible region announces the start and result of a turn, not every live delta. Sidebar responsiveness and Settings follow viewport breakpoints kept in `desktop/src/mainview/styles.css`.
+- The composer locks the send button while an RPC runs and disables it when empty; a large paste is reported as a token that still expands fully. The footer uses progressive hiding and an explicit ellipsis when space truly runs out. The sidebar is always docked in one layer with the main window: open by default, minimisable to width 0, and its open state is kept when the window widens/narrows. The automatic sidebar (default ON) appears when the window width reaches `max(720px, 0.48 × screen.availWidth)` and shrinks below `max(640px, 0.42 × screen.availWidth)`; the gap between the two thresholds is anti-flicker hysteresis, and a manual toggle only beats auto within the current width zone. Sidebar/content padding widths use `clamp()` and resize handlers coalesce into one layout pass per frame so it stays elastic and smooth. Tabs with a draft do not silently move focus (they show a hint); Shift+Tab still switches tool access with an in-flight guard. Settings has real Sessions/Status tabs and the focus trap includes `<select>`.
+- The main WebView uses native `navigationRules`: block everything, then allow only `views://mainview/*`, so `location.href`, a dropped URL, or a stray link cannot replace the app surface. RPC stays active because the renderer is trusted; this guard is a second layer, not a replacement for host validation.
+- Desktop update snapshots the workspace/sessions before stopping the daemon. If `Updater.applyUpdate()` fails, the host restarts the active workspace daemon and the other workspaces that were running, then resubscribes the active session; a turn already running still cannot be recovered. On Windows, locking processes are filtered from the MiniCode daemon command line and a `taskkill` without `/F` is tried before a force kill.
+- CSS/font/icons used by the build must be mapped in `desktop/electrobun.config.ts`; Bootstrap Icons ships its licence file in the package.
+
+Source and test map: `desktop/src/bun/daemon-manager.ts`, `desktop/src/bun/attachment-selections.ts`, `desktop/src/shared/{rpc,attachments}.ts`, `desktop/src/mainview/{index,store,format,markdown}.ts`, `desktop/test/attachment-selections.test.ts`, `desktop/test/daemon-manager.test.ts`, and `desktop/test/desktop-store.test.ts`. The store tests also assert source/CSS; that does not prove WebView interaction or visual QA.
+
 ## The flow of one prompt
 
 Steering: `Session.steer(text)` (called by the host when the user presses Enter
@@ -52,7 +77,7 @@ arrive. The footer of each narration follows
 right after the narration and counts the tools that happened **before** it. The
 **final recap of a turn** is cumulative for **all** tools in that turn (not a
 per-segment slice that resets), formatted as one line:
-`2 command · 118 read · 1 other` (no symbol prefix since v0.41). The older
+`2 command · 118 read · 1 other · 1m 05s` (no symbol prefix since v0.41; the turn duration is appended at turn end). The older
 clauses — a two-line live recap,
 a net-zero `flushActivityFold`, `liveSummaryRows()` following the tail, and a
 floating separator row between narrations — are **v0.33/v7.x archive material overridden by v0.35**; see [Terminal Contract](../docs/TERMINAL_CONTRACT.md) for
@@ -174,8 +199,7 @@ redrawn only when `update(label, percent)` is called, TTY-only (non-TTY = zero
 bytes, a no-op), label sanitised. Startup-phase diagnostics
 (identity/writer/resume/recovery/context) are deferred to `ctx.startupNotices` for
 the REPL and flushed into the TUI transcript; non-interactive still prints them
-directly. 37 invariants (I1–I37; I36 = command output window, I37 = recovery/approval —
-neither is a sidebar invariant) + the test map (`tui-app`, `screen-buffer`,
+directly. 37 invariants (I1–I37; none is a sidebar invariant) + the test map (`tui-app`, `screen-buffer`,
 `tui-popup`, `transient-arbitration`, `loading-bar`, `input-resize`, `exit-codes`,
 `acp`, `ui-boundary`, `chat-column` for v0.34 centred-column geometry, plus
 `retry-visibility`, `perf-no-quadratic`, `shell-tokenize`, `subagent-budget`) live in
@@ -209,6 +233,10 @@ composer box, overlay `/` dropdown within the same `paint()` frame (I1),
 bracketed paste (`?2004h`/`?2004l` outside the frame), `{paste text N lines}`
 placeholders, `Ctrl+A`/`Ctrl+C` selection, resize stabiliser, and per-turn
 `scrollBack` ratchet for transient live tool rows follow [Terminal Contract](../docs/TERMINAL_CONTRACT.md).
+
+## Paste & selection flow (v0.37)
+
+Three new input flows that touch the controller/painter boundary: `src/ui/input/{ask-line,prompt-engine}.ts` enable **bracketed paste** (`?2004h` on entry / `?2004l` on exit) in the TUI, `askLine`/`askSecret`, and `src/ui/screens/output-window.ts`. The sequence is written **outside the `paint()` frame** — not a grid cell and not a per-repaint diff — so I1 (one `write` per frame) stays intact; a CR inside a paste becomes a draft newline, not a stacked submit (reason: a multiline paste would corrupt the draft). `src/ui/tui/app.ts` maps `Ctrl+A` to `selectAll` when the composer is empty and the dropdown is closed (selecting every logical transcript row via `src/ui/tui/transcript.ts`), and keeps `Home` when a draft or menu is present; `Ctrl+C` finalises an active drag into a selection and copies it via OSC 52. Resize stabilises state: auto-scroll stops, the drag is cancelled, the cursor preference column resets, and the scroll anchor is rebased even with an active selection; a post-resize click uses the new geometry from `chat-column.ts`. The echoed user prompt is stored as one logical row and wrapped once at the chat column width in the projector (not the full terminal width — centred padding could double-wrap it).
 
 ## Key modules
 

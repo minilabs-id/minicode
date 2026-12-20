@@ -1,7 +1,7 @@
 # Autonomous Scheduler & Open Work (experimental)
 
 > **Experimental.** Opt-in per invocation, off by default, and manually triggered.
-> There is no background timer. Nothing runs unless you ask for it.
+> There is no background timer; the only timer is the lease heartbeat (renewed every minute) while the process is alive. Nothing is scheduled unless you ask for it.
 
 The scheduler evaluates your task graph and, when a task is ready, hands it to
 an autonomous MiniCode session that does the work without you.
@@ -14,11 +14,12 @@ Add the flag to any invocation:
 minicode --enable-scheduler
 ```
 
-That is the only way to turn it on. There is no config key, no environment
-variable, and no way to inherit it from a parent process — the flag typed on the
-command line is the only mechanism. `--enable-scheduler=false` does **not**
-enable it; the flag has no value form, and the bare flag is the only form that
-counts.
+The flag typed on the command line is the main switch. There is no config key
+and no environment variable, but two derived paths exist: a daemon hosted with
+`--runtime owned` enables the scheduler without the flag, and resume/undo/redo
+forward `--enable-scheduler` when the parent session enabled it.
+`--enable-scheduler=false` does **not** enable it; the flag has no value form,
+and the bare flag is the only form that counts.
 
 When starting with the flag, the process acquires an exclusive lease on your
 session. If another process already holds that lease, startup fails clearly
@@ -66,9 +67,9 @@ You will see one of five states:
 | `scheduler ON but STOPPED` | Stopped, shut down, or its lease was lost. It will not schedule again in this process. |
 | `scheduler ON, last cycle failed` | The cycle failed. The reason is on the next line. |
 
-Lifecycle events also appear inline in the transcript as `[scheduler] ...` lines.
-Those are system entries, not conversation — never sent to the model and never
-appearing as tool output.
+Lifecycle events also appear as a one-line micro-toast in the footer
+(`[scheduler] ...`). They are system entries, not conversation — never sent to
+the model and never appearing as tool output.
 
 Activity is in-memory and resets when the process exits. Durable task state
 persists; diagnostics do not.
@@ -94,10 +95,10 @@ setting.
 If a process dies while holding the lease, the lease is not released. A
 successor just waits:
 
-- the lease lasts 5 minutes
+- the lease lasts 2.5 × the sub-agent timeout (default 1 hour → 150 minutes; at least 75 s if `MINICODE_SUB_AGENT_TIMEOUT_MS` is lowered)
 - it is renewed every minute while the process is alive
 
-So a crashed scheduler frees its session automatically within 5 minutes. To
+So a crashed scheduler frees its session once the lease expires (150 minutes by default). To
 recover immediately, delete the session (`/sessions`), which cancels it at once.
 
 If the lease is lost while running (another process took over, or the session was

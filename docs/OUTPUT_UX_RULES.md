@@ -1,7 +1,7 @@
 # Output UX Rules
 
 **Status:** contract grammar untuk normal/verbose/debug/machine output  
-**Tanggal:** 2026-09-25 · **Diperbarui:** 2026-11-22 (v0.35; arsip 2026-11-21 v0.33, `1aaca14`)  
+**Tanggal:** 2026-09-25 · **Diperbarui:** 2026-11-22 (v0.35), dengan amendemen v0.41 dan v0.43 di badan dokumen (arsip 2026-11-21 v0.33, `1aaca14`)  
 **Kontrak aktif:** proyeksi output di `src/presentation/projection.ts` dan formatter di `src/ui/render/`.
 
 ## 1. North star
@@ -131,15 +131,16 @@ Chat adalah kolom tengah: `cols ≥ 120 && rows ≥ 20` → `chatCols` tetap 120
 menyempit bertahap ke 100 (50%) di 200 kolom, lalu `floor(cols/2)`; padding
 kiri/kanan, footer/composer ikut ter-centre;
 di bawah ambang chat memakai lebar penuh. Popup/modal tetap full-screen ter-centre
-pada `cols` (I20 tidak berubah). Semuanya dilukis dalam **satu frame `paint()` /
+pada `cols` (geometri popup tidak berubah). Semuanya dilukis dalam **satu frame `paint()` /
 satu write** (I1), bukan scrollback.
 
 Kunci: wheel mouse menggulir chat (tidak ada pane); `PgUp/PgDn` satu halaman,
 `Shift+PgUp/PgDn` setengah halaman, `Home`/`End` (prompt kosong) ke top/ekor chat.
 Shortcut pane lama (`Alt+PgUp/PgDn`, `Ctrl+PgUp/PgDn`, `Ctrl+O` modal Live, wheel
-per-pane) dihapus. Reasoning memakai marker `+ thinking` di chat bila diaktifkan
-(`MINICODE_SHOW_THINKING=1`), dengan marker trim (`… N older items trimmed`) pada
-history dan detail lengkap di jurnal — bukan pane Thinking.
+per-pane) dihapus. Di TUI, reasoning ditampilkan terbatas (`MAX_THINKING_ROWS = 10`);
+jalur linear memakai header `+ thinking` bila diaktifkan (`MINICODE_SHOW_THINKING=1`),
+dengan marker trim `… (earlier thinking truncated)` dan `{n} tool results trimmed`
+pada history, serta detail lengkap di jurnal — bukan pane Thinking.
 
 Retry hanya satu micro-toast footer `retry n/total · Ns` dengan TTL 4 detik dan counter
 live — bukan baris ledger, bukan durasi backoff, dan bukan envelope machine.
@@ -165,7 +166,7 @@ Sejak v0.17.0 ikon status (`✓`/`✗`/`⊘`/`◌`) DIHAPUS — `glyphs.check/cr
 mengembalikan `""` (`src/ui/render/theme.ts`) karena bising dan tak konsisten antar
 terminal. Status disampaikan lewat KATA + struktur teks; warna dan glyph hanya aksen
 hierarki, karena mode mono (`MINICODE_COLOR=0`) dan `NO_COLOR` tetap harus terbaca.
-Operasi aktif memakai chevron `›` (lihat `TERMINAL_CONTRACT.md` invariant #7). Contoh di
+Operasi aktif memakai chevron `›` (lihat aturan baris ledger di `TERMINAL_CONTRACT.md`). Contoh di
 dokumen ini sudah mengikuti format tanpa ikon status.
 
 | Status | Glyph | ASCII fallback | Teks default | Arti |
@@ -456,7 +457,7 @@ terminal task event dan summary tepat satu kali.
   menyempit ke 100 (50%) di 200 kolom, lalu `floor(cols/2)`; padding kiri/kanan,
   footer/composer ter-centre; di bawah
   ambang chat penuh lebar. Popup/modal tetap full-screen ter-centre pada `cols`
-  (I20). Tidak ada sidebar/pane sejak v0.34.
+  (lebar penuh). Tidak ada sidebar/pane sejak v0.34.
 - Semua ukuran memakai display columns; CJK/emoji dua kolom.
 - Composer dinamis 1–2 baris; lebar mengikuti `composerWidth()` atas `contentCols = chatCols - 6` (`TERMINAL_CONTRACT.md`); dropdown `/` overlay dalam frame yang sama tanpa mengurangi `viewH`.
 - Long path/command wrap atau truncate dengan marker, tidak pernah dipotong tanpa

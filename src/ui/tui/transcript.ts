@@ -2752,6 +2752,36 @@ export class Transcript {
       this.liveRetryState = null
       return
     }
+    if (event.type === "turn.continued") {
+      this.commitThinking(true)
+      this.commit()
+      this.flushActivityFold()
+      this.flushProviderDisruption()
+      this.settleActiveWaves(event.turnId)
+      this.push(
+        c.muted(
+          tSystem("msg.segmentContinued", {
+            limit: event.stepLimit ?? 0,
+            segment: event.segmentIndex ?? 1,
+          }),
+        ),
+      )
+      // Segmen selesai tetapi task berlanjut: bersihkan akumulator seperti
+      // terminal turn agar segmen berikutnya mulai dari state bersih.
+      this.compactionTrimRow = null
+      this.agentWaves = []
+      this.agentWaveByParent.clear()
+      this.delegateRowIds.clear()
+      this.ledgerRowIds.clear()
+      this.agentFailureById.clear()
+      this.progressLabel = ""
+      this.planLabel = ""
+      this.turnActive = false
+      this.turnStartTs = 0
+      this.currentStepNumber = 0
+      this.liveRetryState = null
+      return
+    }
     if (event.type === "turn.failed" || event.type === "turn.cancelled") {
       this.commitThinking(true)
       this.commit()

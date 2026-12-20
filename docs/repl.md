@@ -93,15 +93,19 @@ koreksi/informasi tambahan bisa disiapkan tanpa menghentikan turn. `Tab`,
 ## Kolom chat tengah (v0.34)
 
 Sejak v0.34 tidak ada panel samping. Chat memakai lebar penuh terminal sampai
-`cols < 120` atau `rows < 20`. Di atas ambang itu, `chatCols = floor(cols / 2)`
-dan sisanya jadi padding kiri/kanan agar chat berada di tengah (mis. 200 kolom →
-50 / 100 / 50). Footer dan composer mengikuti kolom ini; popup/modal tetap
+`cols < 120` atau `rows < 20`. Di atas ambang itu chat menyempit bertahap: tetap
+120 kolom di 120, turun satu kolom tiap empat kolom terminal, mencapai 100 kolom
+(50%) di 200, lalu mengikuti `floor(cols / 2)`; sisanya jadi padding kiri/kanan
+agar chat berada di tengah (mis. 200 kolom → 50 / 100 / 50). Footer dan composer mengikuti kolom ini; popup/modal tetap
 ter-centre pada lebar terminal penuh. Seluruh baris masih ditulis dalam satu
 frame `paint()` / satu `stdout.write` — tidak ada scrollback tambahan.
 
 Detail per-tool, rekap `✦`, dan finding `[EVALUATE]` tampil di chat; reasoning
 penuh tetap di jurnal dan bisa ditampilkan sebagai baris `+ thinking` lewat
-`/view thinking`. Notifikasi scheduler/job memakai micro-toast footer.
+`/view thinking`. Panel aktivitas dan lipatan tool aktif secara default di TUI;
+`MINICODE_ACTIVITY_PANEL=0` mematikan panel aktivitas dan
+`MINICODE_MINIMIZE_ACTIVITY=0` menampilkan detail per-tool. Notifikasi
+scheduler/job memakai micro-toast footer.
 
 ## Composer & dropdown (v0.43+)
 

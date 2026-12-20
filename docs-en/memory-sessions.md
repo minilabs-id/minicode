@@ -9,7 +9,7 @@ Categories: `fact|decision|preference|snippet|summary` + `tags`. Default `fact`;
 
 Read scope: `cwd` (default) | `global` | `all` (merged, no silent shadowing). Set via `MINICODE_MEMORY_SCOPE`. Unknown values warn once and fall back to `cwd`.
 
-Hierarchical retention per category: `fact`/`decision`/`preference` 180 days, `summary` 90 days, `snippet` 14 days; maximum 5000 rows, periodic prune + `VACUUM` on every write. `access_count` per row.
+Hierarchical retention per category: `fact`/`decision`/`preference` 180 days, `summary` 90 days, `snippet` 14 days; maximum 5000 rows; prune on every write, periodic `VACUUM` when the row count is a multiple of 1000. `access_count` per row.
 
 ```bash
 minicode memory status [--json]   # rows, DB/WAL/SHM bytes, model/dim spread, RAG hit-rate

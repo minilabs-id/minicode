@@ -122,7 +122,7 @@ describe("deriveBackgroundWorkItems (popover chip footer)", () => {
 })
 
 describe("indikator kerja berbasis kerja nyata (pola integrasi)", () => {
-  test("dot berdenyut DIHAPUS (footer & Live); Settings tetap pakai daemonStatusText(kerja)", () => {
+  test("dot berdenyut DIHAPUS (footer & Live); Settings tidak lagi menampilkan status daemon", () => {
     const html = read("src/mainview/index.html")
     expect(html).not.toContain('id="f-work-dot"')
     const css = read("src/mainview/styles.css")
@@ -131,8 +131,8 @@ describe("indikator kerja berbasis kerja nyata (pola integrasi)", () => {
     const ts = read("src/mainview/index.ts")
     expect(ts).not.toContain("f-work-dot")
     expect(ts).toContain("function currentRealWork()")
-    expect(ts).toContain("daemonStatusText(currentRealWork())")
-    expect(ts).toContain("Siap · hemat")
+    expect(ts).not.toContain("daemonStatusText(")
+    expect(ts).not.toContain("Siap · hemat")
   })
 
   test("chip footer sinkron dengan Live; klik chip menjangkau bg-job-only; poll idle tetap jalan", () => {

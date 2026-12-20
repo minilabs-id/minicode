@@ -72,7 +72,9 @@
   --mono: "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace;
   --sans: "Inter Variable", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-morph: cubic-bezier(0.4, 0, 0.2, 1);
   --dur-instant: 90ms;
+  --dur-zero: 0s;
   --dur-fast: 140ms;
   --dur-smooth: 200ms;
   /* Tempo exit (sama dengan timeout JS hide) dan splash boot. */
@@ -366,7 +368,8 @@ body {
   border-radius: var(--radius-sm);
 }
 
-#tb-new-session:not(.hidden) {
+#tb-new-session:not(.hidden),
+#tb-settings:not(.hidden) {
   animation: soft-fade-in var(--dur-fast) var(--ease-out);
 }
 
@@ -454,8 +457,8 @@ body {
   /* Hanya lebar & opacity yang dianimasikan. `padding` tidak ikut: dulu ikut
      beranimasi sehingga seluruh isi bergeser horizontal tiap frame. */
   transition:
-    width var(--dur-smooth) var(--ease-out),
-    opacity var(--dur-fast) var(--ease-out);
+    width var(--dur-smooth) var(--ease-morph),
+    opacity var(--dur-fast) var(--ease-morph);
   z-index: 40;
 }
 
@@ -613,6 +616,22 @@ body {
   display: none;
 }
 
+/* Section Live muncul dari atas dengan lembut; list proyek dikompensasi FLIP di JS. */
+.sb-live:not(.hidden) {
+  animation: sb-live-enter var(--dur-smooth) var(--ease-morph);
+}
+
+@keyframes sb-live-enter {
+  from {
+    opacity: 0.55;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .sb-live-head {
   display: flex;
   align-items: center;
@@ -652,7 +671,25 @@ body {
 /* Entrance hanya untuk baris BARU: daftar memakai keyed-diff, jadi baris lama tidak
    ikut diputar ulang (audit sidebar S4). */
 .sb-live-item.is-new {
-  animation: soft-fade-in var(--dur-fast) var(--ease-out);
+  animation: sb-live-row-enter var(--dur-smooth) var(--ease-morph);
+}
+
+@keyframes sb-live-row-enter {
+  from {
+    opacity: 0.55;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sb-live:not(.hidden),
+  .sb-live-item.is-new {
+    animation: none;
+  }
 }
 
 
@@ -743,7 +780,7 @@ body {
 
 /* Buka: isi muncul (opacity + naik 4 px) — compositor, tanpa layout per frame. */
 .sb-project-sessions.is-revealing {
-  animation: sb-sessions-reveal var(--dur-fast) var(--ease-out);
+  animation: sb-sessions-reveal var(--dur-fast) var(--ease-morph);
 }
 
 /* Tutup: isi memudar dulu, lalu JS men-snap tinggi ke 0 sekali. */
@@ -751,8 +788,8 @@ body {
   opacity: 0;
   transform: translateY(-4px);
   transition:
-    opacity var(--dur-fast) var(--ease-out),
-    transform var(--dur-fast) var(--ease-out);
+    opacity var(--dur-fast) var(--ease-morph),
+    transform var(--dur-fast) var(--ease-morph);
 }
 
 @keyframes sb-sessions-reveal {
@@ -859,7 +896,7 @@ body.project-dragging * {
 }
 
 .sb-group.sb-group-settle {
-  animation: sb-group-settle var(--dur-exit) var(--ease-out);
+  animation: sb-group-settle var(--dur-exit) var(--ease-morph);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -898,7 +935,7 @@ body.project-dragging * {
   flex: 0 0 auto;
   font-size: 11px;
   color: var(--faint);
-  transition: transform var(--dur-fast) var(--ease-out);
+  transition: transform var(--dur-fast) var(--ease-morph);
 }
 
 /* Glyph tetap chevron-right; keadaan terbuka diputar 90° (bukan tukar glyph). */
@@ -987,7 +1024,7 @@ body.project-dragging * {
   border-radius: var(--radius-md);
   background: transparent;
   color: var(--muted);
-  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+  transition: background var(--dur-fast) var(--ease-morph), color var(--dur-fast) var(--ease-morph);
 }
 
 .sb-sess-item:hover {
@@ -1028,34 +1065,32 @@ body.project-dragging * {
   cursor: progress;
 }
 
-/* Loading pindah sesi: nama sesi diganti garis progres tipis, mencapai 100%
-   setelah snapshot + transkrip ter-render, lalu judul kembali. */
+/* Loading pindah sesi: judul tetap jadi jangkar, garis progres tipis muncul di
+   bawahnya (tidak menukar konten secara mendadak) sampai snapshot + transkrip siap. */
 .sb-sess-item.loading,
 .sb-sess-item.loading .sb-sess-open {
   cursor: progress;
 }
 
-.sb-sess-item.loading .sb-sess-open > :not(.sb-sess-loading) {
-  display: none;
-}
-
 .sb-sess-loading {
-  display: none;
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 18px;
-  position: relative;
-  align-items: center;
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 1px;
+  display: block;
+  height: 2px;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity var(--dur-fast) var(--ease-morph),
+    visibility var(--dur-zero) linear var(--dur-fast);
 }
 
 .sb-sess-loading::before {
   content: "";
   position: absolute;
-  left: 0;
-  right: 0;
-  top: 50%;
-  height: 2px;
-  transform: translateY(-50%);
+  inset: 0;
   border-radius: var(--radius-pill);
   background: var(--surface-2);
 }
@@ -1069,16 +1104,24 @@ body.project-dragging * {
   background: var(--proj-accent, var(--accent));
   transform-origin: left center;
   transform: scaleX(var(--sess-load-progress, 0));
-  transition: transform var(--dur-fast) var(--ease-out);
-  will-change: transform;
+  transition: transform var(--dur-fast) var(--ease-morph);
 }
 
 .sb-sess-item.loading .sb-sess-loading {
-  display: flex;
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity var(--dur-fast) var(--ease-morph),
+    visibility var(--dur-zero) linear var(--dur-zero);
+}
+
+.sb-sess-item.loading .sb-sess-loading-fill {
+  will-change: transform;
 }
 
 /* Lebar penuh untuk judul sesi; aksi manajemen (sematkan/arsip/hapus) ada di menu klik kanan. */
 .sb-sess-open {
+  position: relative;
   flex: 1 1 auto;
   min-width: 0;
   width: 100%;
@@ -1205,6 +1248,7 @@ body.project-dragging * {
   font-family: var(--sans);
   font-size: var(--font-xs);
   color: var(--faint);
+  transition: color var(--dur-fast) var(--ease-morph);
 }
 
 .sb-sess-cli {
@@ -1298,6 +1342,7 @@ body.project-dragging * {
   /* Nama sesi default = putih (netral). Warna folder TIDAK dipakai di sini;
      folder baru "menyala" saat turn (lihat .sb-sess-item.running). */
   color: var(--text);
+  transition: color var(--dur-fast) var(--ease-morph);
 }
 
 .sb-empty {
@@ -1403,7 +1448,7 @@ body.project-dragging * {
   overflow: hidden;
   white-space: nowrap;
   transition:
-    max-width var(--dur-fast) var(--ease-out),
+    max-width var(--dur-fast) var(--ease-morph),
     opacity var(--dur-instant) linear;
 }
 
@@ -1414,19 +1459,17 @@ body.project-dragging * {
 /* Fase baru bergulir masuk, bukan ditukar seketika (thinking-loader: "the old label
    rolls up and blurs out, the new one rolls in"). */
 .sb-update-label.phase-roll {
-  animation: phase-roll var(--dur-fast) var(--ease-out);
+  animation: phase-roll var(--dur-fast) var(--ease-morph);
 }
 
 @keyframes phase-roll {
   from {
     opacity: 0;
     transform: translateY(4px);
-    filter: blur(1.5px);
   }
   to {
     opacity: 1;
     transform: none;
-    filter: none;
   }
 }
 
@@ -1523,7 +1566,7 @@ body.project-dragging * {
   display: flex;
   flex-direction: column;
   gap: clamp(10px, 2cqi, 16px);
-  animation: soft-pop var(--dur-smooth) var(--ease-out);
+  animation: soft-pop var(--dur-smooth) var(--ease-morph);
 }
 
 .welcome-head {
@@ -1791,12 +1834,16 @@ body.project-dragging * {
   padding: 9px 11px;
   background: var(--bg-elevated);
   border-radius: var(--radius-md);
+  max-width: 100%;
+  min-width: 0;
   max-height: 260px;
+  overflow-x: hidden;
   overflow-y: auto;
   scrollbar-gutter: stable;
   overflow-anchor: none;
   color: var(--muted);
   font-size: var(--font-xs);
+  overflow-wrap: anywhere;
 }
 
 .turn-expand-think {
@@ -1804,6 +1851,7 @@ body.project-dragging * {
   font-size: var(--font-xs);
   line-height: 1.5;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   word-break: break-word;
   color: var(--muted);
 }
@@ -1938,6 +1986,7 @@ body.project-dragging * {
   font-size: var(--font-xs);
   color: var(--muted);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -2140,7 +2189,8 @@ body.project-dragging * {
   font-size: var(--font-md);
   line-height: 1.62;
   min-width: 0;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .md-p,
@@ -2174,6 +2224,8 @@ body.project-dragging * {
   margin: var(--space-3) 0 var(--space-4);
   border-radius: var(--radius-lg);
   background: var(--bg-elevated);
+  max-width: 100%;
+  min-width: 0;
   overflow: hidden;
 }
 
@@ -2181,6 +2233,8 @@ body.project-dragging * {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+  min-width: 0;
   padding: 6px 12px;
   background: var(--surface);
   font-family: var(--sans);
@@ -2192,9 +2246,14 @@ body.project-dragging * {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .md-code-lang {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--mono);
   font-size: var(--font-xs);
   font-weight: 500;
@@ -2231,7 +2290,11 @@ body.project-dragging * {
 .md-code-block pre {
   margin: 0;
   padding: 11px 13px;
-  overflow-x: auto;
+  max-width: 100%;
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   font-family: var(--mono);
   font-size: var(--font-xs);
   line-height: 1.48;
@@ -2259,6 +2322,7 @@ body.project-dragging * {
 .md-link { color: var(--info); text-decoration: underline; overflow-wrap: anywhere; hyphens: none; }
 
 .md-table-wrap {
+  max-width: 100%;
   overflow-x: auto;
   margin: 10px 0 14px;
   border-radius: var(--radius-lg);
@@ -2277,6 +2341,8 @@ body.project-dragging * {
   padding: 7px 11px;
   text-align: left;
   vertical-align: top;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .md-table th {
@@ -2464,19 +2530,12 @@ body.project-dragging * {
 }
 
 .scroll-bottom-btn {
-  /* Di luar tepi kanan kolom chat (lebar kolom = 84cqi, maks 960px), lurus ke
-     bawah dekat dasar .app-main — bukan di atas transkrip. Saat ruang kanan
-     sempit, posisi dijepit agar tombol tetap di dalam .app-main dan tidak
-     menabrak scrollbar. */
+  /* Di atas kolom composer (.dock): chevron mengambang di tengah, tepat di
+     atas kotak ketik; ikut naik bila banner/lampiran mengembang. */
   position: absolute;
-  bottom: clamp(14px, 2.6vh, 22px);
-  left: min(
-    calc(
-      50% + min(calc(50% - clamp(12px, 2.5cqi, 22px)), clamp(130px, 42cqi, 480px)) +
-        var(--space-2)
-    ),
-    calc(100% - 46px)
-  );
+  bottom: calc(100% + var(--space-2));
+  left: 50%;
+  translate: -50% 0;
   z-index: 12;
   width: 34px;
   height: 34px;
@@ -2488,12 +2547,12 @@ body.project-dragging * {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  animation: scroll-bottom-pop var(--dur-fast) var(--ease-out);
+  animation: scroll-bottom-pop var(--dur-fast) var(--ease-morph);
   transition:
     background var(--dur-fast) var(--ease-out),
     color var(--dur-fast) var(--ease-out),
-    opacity var(--dur-fast) var(--ease-out),
-    transform var(--dur-fast) var(--ease-out);
+    opacity var(--dur-fast) var(--ease-morph),
+    transform var(--dur-fast) var(--ease-morph);
 }
 
 .scroll-bottom-btn.closing {
@@ -2523,6 +2582,18 @@ body.project-dragging * {
   font-size: 18px;
 }
 
+/* Chevron berkilau: sapuan sheen yang sama dengan penanda selesai, berulang
+   pelan selama tombol tampil. Glyph ada di ::before (background-clip: text). */
+.scroll-bottom-btn .bi-icon::before {
+  display: inline-block;
+  background-image: linear-gradient(100deg, currentColor 18%, #fff 50%, currentColor 82%);
+  background-size: 260% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: sheen-sweep var(--dur-sheen) linear infinite;
+}
+
 .dropdown {
   position: absolute;
   left: 0;
@@ -2535,10 +2606,10 @@ body.project-dragging * {
   overflow-y: auto;
   z-index: 20;
   padding: 6px;
-  animation: soft-pop var(--dur-fast) var(--ease-out);
+  animation: soft-pop var(--dur-fast) var(--ease-morph);
   transition:
-    opacity var(--dur-instant) var(--ease-out),
-    transform var(--dur-instant) var(--ease-out);
+    opacity var(--dur-instant) var(--ease-morph),
+    transform var(--dur-instant) var(--ease-morph);
 }
 
 .dropdown.closing {
@@ -2611,10 +2682,10 @@ body.project-dragging * {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  animation: soft-pop var(--dur-fast) var(--ease-out);
+  animation: soft-pop var(--dur-fast) var(--ease-morph);
   transition:
-    opacity var(--dur-instant) var(--ease-out),
-    transform var(--dur-instant) var(--ease-out);
+    opacity var(--dur-instant) var(--ease-morph),
+    transform var(--dur-instant) var(--ease-morph);
   user-select: none;
 }
 
@@ -2622,6 +2693,10 @@ body.project-dragging * {
   opacity: 0;
   transform: translateY(3px) scale(0.985);
   pointer-events: none;
+}
+
+.ctx-menu.is-morphing {
+  overflow: hidden;
 }
 
 .ctx-menu-item {
@@ -2696,10 +2771,10 @@ body.project-dragging * {
   font-size: var(--font-xs);
   font-weight: 500;
   line-height: 1.35;
-  animation: soft-pop var(--dur-fast) var(--ease-out);
+  animation: soft-pop var(--dur-fast) var(--ease-morph);
   transition:
-    opacity var(--dur-fast) var(--ease-out),
-    transform var(--dur-fast) var(--ease-out);
+    opacity var(--dur-fast) var(--ease-morph),
+    transform var(--dur-fast) var(--ease-morph);
 }
 
 .running-banner--notice {
@@ -2948,7 +3023,7 @@ body.project-dragging * {
 /* Hanya chip BARU yang pop: renderAttachments menulis innerHTML penuh, jadi animasi di
    kelas dasar berputar ulang untuk semua chip saat satu lampiran berubah (motion M2). */
 .attach-chip.is-new {
-  animation: soft-pop var(--dur-fast) var(--ease-out);
+  animation: soft-pop var(--dur-fast) var(--ease-morph);
 }
 
 .attach-chip .bi-icon {
@@ -3312,8 +3387,8 @@ body.project-dragging * {
   justify-content: center;
   z-index: 50;
   padding: clamp(8px, 2.5vw, 20px);
-  animation: backdrop-fade-in var(--dur-fast) var(--ease-out);
-  transition: opacity var(--dur-exit) var(--ease-out);
+  animation: backdrop-fade-in var(--dur-fast) var(--ease-morph);
+  transition: opacity var(--dur-exit) var(--ease-morph);
 }
 
 .modal-backdrop.closing {
@@ -3325,8 +3400,8 @@ body.project-dragging * {
   opacity: 0;
   transform: scale(0.985) translateY(4px);
   transition:
-    opacity var(--dur-fast) var(--ease-out),
-    transform var(--dur-fast) var(--ease-out);
+    opacity var(--dur-fast) var(--ease-morph),
+    transform var(--dur-fast) var(--ease-morph);
 }
 
 .modal-backdrop.runtime {
@@ -3345,6 +3420,7 @@ body.project-dragging * {
   gap: 4px;
   flex-wrap: wrap;
   min-width: 0;
+  max-width: 100%;
 }
 
 .inline-confirm-q {
@@ -3352,10 +3428,43 @@ body.project-dragging * {
   font-family: var(--sans);
   font-size: var(--font-xs);
   line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.inline-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 #app-context-menu .inline-confirm {
-  padding: 4px 10px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  box-sizing: border-box;
+  animation: ctx-confirm-soft var(--dur-smooth) var(--ease-morph);
+  transform-origin: top center;
+}
+
+#app-context-menu .inline-confirm-q {
+  color: var(--text-strong);
+}
+
+#app-context-menu .inline-confirm-actions {
+  width: 100%;
+  gap: 6px;
+}
+
+#app-context-menu .inline-confirm-actions .btn {
+  flex: 1 1 0;
+  justify-content: center;
+  min-width: 0;
+  padding: 4px 8px;
 }
 
 /* Editor judul inline di halaman Settings → Sesi (di tempat, tanpa modal). */
@@ -3421,14 +3530,14 @@ body.project-dragging * {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  animation: soft-modal-pop var(--dur-smooth) var(--ease-out);
+  animation: soft-modal-pop var(--dur-smooth) var(--ease-morph);
 }
 
 .modal.settings-modal {
-  width: min(960px, 100%);
-  max-width: 960px;
-  height: min(680px, calc(100% - clamp(20px, 5vh, 48px)));
-  max-height: calc(100% - 16px);
+  width: min(640px, 100%);
+  max-width: 640px;
+  height: min(480px, 100%);
+  max-height: 100%;
   background: var(--bg);
   /* Container query halaman Provider (@container max-width 560/420) mengukur
      lebar modal ini, karena modal hidup di luar `.app-main`. */
@@ -3488,7 +3597,7 @@ body.project-dragging * {
 }
 
 .settings-sidebar {
-  width: 176px;
+  width: 160px;
   flex-shrink: 0;
   background: var(--bg);
   padding: 12px 8px;
@@ -3513,10 +3622,10 @@ body.project-dragging * {
 }
 
 .settings-side-label {
-  padding: 2px 10px 4px;
+  padding: 2px 8px 4px;
   font-family: var(--sans);
   font-size: var(--font-xs);
-  font-weight: 500;
+  font-weight: 600;
   letter-spacing: 0.06em;
   line-height: 1.4;
   text-transform: uppercase;
@@ -3530,10 +3639,11 @@ body.project-dragging * {
   align-items: center;
   gap: 8px;
   width: 100%;
+  flex-shrink: 0;
   background: none;
   border: none;
   color: var(--muted);
-  padding: 9px 10px;
+  padding: 9px 8px;
   border-radius: var(--radius-md);
   font-family: var(--sans);
   font-size: var(--font-xs);
@@ -3600,6 +3710,7 @@ body.project-dragging * {
    sendiri — konten tidak bisa menembus header. Tanpa baris keterangan di
    bawah judul. */
 .settings-page-head {
+  --settings-head-pad-y: clamp(12px, 1.8vw, 16px);
   flex: 0 0 auto;
   display: flex;
   align-items: center;
@@ -3607,7 +3718,10 @@ body.project-dragging * {
   flex-wrap: wrap;
   gap: 10px 12px;
   min-width: 0;
-  padding: clamp(16px, 2.4vw, 24px) clamp(16px, 2.4vw, 24px) 8px;
+  /* Tinggi head seragam antar-tab: area judul 32px (sama dengan tombol aksi)
+     supaya baseline judul tidak melompat saat berpindah tab. */
+  min-height: calc(32px + var(--settings-head-pad-y) + 4px);
+  padding: var(--settings-head-pad-y) clamp(12px, 1.8vw, 16px) 4px;
 }
 
 .settings-page-head-text {
@@ -3632,16 +3746,17 @@ body.project-dragging * {
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
-  padding: 2px clamp(16px, 2.4vw, 24px) clamp(16px, 2.4vw, 24px);
+  padding: 0 clamp(12px, 1.8vw, 16px) clamp(12px, 1.8vw, 16px);
   display: flex;
   flex-direction: column;
-  gap: 22px;
+  gap: 16px;
 }
 
 /* Animasi masuk hanya saat pane/tab baru (ditandai JS), bukan tiap rebuild state. */
 .settings-pane[data-enter="1"] .settings-page-body > * {
-  animation: settings-pane-rise var(--dur-smooth) var(--ease-out) both;
+  animation: settings-pane-rise var(--dur-smooth) var(--ease-morph);
 }
 
 .pane-section-title {
@@ -3659,6 +3774,23 @@ body.project-dragging * {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+/* Ritme vertikal kartu: daftar tanpa judul mulai rata atas tanpa padding ganda,
+   dan baris terakhir tidak menyisakan ruang sebelum gap kartu berikutnya. */
+.settings-card > .sess-list:first-child > .list-item:first-child,
+.provider-list > .provider-row:first-child .provider-state {
+  padding-top: 0;
+}
+
+.provider-list > .provider-row:last-child .provider-state {
+  padding-bottom: 0;
+}
+
+.settings-pane .sess-list > .list-item:last-child,
+.status-task-row:last-child,
+.kbd-row:last-child {
+  padding-bottom: 0;
 }
 
 /* Skala tipografi Settings tanpa border:
@@ -3768,6 +3900,11 @@ body.project-dragging * {
 }
 
 /* Daftar tugas Status: baris rapat seperti list, bukan heading tebal. */
+/* Bar konteks butuh napas dari judul kartu dan pemisah jelas ke teks angkanya. */
+.settings-card > .ctx-bar {
+  margin: 8px 0 4px;
+}
+
 .status-task-list {
   display: flex;
   flex-direction: column;
@@ -3852,63 +3989,10 @@ body.project-dragging * {
   color: var(--ok);
 }
 
-/* Progres pemasangan: determinate bila updater melaporkan angka; indeterminate
-   hanya untuk fase yang memang tak terukur (pasang). Saat reduced-motion, isi
-   bar penuh dengan opasitas rendah. */
-.update-progress {
-  height: 2px;
-  margin-top: 6px;
-  background: var(--surface-2);
-  border-radius: var(--radius-pill);
-  overflow: hidden;
-  transition: opacity var(--dur-fast) var(--ease-out);
-}
-
-/* Idle: ruang tetap dipesan (tanpa lompatan tata letak), isi disembunyikan. */
-.update-progress.is-idle {
-  opacity: 0;
-}
-
-.update-progress > span {
-  display: block;
-  width: 100%;
-  height: 100%;
-  background: var(--warn);
-  transform-origin: left center;
-  transform: scaleX(var(--update-fill, 0));
-  transition: transform var(--dur-fast) linear;
-}
-
-/* Sweep tak tentu: `linear` supaya satu ritme dengan spinner 1,2s. `--ease-out`
-   di sini membuat gerak berhenti lalu melompat tiap siklus (audit motion U2). */
-.update-progress.is-indeterminate > span {
-  width: 40%;
-  transform: none;
-  animation: update-progress-slide 1.2s linear infinite;
-}
-
-@keyframes update-progress-slide {
-  from {
-    transform: translateX(-100%);
-  }
-  to {
-    transform: translateX(250%);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .update-progress > span,
-  .update-progress.is-indeterminate > span {
-    width: 100%;
-    opacity: 0.5;
-    animation: none;
-  }
-}
-
 .seg-group {
   display: inline-flex;
   flex-wrap: wrap;
-  gap: 14px;
+  gap: 16px;
   padding: 0;
   border-radius: 0;
   background: transparent;
@@ -3919,7 +4003,7 @@ body.project-dragging * {
   border: none;
   border-radius: 0;
   color: var(--muted);
-  padding: 4px 10px;
+  padding: 5px 0;
   font-family: var(--sans);
   font-size: var(--font-xs);
   /* Opsi tidak terpilih diredupkan: pilihan aktif dikenali tanpa warna & tanpa garis. */
@@ -3979,27 +4063,43 @@ body.project-dragging * {
   align-items: center;
   justify-content: flex-end;
   flex: 0 0 auto;
-  width: 28px;
-  height: 32px;
+  width: 26px;
+  height: 28px;
   min-width: 0;
   margin-left: auto;
   overflow: hidden;
-  transition: width var(--dur-smooth) var(--ease-out);
+  transition: width var(--dur-smooth) var(--ease-morph);
 }
 
 .model-search-slot.is-open {
   width: min(280px, 100%);
 }
 
+/* Saat mode search aktif judul halaman disembunyikan agar kolom search bisa
+   memakai seluruh lebar baris tanpa berebut ruang / melompat. */
+.model-picker-heading.is-search-open {
+  gap: 0;
+}
+
+.model-picker-heading.is-search-open .settings-page-head-text {
+  display: none;
+}
+
+.model-picker-heading.is-search-open .model-search-slot.is-open {
+  width: 100%;
+}
+
 .model-search-slot > .model-search-toggle {
   position: absolute;
   top: 50%;
   right: 0;
+  width: 26px;
+  height: 26px;
   transform: translateY(-50%);
   opacity: 1;
   transition:
     opacity var(--dur-fast) var(--ease-out),
-    transform var(--dur-smooth) var(--ease-out);
+    transform var(--dur-smooth) var(--ease-morph);
 }
 
 .model-search-slot.is-open > .model-search-toggle {
@@ -4018,7 +4118,7 @@ body.project-dragging * {
   transform: translateX(6px);
   transition:
     opacity var(--dur-fast) var(--ease-out),
-    transform var(--dur-smooth) var(--ease-out);
+    transform var(--dur-smooth) var(--ease-morph);
 }
 
 .model-search-slot.is-open .model-search-bar {
@@ -4032,12 +4132,12 @@ body.project-dragging * {
   display: flex;
   flex: 1 1 auto;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
-  height: 32px;
-  padding: 0 10px;
+  height: 28px;
+  padding: 0 8px;
   background: var(--surface-inset);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   transition: background var(--dur-fast) var(--ease-out);
 }
 
@@ -4052,12 +4152,12 @@ body.project-dragging * {
 .model-search-control > .bi-icon {
   flex-shrink: 0;
   color: var(--faint);
-  font-size: 15px;
+  font-size: 13px;
 }
 
 .model-search-input {
   width: 100%;
-  height: 30px;
+  height: 26px;
 }
 
 .model-search-toggle,
@@ -4083,6 +4183,10 @@ body.project-dragging * {
   color: var(--text-strong);
 }
 
+.model-search-toggle .bi-icon {
+  font-size: 14px;
+}
+
 
 /* Daftar 5 model terakhir dipakai (slot atas tab Models, gaya flat tanpa frame). */
 .model-recent {
@@ -4090,7 +4194,7 @@ body.project-dragging * {
 }
 
 .model-recent-title {
-  padding: 0 8px 2px;
+  padding: 0 0 2px;
 }
 
 .model-list-section {
@@ -4101,37 +4205,42 @@ body.project-dragging * {
 }
 
 .model-list-title {
-  padding: 0 8px 2px;
+  padding: 0 0 2px;
 }
 
 .model-recent-list {
   display: flex;
   flex-direction: column;
+  gap: 2px;
   min-width: 0;
-  margin-bottom: 6px;
+  margin-bottom: 8px;
 }
 
 .model-list {
   display: flex;
   flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
 
+/* Satu baris per model: provider (redup) → nama model → [Aktif] | reasoning → konteks.
+   Hover/fokus hanya mencerahkan teks (tanpa latar/frame), gaya flat. */
 .model-entry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   min-width: 0;
-  padding: 2px 8px 6px;
-  border-radius: var(--radius-md);
-  transition: background var(--dur-instant) var(--ease-out);
+  min-height: 32px;
+  padding: 4px 0;
+  cursor: pointer;
 }
 
 .model-option {
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
   min-width: 0;
-  padding: 8px 2px 4px;
+  padding: 0;
   border: 0;
   background: transparent;
   color: var(--muted);
@@ -4139,121 +4248,178 @@ body.project-dragging * {
   cursor: pointer;
 }
 
-.model-option:hover,
-.model-option.focused {
+.model-option:focus-visible {
   color: var(--text-strong);
 }
 
 .model-option-text {
   display: flex;
   flex: 1 1 auto;
-  flex-direction: column;
-  gap: 2px;
+  align-items: baseline;
+  gap: 6px;
   min-width: 0;
 }
 
 .model-option-text strong {
-  overflow-wrap: anywhere;
-  color: var(--text);
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
   font-size: var(--font-sm);
   font-weight: 500;
   line-height: 1.4;
+  transition: color var(--dur-fast) var(--ease-out);
 }
 
 .model-option.active .model-option-text strong {
-  color: var(--text-strong);
+  color: var(--accent);
   font-weight: 600;
 }
 
-.model-option:hover .model-option-text strong,
-.model-option.focused .model-option-text strong {
+.model-entry:hover .model-option-text strong,
+.model-entry.focused .model-option-text strong,
+.model-entry:focus-within .model-option-text strong {
   color: var(--text-strong);
 }
 
-.model-provider-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-width: 0;
-  color: var(--muted);
-  font-size: var(--font-xs);
-  line-height: 1.4;
-}
-
-.model-option.active .model-provider-row,
-.model-option.active .model-context {
-  color: var(--text);
+.model-entry.is-active:hover .model-option-text strong,
+.model-entry.is-active.focused .model-option-text strong,
+.model-entry.is-active:focus-within .model-option-text strong {
+  color: var(--accent);
 }
 
 .model-provider-name {
+  flex: 0 2 auto;
   min-width: 0;
+  max-width: 42%;
   overflow: hidden;
-  overflow-wrap: anywhere;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--faint);
+  font-size: var(--font-xs);
+  line-height: 1.4;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.model-entry:hover .model-provider-name,
+.model-entry.focused .model-provider-name,
+.model-entry:focus-within .model-provider-name {
+  color: var(--text);
+}
+
+.model-active-flag {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  align-self: center;
+  color: var(--accent);
+  line-height: 1;
+}
+
+.model-active-flag .bi-icon {
+  font-size: 13px;
+}
+
+.model-option-side {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  min-width: 0;
+  margin-left: auto;
 }
 
 .model-context {
   flex: 0 0 auto;
-  color: var(--muted);
+  min-width: 64px;
+  color: var(--faint);
   font-size: var(--font-xs);
+  font-variant-numeric: tabular-nums;
   line-height: 1.4;
+  text-align: right;
   white-space: nowrap;
+  transition: color var(--dur-fast) var(--ease-out);
 }
 
 .model-context.fallback {
+  color: var(--muted);
+}
+
+.model-entry.is-active .model-context {
+  color: var(--muted);
+}
+
+.model-entry:hover .model-context,
+.model-entry.focused .model-context,
+.model-entry:focus-within .model-context {
   color: var(--text);
 }
 
-.model-option > .bi-icon {
-  flex: 0 0 auto;
+.model-entry:hover .model-reasoning-select,
+.model-entry.focused .model-reasoning-select,
+.model-entry:focus-within .model-reasoning-select {
   color: var(--text-strong);
-  font-size: 14px;
 }
 
-.model-option.active > .bi-icon {
-  color: var(--accent);
-}
-
-.model-option-meta {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 10px;
-  padding: 0 2px;
-  color: var(--muted);
-  font-size: var(--font-xs);
-  line-height: 1.4;
-  min-height: 16px;
-  margin-top: 4px;
-}
-
-
-.model-reasoning {
+/* Dropdown reasoning mode gelap, tanpa label teks. appearance:none agar warna
+   permukaan kita dipakai (native Chromium memaksa abu-abu terang); chevron
+   digambar sendiri lewat wrappers agar tetap gelap dan sejajar. */
+.model-reasoning-pick {
+  position: relative;
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
-  gap: 5px;
-  color: var(--muted);
-  font-size: var(--font-xs);
 }
 
-.model-reasoning select {
-  max-width: 100px;
-  padding: 0;
+.model-reasoning-pick::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 6px;
+  height: 4px;
+  background: var(--faint);
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+  pointer-events: none;
+}
+
+.model-entry:hover .model-reasoning-pick::after,
+.model-entry.focused .model-reasoning-pick::after,
+.model-entry:focus-within .model-reasoning-pick::after {
+  background: var(--text);
+}
+
+.model-reasoning-select {
+  flex: 0 0 auto;
+  width: 84px;
+  height: 22px;
+  padding: 2px 16px 2px 0;
   border: 0;
-  outline: 0;
   background: transparent;
-  color: var(--muted);
-  font: 500 var(--font-xs) var(--sans);
+  color: var(--faint);
+  color-scheme: dark;
+  appearance: none;
+  -webkit-appearance: none;
+  font-family: var(--sans);
+  font-size: var(--font-xs);
+  font-weight: 500;
   line-height: 1.4;
   cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out);
 }
 
-.model-reasoning select:hover,
-.model-reasoning select:focus-visible {
+.model-reasoning-select:hover,
+.model-reasoning-select:focus-visible {
   color: var(--text-strong);
+}
+
+.model-reasoning-select option {
+  background: var(--bg-elevated);
+  color: var(--text);
 }
 
 .model-empty {
@@ -4285,18 +4451,47 @@ body.project-dragging * {
 }
 
 .provider-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* Satu baris memuat dua state bertumpuk; saat konfirmasi keduanya bergeser
+   vertikal menerus (lembar yang sama), tanpa fade/scale dan tinggi tetap. */
+.provider-state {
+  grid-area: 1 / 1;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   min-width: 0;
   padding: 10px 0;
+  transform: translateY(0);
+  transition: transform var(--dur-smooth) var(--ease-morph);
+}
+
+.provider-state-confirm {
+  transform: translateY(100%);
+  pointer-events: none;
+}
+
+.provider-row-confirming .provider-state-normal {
+  transform: translateY(-100%);
+  pointer-events: none;
+}
+
+.provider-row-confirming .provider-state-confirm {
+  transform: translateY(0);
+  pointer-events: auto;
 }
 
 .provider-info {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
+  align-self: stretch;
+  justify-content: center;
   gap: 2px;
   min-width: 0;
 }
@@ -4364,9 +4559,90 @@ body.project-dragging * {
   font-weight: 500;
 }
 
+.provider-key-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.provider-key-wrap .input-box {
+  width: 100%;
+  padding-right: 36px;
+}
+
+.provider-key-eye {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: #fff;
+  transform: translateY(-50%);
+  cursor: pointer;
+}
+
+.provider-key-eye:hover,
+.provider-key-eye:focus-visible {
+  color: #fff;
+}
+
+.provider-key-eye:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.provider-key-eye .bi-icon {
+  font-size: 14px;
+}
+
+.provider-drill-enter {
+  animation: provider-drill-enter var(--dur-smooth) var(--ease-morph);
+}
+
+.provider-drill-leave {
+  animation: provider-drill-leave var(--dur-smooth) var(--ease-morph);
+}
+
+@keyframes provider-drill-enter {
+  from {
+    transform: translateX(16px);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes provider-drill-leave {
+  from {
+    transform: translateX(-16px);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .provider-state {
+    transition-duration: 0.01ms !important;
+  }
+  .provider-drill-enter,
+  .provider-drill-leave {
+    animation: none;
+  }
+}
+
 .provider-form-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 10px;
   padding-top: 4px;
 }
@@ -4378,11 +4654,40 @@ body.project-dragging * {
   line-height: 1.45;
 }
 
+.provider-state-confirm .provider-info strong {
+  color: var(--text-strong);
+  font-size: var(--font-sm);
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.provider-delete-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.provider-delete-actions .btn {
+  height: 28px;
+  padding: 0 9px;
+  font-size: var(--font-xs);
+  white-space: nowrap;
+}
+
 .settings-inline-actions {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.settings-pane .btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .settings-inline-confirm {
@@ -4713,7 +5018,7 @@ body.project-dragging * {
   /* scaleX (compositor) alih-alih width (layout): audit motion M6. */
   transform-origin: left center;
   transform: scaleX(var(--ctx-fill, 0));
-  transition: transform var(--dur-smooth) var(--ease-out);
+  transition: transform var(--dur-smooth) var(--ease-morph);
 }
 
 /* Ambang konteks: bar hanya informatif sampai 80%, lalu memperingatkan.
@@ -4747,6 +5052,10 @@ body.project-dragging * {
   overflow-y: auto;
 }
 
+.settings-card .log-view {
+  margin-top: 4px;
+}
+
 .log-line {
   display: grid;
   grid-template-columns: 56px 1fr;
@@ -4767,7 +5076,7 @@ body.project-dragging * {
   overflow-wrap: anywhere;
 }
 
-.diff-line { display: block; white-space: pre-wrap; word-break: break-word; }
+.diff-line { display: block; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
 .diff-line.add { color: var(--ok); }
 .diff-line.del { color: var(--err); }
 .diff-line.cmd { color: var(--warn); }
@@ -4783,13 +5092,20 @@ body.project-dragging * {
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 12px;
-  padding: 8px 0;
+  gap: 6px 12px;
+  padding: 6px 0;
   background: transparent;
   border-radius: 0;
   color: var(--text);
   font-size: var(--font-sm);
   line-height: 1.45;
+}
+
+.settings-pane kbd {
+  background: transparent;
+  border-radius: 0;
+  padding: 0;
+  color: var(--info);
 }
 
 kbd {
@@ -4810,9 +5126,8 @@ kbd {
     flex-wrap: wrap;
     align-items: flex-start;
   }
-  .provider-row {
+  .provider-state {
     gap: 8px;
-    padding: 10px 0;
   }
   .provider-actions {
     gap: 0;
@@ -4882,7 +5197,7 @@ kbd {
   .side-btn {
     width: auto;
     white-space: nowrap;
-    padding: 6px 9px;
+    padding: 6px 8px;
   }
   .side-key {
     display: none;
@@ -4897,6 +5212,24 @@ kbd {
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+/* Konfirmasi sesi singkat di context menu: tumbuh lembut dari atas. */
+@keyframes ctx-confirm-soft {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #app-context-menu .inline-confirm {
+    animation: none;
   }
 }
 
@@ -4948,6 +5281,17 @@ kbd {
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+@keyframes toast-rise {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 4px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
   }
 }
 
@@ -5071,7 +5415,8 @@ kbd {
    yang berjalan bersamaan terasa seperti kedip (audit motion B3). */
 .is-booting .welcome-empty,
 .is-booting .sb-group.sb-group-settle,
-.is-booting #tb-new-session:not(.hidden) {
+.is-booting #tb-new-session:not(.hidden),
+.is-booting #tb-settings:not(.hidden) {
   animation: none;
 }
 
@@ -5105,6 +5450,65 @@ kbd {
   }
 }
 
+/* Kartu notifikasi in-app: minimal, teks saja — header "minicode" + status,
+   tanpa ikon dan tanpa keterangan tambahan yang membuat ramai. */
+.notice-cards {
+  position: fixed;
+  top: 46px;
+  right: 12px;
+  z-index: 75;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: min(280px, calc(100vw - 24px));
+  pointer-events: none;
+}
+
+.notice-cards:empty {
+  display: none;
+}
+
+.notice-card {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: max-content;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--text-strong);
+  font-family: var(--sans);
+  text-align: left;
+  cursor: pointer;
+  animation: soft-pop var(--dur-fast) var(--ease-morph);
+}
+
+.notice-card-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: var(--font-xs);
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.notice-card-body {
+  color: var(--text-strong);
+  font-size: var(--font-xs);
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.notice-card:hover .notice-card-head {
+  color: var(--text-strong);
+}
+
 /* Toast/peringatan saat modal (mis. Pengaturan) terbuka: lapisan fixed di atas
    backdrop modal (z 50/60) agar peringatan dari aksi di Pengaturan tidak
    tertutup. Di luar modal, notice tetap memakai #running-banner di atas composer. */
@@ -5125,6 +5529,14 @@ kbd {
   font-size: var(--font-xs);
   line-height: 1.4;
   pointer-events: none;
+  animation: toast-rise var(--dur-fast) var(--ease-morph);
+}
+
+/* Saat modal ber-header (Settings/history) terbuka, toast ditempel di dalam
+   modal dekat tepi bawahnya agar tidak jauh di dasar jendela. */
+.toast-layer.is-modal-anchored {
+  bottom: var(--toast-bottom, 24px);
+  max-width: min(560px, var(--toast-max-w, calc(100vw - 32px)));
 }
 
 .toast-layer .bi-icon {
@@ -5186,6 +5598,12 @@ kbd {
   }
   .bi-icon.spin {
     animation: none;
+  }
+  /* Tombol scroll: kilau chevron dimatikan, ikon memakai warna tombol apa adanya. */
+  .scroll-bottom-btn .bi-icon::before {
+    animation: none;
+    background: none;
+    -webkit-text-fill-color: currentColor;
   }
   /* Penanda selesai: kilau dimatikan, tetap putih polos. */
   .sb-sess-mark--done .bi-icon {

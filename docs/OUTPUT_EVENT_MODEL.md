@@ -16,6 +16,24 @@ lifecycle yang sama, dan TUI/linear membaca proyeksi canonical. Yang tersisa di 
 bus hanyalah streaming konten dan telemetri internal (mis. `minicode:retry`,
 `minicode:child-report`) yang bukan public machine envelope.
 
+### Pemetaan nama ke implementasi
+
+Taksonomi di bawah adalah model kanonik. Nama wire yang benar-benar ada di
+`DomainEvent` (`src/presentation/events.ts`) dapat berbeda; pemetaan yang berlaku:
+
+- Envelope mesin aktual: `MachineEnvelope` (`src/presentation/projection.ts`)
+  dengan `source: "derived"`, `visibility: ["machine"]`, tanpa `stepId`/`parentId`.
+- `user.message.received` -> `user.message`.
+- `user.approval.requested`/`settled` -> `approval.requested`/`approval.settled`.
+- `task.started/completed/failed/cancelled` -> `turn.started/completed/failed/cancelled`;
+  `task.progress` -> `task.status`.
+- `plan.*` -> hanya `plan.updated` yang ada.
+- `assistant.message.delta/completed/truncated` -> `model.delta`/`model.completed`
+  (`truncated` berupa boolean); `assistant.reasoning.delta/completed` ->
+  `reasoning.delta`/`reasoning.completed`.
+- `session.started`/`session.ended`, `error.raised`, `recovery.*`, dan `retry.attempted`
+  belum ada di `DomainEvent`; retry hanya hidup di bus internal `minicode:retry`.
+
 ## 1. Tujuan
 
 Model ini mendefinisikan fakta semantic yang boleh melewati runtime → policy →

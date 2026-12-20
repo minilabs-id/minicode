@@ -36,7 +36,7 @@ Detail teknis ada di [Policy & Sandbox](policy-sandbox.md).
 
 ## Rule of thumb
 
-1. **Sesi baru mulai di `DISCUSS`+`ASK`** untuk investigasi dan perencanaan read-only tanpa menyentuh file atau git; pilih `BUILD` secara eksplisit saat ingin implementasi. `AUTO` hanya dipilih lewat `--auto`, `/mode auto`, atau `Shift+Tab`. `ASK` mengatur persetujuan dan tidak mengubah ceiling WorkMode.
+1. **Sesi baru mulai di `DISCUSS`+`ASK`** untuk investigasi dan perencanaan read-only tanpa menyentuh file atau git; pilih `BUILD` secara eksplisit saat ingin implementasi. `AUTO` dipilih lewat `--auto`, `/mode auto`, atau `Shift+Tab` (profil legacy `--allow-all`/`-y` dan `/unrestric on` juga memetakan ke `AUTO`). `ASK` mengatur persetujuan dan tidak mengubah ceiling WorkMode.
 2. **ASK untuk wilayah asing** — repo orang, perintah di luar workspace yang belum Anda pahami. Jawab `always` hanya untuk aksi/path/args spesifik yang sudah Anda nilai. Aksi normal di dalam workspace tidak ditanya.
 3. **AUTO bukan "tanpa batas"** — hard-deny tetap menolak rahasia, hook, state kritis, `code_run` tanpa sandbox, dan pola bash-guard yang melindungi rahasia/akses sistem. Kapabilitas tidak terotorisasi (MCP tak-terkonfigurasi, tool tak dikenal) di-deny dengan alasan. `ask_user` adalah kanal pertanyaan operator, tersedia di ASK/AUTO bila operator interaktif terhubung (maks 5 per turn); headless ditolak dan diarahkan ke `submit_result.blocked_on_user`.
 4. **Tool gated berjalan tanpa prompt di ASK maupun AUTO** selama terotorisasi: `git_commit`, `git_push`, `git_restore`, `git_checkout`, `lsp_rename`, `lsp_code_action`, `delegate_task`, dan MCP terdaftar. Di ASK, `delegate_task` tidak dipaksa `explore`; anak mengikuti WorkMode induk.

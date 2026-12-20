@@ -1613,7 +1613,12 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
         })
         this.#queueAck(msg.sid, msg.seq)
         const evType = (msg.event as { type?: unknown } | null)?.type
-        if (evType === "turn.completed" || evType === "turn.failed" || evType === "turn.cancelled") {
+        if (
+          evType === "turn.completed" ||
+          evType === "turn.failed" ||
+          evType === "turn.cancelled" ||
+          evType === "turn.continued"
+        ) {
           this.#flushAck()
         }
         break

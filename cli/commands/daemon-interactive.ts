@@ -383,6 +383,7 @@ export function buildHostedSessionFeed(session: CliSession, cwd: string | undefi
           event.type === "turn.completed" ||
           event.type === "turn.failed" ||
           event.type === "turn.cancelled" ||
+          event.type === "turn.continued" ||
           event.type === "context.compacted"
         ) {
           emitCumulativeMetrics({

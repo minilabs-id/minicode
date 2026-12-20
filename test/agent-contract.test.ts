@@ -571,12 +571,15 @@ describe("audit #12: git behavior", () => {
 
 describe("audit #12: bash behavior", () => {
   test("bash cat diizinkan di auto: seleksi milik model, hasil benar (§13)", async () => {
+    // cmd.exe tidak punya `cat`; `type` menguji properti yang sama (perintah baca
+    // sederhana diizinkan di auto) tanpa bergantung pada shell POSIX di Windows.
+    const readCmd = process.platform === "win32" ? "type a.txt" : "cat a.txt"
     const r = await runScenario("bashcat", {
       tools: [bashTool, readFileTool],
       mode: "auto",
       setup: (d) => writeFile(join(d, "a.txt"), "hi\n"),
       script: [
-        { events: [toolCall("bash", { cmd: "cat a.txt" }), finish("tool_calls")] },
+        { events: [toolCall("bash", { cmd: readCmd }), finish("tool_calls")] },
         { events: [text("hi via bash"), finish("stop")] },
       ],
     })

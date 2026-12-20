@@ -33,8 +33,7 @@ bun bench/swebench.ts --docker --api-key-env K --base-url U --model M
   diasumsikan sudah ditangani image/dokumen per repo bila gagal.
 - Runner non-pytest (django `tests/runtests.py`) didukung via `runner`;
   sympy memakai pytest default dengan confidence low.
-- Image BELUM pernah di-build (tanpa daemon) — manifest adalah data
-  terverifikasi (tanggal + classifiers), Dockerfile belum tervalidasi.
+- Lima image sudah pernah di-build pada validasi 2026-09-15 (lihat bawah); sisanya belum tervalidasi. Manifest adalah data terverifikasi (tanggal + classifiers).
 
 ## Hasil validasi 2026-09-15 (daemon Windows, 5 image terbangun)
 

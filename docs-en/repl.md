@@ -68,7 +68,7 @@ Did-you-mean: the typo `/sessoons` yields `Did you mean /sessions?` (distance <=
 | `Left` / `Right` | Move the cursor (in a select/confirm form: change the option/value) |
 | `ctrl+a` / `ctrl+e` | Start / end of line. **Since v0.37:** `ctrl+a` maps to the `selectAll` key — with an empty composer and a closed dropdown it selects **every logical transcript row**; with a draft or an open menu it stays `Home` (compatible). `ctrl+e` remains end of line |
 | `delete` / `backspace` | Delete a character (in a filter: trim the query; in `/model` browse: Del = delete a model with confirmation) |
-| `ctrl+r` | Search prompt history (prefix) |
+| `ctrl+r` | Search prompt history (substring, press again to cycle matches; `Esc` restores the original draft) |
 | `ctrl+j` / `ctrl+enter` | New line (multiline; Enter still submits) |
 | `ctrl+w` | Delete one word before the cursor |
 | `ctrl+u` | Clear the line (in a filter: clear the query) |
@@ -78,7 +78,7 @@ Did-you-mean: the typo `/sessoons` yields `Did you mean /sessions?` (distance <=
 | `shift+home` / `shift+end` | Extend selection to line start/end |
 | `ctrl+o` | Removed in v0.34 (used to open the sidebar Live detail modal); unbound |
 | `esc` | Close a dropdown/picker or clear the active selection; two-stage in a form (press 1 clears the field, press 2 cancels); while busy = cancel the turn (a second Esc within 1.5 s after a stalled abort quits); with a draft, a second Esc within 1 s saves it to history and clears the composer (restorable with Ctrl+Z); on an empty prompt it is a no-op |
-| `ctrl+c` | Copy the selection (TUI), **including while a drag is still active** — the drag is finalised into a selection first (not a no-op/abort, since v0.37); with no selection it is a no-op. Abort a turn with `Esc` (double `Esc` within 1.5 s, or `Ctrl+D` on an empty line, when the abort stalls) |
+| `ctrl+c` | Copy the selection (TUI), **including while a drag is still active** — the drag is finalised into a selection first (since v0.37). With no selection: while busy, abort the turn; when idle with a draft, clear the draft; when the draft is empty, show the exit hint (`/exit` / `Ctrl+D`) |
 | `paste` (multiline) | Bracketed paste is on since v0.37: `?2004h` on entry, `?2004l` on exit — in the TUI, `askLine`/`askSecret`, and the output window. The sequences are written **outside the frame** (I1: one `write` per frame still holds). A CR inside a paste is read as a draft newline, **not a submit** — no stacked submissions |
 | `ctrl+d` | Quit on an empty line; while busy on an empty line = abort the turn then quit |
 | `/update` (handoff, v0.41) | Terminal handoff for auto-update in the TUI: release the alt-screen → update via bun (`bun update -g minicode-ai --latest`) → restart with `MINICODE_AUTO_UPDATE_DONE=1` → exit. If latest/opted out/failed, the terminal is re-acquired and the result is shown. Non-TTY/one-shot/ACP: "not available", no updater spawn. A failed install reports the step and redacted reason (ANSI/token/credential URLs stripped, <=300 chars), not a generic message |
@@ -105,9 +105,10 @@ Tool lines, the `✦` agent aggregate, `finding.detected` events, and the
 chat also carries narration and a category recap (e.g.
 `3 command · 2 read · 5 subagent`) plus the final answer. Reasoning is hidden by
 default (`MINICODE_SHOW_THINKING=1` shows the `+ thinking` marker; full detail is
-in the journal). `MINICODE_ACTIVITY_PANEL` is legacy/deprecated (D3) and no
-longer changes the display; `MINICODE_MINIMIZE_ACTIVITY` still folds per-turn
-tool activity. Wheel scrolls the chat; `PgUp`/`PgDn` and `Home`/`End` act on the
+in the journal). The activity panel and tool fold are ON by default in the
+TUI; `MINICODE_ACTIVITY_PANEL=0` disables the activity panel and
+`MINICODE_MINIMIZE_ACTIVITY=0` shows per-tool detail instead of the folded
+summary. Wheel scrolls the chat; `PgUp`/`PgDn` and `Home`/`End` act on the
 chat only. The pane shortcuts (`Alt+PgUp/PgDn`, `Ctrl+PgUp/PgDn`, per-pane wheel,
 `Ctrl+O`) are unbound.
 

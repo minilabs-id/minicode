@@ -69,12 +69,12 @@ Goal: from zero to a verified first prompt without reading the whole manual.
 minicode
 ```
 
-If no provider is configured yet, the setup wizard appears. Fill it in order: pick a gateway -> paste the API key (masked) -> auto-detect models. The wizard uses a picker (arrows + filter) rather than numbered `readline` — out-of-range input no longer silently selects `[0]`.
+If no provider is configured yet, the setup wizard appears. Fill it in order: provider Base URL -> paste the API key (masked) -> models are detected automatically. The wizard uses a picker (arrows + filter) rather than numbered `readline` — out-of-range input no longer silently selects `[0]`.
 
 ## 2. First prompt (2 minutes)
 
 ```bash
-minicode --work-mode BUILD "create a hello world http server in server.ts" --verbose
+minicode --work-mode BUILD --verbose "create a hello world http server in server.ts"
 ```
 
 What happens: the model receives a system prompt containing `# Environment` (cwd + platform) plus a condensed repo-map, then a ReAct loop `Thought -> Action -> Observation` until a final answer or a limit (`--max-steps` default 200 — 600 is only the sub-agent hard cap — and `--timeout` default 1 hour).
@@ -88,6 +88,8 @@ minicode --interactive
 # /status  -> session token usage + cumulative cost
 # /exit    -> quit (closing block: model, mode, tool category breakdown, agent count, and token in/out; disable with MINICODE_SESSION_SUMMARY=0 — double Esc during an abort also works)
 ```
+
+Since v0.34 the interactive TUI has **no right sidebar**. The chat is the middle column: when `cols ≥ 120` **and** `rows ≥ 20`, it stays 120 columns at 120, narrows gradually to 100 columns (50%) at 200, then `floor(cols/2)`, with left/right padding and the footer/composer centred too; below that threshold the chat uses the full width. Popups/modals stay centred on the full terminal width. The chat carries narration, category recap (e.g. `3 command · 2 read · 5 subagent`), tool rows, the `✦` aggregate, findings, the `+ thinking` marker, and the final answer. Scrolling uses the wheel/`PgUp/PgDn` for the chat; `Home/End` jump to the top/tail. Old pane shortcuts (`Alt+PgUp/PgDn`, `Ctrl+PgUp/PgDn`, `Ctrl+O`) are removed. `/view expand` stays removed; `MINICODE_ACTIVITY_PANEL` (ON by default in the TUI) gates the activity panel and can be disabled with `=0`, `MINICODE_SHOW_THINKING` controls `+ thinking` in the chat, and `MINICODE_MINIMIZE_ACTIVITY` controls the fold (ON by default in the TUI; `=0` shows per-tool detail).
 
 ## 3. Automatic verify (2 minutes)
 
@@ -103,7 +105,7 @@ Before the agent runs, the baseline is tested first. If the baseline is already 
 minicode --ask "deploy script"          # ASK (default): normal actions run directly; elevated actions ask approval
 minicode --sandbox docker "task"        # bash in an ephemeral container
 minicode --budget 0.50 "large task"     # warn at 80%; over the cap -> new prompts refused + running turn discarded
-minicode exec "prompt" --json           # headless CI: JSONL stream + summary
+minicode exec --json "prompt"           # headless CI: JSONL stream + summary
 minicode "/review src/a.ts"             # skill slash-command
 ```
 
@@ -163,9 +165,9 @@ Uninstall = `bun remove -g minicode-ai` (or delete the clone + `bun unlink` if y
 
 ## Data locations
 
-- Global config `~/.minicode/config.json` + local `.minicode/config.json` (merged, local wins, atomic write + chmod 600).
+- Global config `~/.minicode/config.json` + local `.minicode/config.json` (local is read only with `--allow-local-config` or `MINICODE_ALLOW_LOCAL_CONFIG=1`; merged, local wins, atomic write + chmod 600).
 - API keys in the OS keystore or global config — **not** in local `config.json`, because local config is often committed.
-- Sessions `.minicode/sessions.db` (WAL), vector memory `vector.db`, repo-map `.minicode/repomap.json`, traces `.minicode/traces.jsonl`, checkpoints `.minicode/checkpoints/`, trash `.minicode/.trash/`.
+- Sessions `.minicode/sessions.db` (WAL; falls back to `~/.minicode/` when the local `.minicode/` does not exist), vector memory `vector.db`, repo-map `.minicode/repomap.json`, traces `.minicode/traces.jsonl`, checkpoints `.minicode/checkpoints/`, trash `.minicode/.trash/`.
 - Override the DB home with `MINICODE_HOME` (useful for keeping tests hermetic on POSIX).
 
 ## Next

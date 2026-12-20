@@ -459,6 +459,8 @@ export type MinicodeDesktopRPC = {
       windowState: { maximized: boolean }
       /** Minta renderer membuka sesi yang menunggu jawaban (klik tray). */
       attentionOpen: { sid: string }
+      /** Preferensi notifikasi berubah dari menu tray/main process. */
+      uiPrefsChanged: DesktopUiPrefsDto
       streamReset: { sid: string; phase: "replay" | "live" }
       domainEvent: { sid: string; seq: number; provenance: string; event: unknown }
       /** Pengiriman batch event replay agar sesi panjang tidak membanjiri bridge WebView2 satu per satu. */

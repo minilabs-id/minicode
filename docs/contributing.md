@@ -47,7 +47,7 @@ Gerbang lambat/stokastik (docker sandbox) tinggal di `slow.yml` — kegagalannya
 
 ### Budget ukuran paket (6.200 KiB)
 
-`bun run gate:pack` mengukur ukuran tarball (`npm pack --dry-run`, KiB) dan menolak bila **melebihi 6.200 KiB (6,05 MiB)**. Angka tunggalnya ada di `scripts/pack-budget.ts` — satu sumber untuk gate dan tes, jadi keduanya tak bisa menyimpang. Batas ini **alarm regresi** (menangkap `node_modules`/`test` ikut terbawa), bukan target ukuran yang perlu dikejar.
+`bun run gate:pack` mengukur ukuran tarball (`npm pack --dry-run`, KiB) dan menolak bila ukurannya **mencapai atau melebihi 6.200 KiB (6,05 MiB)** — batasnya ketat (`<`). Angka tunggalnya ada di `scripts/pack-budget.ts` — satu sumber untuk gate dan tes, jadi keduanya tak bisa menyimpang. Batas ini **alarm regresi** (menangkap `node_modules`/`test` ikut terbawa), bukan target ukuran yang perlu dikejar.
 
 Batas **6.200 KiB** di `scripts/pack-budget.ts` berfungsi sebagai alarm regresi. Jalankan `bun run gate:pack` untuk melihat ukuran aktual dan jumlah berkas paket terkini. Jangan menaikkan anggaran tanpa bukti baru dan persetujuan pemilik; ukur dulu berkas non-runtime yang dapat dipangkas.
 

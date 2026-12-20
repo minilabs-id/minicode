@@ -21,21 +21,21 @@ Every way to run MiniCode: interactive, one-shot, pipe, and CI automation — pl
 | `minicode pricing status\|sync\|show <model>\|clear` | Estimated cost table |
 | `minicode skills list` | List installed skills |
 | `minicode sessions list` | Session history |
-| `minicode sessions rename <id> <name>` | Rename a session (the name the sidebar and the model see) |
+| `minicode sessions rename <id> <name>` | Rename a session (the name shown in the session list/picker and sent to the model) |
 | `minicode memory status [--json]` | Vector RAG statistics (rows, size, hit-rate) |
 | `minicode memory reconcile [--json] [--cwd PATH]` | Reconcile `vector.db` with `.minicode/MEMORY.md` (adopt vector-only entries, add file-only rows, clean superseded rows; the root/`CLAUDE.md` `MEMORY.md` hierarchy is untouched) |
 | `minicode doctor [--json]` | Local diagnosis |
 | `minicode mcp serve` | Expose MiniCode as an MCP server |
 | `minicode openwork [inventory\|context\|export\|merge]` | Read, assemble context for, export, or deduplicate work across sessions; no action runs a task |
 
-Subcommands are routed in `cli/router.ts` (`stats`, `sessions`, `mcp`, `config`, `skills`, `providers`/`models`/`sync`, `auth`, `pricing`, `exec`, `daemon`, `memory`, `doctor`, `acp`, `openwork`).
+Subcommands are routed in `cli/router.ts` (`stats`, `sessions`, `mcp`, `config`, `skills`, `providers`/`models`/`sync`, `pricing`, `exec`, `daemon`, `memory`, `doctor`, `acp`, `openwork`).
 
 ## Flags
 
 | Flag | Description |
 |---|---|
 | `--verbose` | Show reasoning & usage |
-| `--verify` | Auto-verify + self-heal (detect: typecheck -> test -> tsconfig) |
+| `--verify` | Auto-verify + self-heal (detect: typecheck -> lint -> test; tsconfig only when no scripts exist) |
 | `--sandbox docker` | Bash in an ephemeral container (`--network none`) |
 | `--sandbox none` | Disable the automatic sandbox (deliberate opt-out) |
 | `--sandbox os` | Force OS-native (bwrap/seatbelt). Already automatic when available |
@@ -50,7 +50,7 @@ Subcommands are routed in `cli/router.ts` (`stats`, `sessions`, `mcp`, `config`,
 | `--model <name>` | Override the model (`providerId::model` forces a provider) |
 | `--provider <id>` | Force an agnostic provider id |
 | `--resume <id>` | Continue stored history; after compaction, older parts may be a summary + tail. Stored permission is normalised to ASK/AUTO on resume (legacy `readonly`/`plan`/`allowlist` → `ASK`, `allow-all`/`unrestricted` → `AUTO`) |
-| `--timeout <ms>` | Hard deadline per prompt (default 3600000 = 1 hour; `0` = Infinity; the `exec` path stays at 15 minutes). An idle session does not consume the next prompt's deadline. |
+| `--timeout <ms>` | Inactivity watchdog per prompt (default 3600000 = 1 hour; `0` = Infinity; the `exec` path stays at 15 minutes). A hard wall-clock cap is available via `--wall-timeout`. An idle session does not consume the next prompt's deadline. |
 | `--cwd <path>` | Workspace root for file tools and the jail |
 | `--allow-local-config` | Trust `.minicode/config.json` + the local allowlist (default: ignored) |
 | `--max-steps <n>` | Tool step limit (default 200; 600 is the sub-agent hard-cap, not the global default) |
@@ -61,9 +61,9 @@ Subcommands are routed in `cli/router.ts` (`stats`, `sessions`, `mcp`, `config`,
 | `--runtime <mode>` | `off` (default) \| `constructed` \| `owned`. Execution architecture: `off` = current behaviour, unchanged; `constructed` = runtime + durable journal built, turns still run the old path; `owned` = every turn is admitted through the runtime (kernel + durable journal) and a rejected admission runs nothing. Unknown value = `off` |
 
 Without the flag, MiniCode uses `providers[].contextWindows` from configuration.
-If the model/gateway has no such metadata, MiniCode uses a 32,000-token fallback
-(unknown model) or a conservative 128K default for router aliases
-(`auto`/`best`/...), then warns at session start. Use the model's real limit in
+If the model/gateway has no such metadata, MiniCode uses a 131,072-token fallback
+(128K) for both unknown models and router aliases (`auto`/`best`/...), then warns
+at session start. Use the model's real limit in
 config or via the flag; too small a limit triggers early compaction, while too
 large a limit risks provider rejection. The limit changes automatically when
 `/model` switches models. MiniCode also caps streamed output by the space left
@@ -108,12 +108,15 @@ The full table is in [Environment Variables](environment.md); the most used:
 | `MINICODE_AUTO_MEMORY=0` | Disable auto-saving summaries/snippets |
 | `MINICODE_TELEMETRY=0` | Disable `traces.jsonl` |
 | `MINICODE_HOME` | Override the home used for local/global DBs |
-| `TAVILY_API_KEY` | Tavily web_search (falls back to keyless Firecrawl/Mwmbl/Marginalia when empty) |
+| `TAVILY_API_KEY` | Tavily web_search (when empty: keyless chain Mwmbl → Bing RSS → Marginalia → Wikipedia; keyless Firecrawl is opt-in via `MINICODE_ALLOW_FIRECRAWL_KEYLESS=1`) |
 | `MINICODE_ALLOW_DDG=1` | Enable the DDG HTML fallback (off by default; DDG is blocked in Indonesia) |
 | `NO_COLOR` | Disable colour (wins over TTY) |
 | `MINICODE_COLOR=0` | Force monochrome (same as `NO_COLOR`); otherwise colour is on by default in a TTY |
 | `MINICODE_ASCII=1` | ASCII glyphs for consoles without UTF-8 |
 | `MINICODE_STATUSLINE=rich` | Spinner also shows session tokens + cost |
+| `MINICODE_MINIMIZE_ACTIVITY=0` | Show per-tool activity detail (instead of the folded summary); the fold toggle still applies in the chat |
+| `MINICODE_SHOW_THINKING=1` | Show the `+ thinking` marker in the chat (hidden by default) |
+| `MINICODE_ACTIVITY_PANEL` | Activity panel/fold: ON by default in the TUI, `=0` disables it. The right sidebar was removed in v0.34, but the variable still gates the activity fold |
 | `MINICODE_STARTUP_PROGRESS=0` | Disable the startup progress line (on by default); a single `start N%` line overwritten with `\r` |
 | `MINICODE_SESSION_SUMMARY=0` | Disable the closing session block (on by default), written to scrollback after the alternate screen is closed |
 | `NO_UPDATE_CHECK=1` | Skip the update check at startup |

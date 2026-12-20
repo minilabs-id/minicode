@@ -370,6 +370,80 @@ export function formatFriendlyError(
     }
   }
 
+  // 9b. Alasan stop loop otonom (host melaporkan alasannya apa adanya; jangan jatuh ke saran "kirim pesan lanjutan").
+  if (/no progress(?: for \d+ consecutive segments)?|consecutive segments/i.test(lower)) {
+    return {
+      summary:
+        lang === "en"
+          ? "Task stopped: no visible progress across consecutive segments."
+          : "Tugas dihentikan: tidak ada kemajuan yang terlihat di beberapa segmen berturut-turut.",
+    }
+  }
+  if (/step (?:limit )?ceiling/i.test(lower)) {
+    return {
+      summary:
+        lang === "en"
+          ? "Task stopped: step ceiling reached (step limit maxed)."
+          : "Tugas dihentikan: batas puncak langkah tercapai.",
+    }
+  }
+  if (/context rollover failed/i.test(lower)) {
+    return {
+      summary:
+        lang === "en"
+          ? "Task stopped: context rollover failed."
+          : "Tugas dihentikan: rollover konteks gagal.",
+    }
+  }
+  if (/above rollover target/i.test(lower)) {
+    return {
+      summary:
+        lang === "en"
+          ? "Task stopped: context is still too large after rollover."
+          : "Tugas dihentikan: konteks masih terlalu besar setelah rollover.",
+    }
+  }
+  if (/step budget reached/i.test(lower)) {
+    return {
+      summary:
+        lang === "en"
+          ? "Task stopped: step budget reached."
+          : "Tugas dihentikan: batas langkah tugas tercapai.",
+    }
+  }
+  if (/token budget reached/i.test(lower)) {
+    return {
+      summary:
+        lang === "en"
+          ? "Task stopped: token budget reached."
+          : "Tugas dihentikan: batas token tugas tercapai.",
+    }
+  }
+  if (/hourly cost budget reached/i.test(lower)) {
+    return {
+      summary:
+        lang === "en"
+          ? "Task stopped: hourly cost limit reached."
+          : "Tugas dihentikan: batas biaya per jam tercapai.",
+    }
+  }
+  if (/wall-clock budget reached/i.test(lower)) {
+    return {
+      summary:
+        lang === "en"
+          ? "Task stopped: wall-clock limit reached."
+          : "Tugas dihentikan: batas waktu berjalan tercapai.",
+    }
+  }
+  if (/cost budget reached/i.test(lower)) {
+    return {
+      summary:
+        lang === "en"
+          ? "Task stopped: cost budget reached."
+          : "Tugas dihentikan: batas biaya tugas tercapai.",
+    }
+  }
+
   // 10. Context window / filter konten / max steps / budget
   if (/context[\s_]?length|context window|maximum context|too many tokens|prompt is too long|input is too long/i.test(lower)) {
     return {
@@ -388,11 +462,16 @@ export function formatFriendlyError(
     }
   }
   if (/max[\s_]?steps|exceeded \d+ steps/i.test(lower)) {
+    const limit = /(?:exceeded|max[\s_]?steps[^\d]{0,16})\s*(\d+)/i.exec(lower)?.[1]
     return {
       summary:
         lang === "en"
-          ? "Step limit reached. Send a follow-up message to continue."
-          : "Batas langkah kerja tercapai. Kirim pesan lanjutan untuk meneruskan.",
+          ? limit
+            ? `Step limit reached (${limit} steps). Send a follow-up message to continue.`
+            : "Step limit reached. Send a follow-up message to continue."
+          : limit
+            ? `Batas langkah kerja tercapai (${limit} langkah). Kirim pesan lanjutan untuk meneruskan.`
+            : "Batas langkah kerja tercapai. Kirim pesan lanjutan untuk meneruskan.",
     }
   }
   if (lower.includes("budget")) {

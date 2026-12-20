@@ -17,7 +17,7 @@ punya owner sendiri; yang disatukan di sini hanya *hubungannya*.
 | Konsep | Ukuran | Owner | Sumber kebenaran | Dipakai |
 |---|---|---|---|---|
 | Logical context | token ESTIMASI (densitas: kode/JSON ~2.4 cpt, CJK ~1, fallback usage anchor + tokenizer exact on-demand) | Kernel loop + `Session.contextTokens` | `estimateSessionContext` (`vendor tokens.ts`) — messages+system+tools | pressure evaluation, footer, `/status` |
-| Serialized context | chars wire (JSON/base64 +overhead) | Adapter provider | `buildRequest` per adapter | dikirim, tidak diukur tersendiri |
+| Serialized context | chars wire (JSON/base64 +overhead) | Kernel loop | `buildRequest` di `vendor/minicore/src/core/loop.ts` (adapter provider menerima `StreamRequest`) | dikirim, tidak diukur tersendiri |
 | Provider usage | token yang dilaporkan provider | `createUsageCollector` | event `provider:extension{kind:"usage"}` — **boleh hilang** | akumulasi turn/session, cost |
 | Economic usage | USD estimated dari harga tabel | `costFor`/`findPrice` | harga × usage; `undefined` = unknown | `--budget`, `/status` |
 
@@ -40,17 +40,18 @@ Relationship eksplisit:
 Anggaran sub-agent (v0.52+): `scope` `file`/`dir`/`subtree`/`repo` → budget
 24/40/64/100 langkah; `plan` ×1.5 lalu di-clamp ke [24,600]. Bila anak mentok, eskalasi
 bertahap `[24,40,64,100,150,250,400,600]`. Menyetel `maxSteps` secara eksplisit **mematikan**
-eskalasi ini; tanpa `scope`, fallback kontrak lama 5/15 tetap berlaku. Pool default 5
+eskalasi ini; tanpa `scope`, scope disimpulkan dari prompt (`inferScope`, budget minimum 24). Pool default 5
 (`MINICODE_SUB_AGENT_POOL_SIZE` 1..16), `MINICODE_SUB_AGENT_TIMEOUT_MS` 3600000, dan
-maksimal 2–3 sub-agent per turn. Anggaran ini adalah kontrol termination yang berbeda
+maksimal 2–5 sub-agent per turn. Anggaran ini adalah kontrol termination yang berbeda
 dari maxSteps/budget turn di atas.
 
 ## 3. Compaction Contract (Phase 6 — seam kernel)
 
 **Dua semantics terpisah, tidak lagi satu flag:**
 
-- `compactedForBudget` — kompaksi budget-pressure (`shouldCompact(pressure)`).
-  Set saat dicoba (anti berulang tiap step O(n)). Kritis setelahnya →
+- Kompaksi budget-pressure (`shouldCompact(pressure)`) dilacak lewat counter kernel
+  `budgetCompactions`/`noProgressCompactions`, bukan flag terpisah. Dihitung saat dicoba
+  (anti berulang tiap step O(n)). Kritis setelahnya →
   `AgentError("budget_exceeded")` (bukan retry provider sia-sia).
 - `compactedForRecovery` — kompaksi recovery (`force_compact_and_retry` /
   `onLength`). Set SETELAH compact (anti loop abadi: jalur ini tidak dihitung
@@ -63,8 +64,8 @@ diselaraskan 0.9.27 saat seam dihilirkan; sebelumnya `budget:<…>`):
   yang bisa dibuang dari messages — operator harus tahu bedanya dari fixed
   overhead: system+tool schema, yang tidak pernah terkompaksi).
 - `recovery` — kompaksi dari recovery (`context_length_exceeded` / `length`).
-- `fixpoint` — kompaksi berhenti karena state sudah stabil (tak ada pengurangan lagi);
-  jangan memutar ulang kompaksi.
+- `fixpoint` (reason pada `AgentError`, bukan reason event) — kompaksi berhenti karena
+  state sudah stabil (tak ada pengurangan lagi); jangan memutar ulang kompaksi.
 - `impossible` — kondisi tak memungkinkan secara struktural (mis. system/schema saja
   melebihi anggaran); fail-closed, bukan retry provider.
 - `llm-failed` — kompaksi LLM gagal/timeout, fallback mekanis yang dipakai.

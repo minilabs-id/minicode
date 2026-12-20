@@ -54,7 +54,13 @@ const TOOL_TERMINAL = new Set<ToolStatus>([
   "cancelled",
   "interrupted",
 ])
-const TURN_TERMINAL = new Set<TurnStatus>(["completed", "failed", "cancelled", "interrupted"])
+const TURN_TERMINAL = new Set<TurnStatus>([
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+  "continued",
+])
 const MUTATION_TOOLS = new Set([
   "bash",
   "edit",
@@ -946,6 +952,32 @@ export function reduce(
         state.system.push(entry)
         addOrder(state, "system", id, seq)
         refreshTurnSummary(state, event.sessionId, event.turnId)
+        return state
+      }
+      case "turn.continued": {
+        const turn = ensureTurn(state, event.sessionId, event.turnId, seq, event.ts)
+        if (isTurnTerminal(turn.status)) {
+          diag.duplicateTurn++
+          return state
+        }
+        turn.tsEnd = event.ts
+        turn.status = "continued"
+        forceCloseTurn(state, event.sessionId, event.turnId, seq, event.ts)
+        refreshTurnSummary(state, event.sessionId, event.turnId)
+        const id = `${event.sessionId}:${event.turnId}:system:${seq}`
+        const entry: SystemEntry = {
+          kind: "system",
+          id,
+          seq,
+          sessionId: event.sessionId,
+          turnId: event.turnId,
+          systemKind: "notice",
+          text: `segment ${event.segmentIndex} continued (${event.stepsUsed}/${event.stepLimit} steps)`,
+          reason: "continuation",
+          severity: "info",
+        }
+        state.system.push(entry)
+        addOrder(state, "system", id, seq)
         return state
       }
       case "turn.completed":

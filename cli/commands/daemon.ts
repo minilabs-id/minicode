@@ -25,7 +25,10 @@ import { createStoreFeed } from "../../src/daemon/feed.ts"
 import type { DaemonHost } from "../../src/daemon/host.ts"
 import { DAEMON_SCOPES, type DaemonScope } from "../../src/daemon/protocol.ts"
 import { sanitizeLabel } from "../../src/daemon/sanitize.ts"
-import { STEP_LIMIT_CEILING, STEP_LIMIT_CONTINUE_PROMPT } from "../../src/policy/step-escalation.ts"
+import {
+  planStepLimitContinuation,
+  STEP_LIMIT_CONTINUE_PROMPT,
+} from "../../src/policy/step-escalation.ts"
 import { VerifyWorkModeConflictError } from "../../src/policy/work-mode.ts"
 import {
   type RuntimeProductionMode,
@@ -908,37 +911,36 @@ export async function startDaemonHostedRuntime(opts: {
       let turnErr: unknown = null
       try {
         if (!autonomousPrompt) {
-          // Tugas panjang (termasuk sesi Desktop): saat turn mentok langkah,
-          // sesi menaikkan batas satu tangga; kita lanjut otomatis alih-alih
-          // menggantung menunggu user mengetik "lanjut". Berhenti saat tidak
-          // ada kenaikan nyata (batas error <= batas sebelumnya) atau plafon
-          // tercapai, lalu error diteruskan apa adanya.
-          const isStepLimit = (e: unknown): boolean =>
-            (e as { kind?: string } | undefined)?.kind === "max_steps_exceeded" ||
-            /max.?steps/i.test(String((e as { message?: string } | undefined)?.message ?? ""))
+          // Tugas panjang (termasuk sesi Desktop): saat segmen mentok langkah,
+          // sesi menaikkan batas satu tangga dan menutup segmen sebagai
+          // `continued` (bukan gagal); lanjut otomatis sampai plafon tangga.
           let promptForTurn = runPrompt
-          let prevLimit = 0
+          let segment = 1
+          let continuedFrom: number | null = null
           for (;;) {
             if (ctl.signal.aborted) return
-            let err: unknown = null
-            try {
-              await session.runPromptWithVerify(promptForTurn, ctl.signal)
-            } catch (e) {
-              err = e
+            const result = await session.runPromptWithVerify(promptForTurn, ctl.signal, {
+              kind: segment === 1 ? "user" : "continuation",
+              ...(continuedFrom !== null ? { continuedFrom } : {}),
+              onStepLimit: ({ error }) => {
+                const plan = planStepLimitContinuation(error, session.effectiveMaxSteps())
+                if (!plan) return { action: "stop", error }
+                return {
+                  action: "continue",
+                  info: { ...plan, segmentIndex: segment + 1 },
+                }
+              },
+            })
+            if (result?.outcome === "continued") {
+              continuedFrom = result.ordinal
+              segment += 1
+              promptForTurn = STEP_LIMIT_CONTINUE_PROMPT
+              // Segmen continued sudah dipersist setup; reset akumulator turn
+              // agar segmen berikut mencatat usage delta sendiri, bukan kumulatif.
+              session.usage.reset()
+              continue
             }
-            if (ctl.signal.aborted) {
-              if (err !== null) throw err
-              return
-            }
-            if (err === null) return
-            if (!isStepLimit(err)) throw err
-            const details = (err as { details?: { maxSteps?: unknown } } | null)?.details
-            const limit = typeof details?.maxSteps === "number" ? details.maxSteps : null
-            if (limit === null || limit <= prevLimit || limit >= STEP_LIMIT_CEILING) {
-              throw err
-            }
-            prevLimit = limit
-            promptForTurn = STEP_LIMIT_CONTINUE_PROMPT
+            return
           }
         }
         const { createAutonomousLoopController } = await import(

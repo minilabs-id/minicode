@@ -29,7 +29,10 @@ import {
   type AutonomousLoopController,
   createAutonomousLoopController,
 } from "../src/policy/autonomous-loop.ts"
-import { STEP_LIMIT_CEILING, STEP_LIMIT_CONTINUE_PROMPT } from "../src/policy/step-escalation.ts"
+import {
+  planStepLimitContinuation,
+  STEP_LIMIT_CONTINUE_PROMPT,
+} from "../src/policy/step-escalation.ts"
 import { budgetStatus } from "../src/policy/usage.ts"
 import {
   describeActivity,
@@ -1075,7 +1078,16 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
   // v7.41 (audit F1): `needsEcho` menandai baris user yang gema transkripnya
   // DITUNDA sampai benar-benar dikonsumsi runTurn. Baris yang dibuang saat
   // abort tak pernah digema → tak ada prompt hantu di transkrip.
-  const queuedPrompts: { text: string; echoText?: string; needsEcho: boolean }[] = []
+  type TuiInternalRunMeta = {
+    kind?: "user" | "continuation" | "autonomous"
+    continuedFrom?: number | null
+    segment?: number
+  }
+  const queuedPrompts: ({
+    text: string
+    echoText?: string
+    needsEcho: boolean
+  } & TuiInternalRunMeta)[] = []
   // Antrean adalah buffer sementara, bukan mailbox tanpa batas. Tanpa cap,
   // user (atau loop otonom) bisa menahan memori & menumpuk turn berjam-jam.
   const MAX_QUEUED_PROMPTS = 32
@@ -1769,7 +1781,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
   /**
    * Satu turn tuntas (prompt → persist). Antrean dikuras oleh `runTurn`.
    */
-  async function runTurnOnce(prompt: string): Promise<void> {
+  async function runTurnOnce(prompt: string, runMeta?: TuiInternalRunMeta): Promise<void> {
     const spent = usage.getSession(modelRef.current)
     const preStatus = budgetStatus(budget, spent.cost, budgetStrict ?? false, spent.totalTokens)
 
@@ -1832,8 +1844,41 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
           transcript.pushInfo(expanded.notes.map((n) => c.muted(`  [@mention] ${n}`)))
       }
       let turnError: unknown = null
+      let continuedOutcome: {
+        outcome: "continued"
+        ordinal: number | null
+        turnId: number
+        nextStepLimit: number
+      } | null = null
+      const segment = runMeta?.segment ?? 1
       try {
-        await runPromptWithVerify(finalPrompt, ctrl.signal)
+        const promptResult = await runPromptWithVerify(finalPrompt, ctrl.signal, {
+          kind: runMeta?.kind ?? "user",
+          ...(runMeta?.continuedFrom != null ? { continuedFrom: runMeta.continuedFrom } : {}),
+          ...(!ctx.autonomous && !ctx.daemonBridge
+            ? {
+                onStepLimit: ({ error }: { error: unknown }) => {
+                  const plan = planStepLimitContinuation(error, ctx.effectiveMaxSteps())
+                  if (!plan) return { action: "stop" as const, error }
+                  return {
+                    action: "continue" as const,
+                    info: { ...plan, segmentIndex: segment + 1 },
+                  }
+                },
+              }
+            : {}),
+        })
+        if (promptResult?.outcome === "continued") {
+          continuedOutcome = promptResult
+          lastMaxStepsEscalated = null
+          queuedPrompts.push({
+            text: STEP_LIMIT_CONTINUE_PROMPT,
+            needsEcho: false,
+            kind: "continuation",
+            continuedFrom: promptResult.ordinal,
+            segment: segment + 1,
+          })
+        }
         // v7.30: kwitansi abort/antrean/budget = status UI, bukan giliran bicara.
         if (ctrl.signal.aborted) app.showToast(t("tui.stopped"))
       } catch (error) {
@@ -1857,33 +1902,17 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
               : esc
                 ? String(esc.observedSteps)
                 : "?"
-          const canAutoContinue =
-            esc !== null &&
-            esc.toSteps > lastAutoContinueToSteps &&
-            esc.toSteps <= STEP_LIMIT_CEILING &&
-            !ctrl.signal.aborted &&
-            !(ctx.autonomous && activeAutonomousLoop !== null)
-          if (canAutoContinue) {
-            lastAutoContinueToSteps = esc.toSteps
-            transcript.pushInfo([
-              c.yellow(
-                t("tui.maxStepsAutoContinue", {
-                  steps: stepsText,
-                  to: String(esc.toSteps),
-                }),
-              ),
-            ])
-            queuedPrompts.push({ text: STEP_LIMIT_CONTINUE_PROMPT, needsEcho: false })
-          } else {
-            transcript.pushInfo([
-              c.yellow(
-                t(esc ? "tui.maxStepsPausedEscalated" : "tui.maxStepsPaused", {
-                  steps: stepsText,
-                  to: String(esc?.toSteps ?? ""),
-                }),
-              ),
-            ])
-          }
+          // Auto-continue non-autonomous ditangani host lewat onStepLimit sebelum
+          // turn ditutup; error yang sampai di sini berarti plafon tercapai /
+          // kegagalan nyata, jadi tampilkan status berhenti yang jujur.
+          transcript.pushInfo([
+            c.yellow(
+              t(esc ? "tui.maxStepsPausedEscalated" : "tui.maxStepsPaused", {
+                steps: stepsText,
+                to: String(esc?.toSteps ?? ""),
+              }),
+            ),
+          ])
           childRecap.clear()
           if (ctx.autonomous && activeAutonomousLoop !== null && !ctrl.signal.aborted) {
             const liveWm = workModeControl?.getWorkMode() ?? ctx.workMode ?? "DISCUSS"
@@ -1904,7 +1933,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
                 activeAutonomousLoop.rootPrompt,
                 "Previous turn reached max steps; continue cleanly from preserved state.",
               )
-              queuedPrompts.push({ text: nextText, needsEcho: false })
+              queuedPrompts.push({ text: nextText, needsEcho: false, kind: "autonomous" })
               app.showToast(`Autonomous epoch ${gate.nextEpoch}...`)
             } else {
               const reasonMsg =
@@ -1955,7 +1984,7 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
 
       const u = usage.get(modelRef.current)
       try {
-        if (turnError === null) {
+        if (turnError === null && continuedOutcome === null) {
           await persistCurrent(u)
           // P2.2: histori yang tak durable = error transkrip eksplisit (bukan diam).
           // Detail teknis (epoch/bootId/catatan) tetap di jurnal & log; layar hanya
@@ -2057,11 +2086,13 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
    * `quit` diteruskan ke App lewat nilai balik (mis. bila kelak command yang
    * ditunda mengembalikan `{ quit: true }`).
    */
-  async function runTurn(prompt: string): Promise<{ quit?: boolean } | undefined> {
+  async function runTurn(
+    prompt: string,
+    initialMeta?: TuiInternalRunMeta,
+  ): Promise<{ quit?: boolean } | undefined> {
     const isOuterTurn = !turnLoopActive
     if (isOuterTurn) {
       turnLoopActive = true
-      lastAutoContinueToSteps = 0
       if (ctx.autonomous && activeAutonomousLoop === null) {
         const wm = workModeControl?.getWorkMode() ?? ctx.workMode ?? "DISCUSS"
         activeAutonomousLoop = {
@@ -2078,9 +2109,10 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     }
     try {
       let next: string | undefined = prompt
+      let nextMeta: TuiInternalRunMeta | undefined = initialMeta
       while (next !== undefined) {
         try {
-          await runTurnOnce(next)
+          await runTurnOnce(next, nextMeta)
         } catch (err) {
           // Kegagalan non-abort memutus rantai turn: jangan biarkan antrean
           // pesan/command tertinggal diam-diam sampai turn jauh berikutnya.
@@ -2096,6 +2128,9 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
         // karenanya tak pernah tampil sebagai prompt hantu di transkrip.
         if (item?.needsEcho) transcript.pushUser(item.echoText ?? item.text, app.getChatWidth())
         next = item?.text
+        nextMeta = item
+          ? { kind: item.kind, continuedFrom: item.continuedFrom, segment: item.segment }
+          : undefined
       }
       // Hanya siklus terluar yang menguras command; pemanggilan runTurn bersarang
       // (skill / auto-resume) membiarkan antrean utuh untuk diproses di sini.
@@ -2946,10 +2981,6 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
     toSteps: number
     observedSteps: number
   } | null = null
-  // Batas target eskalasi terakhir yang sudah dipakai untuk auto-continue.
-  // Monoton per tugas: mencegah loop bila event eskalasi yang sama terulang
-  // (mis. sesi plafon atau fixture yang selalu melaporkan 200→400).
-  let lastAutoContinueToSteps = 0
   const unsubscribeExtensionLogs = session.events.on(
     "provider:extension",
     (e: { kind?: unknown; data?: unknown }) => {
@@ -3108,7 +3139,11 @@ export async function runTui(ctx: CliSession, progress?: StartupProgress): Promi
                   transcript.pushUser(nextPrompt.echoText ?? nextPrompt.text, app.getChatWidth())
                 }
                 app.repaint()
-                void runTurn(nextPrompt.text)
+                void runTurn(nextPrompt.text, {
+                  kind: nextPrompt.kind,
+                  continuedFrom: nextPrompt.continuedFrom,
+                  segment: nextPrompt.segment,
+                })
                   .then((turnRes) => {
                     if (turnRes?.quit) app.requestQuit()
                   })

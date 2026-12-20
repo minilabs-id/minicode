@@ -9,7 +9,7 @@ Kategori: `fact|decision|preference|snippet|summary` + `tags`. Default `fact`; b
 
 Scope baca: `cwd` (default) | `global` | `all` (gabung, tanpa silent shadowing). Atur via `MINICODE_MEMORY_SCOPE`. Nilai tak dikenal memberi peringatan sekali lalu jatuh ke `cwd`.
 
-Retensi hierarkis per kategori: `fact`/`decision`/`preference` 180 hari, `summary` 90 hari, `snippet` 14 hari; maks 5000 baris, prune + `VACUUM` periodik tiap tulis. `access_count` per row.
+Retensi hierarkis per kategori: `fact`/`decision`/`preference` 180 hari, `summary` 90 hari, `snippet` 14 hari; maks 5000 baris; prune setiap tulis, `VACUUM` periodik saat jumlah baris kelipatan 1000. `access_count` per row.
 
 ```bash
 minicode memory status [--json]   # rows, bytes DB/WAL/SHM, sebaran model/dim, hit-rate RAG

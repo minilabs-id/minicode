@@ -43,6 +43,16 @@ function mapPresentationEvent(event: DomainEvent): UiPresentationEvent | null {
         turnId: event.turnId,
         reason: event.reason,
       }
+    case "turn.continued":
+      return {
+        type: event.type,
+        seq: event.eventSeq,
+        turnId: event.turnId,
+        stepLimit: event.stepLimit,
+        stepsUsed: event.stepsUsed,
+        segmentIndex: event.segmentIndex,
+        nextStepLimit: event.nextStepLimit,
+      }
     case "model.delta":
       return {
         type: event.type,

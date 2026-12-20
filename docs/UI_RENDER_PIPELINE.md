@@ -15,8 +15,8 @@ Konvensi: `file:line` menunjuk simbol yang dimaksud. Aturan repo tetap berlaku:
 ## 1. Jalur pipeline (9 tahap)
 
 Tahap A — provider stream mentah: `src/providers/router.ts` (fallback +
-`provider:text` + `provider:extension`), `src/providers/guards.ts:32`
-(timeout + text-cap + stream-guard tunggal), adapter `anthropic.ts`,
+`provider:text` + `provider:extension`), `src/providers/guards.ts:20`
+(`withStreamGuards`: timeout + text-cap + stream-guard tunggal), adapter `anthropic.ts`,
 `responses.ts`, `effort.ts`. Dirakit di `src/app/provider-layer.ts`.
 
 Tahap B — kernel emit ke `session.events`: `vendor/minicore/src/core/loop.ts`
@@ -43,9 +43,9 @@ activity/turn, running pin, envelope machine) yang di-inject ke renderer sebagai
 
 Tahap D — logger utama `src/ui/assistant/simple.ts` (`attachSimpleLogger`):
 append-only
-scrollback, tanpa alternate screen. `provider:text` → `sanitizeAnsi` PER CHUNK
-→ `streamBuffer` → `flushBuf` (line-buffered) → `flushLine` (fence-state +
-`decorateMarkdown` + `formatWrapped`) → `stdout`. Jawaban bisa diringkas
+scrollback, tanpa alternate screen. `provider:text` → sanitizer streaming
+(`createStreamSanitizer`, SGR/OSC utuh antar-chunk) → buffer baris → `flushLine`
+(fence-state + `decorateMarkdown` + `formatWrapped`) → `stdout`. Jawaban bisa diringkas
 (cap 1MB + marker); sejak v0.33 collapsed buffer dan `/view expand` dihapus — ringkasan
 hanya melaporkan ukuran, bukan buffer yang dibuka lagi.
 
@@ -98,8 +98,8 @@ Modul v0.34: `src/ui/render/chat-column.ts` menghitung geometri kolom tengah —
 `chatCols` tetap 120 di 120 kolom, menyempit ke 100 (50%) di 200, lalu `floor(cols/2)`;
 padding kiri/kanan, footer/composer ter-centre; di bawah ambang chat penuh lebar. `agent-progress.ts`
 memformat agregat `✦` sub-agent di chat. Modul sidebar lama (`sidebar.ts`,
-`sidebar-layout.ts`, `sidebar-model.ts`, `activity-format.ts`) tidak lagi dipakai
-untuk panel samping. Semua tetap dilukis dalam satu frame `paint()` (I1).
+`sidebar-layout.ts`, `sidebar-model.ts`, `activity-format.ts`) sudah dihapus dari
+`src/` sejak v0.34. Semua tetap dilukis dalam satu frame `paint()` (I1).
 
 Modul v0.36–v0.37: `chat-column.ts` mengekspor `composerWidth()`/`chatWidth()`
 sebagai satu sumber geometri — dipakai painter composer (`src/ui/tui/app.ts`)
@@ -215,7 +215,7 @@ selama busy (byte Ctrl+C diterima keduanya) — aman fail-closed
 ## 4. Temuan audit 2026-09-18 (eksperimen di /tmp, repo tak diubah)
 
 F1 HIGH — SGR terbelah antar-chunk merusak output model. `sanitizeAnsi`
-diterapkan PER CHUNK (`simple.ts:287`): `["\x1b[", "32mHello"]` tampil
+diterapkan PER CHUNK (`simple.ts:287` saat audit): `["\x1b[", "32mHello"]` tampil
 literal `32mHello`. Bukti: harness E3 `out="32mHellom\n"`. Kelas sama untuk
 OSC tak-terminasi (menelan sisa chunk). Perbaikan terkecil: tahan ekor
 escape tak-lengkap di buffer dan sambung ke chunk berikut sebelum sanitasi.
@@ -244,7 +244,7 @@ geometri lebar tak dilacak footer karena erase baris-absolut tak sound
 pasca-reflow (terbukti model + ConPTY: reflow milik konsumen).
 Dijaga `test/ansi-fragmentation.test.ts`
 (termasuk properti semua-titik-belah ≡ whole-string),
-`test/non-tty-output.test.ts`, `test/thinking-truncation.test.ts`,
+`test/non-tty-output.test.ts`, `test/thinking-area.test.ts`,
 `test/tui-format.test.ts` (stdout/stderr + ledger tool), `test/footer-render.test.ts`
 (footer),
 `test/input-resize.test.ts` (gagal di kode lama: CUP ke anchor basi).

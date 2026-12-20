@@ -169,6 +169,13 @@ let lastEscAt = 0
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let activeStatusNotice: DesktopStatusNotice | null = null
 let statusNoticeSeq = 0
+/** State overlay modal terakhir: dipakai memulihkan #running-banner saat modal tutup. */
+let lastToastOverlayOpen = false
+
+/** Kartu notifikasi in-app minimal (header "minicode"). */
+type NoticeCardKind = "completed" | "failed" | "ask" | "approval"
+const noticeCardEls = new Map<string, { el: HTMLElement; timer: ReturnType<typeof setTimeout> }>()
+const NOTICE_CARD_LIMIT = 3
 let outageTickTimer: ReturnType<typeof setInterval> | null = null
 let runtimeTtlTimer: ReturnType<typeof setInterval> | null = null
 let attentionPushTimer: ReturnType<typeof setTimeout> | null = null
@@ -207,7 +214,6 @@ let cachedMeta: DesktopWorkspaceMetaDto | null = null
 let cachedSessions: DesktopSessionListDto | null = null
 let cachedRecentWorkspaces: DesktopRecentWorkspaceDto[] = []
 let cachedHiddenProjects: string[] = []
-let daemonActionPending = false
 let projectPickerOpen = false
 let expectedSwitchSid: string | null = null
 let switchingSessionDepth = 0
@@ -230,6 +236,10 @@ let modelSearchOpen = false
 let providerFormOpen = false
 let editingProviderId: string | null = null
 let providerSaving = false
+let providerSyncing = false
+let providerFormMorph: "enter" | "leave" | null = null
+let pendingDeleteProviderId: string | null = null
+let providerDeleting = false
 let providerFormError = ""
 let permissionModeBusy = false
 let providerDraft = {
@@ -243,6 +253,8 @@ function resetProviderFormState(): void {
   providerFormOpen = false
   editingProviderId = null
   providerSaving = false
+  pendingDeleteProviderId = null
+  providerDeleting = false
   providerFormError = ""
   providerDraft = { baseUrl: "", apiKey: "" }
   providerDraftBaseline = { baseUrl: "", apiKey: "" }
@@ -311,6 +323,7 @@ const TRANSCRIPT_LOAD_STEP = 14
 let visibleTurnsLimit = TRANSCRIPT_INITIAL_WINDOW
 /** Sesi yang transkripnya terakhir dilukis; dipakai mendeteksi pindah sesi. */
 let transcriptRenderedSid: string | null = null
+let transcriptSwitchAnim: Animation | null = null
 let pinBottomUntilUserScroll = false
 let pinBottomFrameSeq = 0
 let lastProgrammaticScrollAt = 0
@@ -339,6 +352,7 @@ const elSidebarSearch = $<HTMLInputElement>("sb-search")
 const elSidebarToggle = $<HTMLButtonElement>("sb-toggle")
 const elSidebarResizer = $<HTMLElement>("sb-resizer")
 const elTbNewSession = $<HTMLButtonElement>("tb-new-session")
+const elTbSettings = $<HTMLButtonElement>("tb-settings")
 const elTbDrag = $<HTMLElement>("tb-drag")
 const elWinMin = $<HTMLButtonElement>("win-min")
 const elWinMax = $<HTMLButtonElement>("win-max")
@@ -351,6 +365,7 @@ const elOutageBanner = $<HTMLElement>("outage-banner")
 const elFailureBanner = $<HTMLElement>("failure-banner")
 const elWatchBanner = $<HTMLElement>("watch-banner")
 const elRunningBanner = $<HTMLElement>("running-banner")
+const elNoticeCards = $<HTMLElement>("notice-cards")
 const elComposer = $<HTMLTextAreaElement>("composer")
 const elAttachments = $<HTMLElement>("attachments")
 const elFooter = $<HTMLElement>("footer")
@@ -370,6 +385,10 @@ function prefersReducedMotion(): boolean {
     window.matchMedia("(prefers-reduced-motion: reduce)").matches
   )
 }
+
+// Kurva & durasi morph UI: ease-in-out tanpa overshoot, terasa tenang dan native.
+const MOTION_DURATION_MORPH = 200
+const MOTION_EASE_MORPH = "cubic-bezier(0.4, 0, 0.2, 1)"
 
 /**
  * Kelola tampil/sembunyi elemen dengan fade/scale keluar (.closing) tanpa
@@ -448,8 +467,10 @@ async function inlineConfirm(
   wrap.setAttribute("aria-label", opts.question)
   wrap.innerHTML =
     `<span class="inline-confirm-q">${escapeHtml(opts.question)}</span>` +
+    `<span class="inline-confirm-actions">` +
     `<button type="button" class="btn" data-inline-confirm="no">${escapeHtml(cancelLabel)}</button>` +
-    `<button type="button" class="btn ${opts.danger === false ? "primary" : "danger"}" data-inline-confirm="yes">${escapeHtml(opts.confirmLabel)}</button>`
+    `<button type="button" class="btn ${opts.danger === false ? "primary" : "danger"}" data-inline-confirm="yes">${escapeHtml(opts.confirmLabel)}</button>` +
+    `</span>`
   parent.insertBefore(wrap, trigger)
   trigger.remove()
 
@@ -583,6 +604,39 @@ function updateTranscriptLiveAnnouncement(sid: string, event: { type?: string; t
 
 let hasLocalSidebarWidth = false
 let hasLocalSidebarOpen = false
+let hasLocalNotificationsEnabled = false
+let notificationsEnabledPref = true
+let notificationsPausedUntilPref = 0
+
+function notificationsAllowedNow(): boolean {
+  return notificationsEnabledPref && !(notificationsPausedUntilPref > Date.now())
+}
+
+function applyNotificationPrefs(
+  prefs: { notificationsEnabled?: boolean; notificationsPausedUntil?: number },
+  force = false,
+): void {
+  if ((force || !hasLocalNotificationsEnabled) && typeof prefs.notificationsEnabled === "boolean") {
+    notificationsEnabledPref = prefs.notificationsEnabled
+    hasLocalNotificationsEnabled = true
+    if (!notificationsEnabledPref) clearNoticeCards()
+  }
+  if (
+    typeof prefs.notificationsPausedUntil === "number" &&
+    Number.isFinite(prefs.notificationsPausedUntil)
+  ) {
+    notificationsPausedUntilPref = Math.max(0, Math.round(prefs.notificationsPausedUntil))
+  }
+}
+
+function saveNotificationsEnabled(enabled: boolean): void {
+  notificationsEnabledPref = enabled
+  hasLocalNotificationsEnabled = true
+  if (!enabled) clearNoticeCards()
+  try {
+    void rpc.request.saveUiPrefs({ notificationsEnabled: enabled }).catch(() => {})
+  } catch {}
+}
 
 function loadSidebarWidth(): number {
   try {
@@ -773,55 +827,9 @@ function describeDesktopUpdate(isEn: boolean): {
 function syncSettingsAppVersionUi(): void {
   if (activeModal?.kind !== "settings" || activeModal.tab !== "workspace") return
   const versionEl = elModalBackdrop.querySelector<HTMLElement>("#settings-app-version")
-  const metaEl = elModalBackdrop.querySelector<HTMLElement>("#settings-app-version-meta")
   if (versionEl) {
     versionEl.textContent = formatDesktopAppVersion(desktopAppVersion || desktopUpdateStatus.currentVersion)
   }
-  if (metaEl) {
-    const desc = describeDesktopUpdate(state.lang === "en")
-    metaEl.textContent = desc.meta
-    metaEl.dataset.tone = desc.tone
-  }
-  syncUpdateProgressBar()
-}
-
-/**
- * Bar progres update dipatch di tempat (bukan repaint pane): kalau pane dibangun ulang
- * tiap event unduh, animasinya restart dan bar bergetar. Determinate saat updater
- * melaporkan angka; indeterminate hanya untuk fase yang memang tak terukur.
- */
-/**
- * Satu sumber kebenaran tampilan bar progres update: dipakai saat pane dibangun
- * (markup) dan saat status berubah (patch live), supaya tidak ada dua logika yang
- * bisa menyimpang.
- */
-function updateProgressView(): { active: boolean; pct: number | null } {
-  const phase = desktopUpdateStatus.phase
-  const active =
-    desktopUpdateStatus.state === "updating" && (phase === "downloading" || phase === "installing")
-  const raw = desktopUpdateStatus.progress
-  // Hanya fase unduh yang terukur. Fase pasang buram → indeterminate (jujur).
-  const pct =
-    active && phase === "downloading" && typeof raw === "number" && Number.isFinite(raw)
-      ? Math.round(Math.min(1, Math.max(0, raw)) * 100)
-      : null
-  return { active, pct }
-}
-
-function syncUpdateProgressBar(): void {
-  const bar = elModalBackdrop.querySelector<HTMLElement>(".update-progress")
-  if (!bar) return
-  const { active, pct } = updateProgressView()
-  bar.classList.toggle("is-idle", !active)
-  const indeterminate = pct === null
-  bar.classList.toggle("is-indeterminate", indeterminate)
-  const fill = bar.querySelector<HTMLElement>("span")
-  if (fill) {
-    if (indeterminate) fill.style.removeProperty("--update-fill")
-    else fill.style.setProperty("--update-fill", (pct / 100).toFixed(3))
-  }
-  if (indeterminate) bar.removeAttribute("aria-valuenow")
-  else bar.setAttribute("aria-valuenow", String(pct))
 }
 
 const reportedUpdateFailureTxIds = new Set<string>()
@@ -926,6 +934,11 @@ function syncStaticLangUi(): void {
     const sbSettingsLabel = sbSettings.querySelector("span")
     if (sbSettingsLabel) sbSettingsLabel.textContent = isEn ? "Settings" : "Pengaturan"
   }
+  const tbSettings = document.getElementById("tb-settings")
+  if (tbSettings) {
+    tbSettings.title = isEn ? "Settings (Ctrl+,)" : "Pengaturan (Ctrl+,)"
+    tbSettings.setAttribute("aria-label", isEn ? "Settings" : "Pengaturan")
+  }
   const liveHeadLabel = elSidebarLive.querySelector<HTMLElement>(".sb-group-title")
   if (liveHeadLabel) liveHeadLabel.textContent = isEn ? "Live" : "Berjalan"
   footerHtmlCache.clear()
@@ -982,14 +995,12 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
       updateStatus: (status) => {
         applyDesktopUpdateStatus(status)
       },
-      attentionOpen: ({ sid }) => {
-        if (!sid) return
-        const active = state.pendingSid ?? state.live?.sid
-        if (active === sid) {
-          renderRuntimeDialogs()
-          return
+      attentionOpen: ({ sid }) => openAttentionSession(sid),
+      uiPrefsChanged: (prefs) => {
+        applyNotificationPrefs(prefs, true)
+        if (activeModal?.kind === "settings" && activeModal.tab === "workspace") {
+          renderSettingsPane("workspace", true, true)
         }
-        void openSessionFromSidebar(sid)
       },
       daemonStatus: (info) => {
         const wasRunning = state.live?.runState.status === "RUNNING"
@@ -1092,7 +1103,8 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
             ev?.type === "turn.started" ||
             ev?.type === "turn.completed" ||
             ev?.type === "turn.failed" ||
-            ev?.type === "turn.cancelled"
+            ev?.type === "turn.cancelled" ||
+            ev?.type === "turn.continued"
           ) {
             renderSidebarSessionsList()
             renderOutageBanner()
@@ -1184,6 +1196,9 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
       approvalRequested: (a) => {
         addRuntimeApproval(state, a)
         scheduleAttentionPush()
+        if (attentionIsFocused() && !attentionSessionViewed(a.sid)) {
+          pushNoticeCard({ id: `card:approval:${a.approvalId}`, sid: a.sid, kind: "approval" })
+        }
         const activeSid = state.pendingSid ?? state.live?.sid
         if (activeSid && a.sid === activeSid) renderRuntimeDialogs()
         else renderSidebarSessionsList()
@@ -1198,6 +1213,9 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
       askRequested: (a) => {
         addRuntimeAsk(state, a)
         scheduleAttentionPush()
+        if (attentionIsFocused() && !attentionSessionViewed(a.sid)) {
+          pushNoticeCard({ id: `card:ask:${a.askId}`, sid: a.sid, kind: "ask" })
+        }
         const activeSid = state.pendingSid ?? state.live?.sid
         if (activeSid && a.sid === activeSid) renderRuntimeDialogs()
         else renderSidebarSessionsList()
@@ -1282,23 +1300,6 @@ function currentRealWork() {
   })
 }
 
-/**
- * Teks status "Layanan latar" berbasis kerja (keputusan 2026-12): daemon hidup
- * tanpa kerja = "Siap · hemat", bukan "Aktif · terhubung" yang terasabohong
- * saat tidak ada proses.
- */
-function daemonStatusText(work: { total: number }): string {
-  const isEn = state.lang === "en"
-  const d = state.daemon
-  if (!d?.alive) return isEn ? "Stopped" : "Berhenti"
-  const pid = d.pid ? ` · PID ${d.pid}` : ""
-  if (work.total > 0) {
-    return `${isEn ? `${work.total} running ${work.total === 1 ? "process" : "processes"}` : `${work.total} proses berjalan`}${pid}`
-  }
-  if (d.connected) return `${isEn ? "Ready · lightweight" : "Siap · hemat"}${pid}`
-  return `${isEn ? "Running · disconnected" : "Aktif · koneksi terputus"}${pid}`
-}
-
 function isNearBottom(): boolean {
   return elTranscript.scrollHeight - elTranscript.scrollTop - elTranscript.clientHeight < 60
 }
@@ -1339,35 +1340,136 @@ function noticeIconForTone(tone: DesktopStatusNoticeTone): string {
   return biIcon("info-circle")
 }
 
+function noticeCardSpec(kind: NoticeCardKind): { text: string } {
+  if (kind === "failed") return { text: tr("Gagal", "Failed") }
+  if (kind === "ask") return { text: tr("Pertanyaan", "Question") }
+  if (kind === "approval") return { text: tr("Persetujuan", "Approval") }
+  return { text: tr("Selesai", "Done") }
+}
+
+function clearNoticeCards(): void {
+  for (const id of [...noticeCardEls.keys()]) dismissNoticeCard(id)
+}
+
+function dismissNoticeCard(id: string): void {
+  const entry = noticeCardEls.get(id)
+  if (!entry) return
+  clearTimeout(entry.timer)
+  entry.el.remove()
+  noticeCardEls.delete(id)
+}
+
+/** Satu kartu minimal: teks saja — header "minicode" + status. */
+function pushNoticeCard(input: { id: string; sid: string; kind: NoticeCardKind }): void {
+  if (!notificationsAllowedNow() || !elNoticeCards || noticeCardEls.has(input.id)) return
+  if (noticeCardEls.size >= NOTICE_CARD_LIMIT) {
+    const oldest = noticeCardEls.keys().next().value
+    if (oldest) dismissNoticeCard(oldest)
+  }
+  const spec = noticeCardSpec(input.kind)
+  const card = document.createElement("button")
+  card.type = "button"
+  card.className = "notice-card"
+  card.dataset.noticeId = input.id
+  card.dataset.noticeSid = input.sid
+  card.innerHTML =
+    `<span class="notice-card-head">minicode</span>` +
+    `<span class="notice-card-body">${escapeHtml(spec.text)}</span>`
+  elNoticeCards.appendChild(card)
+  const ttl = input.kind === "ask" || input.kind === "approval" ? 7_000 : 5_000
+  const timer = setTimeout(() => dismissNoticeCard(input.id), ttl)
+  noticeCardEls.set(input.id, { el: card, timer })
+}
+
+function openAttentionSession(sid: string): void {
+  if (!sid) return
+  const active = state.pendingSid ?? state.live?.sid
+  if (active === sid) {
+    if (activeModal) {
+      activeModal = null
+      renderModal()
+    }
+    renderRuntimeDialogs()
+    return
+  }
+  if (activeModal) {
+    activeModal = null
+    renderModal()
+  }
+  void openSessionFromSidebar(sid)
+}
+
+elNoticeCards.addEventListener("click", (e) => {
+  const card = (e.target as HTMLElement | null)?.closest<HTMLElement>(".notice-card")
+  if (!card) return
+  const id = card.dataset.noticeId ?? ""
+  const sid = card.dataset.noticeSid ?? ""
+  dismissNoticeCard(id)
+  openAttentionSession(sid)
+})
+
 /** Modal (settings/history atau dialog runtime) sedang menutupi layar. */
 function isModalOverlayOpen(): boolean {
   return activeModal !== null || state.pendingApprovals.length > 0 || state.pendingAsks.length > 0
 }
 
+function clearToastLayerAnchor(layer: HTMLElement): void {
+  layer.classList.remove("is-modal-anchored")
+  layer.style.removeProperty("--toast-bottom")
+  layer.style.removeProperty("--toast-max-w")
+}
+
+/** Tempel toast di dalam modal ber-header (Settings/history), bukan di dasar jendela. */
+function positionToastLayer(layer: HTMLElement): void {
+  const modal =
+    (activeModal ? elModalBackdrop.querySelector<HTMLElement>(".modal") : null) ??
+    (!elRuntimeBackdrop.classList.contains("hidden")
+      ? elRuntimeBackdrop.querySelector<HTMLElement>(".modal")
+      : null)
+  const rect = modal?.getBoundingClientRect()
+  if (!modal || !modal.querySelector(".modal-head") || !rect || rect.width <= 0 || rect.height <= 0) {
+    clearToastLayerAnchor(layer)
+    return
+  }
+  layer.classList.add("is-modal-anchored")
+  layer.style.setProperty(
+    "--toast-bottom",
+    `${Math.max(8, Math.round(window.innerHeight - rect.bottom + 12))}px`,
+  )
+  layer.style.setProperty("--toast-max-w", `${Math.max(220, Math.round(rect.width - 24))}px`)
+}
+
 /**
- * Peringatan di atas modal: selama modal Pengaturan/dialog runtime terbuka,
- * #running-banner tertutup backdrop. Cerminkan notice aktif ke #toast-layer
- * (fixed, z-index di atas backdrop) agar peringatan dari aksi di Pengaturan
- * tetap terlihat. Di luar modal layer disembunyikan dan notice tetap di
- * #running-banner seperti biasa.
+ * Peringatan modal: satu permukaan saja. Selama overlay modal terbuka,
+ * #running-banner disembunyikan (lihat renderRunningBanner) dan notice aktif
+ * dicerminkan ke #toast-layer di atas backdrop, ditempel di dalam modal
+ * ber-header agar tidak jauh di dasar jendela. Di luar modal layer
+ * disembunyikan dan notice kembali ke #running-banner.
  */
 function syncToastLayer(): void {
   const layer = document.getElementById("toast-layer")
   if (!layer) return
+  const overlayOpen = isModalOverlayOpen()
+  const overlayChanged = overlayOpen !== lastToastOverlayOpen
+  lastToastOverlayOpen = overlayOpen
   const notice = activeStatusNotice
-  const show = notice !== null && isModalOverlayOpen()
+  const show = notice !== null && overlayOpen
   layer.classList.toggle("hidden", !show)
   if (!show) {
+    clearToastLayerAnchor(layer)
     if (layer.innerHTML) layer.innerHTML = ""
     layer.removeAttribute("data-tone")
     delete layer.dataset.sig
-    return
+  } else {
+    positionToastLayer(layer)
+    const sig = `${notice!.id}:${notice!.tone}:${notice!.msg}`
+    layer.dataset.tone = notice!.tone
+    if (layer.dataset.sig !== sig) {
+      layer.dataset.sig = sig
+      layer.innerHTML = `${noticeIconForTone(notice!.tone)}<span>${escapeHtml(notice!.msg)}</span>`
+    }
   }
-  const sig = `${notice!.id}:${notice!.tone}:${notice!.msg}`
-  layer.dataset.tone = notice!.tone
-  if (layer.dataset.sig === sig) return
-  layer.dataset.sig = sig
-  layer.innerHTML = `${noticeIconForTone(notice!.tone)}<span>${escapeHtml(notice!.msg)}</span>`
+  if (overlayChanged) renderRunningBanner()
 }
 
 /**
@@ -1693,10 +1795,8 @@ function renderWatchBanner(): void {
         const sid = state.live?.sid
         if (!sid) return
         const confirmed = await inlineConfirm(elStop, {
-          question: isEn
-            ? `Stop CLI (PID ${targetPid}) and take over this session here?`
-            : `Hentikan CLI (PID ${targetPid}) dan ambil alih sesi di sini?`,
-          confirmLabel: isEn ? "Stop & Take Over" : "Hentikan & Ambil Alih",
+          question: isEn ? `Stop CLI (PID ${targetPid})?` : `Hentikan CLI (PID ${targetPid})?`,
+          confirmLabel: isEn ? "Take over" : "Ambil alih",
           danger: true,
         })
         if (!confirmed) return
@@ -1754,6 +1854,15 @@ function renderWatchBanner(): void {
  * kembali ke status running + timer akurat tanpa mereset animasi shimmer tiap detik.
  */
 function renderRunningBanner(): void {
+  if (isModalOverlayOpen()) {
+    if (!elRunningBanner.classList.contains("hidden") || elRunningBanner.dataset.sig) {
+      elRunningBanner.classList.add("hidden")
+      elRunningBanner.classList.remove("running-banner--notice")
+      elRunningBanner.innerHTML = ""
+      delete elRunningBanner.dataset.sig
+    }
+    return
+  }
   const cliWatchingRunning =
     state.readOnlyWatch?.mode === "cli-active" && state.readOnlyWatch.running === true
   const running = (state.live?.runState.status === "RUNNING" || cliWatchingRunning) && !state.retryToast
@@ -1940,12 +2049,6 @@ function renderFooter(): void {
 
   const work = currentRealWork()
   const bgRunningCount = work.backgroundSessions
-  // Label "Layanan latar" di Settings (bila terbuka) ikut hidup mengikuti kerja.
-  const settingsDaemonLabel = document.getElementById("daemon-status-label")
-  if (settingsDaemonLabel && !daemonActionPending) {
-    const nextLabel = daemonStatusText(work)
-    if (settingsDaemonLabel.textContent !== nextLabel) settingsDaemonLabel.textContent = nextLabel
-  }
   const fBg = $("f-bg")
   if (bgRunningCount > 0) {
     fBg.classList.remove("hidden")
@@ -2119,6 +2222,7 @@ function syncSidebarLayout(): void {
     toggleIcon.className = "bi bi-icon bi-layout-sidebar"
   }
   elTbNewSession.classList.toggle("hidden", expanded)
+  elTbSettings.classList.toggle("hidden", expanded)
   if (typeof requestAnimationFrame !== "undefined") {
     requestAnimationFrame(() => layoutResponsiveFooter())
   }
@@ -2140,23 +2244,26 @@ function toggleSidebar(force?: boolean): void {
   syncSidebarLayout()
 }
 
-function findSidebarSessionButton(sid: string): HTMLElement | null {
+function findSidebarSessionButtons(sid: string): HTMLElement[] {
   const selector = `.sb-sess-open[data-sb-sid="${CSS.escape(sid)}"]`
-  return (
-    elSidebarSessions.querySelector<HTMLElement>(selector) ??
-    elSidebarLiveList.querySelector<HTMLElement>(selector)
-  )
+  return [
+    ...elSidebarSessions.querySelectorAll<HTMLElement>(selector),
+    ...elSidebarLiveList.querySelectorAll<HTMLElement>(selector),
+  ]
 }
 
 function syncSidebarSessionLoadProgress(): void {
   if (!sidebarLoadSid) return
-  const btn = findSidebarSessionButton(sidebarLoadSid)
-  const row = btn?.closest<HTMLElement>(".sb-sess-item")
-  if (!row) return
   const clamped = Math.max(0, Math.min(1, sidebarLoadProgress))
-  row.style.setProperty("--sess-load-progress", String(clamped))
-  const bar = btn?.querySelector<HTMLElement>(".sb-sess-loading")
-  if (bar) bar.setAttribute("aria-valuenow", String(Math.round(clamped * 100)))
+  const value = String(Math.round(clamped * 100))
+  const rows = new Set<HTMLElement>()
+  for (const btn of findSidebarSessionButtons(sidebarLoadSid)) {
+    const row = btn.closest<HTMLElement>(".sb-sess-item")
+    if (row) rows.add(row)
+    const bar = btn.querySelector<HTMLElement>(".sb-sess-loading")
+    if (bar) bar.setAttribute("aria-valuenow", value)
+  }
+  for (const row of rows) row.style.setProperty("--sess-load-progress", String(clamped))
 }
 
 function setSidebarLoadingTarget(target: { sid?: string; projectKey?: string } | null): void {
@@ -2169,7 +2276,12 @@ function setSidebarLoadingTarget(target: { sid?: string; projectKey?: string } |
   }
   if (!target) return
   if (target.sid) {
-    findSidebarSessionButton(target.sid)?.closest(".sb-sess-item")?.classList.add("loading")
+    const rows = new Set<HTMLElement>()
+    for (const btn of findSidebarSessionButtons(target.sid)) {
+      const row = btn.closest<HTMLElement>(".sb-sess-item")
+      if (row) rows.add(row)
+    }
+    for (const row of rows) row.classList.add("loading")
     syncSidebarSessionLoadProgress()
   } else if (target.projectKey) {
     for (const grp of elSidebarSessions.querySelectorAll<HTMLElement>(".sb-group[data-project-key]")) {
@@ -2783,6 +2895,7 @@ function scheduleSidebarPendingExpiry(): void {
     sidebarPendingExpiryTimer = null
     lastSidebarSig = ""
     renderSidebarSessionsList()
+    scheduleAttentionPush()
   }, delay)
 }
 
@@ -3066,8 +3179,8 @@ function applyLiveVisibility(visible: boolean): void {
   const dy = before - after
   if (dy !== 0 && !prefersReducedMotion() && typeof elSidebarSessions.animate === "function") {
     elSidebarSessions.animate([{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }], {
-      duration: 180,
-      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+      duration: MOTION_DURATION_MORPH,
+      easing: MOTION_EASE_MORPH,
     })
   }
 }
@@ -3157,18 +3270,25 @@ function renderLiveSidebarSection(items: LiveSidebarItem[]): void {
       const accent = liveAccent(it)
       const accentStyle = accent ? projectAccentStyle(accent) : ""
       const loadingRow = loadingSidebarTarget?.sid === it.sid
-      const rowSig = `${it.title}|${it.cwd}|${it.projectLabel}|${it.isCurrent ? 1 : 0}|${it.cliOwned ? 1 : 0}|${liveAccentSlot(it)}|${isEn ? 1 : 0}|${loadingRow ? 1 : 0}`
+      // Signature konten saja: state aktif/loading di-sync di tempat supaya baris
+      // tidak di-rebuild dan transisi warna + garis progres berjalan mulus.
+      const rowSig = `${it.title}|${it.cwd}|${it.projectLabel}|${it.cliOwned ? 1 : 0}|${liveAccentSlot(it)}|${isEn ? 1 : 0}`
       if (row.dataset.liveSig !== rowSig) {
         row.dataset.liveSig = rowSig
-        row.className = `sb-sess-item sb-live-item running${it.isCurrent ? " active" : ""}${loadingRow ? " loading" : ""}`
         row.innerHTML =
-          `<button type="button" class="sb-sess-open" data-sb-sid="${escapeHtml(it.sid)}" data-sb-cwd="${escapeHtml(it.cwd)}" title="${escapeHtml(it.title)}"${it.isCurrent ? ' aria-current="page"' : ""}>` +
+          `<button type="button" class="sb-sess-open" data-sb-sid="${escapeHtml(it.sid)}" data-sb-cwd="${escapeHtml(it.cwd)}" title="${escapeHtml(it.title)}">` +
           `<span class="sb-sess-title" style="${sheenDelayFor(it.sid)}">${escapeHtml(it.title)}</span>` +
           `<span class="sb-sess-loading" role="progressbar" aria-label="${isEn ? "Loading session" : "Memuat sesi"}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="sb-sess-loading-fill"></span></span>` +
           `${projBadge}${cliBadge}` +
           `</button>`
         if (accentStyle) row.setAttribute("style", accentStyle)
         else row.removeAttribute("style")
+      }
+      row.className = `sb-sess-item sb-live-item running${it.isCurrent ? " active" : ""}${loadingRow ? " loading" : ""}`
+      const openBtn = row.querySelector<HTMLButtonElement>(".sb-sess-open")
+      if (openBtn) {
+        if (it.isCurrent) openBtn.setAttribute("aria-current", "page")
+        else openBtn.removeAttribute("aria-current")
       }
       if (fresh) {
         row.classList.add("is-new")
@@ -3196,8 +3316,8 @@ function renderLiveSidebarSection(items: LiveSidebarItem[]): void {
         const dy = before - row.getBoundingClientRect().top
         if (dy === 0) continue
         row.animate([{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }], {
-          duration: 160,
-          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+          duration: MOTION_DURATION_MORPH,
+          easing: MOTION_EASE_MORPH,
         })
       }
     }
@@ -3237,6 +3357,39 @@ function sessionRowSig(
     projectTag,
     pendingSidebarActionSids.has(s.sid) ? 1 : 0,
     loadingSidebarTarget?.sid === s.sid ? 1 : 0,
+    renaming ? "edit" : "",
+    state.lang,
+  ].join("|")
+}
+
+function sessionRowContentSig(
+  s: SidebarSessionInput,
+  curSid: string,
+  projectTag: string,
+  renaming: boolean,
+): string {
+  const active = s.sid === curSid
+  const liveFallback = state.turns[0]?.userPrompt ?? state.durableTurns[0]?.prompt
+  const title = resolveSidebarSessionTitle({
+    title: s.title,
+    preview: s.preview,
+    ...(active && liveFallback ? { fallbackPrompt: liveFallback } : {}),
+    lang: state.lang,
+  })
+  const approvalCount = state.runtimeApprovalsBySid[s.sid]?.length ?? 0
+  return [
+    s.sid,
+    s.running ? 1 : 0,
+    pendingRuntimeCount(state, s.sid),
+    rowStatusMarker(s.sid) ?? "-",
+    s.ownerSource ?? "",
+    s.pinned ? 1 : 0,
+    s.archived ? 1 : 0,
+    s.cwd ?? "",
+    title,
+    projectTag,
+    pendingSidebarActionSids.has(s.sid) ? 1 : 0,
+    approvalCount > 0 && !active ? 1 : 0,
     renaming ? "edit" : "",
     state.lang,
   ].join("|")
@@ -3554,6 +3707,7 @@ function renderSidebarGroups(
           seenRows.add(rowKey)
           const renaming = renamingSid === s.sid
           const rowSig = sessionRowSig(s, opts.curSid, "", renaming)
+          const contentSig = sessionRowContentSig(s, opts.curSid, "", renaming)
           if (renaming) {
             // Selama mengedit, DOM baris TIDAK disentuh walau signature berubah
             // (polling 3 dtk / run latar sering memicu rebuild): input & fokus
@@ -3564,13 +3718,29 @@ function renderSidebarGroups(
               row.removeAttribute("aria-busy")
               row.innerHTML = sessionRenameInputHtml(s)
               row.dataset.sig = rowSig
+              row.dataset.contentSig = contentSig
             }
-          } else if (row.dataset.sig !== rowSig) {
+          } else if (row.dataset.contentSig !== contentSig) {
             row.className = sessionRowClasses(s, opts.curSid)
             row.dataset.sbPinned = s.pinned ? "1" : "0"
             if (pendingSidebarActionSids.has(s.sid)) row.setAttribute("aria-busy", "true")
             else row.removeAttribute("aria-busy")
             row.innerHTML = sessionRowInnerHtml(s, opts.curSid, opts.isEn, "")
+            row.dataset.sig = rowSig
+            row.dataset.contentSig = contentSig
+          } else {
+            // Hanya state aktif/loading yang berubah: update di tempat supaya
+            // transisi warna & garis progres berjalan tanpa rebuild/kedip.
+            const nextClass = sessionRowClasses(s, opts.curSid)
+            if (row.className !== nextClass) row.className = nextClass
+            row.dataset.sbPinned = s.pinned ? "1" : "0"
+            if (pendingSidebarActionSids.has(s.sid)) row.setAttribute("aria-busy", "true")
+            else row.removeAttribute("aria-busy")
+            const openBtn = row.querySelector<HTMLButtonElement>(".sb-sess-open")
+            if (openBtn) {
+              if (s.sid === opts.curSid) openBtn.setAttribute("aria-current", "page")
+              else openBtn.removeAttribute("aria-current")
+            }
             row.dataset.sig = rowSig
           }
           const ref: ChildNode | null = prev ? prev.nextSibling : bodyEl.firstChild
@@ -3743,6 +3913,7 @@ function applySessionSnapshot(dto: DesktopSessionStateDto, mergePromptHistory = 
   if (dto.appVersion?.trim()) desktopAppVersion = dto.appVersion.trim()
   if (dto.uiPrefs) {
     let sidebarPrefChanged = false
+    applyNotificationPrefs(dto.uiPrefs)
     if (
       !hasLocalSidebarWidth &&
       typeof dto.uiPrefs.sidebarWidth === "number" &&
@@ -4340,6 +4511,13 @@ function buildTurnInnerHtmlParts(turn: DesktopTurnView): string[] {
     footerHtml = ""
   } else {
     const metaParts: string[] = []
+    if (turn.status === "continued" && turn.continued) {
+      metaParts.push(
+        isEn
+          ? `Step limit ${turn.continued.stepLimit} reached — continuing segment ${turn.continued.segmentIndex} automatically`
+          : `Batas langkah ${turn.continued.stepLimit} tercapai — lanjut segmen ${turn.continued.segmentIndex} otomatis`,
+      )
+    }
     if (footerSummary.durationMs !== undefined && footerSummary.durationMs > 0) {
       metaParts.push(formatTurnDuration(footerSummary.durationMs))
     }
@@ -4471,9 +4649,29 @@ function beginTranscriptBottomPin(): void {
   }, 90)
 }
 
+/** Pindah sesi: riwayat baru settles naik tipis (transform-only, tanpa fade/bounce). */
+function animateTranscriptSessionSwitch(): void {
+  if (prefersReducedMotion() || typeof elTranscript.animate !== "function") return
+  transcriptSwitchAnim?.cancel()
+  const anim = elTranscript.animate(
+    [{ transform: "translateY(4px)" }, { transform: "translateY(0)" }],
+    { duration: MOTION_DURATION_MORPH, easing: MOTION_EASE_MORPH },
+  )
+  transcriptSwitchAnim = anim
+  const clear = (): void => {
+    if (transcriptSwitchAnim === anim) transcriptSwitchAnim = null
+  }
+  anim.addEventListener("finish", clear)
+  anim.addEventListener("cancel", clear)
+}
+
 function renderTranscript(scrollToBottom: boolean): void {
   renderRunningBanner()
-  transcriptRenderedSid = state.live?.sid ?? state.pendingSid ?? null
+  const nextRenderedSid = state.live?.sid ?? state.pendingSid ?? null
+  const sessionChanged = Boolean(
+    transcriptRenderedSid && nextRenderedSid && transcriptRenderedSid !== nextRenderedSid,
+  )
+  transcriptRenderedSid = nextRenderedSid
   const prevScroll = elTranscript.scrollTop
   if (state.turns.length === 0) {
     for (const m of elTranscript.querySelectorAll(".transcript-history-more")) m.remove()
@@ -4482,6 +4680,7 @@ function renderTranscript(scrollToBottom: boolean): void {
       elTranscript.innerHTML = buildWelcomeHtml()
     }
     updateScrollBottomBtn()
+    if (sessionChanged) animateTranscriptSessionSwitch()
     notifyTranscriptRenderedForSidebarLoad(transcriptRenderedSid)
     return
   }
@@ -4639,6 +4838,7 @@ function renderTranscript(scrollToBottom: boolean): void {
     elTranscript.scrollTop = prevScroll
     updateScrollBottomBtn()
   }
+  if (sessionChanged) animateTranscriptSessionSwitch()
   notifyTranscriptRenderedForSidebarLoad(transcriptRenderedSid)
 }
 
@@ -5381,7 +5581,7 @@ async function togglePermissionMode(): Promise<void> {
 
 type SettingsTab = "workspace" | "models" | "providers" | "sessions" | "status" | "help"
 
-type SettingsTabGroup = "workspace" | "system" | "help"
+type SettingsTabGroup = "workspace" | "help"
 
 type SettingsTabItem = {
   id: SettingsTab
@@ -5391,17 +5591,15 @@ type SettingsTabItem = {
   group: SettingsTabGroup
 }
 
-// Urutan array = urutan sidebar = nomor Alt+1..6. Tab dikelompokkan supaya
-// konfigurasi workspace, sistem, dan bantuan tidak bercampur.
+// Urutan array = urutan sidebar = nomor Alt+1..4. Tab dikelompokkan supaya
+// konfigurasi workspace dan bantuan tidak bercampur.
 function getSettingsTabs(): SettingsTabItem[] {
   const isEn = state.lang === "en"
   return [
     { id: "workspace", label: isEn ? "General" : "Umum", key: "1", icon: "sliders", group: "workspace" },
     { id: "models", label: isEn ? "Models" : "Model", key: "2", icon: "robot", group: "workspace" },
     { id: "providers", label: isEn ? "Providers" : "Provider", key: "3", icon: "plug", group: "workspace" },
-    { id: "sessions", label: isEn ? "Sessions" : "Sesi", key: "4", icon: "collection", group: "system" },
-    { id: "status", label: isEn ? "Status" : "Status", key: "5", icon: "activity", group: "system" },
-    { id: "help", label: isEn ? "Shortcuts" : "Pintasan", key: "6", icon: "keyboard", group: "help" },
+    { id: "help", label: isEn ? "Shortcuts" : "Pintasan", key: "4", icon: "keyboard", group: "help" },
   ]
 }
 
@@ -5685,6 +5883,11 @@ function attentionActiveSid(): string {
   return state.pendingSid ?? state.live?.sid ?? ""
 }
 
+/** True bila sesi sedang terlihat nyata (fokus + bukan tertutup modal). */
+function attentionSessionViewed(sid: string): boolean {
+  return attentionIsFocused() && !isModalOverlayOpen() && sid === attentionActiveSid()
+}
+
 /**
  * Catat hasil turn bila sesi itu TIDAK sedang dilihat. Sesi yang sedang dibuka
  * + jendela fokus dianggap "sudah dibaca" (tidak perlu penanda maupun toast).
@@ -5698,7 +5901,7 @@ function noteTurnOutcome(
   durationMs: number | null,
 ): void {
   if (!sid || !key) return
-  if (attentionIsFocused() && sid === attentionActiveSid()) {
+  if (attentionSessionViewed(sid)) {
     if (unseenTurnOutcomes.delete(sid)) renderSidebarSessionsList()
     return
   }
@@ -5712,6 +5915,7 @@ function noteTurnOutcome(
     if (Number.isFinite(prevId) && Number.isFinite(nextId) && nextId < prevId) return
   }
   unseenTurnOutcomes.set(sid, { status, key, durationMs, at: Date.now(), notified: false })
+  if (attentionIsFocused()) pushNoticeCard({ id: `card:${sid}:${key}`, sid, kind: status })
   renderSidebarSessionsList()
   scheduleAttentionPush()
 }
@@ -5730,16 +5934,18 @@ function syncHostedRunOutcomes(): void {
     next.set(item.sid, status)
     const prev = hostedRunStatus.get(item.sid)
     if (prev !== "RUNNING" || (status !== "COMPLETED" && status !== "FAILED")) continue
-    if (attentionIsFocused() && item.sid === attentionActiveSid()) continue
+    if (attentionSessionViewed(item.sid)) continue
     const key = `run:${item.runId ?? `${item.sid}:${Date.now()}`}`
     if (unseenTurnOutcomes.get(item.sid)?.key === key) continue
+    const outcomeStatus = status === "FAILED" ? "failed" : "completed"
     unseenTurnOutcomes.set(item.sid, {
-      status: status === "FAILED" ? "failed" : "completed",
+      status: outcomeStatus,
       key,
       durationMs: null,
       at: Date.now(),
       notified: false,
     })
+    if (attentionIsFocused()) pushNoticeCard({ id: `card:${item.sid}:${key}`, sid: item.sid, kind: outcomeStatus })
     changed = true
   }
   hostedRunStatus = next
@@ -5786,7 +5992,7 @@ async function pushAttention(): Promise<void> {
   const activeSid = attentionActiveSid()
   const focused = attentionIsFocused()
   // Sesi yang sedang dilihat = sudah dibaca: penanda & toast-nya dibuang.
-  if (focused && activeSid && unseenTurnOutcomes.delete(activeSid)) {
+  if (activeSid && attentionSessionViewed(activeSid) && unseenTurnOutcomes.delete(activeSid)) {
     renderSidebarSessionsList()
   }
   const titles = attentionTitleBySid()
@@ -5857,7 +6063,7 @@ function closeSettingsModal(): void {
       const cancelBtn = document.getElementById("p-cancel-edit")
       if (cancelBtn instanceof HTMLElement && cancelBtn.isConnected) {
         void inlineConfirm(cancelBtn, {
-          question: tr("Buang perubahan yang belum disimpan?", "Discard unsaved changes?"),
+          question: tr("Buang perubahan?", "Discard changes?"),
           confirmLabel: tr("Buang", "Discard"),
           danger: true,
         }).then((confirmed) => {
@@ -5897,12 +6103,13 @@ async function openSettings(
       return
     }
     if (isProviderDraftDirty(providerDraftBaseline, providerDraft)) {
+      const providerBackBtn = document.getElementById("p-cancel-edit")
       const trigger =
-        (opts?.trigger instanceof HTMLElement && opts.trigger.isConnected ? opts.trigger : null) ??
-        document.getElementById("p-cancel-edit")
+        (providerBackBtn instanceof HTMLElement && providerBackBtn.isConnected ? providerBackBtn : null) ??
+        (opts?.trigger instanceof HTMLElement && opts.trigger.isConnected ? opts.trigger : null)
       if (trigger instanceof HTMLElement && trigger.isConnected) {
         const confirmed = await inlineConfirm(trigger, {
-          question: tr("Buang perubahan yang belum disimpan?", "Discard unsaved changes?"),
+          question: tr("Buang perubahan?", "Discard changes?"),
           confirmLabel: tr("Buang", "Discard"),
           danger: true,
         })
@@ -5924,6 +6131,10 @@ async function openSettings(
   if (tab !== "models" || previousSettingsTab !== "models") {
     modelSearchOpen = false
     modelFilterQuery = ""
+  }
+  if (tab !== "providers" || previousSettingsTab !== "providers") {
+    pendingDeleteProviderId = null
+    providerDeleting = false
   }
   // Cache kosong (buka pertama setelah boot): muat dulu, baru paint sekali.
   // Tanpa ini pane tampil dengan placeholder lalu diganti data = kedip.
@@ -6219,7 +6430,6 @@ function settingsPaneSig(tab: SettingsTab): string {
     state.live?.model ?? "",
     state.live?.toolsCount ?? 0,
     (state.live?.workspaceRoots ?? []).map((r) => r.path).join(","),
-    daemonActionPending ? 1 : 0,
     permissionModeBusy ? 1 : 0,
     state.daemon?.alive ? 1 : 0,
     state.failureBanner?.message ?? "",
@@ -6247,6 +6457,9 @@ function settingsPaneSig(tab: SettingsTab): string {
       providerFormOpen ? 1 : 0,
       editingProviderId ?? "",
       providerSaving ? 1 : 0,
+      providerSyncing ? 1 : 0,
+      pendingDeleteProviderId ?? "",
+      providerDeleting ? 1 : 0,
       providerFormError,
     )
   }
@@ -6260,7 +6473,7 @@ function settingsPaneSig(tab: SettingsTab): string {
 function settingsFocusKey(pane: HTMLElement): string | null {
   const el = document.activeElement
   if (!(el instanceof HTMLElement) || !pane.contains(el)) return null
-  for (const attr of ["data-set-wm", "data-set-pm", "data-set-lang", "data-provider", "data-daemon-action", "id"]) {
+  for (const attr of ["data-set-wm", "data-set-pm", "data-set-lang", "data-set-notify", "data-provider", "data-daemon-action", "id"]) {
     const value = el.getAttribute(attr)
     if (value) return `${attr}=${value}`
   }
@@ -6306,11 +6519,9 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
   lastSettingsPaneTab = tab
 
   if (tab === "workspace") {
-    const cwd = state.live?.cwd ?? state.daemon?.cwd ?? "—"
     const wm = state.live?.workMode ?? "DISCUSS"
     const pm = normalizeDesktopPermissionMode(state.live?.permissionMode ?? "ask")
     const hasSession = Boolean(state.live?.sid)
-    const pmSelectable = pm === "auto" || pm === "ask"
     const updateDesc = describeDesktopUpdate(isEn)
     const updateInstallMode = resolveUpdateInstallMode({
       state: desktopUpdateStatus.state,
@@ -6330,34 +6541,16 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
     // Bar selalu ada di DOM (idle = opacity 0) supaya update yang mulai saat pane
     // sedang terbuka tidak bergantung pada repaint pane; ruangnya tetap dipesan agar
     // tidak ada lompatan tata letak 8px saat fase berubah.
-    const progressView = updateProgressView()
-    const updateProgress =
-      `<div class="update-progress${progressView.active ? "" : " is-idle"}${progressView.pct === null ? " is-indeterminate" : ""}" role="progressbar" aria-valuemin="0" aria-valuemax="100"${progressView.pct === null ? "" : ` aria-valuenow="${progressView.pct}"`} aria-label="${isEn ? "Update progress" : "Progres pembaruan"}"><span${progressView.pct === null ? "" : ` style="--update-fill:${(progressView.pct / 100).toFixed(3)}"`}></span></div>`
     pane.innerHTML = settingsPageShell(
-      settingsPageHead(
-        isEn ? "General" : "Umum",
-        "",
-      ),
+      settingsPageHead(isEn ? "General" : "Umum", ""),
       `<section class="settings-card">` +
-      `<h3 class="pane-section-title">${isEn ? "Workspace" : "Ruang kerja"}</h3>` +
-      `<div class="field-row"><div><strong>${isEn ? "Active repository" : "Repositori aktif"}</strong><div class="f-meta settings-path">${escapeHtml(cwd)}</div>${(state.live?.workspaceRoots?.length ?? 0) > 0 ? `<div class="f-meta settings-path">${isEn ? `Additional roots: ${state.live!.workspaceRoots!.map((r) => escapeHtml(r.path)).join(", ")}` : `Root tambahan: ${state.live!.workspaceRoots!.map((r) => escapeHtml(r.path)).join(", ")}`}</div>` : ""}</div></div>` +
-       `<div class="field-row"><div><strong>${isEn ? "Background service" : "Layanan latar"}</strong><div class="f-meta" id="daemon-status-label">${daemonActionPending ? (isEn ? "Working…" : "Sedang diproses…") : daemonStatusText(currentRealWork())}</div></div>` +
-       `<div class="settings-inline-actions">` +
-       (state.daemon?.alive
-         ? `<button type="button" class="btn" data-daemon-action="restart" ${daemonActionPending ? "disabled" : ""}>${biIcon("arrow-repeat")}<span>${isEn ? "Restart" : "Mulai ulang"}</span></button>`
-         : "") +
-       `<button type="button" class="btn ${state.daemon?.alive ? "danger" : "primary"}" data-daemon-action="${state.daemon?.alive ? "stop" : "start"}" ${daemonActionPending ? "disabled" : ""}>${daemonActionPending ? (isEn ? "Please wait…" : "Sedang diproses…") : state.daemon?.alive ? (isEn ? "Stop" : "Hentikan") : (isEn ? "Start" : "Mulai")}</button>` +
-        `</div></div>` +
-      `</section>` +
-      `<section class="settings-card">` +
-      `<h3 class="pane-section-title">${isEn ? "Active session" : "Sesi aktif"}</h3>` +
-      `<div class="field-row"><div><strong>${isEn ? "Work mode" : "Mode kerja"}</strong><div class="f-meta">${isEn ? "Discuss reads only; Build can edit files and run tools." : "Diskusi hanya membaca; Bangun dapat mengubah berkas dan menjalankan alat."}</div></div>` +
+      `<div class="field-row"><div><strong>${isEn ? "Work mode" : "Mode kerja"}</strong></div>` +
       `<div class="seg-group" role="group" aria-label="${isEn ? "Work mode" : "Mode kerja"}">` +
       `<button type="button" class="seg-btn ${wm === "DISCUSS" ? "active" : ""}" data-set-wm="DISCUSS" aria-pressed="${wm === "DISCUSS"}" ${!hasSession || permissionModeBusy ? "disabled" : ""}>${isEn ? "Discuss" : "Diskusi"}</button>` +
       `<button type="button" class="seg-btn ${wm === "BUILD" ? "active" : ""}" data-set-wm="BUILD" aria-pressed="${wm === "BUILD"}" ${!hasSession || permissionModeBusy ? "disabled" : ""}>${isEn ? "Build" : "Bangun"}</button>` +
       `</div></div>` +
-      `<div class="field-row access-row"><div><strong>${isEn ? "Tool access" : "Akses alat"}</strong><div class="f-meta">${isEn ? "Controls what tools may read, change, or run in this workspace." : "Mengatur alat yang boleh membaca, mengubah, atau menjalankan perintah di workspace ini."}</div>${!pmSelectable ? `<div class="f-meta">${isEn ? "Current: " : "Aktif: "}${escapeHtml(permissionModeLabel(pm))}</div>` : ""}</div>` +
-      `<div class="seg-group" role="group" aria-label="${isEn ? "Tool access mode" : "Mode akses alat"}">` +
+      `<div class="field-row access-row"><div><strong>${isEn ? "Permission mode" : "Mode izin"}</strong></div>` +
+      `<div class="seg-group" role="group" aria-label="${isEn ? "Permission mode" : "Mode izin"}">` +
       `${(["auto", "ask"] as const)
         .map((m) => {
           const label = isEn
@@ -6367,91 +6560,22 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
         })
         .join("")}` +
       `</div></div>` +
-      `</section>` +
-      `<section class="settings-card">` +
-      `<h3 class="pane-section-title">${isEn ? "Application" : "Aplikasi"}</h3>` +
-      `<div class="field-row"><div><strong>${isEn ? "Language" : "Bahasa"}</strong><div class="f-meta">${isEn ? "Interface and assistant response language." : "Bahasa antarmuka dan respons asisten."}</div></div>` +
+      `<div class="field-row"><div><strong>${isEn ? "Language" : "Bahasa"}</strong></div>` +
       `<div class="seg-group" role="group" aria-label="${isEn ? "Interface language" : "Bahasa antarmuka"}">` +
       `<button type="button" class="seg-btn ${state.lang === "id" ? "active" : ""}" data-set-lang="id" aria-pressed="${state.lang === "id"}">Indonesia</button>` +
       `<button type="button" class="seg-btn ${state.lang === "en" ? "active" : ""}" data-set-lang="en" aria-pressed="${state.lang === "en"}">English</button>` +
       `</div></div>` +
-      `<div class="field-row update-row"><div><strong>${isEn ? "App version" : "Versi aplikasi"}</strong><div class="f-meta" id="settings-app-version-meta" data-tone="${updateDesc.tone}">${escapeHtml(updateDesc.meta)}${updateProgress}</div></div>` +
+      `<div class="field-row"><div><strong>${isEn ? "Notifications" : "Notifikasi"}</strong></div>` +
+      `<div class="seg-group" role="group" aria-label="${isEn ? "Notifications" : "Notifikasi"}">` +
+      `<button type="button" class="seg-btn ${notificationsEnabledPref ? "active" : ""}" data-set-notify="1" aria-pressed="${notificationsEnabledPref}">${isEn ? "On" : "Aktif"}</button>` +
+      `<button type="button" class="seg-btn ${!notificationsEnabledPref ? "active" : ""}" data-set-notify="0" aria-pressed="${!notificationsEnabledPref}">${isEn ? "Off" : "Mati"}</button>` +
+      `</div></div>` +
+      `<div class="field-row update-row"><div><strong>${isEn ? "Version" : "Versi"}</strong></div>` +
       `<div class="settings-inline-actions"><span class="settings-version-value" id="settings-app-version">${escapeHtml(formatDesktopAppVersion(desktopAppVersion || desktopUpdateStatus.currentVersion))}</span>` +
-      `${updateInstallActions}${updateDesc.canCheck ? `<button type="button" class="btn" id="settings-check-update" title="${isEn ? "Check for updates now" : "Periksa pembaruan sekarang"}" ${updateCheckInFlight ? "disabled" : ""}>${biIcon("arrow-repeat", updateCheckInFlight ? "spin" : "")}<span>${isEn ? "Check now" : "Periksa"}</span></button>` : ""}</div></div>` +
+      `${updateInstallActions}${updateDesc.canCheck ? `<button type="button" class="btn" id="settings-check-update" title="${isEn ? "Check for updates now" : "Periksa pembaruan sekarang"}" ${updateCheckInFlight ? "disabled aria-busy=\"true\"" : ""}>${biIcon("arrow-repeat", updateCheckInFlight ? "spin" : "")}<span>${updateCheckInFlight ? (isEn ? "Checking…" : "Memeriksa…") : isEn ? "Check now" : "Periksa"}</span></button>` : ""}</div></div>` +
       `</section>`
     )
 
-      for (const daemonButton of pane.querySelectorAll<HTMLButtonElement>("[data-daemon-action]")) {
-        daemonButton.onclick = async () => {
-          if (daemonActionPending) return
-          const action = daemonButton.dataset.daemonAction as "stop" | "restart" | "start"
-          if (action === "stop" || action === "restart") {
-            const confirmed = await inlineConfirm(daemonButton, {
-              question:
-                action === "restart"
-                  ? isEn
-                    ? "Restart the daemon? A running turn is interrupted."
-                    : "Mulai ulang daemon? Turn yang berjalan terputus."
-                  : isEn
-                    ? "Stop the daemon? This Desktop connection drops."
-                    : "Hentikan daemon? Koneksi Desktop ini terputus.",
-              confirmLabel:
-                action === "restart"
-                  ? isEn ? "Restart" : "Mulai ulang"
-                  : isEn ? "Stop" : "Hentikan",
-              danger: true,
-            })
-            if (!confirmed) return
-          }
-
-          daemonActionPending = true
-          renderSettingsPane("workspace", true)
-          try {
-            if (action === "start") {
-              const cwd = state.live?.cwd ?? state.daemon?.cwd
-              if (!cwd || cwd === "—") {
-                throw new Error(tr("Pilih workspace terlebih dahulu", "Select a workspace first"))
-              }
-              const current = await rpc.request.daemonAction({ action: "status" })
-              state.daemon = current.daemon
-              if (current.daemon.alive) {
-                showToast(tr("Daemon sudah aktif", "Daemon is already running"))
-              } else {
-                const result = await rpc.request.openWorkspace({ cwd })
-                state.live = result.live
-                state.daemon = result.daemon
-                showToast(tr("Daemon aktif", "Daemon started"))
-              }
-            } else if (action === "restart") {
-              const result = await rpc.request.daemonAction({ action: "restart" })
-              state.daemon = result.daemon
-              if (result.state) {
-                state.live = result.state.live
-                state.daemon = result.state.daemon
-              }
-              if (!result.ok) toastError(result.error ?? tr("Aksi daemon gagal", "Daemon action failed"))
-              else showToast(tr("Daemon dimulai ulang", "Daemon restarted"))
-            } else {
-              const result = await rpc.request.daemonAction({ action: "stop" })
-              state.daemon = result.daemon
-              if (result.state) {
-                state.live = result.state.live
-                state.daemon = result.state.daemon
-              } else {
-                markDaemonDisconnectedInStore(state, result.daemon)
-              }
-              if (!result.ok) toastError(result.error ?? tr("Aksi daemon gagal", "Daemon action failed"))
-              else showToast(tr("Daemon berhenti", "Daemon stopped"))
-            }
-          } catch (error) {
-            toastError(error, tr("Aksi daemon gagal", "Daemon action failed"))
-          } finally {
-            daemonActionPending = false
-            renderSettingsPane("workspace", true)
-            renderFooter()
-          }
-        }
-      }
       for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-set-wm]")) {
         btn.onclick = async () => {
           if (!state.live?.sid) return
@@ -6511,6 +6635,14 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
         }
       }
     }
+    for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-set-notify]")) {
+      btn.onclick = () => {
+        const next = btn.dataset.setNotify === "1"
+        if (next === notificationsEnabledPref) return
+        saveNotificationsEnabled(next)
+        renderSettingsPane("workspace", true)
+      }
+    }
     // "Periksa sekarang": timer otomatis hanya tiap 6 jam, jadi baris versi
     // harus bisa memicu cek sendiri (audit V4/K-1).
     const checkUpdateBtn = pane.querySelector<HTMLButtonElement>("#settings-check-update")
@@ -6520,7 +6652,35 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
         updateCheckInFlight = true
         renderSettingsPane("workspace", true)
         try {
-          applyDesktopUpdateStatus(await rpc.request.checkUpdate(undefined))
+          const status = await rpc.request.checkUpdate(undefined)
+          applyDesktopUpdateStatus(status)
+          if (status.state === "available") {
+            const next = status.version ? ` v${status.version.replace(/^v/i, "")}` : ""
+            if (status.trustRejected) {
+              showToast(
+                tr("Pembaruan ditolak: pin keamanan tidak cocok", "Update rejected: security pin mismatch"),
+                4_000,
+                "error",
+              )
+            } else {
+              showToast(tr(`Pembaruan${next} tersedia`, `Update${next} available`), 3_000)
+            }
+          } else if (status.state === "none") {
+            showToast(tr("Sudah versi terbaru", "You're on the latest version"), 2_200)
+          } else if (status.state === "error") {
+            if (status.trustRejected) {
+              showToast(
+                tr("Pembaruan ditolak: pin keamanan tidak cocok", "Update rejected: security pin mismatch"),
+                4_500,
+                "error",
+              )
+            } else {
+              toastError(
+                status.lastCheckError || tr("Gagal memeriksa pembaruan", "Failed to check for updates"),
+                tr("Gagal memeriksa pembaruan", "Failed to check for updates"),
+              )
+            }
+          }
         } catch (e) {
           toastError(e, tr("Gagal memeriksa pembaruan", "Failed to check for updates"))
         } finally {
@@ -6535,11 +6695,8 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
     if (installBtn) {
       installBtn.onclick = async () => {
         const confirmed = await inlineConfirm(installBtn, {
-          question: tr(
-            "Pasang pembaruan sekarang? Aplikasi dimulai ulang.",
-            "Install the update now? The app restarts.",
-          ),
-          confirmLabel: tr("Pasang", "Install"),
+          question: tr("Pasang pembaruan sekarang?", "Install update now?"),
+          confirmLabel: tr("Pasang & restart", "Install & restart"),
         })
         if (confirmed) void requestDesktopUpdateInstall()
       }
@@ -6568,28 +6725,66 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       }
     }
   } else if (tab === "models" || tab === "providers") {
+    const providerSurfaceMorph = providerFormMorph
+    if (providerSurfaceMorph) {
+      // Pertahankan penanda selama durasi animasi supaya repaint cepat (mis. setelah
+      // openSettings memuat data) tetap memakai kelas morph yang sama, bukan kedip.
+      window.setTimeout(() => {
+        if (providerFormMorph === providerSurfaceMorph) providerFormMorph = null
+      }, 600)
+    }
     const providers = cachedMeta?.providers ?? []
+    const pendingDeleteEntry = pendingDeleteProviderId
+      ? providers.find((p) => p.id === pendingDeleteProviderId)
+      : undefined
+    if (pendingDeleteProviderId && !pendingDeleteEntry) pendingDeleteProviderId = null
     const isProviderFormVisible = providerFormOpen || Boolean(editingProviderId)
+    const providerRowModelCount = (p: (typeof providers)[number]): number =>
+      Array.isArray(p.models) ? p.models.length : 0
+    const providerRowNormalInfoContent = (
+      p: (typeof providers)[number],
+      provSite: string,
+      modelCountLabel: string,
+    ): string =>
+      `<strong title="${escapeHtml(p.id)}">${escapeHtml(provSite)}</strong>` +
+      `<span class="provider-meta">${escapeHtml(p.baseUrl)} · ${modelCountLabel}</span>`
+    const providerRowNormalActionsContent = (
+      p: (typeof providers)[number],
+      provSite: string,
+      removeLabel: string,
+    ): string =>
+      `<button type="button" class="provider-action" data-edit-prov="${escapeHtml(p.id)}" title="${isEn ? `Edit ${escapeHtml(provSite)}` : `Ubah ${escapeHtml(provSite)}`}" aria-label="${isEn ? `Edit ${escapeHtml(provSite)}` : `Ubah ${escapeHtml(provSite)}`}">${biIcon("pen")}</button>` +
+      `<button type="button" class="provider-action danger" data-rm-prov="${escapeHtml(p.id)}" title="${escapeHtml(removeLabel)}" aria-label="${escapeHtml(removeLabel)}">${biIcon("trash")}</button>`
+    const providerRowConfirmingInfoContent = (provSite: string): string => {
+      const provLabel = provSite
+      const deleteQuestion = isEn ? `Remove ${provLabel}?` : `Hapus ${provLabel}?`
+      return `<strong class="provider-delete-title">${escapeHtml(deleteQuestion)}</strong>`
+    }
+    const providerRowConfirmingActionsContent = (): string =>
+      `<button type="button" class="btn" data-delete-cancel ${providerDeleting ? "disabled" : ""}>${isEn ? "Cancel" : "Batal"}</button>` +
+      `<button type="button" class="btn danger" data-delete-confirm ${providerDeleting ? "disabled aria-busy=\"true\"" : ""}>${biIcon(providerDeleting ? "arrow-repeat spin" : "trash")}<span>${providerDeleting ? (isEn ? "Removing…" : "Menghapus…") : isEn ? "Remove" : "Hapus"}</span></button>`
     const provList = providers
       .map((p) => {
         const provSite = formatProviderDisplayName(p.id, p.baseUrl)
         const removeLabel = isEn ? `Remove ${provSite}` : `Hapus ${provSite}`
-         const keyStatus = p.hasApiKey
-           ? isEn ? "key ready" : "kunci siap"
-           : isEn ? "key missing" : "kunci belum diisi"
-         // Meta jumlah model per provider (0 tetap ditampilkan supaya jujur
-         // saat sinkronisasi belum menemukan model).
-         const modelCount = Array.isArray(p.models) ? p.models.length : 0
-         const modelCountLabel = isEn
-           ? `${modelCount} ${modelCount === 1 ? "model" : "models"}`
-           : `${modelCount} model`
-         return (
-           `<div class="provider-row" data-provider-id="${escapeHtml(p.id)}" data-model-count="${modelCount}"><div class="provider-info"><strong title="${escapeHtml(p.id)}">${escapeHtml(provSite)}</strong>` +
-           `<span class="provider-meta">${escapeHtml(p.baseUrl)} · ${modelCountLabel} · ${keyStatus}</span></div>` +
-          `<div class="provider-actions">` +
-          `<button type="button" class="provider-action" data-edit-prov="${escapeHtml(p.id)}" title="${isEn ? `Edit ${escapeHtml(provSite)}` : `Ubah ${escapeHtml(provSite)}`}" aria-label="${isEn ? `Edit ${escapeHtml(provSite)}` : `Ubah ${escapeHtml(provSite)}`}">${biIcon("pencil")}</button>` +
-          `<button type="button" class="provider-action danger" data-rm-prov="${escapeHtml(p.id)}" title="${escapeHtml(removeLabel)}" aria-label="${escapeHtml(removeLabel)}">${biIcon("trash")}</button>` +
-          `</div></div>`
+        const modelCount = providerRowModelCount(p)
+        const modelCountLabel = isEn
+          ? `${modelCount} ${modelCount === 1 ? "model" : "models"}`
+          : `${modelCount} model`
+        const confirming = pendingDeleteEntry?.id === p.id
+        const normalInfo = providerRowNormalInfoContent(p, provSite, modelCountLabel)
+        const normalActions = providerRowNormalActionsContent(p, provSite, removeLabel)
+        return (
+          `<div class="provider-row${confirming ? " provider-row-confirming" : ""}" data-provider-id="${escapeHtml(p.id)}" data-model-count="${modelCount}">` +
+          `<div class="provider-state provider-state-normal"${confirming ? ` inert aria-hidden="true"` : ""}>` +
+          `<div class="provider-info">${normalInfo}</div>` +
+          `<div class="provider-actions">${normalActions}</div>` +
+          `</div>` +
+          `<div class="provider-state provider-state-confirm"${confirming ? "" : ` inert aria-hidden="true"`}>` +
+          `<div class="provider-info">${providerRowConfirmingInfoContent(provSite)}</div>` +
+          `<div class="provider-actions provider-delete-actions">${providerRowConfirmingActionsContent()}</div>` +
+          `</div>` +
+          `</div>`
         )
       })
       .join("")
@@ -6601,33 +6796,36 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
         )
       : ""
     // Header tab provider: form/daftar berbagi header tetap di atas, body scroll sendiri.
+    const providerDrillClass = providerSurfaceMorph ? ` provider-drill-${providerSurfaceMorph}` : ""
     const providerPanelHead = isProviderFormVisible
-      ? `<div class="settings-page-head provider-form-heading">` +
+      ? `<div class="settings-page-head provider-form-heading${providerDrillClass}">` +
         `<div class="settings-page-head-text"><h2 class="pane-section-title">${editingProviderId ? (isEn ? `Edit ${escapeHtml(editingLabel)}` : `Ubah ${escapeHtml(editingLabel)}`) : isEn ? "New provider" : "Provider baru"}</h2></div>` +
         `<button type="button" class="btn" id="p-cancel-edit" ${providerSaving ? "disabled" : ""}>${biIcon("arrow-left")}<span>${isEn ? "Back" : "Kembali"}</span></button></div>`
-      : `<div class="settings-page-head providers-heading">` +
+      : `<div class="settings-page-head providers-heading${providerDrillClass}">` +
         `<div class="settings-page-head-text"><h2 class="pane-section-title">${isEn ? "Providers" : "Provider"}</h2></div>` +
         `<div class="settings-inline-actions"><button type="button" class="btn primary" id="p-add">${biIcon("plus-lg")}<span>${isEn ? "Add provider" : "Tambah"}</span></button>` +
-        `${providers.length > 0 ? `<button type="button" class="provider-action" id="p-sync" title="${isEn ? "Sync models" : "Sinkronkan model"}" aria-label="${isEn ? "Sync models" : "Sinkronkan model"}">${biIcon("arrow-repeat")}</button>` : ""}</div></div>`
+        `${providers.length > 0 ? `<button type="button" class="btn" id="p-sync" title="${isEn ? "Sync models" : "Sinkronkan model"}" ${providerSyncing ? "disabled aria-busy=\"true\"" : ""}>${biIcon("arrow-repeat", providerSyncing ? "spin" : "")}<span>${providerSyncing ? (isEn ? "Syncing…" : "Menyinkronkan…") : isEn ? "Sync models" : "Sinkronkan model"}</span></button>` : ""}</div></div>`
 
     const providerPanelBody = isProviderFormVisible
-      ? `<div class="provider-form">` +
+      ? `<div class="provider-form${providerDrillClass}">` +
         `<div class="provider-field">` +
         `<label class="provider-field-label" for="p-url">Base URL</label>` +
         `<input id="p-url" class="input-box mono" type="url" autocomplete="off" spellcheck="false" value="${escapeHtml(providerDraft.baseUrl)}" ${providerSaving ? "disabled" : ""} placeholder="${isEn ? "https://api.provider.com/v1" : "https://api.provider.com/v1"}" />` +
         `</div>` +
         `<div class="provider-field">` +
         `<label class="provider-field-label" for="p-key">API Key</label>` +
+        `<div class="provider-key-wrap">` +
         `<input id="p-key" class="input-box mono" type="password" autocomplete="off" spellcheck="false" value="${escapeHtml(providerDraft.apiKey)}" ${providerSaving ? "disabled" : ""} placeholder="${editingProviderId ? (isEn ? "Leave blank to keep current key" : "Kosongkan untuk tetap memakai kunci lama") : "sk-..."}" />` +
-        `</div>` +
+        `<button type="button" class="provider-key-eye" id="p-key-eye" aria-label="${isEn ? "Show API key" : "Tampilkan API key"}" title="${isEn ? "Show API key" : "Tampilkan API key"}" aria-pressed="false" ${providerSaving ? "disabled" : ""}>${biIcon("eye")}</button>` +
+        `</div></div>` +
         `${providerFormError ? `<div class="provider-form-error" role="alert">${escapeHtml(providerFormError)}</div>` : ""}` +
         `<div class="provider-form-actions">` +
-        `<button type="button" class="btn primary" id="p-save" ${providerSaving ? "disabled" : ""}>${biIcon(providerSaving ? "arrow-repeat spin" : "floppy")}<span>${providerSaving ? (isEn ? "Saving…" : "Menyimpan…") : editingProviderId ? (isEn ? "Save changes" : "Simpan perubahan") : isEn ? "Save provider" : "Simpan provider"}</span></button>` +
+        `<button type="button" class="btn primary" id="p-save" ${providerSaving ? "disabled" : ""}>${biIcon(providerSaving ? "arrow-repeat spin" : "floppy2-fill")}<span>${providerSaving ? (isEn ? "Saving…" : "Menyimpan…") : "Save"}</span></button>` +
         `</div></div>`
-      : `<div class="provider-list">${provList || `<span class="f-meta">${isEn ? "No providers added yet." : "Belum ada provider."}</span>`}</div>`
+      : `<div class="provider-list${providerDrillClass}">${provList || `<span class="f-meta">${isEn ? "No providers added yet." : "Belum ada provider."}</span>`}</div>`
     const modelSearchLabel = isEn ? "Search models" : "Cari model"
     const modelsHead =
-      `<div class="settings-page-head model-picker-heading">` +
+      `<div class="settings-page-head model-picker-heading${modelSearchOpen ? " is-search-open" : ""}">` +
       `<div class="settings-page-head-text"><h2 class="pane-section-title">${isEn ? "Choose model" : "Pilih model"}</h2></div>` +
       `<div class="model-search-slot${modelSearchOpen ? " is-open" : ""}">` +
       `<button type="button" class="model-search-toggle" data-toggle-model-search aria-expanded="${modelSearchOpen}" aria-controls="model-search-field" tabindex="${modelSearchOpen ? "-1" : "0"}" aria-hidden="${modelSearchOpen ? "true" : "false"}" title="${modelSearchLabel}" aria-label="${modelSearchLabel}">${biIcon("search")}</button>` +
@@ -6652,13 +6850,6 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
     const listBox = $<HTMLElement>("model-list")
     const searchSlot = pane.querySelector<HTMLElement>(".model-search-slot")
     const searchToggle = pane.querySelector<HTMLButtonElement>("[data-toggle-model-search]")
-    let modelSearchCloseTimer: number | null = null
-    const cancelModelSearchClose = (): void => {
-      if (modelSearchCloseTimer !== null) {
-        window.clearTimeout(modelSearchCloseTimer)
-        modelSearchCloseTimer = null
-      }
-    }
     const syncModelSearchUi = (): void => {
       const open = modelSearchOpen
       searchSlot?.classList.toggle("is-open", open)
@@ -6683,7 +6874,6 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
             modelSearchOpen = false
             modelFilterQuery = ""
             if (filterInp) filterInp.value = ""
-            cancelModelSearchClose()
             syncModelSearchUi()
           }
           const { flat } = getFiltered()
@@ -6771,8 +6961,8 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       const activeItem = allItems.find((item) => item.active)
       return { allItems, items, flat: items.map((item) => item.qualified), activeItem }
     }
-    const renderModelEntryHtml = (item: ModelOptionItem, idx: number): string => {
-      const focused = idx === modelNavIdx
+    const renderModelRowHtml = (item: ModelOptionItem, idx?: number): string => {
+      const focused = idx !== undefined && idx === modelNavIdx
       const detail = item.detail
       const hasContextWindow =
         typeof detail?.contextWindowTokens === "number" && detail.contextWindowTokens > 0
@@ -6792,15 +6982,29 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       const inheritedTitle = detail?.providerReasoningEffort
         ? `${isEn ? "Default inherits provider setting" : "Default mengikuti pengaturan provider"}: ${detail.providerReasoningEffort}`
         : (isEn ? "Use the model or provider default" : "Gunakan default model atau provider")
-      const reasoningControl = canSetReasoning
-        ? `<label class="model-reasoning" title="${escapeHtml(inheritedTitle)}"><span>${reasoningLabel}</span><select data-model-reasoning="${escapeHtml(item.qualified)}" aria-label="${escapeHtml(`${reasoningLabel}: ${item.model}`)}">${reasoningOptions.map((effort) => `<option value="${effort}" ${effort === selectedEffort ? "selected" : ""}>${effort === "default" ? (isEn ? "Default" : "Default") : effort[0]!.toUpperCase() + effort.slice(1)}</option>`).join("")}</select></label>`
+      // Dropdown reasoning cukup select native tanpa label teks; warnanya gelap lewat CSS.
+      const reasoningSelect = canSetReasoning
+        ? `<span class="model-reasoning-pick"><select class="model-reasoning-select" data-model-reasoning="${escapeHtml(item.qualified)}" title="${escapeHtml(inheritedTitle)}" aria-label="${escapeHtml(`${reasoningLabel}: ${item.model}`)}">${reasoningOptions.map((effort) => `<option value="${effort}" ${effort === selectedEffort ? "selected" : ""}>${effort === "default" ? "Default" : effort[0]!.toUpperCase() + effort.slice(1)}</option>`).join("")}</select></span>`
         : ""
-      const reasoningMeta = canSetReasoning ? `<div class="model-option-meta">${reasoningControl}</div>` : ""
-      return `<div class="model-entry${item.active ? " active" : ""}"><button type="button" class="model-option ${item.active ? "active" : ""} ${focused ? "focused" : ""}" data-focus="${focused ? "1" : "0"}" data-pick-model="${escapeHtml(item.qualified)}" aria-pressed="${item.active}"><span class="model-option-text"><strong>${escapeHtml(item.model)}</strong><span class="model-provider-row"><span class="model-provider-name">${escapeHtml(item.provider)}</span><span class="model-context${contextFallback ? " fallback" : ""}" title="${escapeHtml(contextTitle)}" aria-label="${escapeHtml(contextTitle)}">${escapeHtml(contextText)}</span></span></span>${item.active ? biIcon("check-lg") : ""}</button>${reasoningMeta}</div>`
+      const activeFlag = item.active ? `<span class="model-active-flag">${biIcon("check-lg")}</span>` : ""
+      // Satu baris: provider (redup) → nama model → tanda aktif | reasoning → konteks.
+      // `data-model-row` membuat area konteks/kosong tetap bisa diklik untuk memilih.
+      return (
+        `<div class="model-entry${item.active ? " is-active" : ""}${focused ? " focused" : ""}${idx === undefined ? " model-recent-entry" : ""}" data-model-row="${escapeHtml(item.qualified)}">` +
+        `<button type="button" class="model-option${item.active ? " active" : ""}${focused ? " focused" : ""}" data-focus="${focused ? "1" : "0"}" data-pick-model="${escapeHtml(item.qualified)}" aria-pressed="${item.active}">` +
+        `<span class="model-option-text">` +
+        `<span class="model-provider-name" title="${escapeHtml(item.provider)}">${escapeHtml(item.provider)}</span>` +
+        `<strong title="${escapeHtml(item.model)}">${escapeHtml(item.model)}</strong>` +
+        activeFlag +
+        `</span></button>` +
+        `<span class="model-option-side">${reasoningSelect}` +
+        `<span class="model-context${contextFallback ? " fallback" : ""}" title="${escapeHtml(contextTitle)}" aria-label="${escapeHtml(contextTitle)}">${escapeHtml(contextText)}</span>` +
+        `</span></div>`
+      )
     }
-    /** Baris ringkas untuk daftar "terakhir dipakai" (klik = pilih model). */
-    const renderRecentRowHtml = (item: ModelOptionItem): string =>
-      `<div class="model-entry model-recent-entry"><button type="button" class="model-option${item.active ? " active" : ""}" data-pick-model="${escapeHtml(item.qualified)}" aria-pressed="${item.active}"><span class="model-option-text"><strong>${escapeHtml(item.model)}</strong><span class="model-provider-row"><span class="model-provider-name">${escapeHtml(item.provider)}</span></span></span>${item.active ? biIcon("check-lg") : ""}</button></div>`
+    const renderModelEntryHtml = (item: ModelOptionItem, idx: number): string => renderModelRowHtml(item, idx)
+    /** Baris "terakhir dipakai" memakai bentuk yang sama dengan daftar utama. */
+    const renderRecentRowHtml = (item: ModelOptionItem): string => renderModelRowHtml(item)
     const wireReasoningControls = (rootEl: HTMLElement) => {
       for (const select of rootEl.querySelectorAll<HTMLSelectElement>("[data-model-reasoning]")) {
         select.onchange = () => {
@@ -6811,6 +7015,20 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
           }
         }
       }
+    }
+    const wireModelRowSelection = (rootEl: HTMLElement): void => {
+      for (const btn of rootEl.querySelectorAll<HTMLButtonElement>("[data-pick-model]")) {
+        btn.onclick = () => void applyModelChoice(btn.dataset.pickModel ?? "")
+      }
+      // Klik area kanan (konteks/ruang kosong) tetap memilih model; select reasoning dikecualikan.
+      for (const row of rootEl.querySelectorAll<HTMLElement>("[data-model-row]")) {
+        row.onclick = (e) => {
+          const target = e.target as HTMLElement | null
+          if (!target || target.closest("button, select, option")) return
+          void applyModelChoice(row.dataset.modelRow ?? "")
+        }
+      }
+      wireReasoningControls(rootEl)
     }
     const paintModels = (scrollFocused = false) => {
       const { allItems, items, flat, activeItem } = getFiltered()
@@ -6848,26 +7066,29 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
             ? `<div class="model-empty"><span class="f-meta">${isEn ? "No models yet. Add a provider to get started." : "Belum ada model. Tambahkan provider untuk memulai."}</span><button type="button" class="settings-link" data-open-providers>${isEn ? "Open providers" : "Buka provider"}</button></div>`
             : `<span class="f-meta">${isEn ? "No matching models" : "Tidak ada model cocok"}</span>`
         )
-      for (const btn of listBox.querySelectorAll<HTMLButtonElement>("[data-pick-model]")) {
-        btn.onclick = () => void applyModelChoice(btn.dataset.pickModel ?? "")
-      }
-      for (const btn of recentBox.querySelectorAll<HTMLButtonElement>("[data-pick-model]")) {
-        btn.onclick = () => void applyModelChoice(btn.dataset.pickModel ?? "")
-      }
-      wireReasoningControls(listBox)
+      wireModelRowSelection(listBox)
+      wireModelRowSelection(recentBox)
       if (scrollFocused) {
         listBox.querySelector<HTMLElement>("[data-focus=\"1\"]")?.scrollIntoView({ block: "nearest" })
       }
     }
+    const focusModelSearchInput = (): void => {
+      // Fokus setelah kelas/lebar diterapkan (rAF) supaya input pasti menerima fokus
+      // dan search tidak terlihat "membuka lalu menutup" saat animasi lebar berjalan.
+      const focusInput = (): void => {
+        if (!modelSearchOpen || !filterInp?.isConnected) return
+        filterInp.focus()
+        filterInp.setSelectionRange(filterInp.value.length, filterInp.value.length)
+      }
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(focusInput)
+      else focusInput()
+    }
     const openModelSearch = (): void => {
-      cancelModelSearchClose()
       modelSearchOpen = true
       syncModelSearchUi()
-      filterInp?.focus()
-      filterInp?.setSelectionRange(filterInp.value.length, filterInp.value.length)
+      focusModelSearchInput()
     }
     const closeModelSearch = (): void => {
-      cancelModelSearchClose()
       if (!modelSearchOpen && !modelFilterQuery) return
       const hadQuery = modelFilterQuery.length > 0
       modelSearchOpen = false
@@ -6876,39 +7097,27 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       syncModelSearchUi()
       if (hadQuery) paintModels(false)
     }
-    const scheduleModelSearchClose = (): void => {
-      cancelModelSearchClose()
-      modelSearchCloseTimer = window.setTimeout(() => {
-        modelSearchCloseTimer = null
-        if (!filterInp?.isConnected || !modelSearchOpen) return
-        const active = document.activeElement
-        if (active && searchSlot?.contains(active)) return
-        if (active && (listBox.contains(active) || recentBox.contains(active))) return
-        closeModelSearch()
-      }, 80)
-    }
     paintModels(false)
     syncModelSearchUi()
-    if (!preservePaneScroll && tab === "models" && modelSearchOpen) {
-      filterInp?.focus()
-      filterInp?.setSelectionRange(filterInp.value.length, filterInp.value.length)
+    if (tab === "models" && modelSearchOpen) {
+      // Repaint bisa terjadi di tengah klik (mis. load data selesai saat tombol
+      // ditekan); fokuskan field yang sudah terbuka di pane baru.
+      focusModelSearchInput()
     }
     listBox.querySelector<HTMLButtonElement>("[data-open-providers]")?.addEventListener("click", () => void openSettings("providers"))
     // Input pencarian hanya hidup di head tab Models; saat tab Providers aktif
     // elemen ini tidak dirender, jadi wiring-nya wajib dibatasi.
     if (filterInp && searchToggle && searchSlot) {
+      // Buka lewat pointerdown: bila repaint pane terjadi di antara pointerdown
+      // dan click, klik tidak hilang dan field tetap terbuka di pane baru.
       searchToggle.onclick = () => {
         if (!modelSearchOpen) openModelSearch()
       }
-      filterInp.onblur = (e) => {
-        if (!modelSearchOpen) return
-        const next = e.relatedTarget as Node | null
-        if (next && searchSlot.contains(next)) return
-        if (next && (listBox.contains(next) || recentBox.contains(next))) return
-        scheduleModelSearchClose()
+      searchToggle.onpointerdown = (e) => {
+        if (e.button !== 0 || modelSearchOpen) return
+        openModelSearch()
       }
       filterInp.oninput = () => {
-        cancelModelSearchClose()
         modelFilterQuery = filterInp.value
         modelSearchOpen = true
         modelNavIdx = 0
@@ -6989,11 +7198,32 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       }
     }
 
+    const keyEyeBtn = document.getElementById("p-key-eye") as HTMLButtonElement | null
+    if (pKeyEl && keyEyeBtn) {
+      const syncKeyEyeUi = (): void => {
+        const visible = pKeyEl.type === "text"
+        keyEyeBtn.innerHTML = biIcon(visible ? "eye-slash" : "eye")
+        const label = visible
+          ? isEn ? "Hide API key" : "Sembunyikan API key"
+          : isEn ? "Show API key" : "Tampilkan API key"
+        keyEyeBtn.setAttribute("aria-label", label)
+        keyEyeBtn.title = label
+        keyEyeBtn.setAttribute("aria-pressed", String(visible))
+      }
+      keyEyeBtn.onclick = () => {
+        pKeyEl.type = pKeyEl.type === "password" ? "text" : "password"
+        syncKeyEyeUi()
+        pKeyEl.focus()
+      }
+      syncKeyEyeUi()
+    }
+
     const addProviderBtn = pane.querySelector<HTMLButtonElement>("#p-add")
     if (addProviderBtn) {
       addProviderBtn.onclick = () => {
         resetProviderFormState()
         providerFormOpen = true
+        providerFormMorph = "enter"
         renderSettingsPane("providers")
         pane.querySelector<HTMLInputElement>("#p-url")?.focus()
       }
@@ -7008,42 +7238,29 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
         }
         if (isProviderDraftDirty(providerDraftBaseline, providerDraft)) {
           void inlineConfirm(cancelBtn, {
-            question: tr("Buang perubahan yang belum disimpan?", "Discard unsaved changes?"),
+            question: tr("Buang perubahan?", "Discard changes?"),
             confirmLabel: tr("Buang", "Discard"),
             danger: true,
           }).then((confirmed) => {
             if (!confirmed) return
             resetProviderFormState()
+            providerFormMorph = "leave"
             renderSettingsPane("providers")
           })
           return
         }
         resetProviderFormState()
+        providerFormMorph = "leave"
         renderSettingsPane("providers")
-      }
-    }
-    for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-edit-prov]")) {
-      btn.onclick = () => {
-        const pid = btn.dataset.editProv ?? ""
-        const found = providers.find((x) => x.id === pid)
-        if (!found) return
-        editingProviderId = found.id
-        providerFormOpen = true
-        providerSaving = false
-        providerFormError = ""
-        providerDraft = {
-          baseUrl: found.baseUrl,
-          apiKey: "",
-        }
-        providerDraftBaseline = { baseUrl: found.baseUrl, apiKey: "" }
-        renderSettingsPane("providers")
-        document.getElementById("p-url")?.focus()
       }
     }
     const syncBtn = document.getElementById("p-sync") as HTMLButtonElement | null
     if (syncBtn) {
       syncBtn.onclick = async () => {
-        syncBtn.disabled = true
+        if (providerSyncing) return
+        providerSyncing = true
+        renderSettingsPane("providers", true)
+        let synced = false
         try {
           const res = await rpc.request.saveConfig({ action: "provider.sync" })
           if (!res.ok) {
@@ -7065,65 +7282,169 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
               2_800,
             )
           }
-          await openSettings("providers")
+          synced = true
         } catch (e) {
           toastError(e, tr("Gagal sinkronkan model", "Failed to sync models"))
         } finally {
-          syncBtn.disabled = false
+          providerSyncing = false
+          if (synced) await openSettings("providers")
+          else if (activeModal?.kind === "settings" && activeModal.tab === "providers") {
+            renderSettingsPane("providers", true)
+          }
         }
       }
     }
-    for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-rm-prov]")) {
-      btn.onclick = async () => {
-        const pid = btn.dataset.rmProv ?? ""
-        const removedEntry = providers.find((x) => x.id === pid)
-        const provLabel = formatProviderDisplayName(pid, removedEntry?.baseUrl)
-        const confirmed = await inlineConfirm(btn, {
-          question: isEn
-            ? `Remove ${provLabel}? Its API key and model list go too.`
-            : `Hapus ${provLabel}? API key dan daftar modelnya ikut terhapus.`,
-          confirmLabel: isEn ? "Remove" : "Hapus",
-          danger: true,
-        })
-        if (!confirmed) return
-        try {
-          const curModel = state.live?.model ?? ""
-          const activeOwnedByRemoved =
-            Boolean(curModel) &&
-            (curModel === pid ||
-              curModel.startsWith(`${pid}::`) ||
-              Boolean(
-                removedEntry?.models.includes(curModel) &&
-                  !providers.some((x) => x.id !== pid && x.models.includes(curModel)),
-              ))
-          const res = await rpc.request.saveConfig({ action: "provider.remove", id: pid })
-          if (!res.ok) {
-            toastError(res.error, tr("Gagal menghapus provider", "Failed to remove provider"))
-            return
+    const fillProviderRow = (
+      row: HTMLElement,
+      p: (typeof providers)[number],
+      confirming: boolean,
+    ): void => {
+      const provSite = formatProviderDisplayName(p.id, p.baseUrl)
+      const modelCount = providerRowModelCount(p)
+      const normalLayer = row.querySelector<HTMLElement>(".provider-state-normal")
+      const confirmLayer = row.querySelector<HTMLElement>(".provider-state-confirm")
+      if (!normalLayer || !confirmLayer) return
+      const confirmInfo = confirmLayer.querySelector<HTMLElement>(".provider-info")
+      const confirmActions = confirmLayer.querySelector<HTMLElement>(".provider-actions")
+      if (confirmInfo) confirmInfo.innerHTML = providerRowConfirmingInfoContent(provSite)
+      if (confirmActions) confirmActions.innerHTML = providerRowConfirmingActionsContent()
+      row.dataset.modelCount = String(modelCount)
+      normalLayer.toggleAttribute("inert", confirming)
+      normalLayer.setAttribute("aria-hidden", String(confirming))
+      confirmLayer.toggleAttribute("inert", !confirming)
+      confirmLayer.setAttribute("aria-hidden", String(!confirming))
+      // Perubahan class memicu transisi CSS antar-layer (transform-only) tanpa fade/scale.
+      row.classList.toggle("provider-row-confirming", confirming)
+      bindProviderRow(row)
+    }
+    const bindProviderRow = (row: HTMLElement): void => {
+      const editBtn = row.querySelector<HTMLButtonElement>("[data-edit-prov]")
+      if (editBtn) {
+        editBtn.onclick = () => {
+          const pid = editBtn.dataset.editProv ?? ""
+          const found = providers.find((x) => x.id === pid)
+          if (!found) return
+          editingProviderId = found.id
+          providerFormOpen = true
+          providerSaving = false
+          providerFormError = ""
+          providerDraft = { baseUrl: found.baseUrl, apiKey: "" }
+          providerDraftBaseline = { baseUrl: found.baseUrl, apiKey: "" }
+          providerFormMorph = "enter"
+          renderSettingsPane("providers")
+          document.getElementById("p-url")?.focus()
+        }
+      }
+      const removeBtn = row.querySelector<HTMLButtonElement>("[data-rm-prov]")
+      if (removeBtn) {
+        removeBtn.onclick = () => {
+          const pid = removeBtn.dataset.rmProv ?? ""
+          if (!pid) return
+          const found = providers.find((x) => x.id === pid)
+          if (!found) return
+          const prevRow = pane.querySelector<HTMLElement>(".provider-row-confirming")
+          if (prevRow && prevRow !== row && pendingDeleteProviderId) {
+            const prevP = providers.find((x) => x.id === pendingDeleteProviderId)
+            if (prevP) fillProviderRow(prevRow, prevP, false)
           }
-          if (editingProviderId === pid) {
-            resetProviderFormState()
+          pendingDeleteProviderId = pid
+          providerDeleting = false
+          fillProviderRow(row, found, true)
+          row.querySelector<HTMLButtonElement>("[data-delete-cancel]")?.focus()
+        }
+      }
+      const cancelBtn = row.querySelector<HTMLButtonElement>("[data-delete-cancel]")
+      if (cancelBtn) cancelBtn.onclick = () => cancelProviderDeleteRow(row)
+      const confirmBtn = row.querySelector<HTMLButtonElement>("[data-delete-confirm]")
+      if (confirmBtn) confirmBtn.onclick = () => void confirmProviderDeleteRow(row)
+      if (row.classList.contains("provider-row-confirming")) {
+        row.onkeydown = (e) => {
+          if (e.key !== "Escape") return
+          e.preventDefault()
+          e.stopPropagation()
+          cancelProviderDeleteRow(row)
+        }
+      } else {
+        row.onkeydown = null
+      }
+    }
+    function cancelProviderDeleteRow(row: HTMLElement): void {
+      if (providerDeleting) return
+      const pid = pendingDeleteProviderId
+      pendingDeleteProviderId = null
+      const found = pid ? providers.find((x) => x.id === pid) : undefined
+      if (!found) {
+        renderSettingsPane("providers", true)
+        return
+      }
+      fillProviderRow(row, found, false)
+      row.querySelector<HTMLButtonElement>("[data-rm-prov]")?.focus()
+    }
+    async function confirmProviderDeleteRow(row: HTMLElement): Promise<void> {
+      if (providerDeleting) return
+      const pid = pendingDeleteProviderId ?? ""
+      if (!pid) return
+      const removedEntry = providers.find((x) => x.id === pid)
+      if (!removedEntry) return
+      const provLabel = formatProviderDisplayName(pid, removedEntry.baseUrl)
+      providerDeleting = true
+      fillProviderRow(row, removedEntry, true)
+      try {
+        const curModel = state.live?.model ?? ""
+        const activeOwnedByRemoved =
+          Boolean(curModel) &&
+          (curModel === pid ||
+            curModel.startsWith(`${pid}::`) ||
+            Boolean(
+              removedEntry.models.includes(curModel) &&
+                !providers.some((x) => x.id !== pid && x.models.includes(curModel)),
+            ))
+        const res = await rpc.request.saveConfig({ action: "provider.remove", id: pid })
+        if (!res.ok) {
+          providerDeleting = false
+          toastError(res.error, tr("Gagal menghapus provider", "Failed to remove provider"))
+          if (activeModal?.kind === "settings" && activeModal.tab === "providers") {
+            if (row.isConnected) {
+              fillProviderRow(row, removedEntry, true)
+              row.querySelector<HTMLButtonElement>("[data-delete-cancel]")?.focus()
+            } else {
+              renderSettingsPane("providers", true)
+            }
           }
-          if (activeOwnedByRemoved) {
-            showToast(
-              isEn
-                ? `Provider ${provLabel} removed — please select another active model`
-                : `Provider ${provLabel} dihapus — silakan pilih model aktif lain`,
-              4_000,
-              "warn",
-            )
+          return
+        }
+        if (editingProviderId === pid) resetProviderFormState()
+        pendingDeleteProviderId = null
+        providerDeleting = false
+        if (activeOwnedByRemoved) {
+          showToast(
+            isEn
+              ? `Provider ${provLabel} removed — please select another active model`
+              : `Provider ${provLabel} dihapus — silakan pilih model aktif lain`,
+            4_000,
+            "warn",
+          )
+        } else {
+          showToast(
+            isEn ? `Provider ${provLabel} removed` : `Provider ${provLabel} dihapus`,
+            2_500,
+          )
+        }
+        await openSettings("providers")
+      } catch (e) {
+        providerDeleting = false
+        toastError(e, tr("Gagal menghapus provider", "Failed to remove provider"))
+        if (activeModal?.kind === "settings" && activeModal.tab === "providers") {
+          if (row.isConnected) {
+            fillProviderRow(row, removedEntry, true)
+            row.querySelector<HTMLButtonElement>("[data-delete-cancel]")?.focus()
           } else {
-            showToast(
-              isEn ? `Provider ${provLabel} removed` : `Provider ${provLabel} dihapus`,
-              2_500,
-            )
+            renderSettingsPane("providers", true)
           }
-          await openSettings("providers")
-        } catch (e) {
-          toastError(e, tr("Gagal menghapus provider", "Failed to remove provider"))
         }
       }
     }
+    for (const row of pane.querySelectorAll<HTMLElement>(".provider-row")) bindProviderRow(row)
     const submitProviderForm = async (): Promise<void> => {
       if (providerSaving) return
       const baseUrl = providerDraft.baseUrl.trim()
@@ -7166,6 +7487,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
           renderSettingsPane("providers", true)
           return
         }
+        providerFormMorph = "leave"
         resetProviderFormState()
         const detectedNote =
           res.models && res.models.length > 0
@@ -7193,6 +7515,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
           } catch {}
         }
         await openSettings("providers")
+        providerFormMorph = null
       } catch (e) {
         providerSaving = false
         const friendly = formatFriendlyError(e, {
@@ -7378,7 +7701,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
         const sid = btn.dataset.delSid ?? ""
         const storedSession = cachedSessions?.stored.find((s) => s.sid === sid)
         const confirmed = await inlineConfirm(btn, {
-          question: isEn ? "Delete this session? History is gone for good." : "Hapus sesi ini? Riwayatnya hilang permanen.",
+          question: isEn ? "Delete this session?" : "Hapus sesi ini?",
           confirmLabel: isEn ? "Delete" : "Hapus",
           danger: true,
         })
@@ -7614,102 +7937,42 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       })
     }
   } else {
-    const groups: Array<{ title: string; rows: Array<[string, string]> }> = isEn
+    const rows: Array<[string, string]> = isEn
       ? [
-          {
-            title: "Composer & messages",
-            rows: [
-              ["Enter", "Send prompt / steer during active run"],
-              ["Shift+Enter / Ctrl+J", "New line in composer"],
-              ["Ctrl+V", "Paste long text (>160 chars) or screenshot image"],
-              ["Ctrl+A", "Select full transcript when composer is empty"],
-            ],
-          },
-          {
-            title: "Sessions & navigation",
-            rows: [
-              ["Tab / Shift+Tab", "Cycle WorkMode / switch auto ↔ ask (also works with a draft)"],
-              ["Up / Down", "Navigate prompt history or dropdown items"],
-              ["Ctrl+R", "Search prompt history (↑/↓ select, Enter use)"],
-              ["Ctrl+B", "Show / hide left sidebar"],
-              ["Ctrl+Shift+O", "Add a project folder"],
-              ["F2 / double-click", "Rename the focused session"],
-              ["PageUp / PageDown", "Scroll transcript by page"],
-            ],
-          },
-          {
-            title: "Dialogs & approval",
-            rows: [
-              ["Enter", "Activate the focused approval button (focus starts on Deny)"],
-              ["A / Shift+A / N / Esc", "Approval: Allow once / Allow always / Deny"],
-              ["1..9 (Alt+digit while typing an answer) / Esc", "Ask User: quick-pick option / cancel"],
-            ],
-          },
-          {
-            title: "App & settings",
-            rows: [
-              ["Ctrl+,", "Open / close Settings dialog"],
-              ["Alt+1..6 / arrows / Home / End", "Switch category in Settings"],
-              ["Esc / Esc x2", "Close modal / stop active run / clear composer draft"],
-            ],
-          },
+          ["Enter", "Send / steer"],
+          ["Shift+Enter / Ctrl+J", "New line"],
+          ["Tab / Shift+Tab", "Work mode / Permission"],
+          ["Ctrl+R", "Search history"],
+          ["Ctrl+B", "Sidebar"],
+          ["Ctrl+,", "Settings"],
+          ["Alt+1..4", "Switch tab"],
+          ["A / Shift+A / N / Esc", "Approval"],
+          ["1..9", "Ask option"],
+          ["Esc", "Close / stop / clear"],
         ]
       : [
-          {
-            title: "Composer & pesan",
-            rows: [
-              ["Enter", "Kirim prompt / steer saat run aktif"],
-              ["Shift+Enter / Ctrl+J", "Baris baru di composer"],
-              ["Ctrl+V", "Tempel teks panjang (>160 char) atau gambar screenshot"],
-              ["Ctrl+A", "Pilih seluruh transkrip saat composer kosong"],
-            ],
-          },
-          {
-            title: "Sesi & navigasi",
-            rows: [
-              ["Tab / Shift+Tab", "Putar WorkMode / ganti auto ↔ ask (juga berlaku saat draft berisi)"],
-              ["Up / Down", "Navigasi histori prompt atau item dropdown"],
-              ["Ctrl+R", "Buka pencarian histori prompt (↑/↓ pilih, Enter pakai)"],
-              ["Ctrl+B", "Tampilkan / sembunyikan sidebar halaman depan"],
-              ["Ctrl+Shift+O", "Tambah folder proyek"],
-              ["F2 / klik dua kali", "Ganti nama sesi yang difokuskan"],
-              ["PageUp / PageDown", "Gulir transkrip per halaman"],
-            ],
-          },
-          {
-            title: "Dialog & persetujuan",
-            rows: [
-              ["Enter", "Aktifkan tombol approval yang difokuskan (fokus awal di Tolak)"],
-              ["A / Shift+A / N / Esc", "Approval: izinkan sekali / selalu / tolak"],
-              ["1..9 (Alt+digit saat mengetik jawaban) / Esc", "Ask User: pilih opsi cepat / batal"],
-            ],
-          },
-          {
-            title: "Aplikasi & pengaturan",
-            rows: [
-              ["Ctrl+,", "Buka / tutup Pengaturan"],
-              ["Alt+1..6 / panah / Home / End", "Pindah kategori Settings"],
-              ["Esc / Esc x2", "Tutup modal / hentikan run aktif / bersihkan draft composer"],
-            ],
-          },
+          ["Enter", "Kirim / steer"],
+          ["Shift+Enter / Ctrl+J", "Baris baru"],
+          ["Tab / Shift+Tab", "Mode kerja / Permission"],
+          ["Ctrl+R", "Cari riwayat"],
+          ["Ctrl+B", "Sidebar"],
+          ["Ctrl+,", "Pengaturan"],
+          ["Alt+1..4", "Pindah tab"],
+          ["A / Shift+A / N / Esc", "Approval"],
+          ["1..9", "Pilih opsi Ask"],
+          ["Esc", "Tutup / stop / bersihkan"],
         ]
     pane.innerHTML = settingsPageShell(
       settingsPageHead(
         isEn ? "Keyboard shortcuts" : "Pintasan keyboard",
         "",
       ),
-      groups
+      `<section class="settings-card"><div class="kbd-grid">${rows
         .map(
-          (group) =>
-            `<section class="settings-card kbd-group"><h3 class="pane-section-title kbd-group-title">${escapeHtml(group.title)}</h3>` +
-            `<div class="kbd-grid">${group.rows
-              .map(
-                ([k, d]) =>
-                  `<div class="kbd-row"><span>${escapeHtml(d)}</span><kbd>${escapeHtml(k)}</kbd></div>`,
-              )
-              .join("")}</div></section>`,
+          ([k, d]) =>
+            `<div class="kbd-row"><span>${escapeHtml(d)}</span><kbd>${escapeHtml(k)}</kbd></div>`,
         )
-        .join("")
+        .join("")}</div></section>`
     )
   }
 
@@ -7815,7 +8078,6 @@ function renderModal(): void {
   const tab = activeModal.tab
   const settingsGroups: Array<{ id: SettingsTabGroup; label: string }> = [
     { id: "workspace", label: isEn ? "Workspace" : "Ruang kerja" },
-    { id: "system", label: isEn ? "System" : "Sistem" },
     { id: "help", label: isEn ? "Help" : "Bantuan" },
   ]
   const settingsTabs = getSettingsTabs()
@@ -8232,12 +8494,14 @@ $("f-bg").onclick = (e) => {
   }
   const triggerEl = e.currentTarget as HTMLElement
   const rect = triggerEl.getBoundingClientRect()
+  const projectLabels = new Set(items.map((it) => it.projectLabel).filter(Boolean))
+  const showProject = projectLabels.size > 1
   openContextMenu(
     rect.left,
     rect.bottom + 4,
     items.map((it) => ({
       id: `bg-run-${it.sid}`,
-      label: backgroundWorkMenuLabel(it),
+      label: backgroundWorkMenuLabel(it, showProject),
       icon: it.kinds[0] === "job" ? "terminal" : it.kinds[0] === "scheduler" ? "clock" : "arrow-repeat",
       action: () => void openSessionFromSidebar(it.sid, it.cwd),
     })),
@@ -8245,19 +8509,14 @@ $("f-bg").onclick = (e) => {
   )
 }
 
-/** Label satu baris popover chip: judul · proyek — jenis kerja. */
-function backgroundWorkMenuLabel(it: BackgroundWorkItem): string {
-  const kind = it.kinds.includes("turn")
-    ? tr("turn", "turn")
-    : it.kinds.includes("job")
-      ? tr("job latar", "background job")
-      : tr("scheduler", "scheduler")
-  const more = it.kinds.length > 1 ? ` +${it.kinds.length - 1}` : ""
-  const proj = it.projectLabel ? ` · ${it.projectLabel}` : ""
-  return `${it.title}${proj} — ${kind}${more}`
+/** Label satu baris popover chip: judul · proyek; dalam satu proyek cukup judul. */
+function backgroundWorkMenuLabel(it: BackgroundWorkItem, showProject: boolean): string {
+  const proj = showProject && it.projectLabel ? ` · ${it.projectLabel}` : ""
+  return `${it.title}${proj}`
 }
 
 elSidebarToggle.onclick = () => toggleSidebar()
+elTbSettings.onclick = () => void openSettings("workspace")
 elTbNewSession.onclick = () => void startNewSession()
 elTbDrag.ondblclick = () => {
   void invokeWindowAction("toggleMaximize")
@@ -9560,8 +9819,8 @@ function buildContextMenuItems(target: HTMLElement | null): DesktopContextMenuIt
           separatorBefore: true,
            confirm: {
              question: isEn
-               ? "Delete this session? History is gone for good."
-               : "Hapus sesi ini? Riwayatnya hilang permanen.",
+               ? "Delete this session?"
+               : "Hapus sesi ini?",
              confirmLabel: isEn ? "Delete" : "Hapus",
            },
            action: () => runSessionManageAction(sid, "delete", sbCwd),
@@ -9762,6 +10021,35 @@ function openContextMenu(
   }
 }
 
+/** Morph tinggi menu konteks ke tinggi konten barunya tanpa mengubah lebarnya. */
+function animateContextMenuMorph(fromHeight: number, onDone?: () => void): void {
+  const toHeight = elContextMenu.getBoundingClientRect().height
+  const reduce =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  if (
+    reduce ||
+    typeof elContextMenu.animate !== "function" ||
+    Math.abs(toHeight - fromHeight) < 0.5
+  ) {
+    onDone?.()
+    return
+  }
+  elContextMenu.classList.add("is-morphing")
+  const anim = elContextMenu.animate(
+    [{ height: `${fromHeight}px` }, { height: `${toHeight}px` }],
+    { duration: MOTION_DURATION_MORPH, easing: MOTION_EASE_MORPH },
+  )
+  let settled = false
+  const finish = (): void => {
+    if (settled) return
+    settled = true
+    elContextMenu.classList.remove("is-morphing")
+    onDone?.()
+  }
+  anim.finished.then(finish).catch(finish)
+}
+
 // Intercept klik kanan di seluruh WebView agar menu browser bawaan tidak muncul seperti situs web.
 document.addEventListener("contextmenu", (e) => {
   e.preventDefault()
@@ -9788,11 +10076,33 @@ elContextMenu.addEventListener("click", (e) => {
   const confirmOpts = contextMenuConfirms[idx]
   if (confirmOpts) {
     // Menu tetap terbuka: konfirmasi menggantikan baris item ini (inline).
+    // Lebar menu dikunci supaya teks singkat tidak melebarkan jendela; menu
+    // hanya memanjang ke bawah dengan morph lembut mengikuti tinggi baru.
+    const beforeRect = elContextMenu.getBoundingClientRect()
+    elContextMenu.style.width = `${beforeRect.width}px`
     void inlineConfirm(btn, { ...confirmOpts, danger: btn.classList.contains("danger") }).then((ok) => {
-      if (!ok) return
-      closeContextMenu()
-      void action()
+      if (elContextMenu.classList.contains("hidden") || elContextMenu.classList.contains("closing")) {
+        elContextMenu.style.width = ""
+        return
+      }
+      if (ok) {
+        elContextMenu.style.width = ""
+        closeContextMenu()
+        void action()
+        return
+      }
+      const confirmRect = elContextMenu.getBoundingClientRect()
+      animateContextMenuMorph(confirmRect.height, () => {
+        elContextMenu.style.width = ""
+      })
     })
+    const afterRect = elContextMenu.getBoundingClientRect()
+    if (afterRect.height > beforeRect.height) {
+      const maxTop = window.innerHeight - afterRect.height - 6
+      const curTop = Number.parseFloat(elContextMenu.style.top) || afterRect.top
+      if (curTop > maxTop) elContextMenu.style.top = `${Math.max(6, maxTop)}px`
+      animateContextMenuMorph(beforeRect.height)
+    }
     return
   }
   closeContextMenu()
@@ -9876,6 +10186,7 @@ let windowResizeScheduled = false
 function applyWindowResizeLayout(): void {
   windowResizeScheduled = false
   closeContextMenu()
+  if (activeStatusNotice) syncToastLayer()
   const settingsNav = elModalBackdrop.querySelector<HTMLElement>(".side-nav")
   if (settingsNav) {
     settingsNav.setAttribute(

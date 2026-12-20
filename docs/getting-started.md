@@ -70,12 +70,12 @@ Tujuan: dari nol sampai prompt pertama yang ter-verify, tanpa membaca seluruh ma
 minicode
 ```
 
-Bila belum ada provider, wizard setup muncul. Isi berurutan: pilih gateway → tempel API key (ter-masking) → auto-detect models. Wizard memakai picker (panah + filter), bukan `readline` nomor — mengetik di luar rentang tidak lagi diam-diam memilih `[0]`.
+Bila belum ada provider, wizard setup muncul. Isi berurutan: Base URL provider → tempel API key (ter-masking) → model dideteksi otomatis. Wizard memakai picker (panah + filter), bukan `readline` nomor — mengetik di luar rentang tidak lagi diam-diam memilih `[0]`.
 
 ## 2. Prompt pertama (2 menit)
 
 ```bash
-minicode --work-mode BUILD "buat http server hello world di server.ts" --verbose
+minicode --work-mode BUILD --verbose "buat http server hello world di server.ts"
 ```
 
 Yang terjadi: model menerima system prompt berisi `# Environment` (cwd + platform) + repo-map ringkas, lalu loop ReAct `Thought → Action → Observation` sampai jawaban final atau batas (`--max-steps` default 200, `--timeout` default 1 jam; angka 600 adalah hard-cap sub-agent, bukan default sesi).
@@ -90,7 +90,7 @@ minicode --interactive
 # /exit    → keluar (blok penutup: model, mode, rincian kategori tool, jumlah agent, dan token in/out; matikan dengan MINICODE_SESSION_SUMMARY=0 — Esc ganda saat abort juga bisa)
 ```
 
-Pada TUI interaktif sejak v0.34 **tidak ada sidebar kanan**. Chat adalah kolom tengah: bila `cols ≥ 120` **dan** `rows ≥ 20`, lebarnya tetap 120 kolom di 120, menyempit bertahap ke 100 kolom (50%) di 200, lalu `floor(cols/2)` dengan padding kiri/kanan dan footer/composer ikut ter-centre; di bawah ambang itu chat memakai lebar penuh. Popup/modal tetap ter-centre pada lebar terminal penuh. Chat memuat narasi, rekap kategori (mis. `3 command · 2 read · 5 subagent`), baris tool, agregat `✦`, finding, marker `+ thinking`, dan jawaban akhir. Scroll memakai wheel/`PgUp/PgDn` untuk chat; `Home/End` ke top/ekor chat. Pintasan pane lama (`Alt+PgUp/PgDn`, `Ctrl+PgUp/PgDn`, `Ctrl+O`) dihapus. `/view expand` tetap dihapus; `MINICODE_ACTIVITY_PANEL` kini legacy/deprecate (D3) dan tidak lagi mengubah tampilan, `MINICODE_SHOW_THINKING` mengontrol `+ thinking` di chat, `MINICODE_MINIMIZE_ACTIVITY` tetap mengontrol fold.
+Pada TUI interaktif sejak v0.34 **tidak ada sidebar kanan**. Chat adalah kolom tengah: bila `cols ≥ 120` **dan** `rows ≥ 20`, lebarnya tetap 120 kolom di 120, menyempit bertahap ke 100 kolom (50%) di 200, lalu `floor(cols/2)` dengan padding kiri/kanan dan footer/composer ikut ter-centre; di bawah ambang itu chat memakai lebar penuh. Popup/modal tetap ter-centre pada lebar terminal penuh. Chat memuat narasi, rekap kategori (mis. `3 command · 2 read · 5 subagent`), baris tool, agregat `✦`, finding, marker `+ thinking`, dan jawaban akhir. Scroll memakai wheel/`PgUp/PgDn` untuk chat; `Home/End` ke top/ekor chat. Pintasan pane lama (`Alt+PgUp/PgDn`, `Ctrl+PgUp/PgDn`, `Ctrl+O`) dihapus. `/view expand` tetap dihapus; `MINICODE_ACTIVITY_PANEL` (default ON di TUI) mengontrol panel aktivitas dan bisa dimatikan dengan `=0`, `MINICODE_SHOW_THINKING` mengontrol `+ thinking` di chat, dan `MINICODE_MINIMIZE_ACTIVITY` mengontrol fold (default ON di TUI; `=0` menampilkan detail per-tool).
 
 ## 3. Verify otomatis (2 menit)
 
@@ -106,7 +106,7 @@ Sebelum agen jalan, baseline diuji dulu. Bila baseline sudah merah, catatan Heal
 minicode --ask "deploy script"          # ASK (default): aksi normal langsung jalan; aksi elevated minta izin
 minicode --sandbox docker "task"        # bash di container ephemeral
 minicode --budget 0.50 "task besar"     # warn 80%; pagu lewat → prompt baru ditolak + turn berjalan digugurkan
-minicode exec "prompt" --json           # headless CI: JSONL stream + summary
+minicode exec --json "prompt"           # headless CI: JSONL stream + summary
 minicode "/review src/a.ts"             # skill slash-command
 ```
 
@@ -166,9 +166,9 @@ Uninstall = `bun remove -g minicode-ai` (atau hapus clone + `bun unlink` bila me
 
 ## Lokasi data
 
-- Config global `~/.minicode/config.json` + lokal `.minicode/config.json` (merge, lokal menang, tulis atomik + chmod 600).
+- Config global `~/.minicode/config.json` + lokal `.minicode/config.json` (lokal hanya dibaca dengan `--allow-local-config` atau `MINICODE_ALLOW_LOCAL_CONFIG=1`; merge, lokal menang, tulis atomik + chmod 600).
 - API key di keystore OS atau config global — **bukan** di `config.json` lokal, karena config lokal sering ikut ter-commit.
-- Sessions `.minicode/sessions.db` (WAL), vector memory `vector.db`, repo-map `.minicode/repomap.json`, traces `.minicode/traces.jsonl`, checkpoint `.minicode/checkpoints/`, trash `.minicode/.trash/`.
+- Sessions `.minicode/sessions.db` (WAL; jatuh ke `~/.minicode/` bila `.minicode/` di cwd belum ada), vector memory `vector.db`, repo-map `.minicode/repomap.json`, traces `.minicode/traces.jsonl`, checkpoint `.minicode/checkpoints/`, trash `.minicode/.trash/`.
 - Override home untuk DB dengan `MINICODE_HOME` (berguna agar test hermetic di POSIX).
 
 ## Berikutnya

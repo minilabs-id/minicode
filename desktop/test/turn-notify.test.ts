@@ -33,19 +33,23 @@ describe("formatOutcomeDuration", () => {
 })
 
 describe("formatTurnToast", () => {
-  test("judul = nama sesi, badan = status + durasi", () => {
+  test("header minicode, body status saja, ID stabil per sesi", () => {
     expect(formatTurnToast(item(), "id")).toEqual({
-      // Kunci `turn:3` disanitasi jadi `turn-3` untuk ID notification center.
-      id: "mc-turn-s1-turn-3",
-      title: "Refactor auth",
-      body: "Selesai · 1 mnt 05 dtk",
+      id: "mc-turn-s1",
+      title: "minicode",
+      body: "Selesai",
     })
-    expect(formatTurnToast(item({ status: "failed" }), "en").body).toBe("Failed · 1m 05s")
+    expect(formatTurnToast(item({ status: "failed" }), "en")).toEqual({
+      id: "mc-turn-s1",
+      title: "minicode",
+      body: "Failed",
+    })
   })
 
-  test("tanpa judul memakai nama netral; tanpa durasi hanya status", () => {
-    expect(formatTurnToast(item({ title: "  " }), "id").title).toBe("Sesi MiniCode")
-    expect(formatTurnToast(item({ durationMs: null }), "id").body).toBe("Selesai")
+  test("detail sesi/durasi tidak ikut ke toast", () => {
+    const toast = formatTurnToast(item({ title: "Prompt rahasia", durationMs: null }), "id")
+    expect(toast.title).toBe("minicode")
+    expect(toast.body).toBe("Selesai")
   })
 })
 

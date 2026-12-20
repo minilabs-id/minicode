@@ -6,7 +6,7 @@
 |---|---|
 | `minicode "prompt"` | Sekali jalan; output teks model + ledger ke terminal |
 | `echo "prompt" \| minicode` | Prompt datang dari pipeline/another tool |
-| `minicode exec "prompt" --json` | CI: envelope `minicode.output.v1` JSONL di stdout + baris terakhir `{"type":"summary"}` berversi |
+| `minicode exec --json "prompt"` | CI: envelope `minicode.output.v1` JSONL di stdout + baris terakhir `{"type":"summary"}` berversi |
 
 `exec --json` memancarkan satu JSON per event lifecycle kanonik (langkah tool, output, error) dengan envelope `minicode.output.v1`, termasuk `source` dan `visibility`; skema lengkap ada di [Output Protocol Spec](OUTPUT_PROTOCOL_SPEC.md). **Summary** terstruktur berversi muncul di akhir. Kegagalan *setup* (mis. tanpa provider) pun membawa satu baris `{"type":"summary","ok":false,…}` di stdout — stream tak pernah kosong; pesan manusia tetap di stderr, exit `1`. Teks model mengalir sebagai record `{type:"text",delta}` terpisah yang sudah di-scrub dan bebas ANSI.
 
@@ -85,12 +85,12 @@ Mode `--json` memakai envelope lifecycle dan summary yang dijelaskan di atas ser
 | Kendali | Default | Catatan |
 |---|---|---|
 | `--max-steps <n>` | 200 (`LIMITS.DEFAULT_MAX_STEPS`) | Batas langkah tool per run, dengan auto-escalation; angka 600 adalah hard-cap sub-agent (`SUB_AGENT_MAX_STEPS`), bukan default runtime ini — bantuan CLI memakai angka yang sama dari `LIMITS.DEFAULT_MAX_STEPS` |
-| `--timeout <ms>` | 900000 (15 menit) | Hard deadline per run; `0` = Infinity |
+| `--timeout <ms>` | 900000 (15 menit) | Watchdog inaktivitas per run (bukan deadline keras — itu `--wall-timeout`); `0` = Infinity |
 | `--ask` / `--auto` | ASK | Mode persetujuan; `--auto` otonom penuh, saling eksklusif |
 | `--ratelimit <rpm>` | — | Token bucket request LLM per menit |
 | `--budget <usd>` | — | Warn 80%; lewat → one-shot `exit(1)`, TUI break loop; `exec` menegakkan sama seperti one-shot |
 
-`MINICODE_TIMEOUT_MS` mengisi default bila `--timeout` tidak diset.
+`MINICODE_TIMEOUT_MS` mengisi default waktu tunggu di sesi interaktif/one-shot utama bila `--timeout` tidak diset; jalur `exec` selalu memakai default 900000 ms atau nilai `--timeout`.
 
 ## Contoh pipeline CI
 
@@ -100,10 +100,10 @@ minicode exec --work-mode BUILD --verify --json --budget 0.50 --budget-strict --
   "perbaiki lint di src/ lalu jalankan bun run lint"
 
 # pakai provider tertentu tanpa mengubah config
-minicode exec "ringkas diff ini" --json --provider openai --model gpt-4o
+minicode exec --json --provider openai --model gpt-4o "ringkas diff ini"
 
 # prompt dari file
-minicode exec "$(cat task.md)" --json
+minicode exec --json "$(cat task.md)"
 ```
 
 ## Catatan keamanan untuk CI

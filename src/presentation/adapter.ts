@@ -120,12 +120,28 @@ export interface PresentationAdapter {
   /** Dipanggil permission/ask_user via hook DI (bukan event bus). */
   publishApproval(e: ApprovalHookEvent): void
   noteUserMessage(info: { text: string; promptRef?: string; turnId?: number }): void
+  /** Segmen ditutup karena step limit dan host melanjutkan task (bukan gagal). */
+  noteTurnContinued(info: {
+    stepLimit: number
+    stepsUsed: number
+    segmentIndex: number
+    nextStepLimit: number
+    turnId?: number
+  }): void
   /**
    * Pertahankan `turnId` aktif pada `turn:started` berikutnya ketika driver
    * mengulang eksekusi transien dalam 1 logical turn yang sama, agar auto-retry
    * tidak membelah satu prompt menjadi beberapa turn duplikat di jurnal/UI.
    */
   continueCurrentTurn(): void
+  /**
+   * Tetapkan `turnId` kanonik logical turn berikutnya dari ledger host SEBELUM
+   * `user.message` dan `session.run`. `turn:started` berikutnya memakai id ini,
+   * bukan `e.turn` kernel yang bisa melompat setelah resume sesi lama, sehingga
+   * prompt dan seluruh event turn tidak terpisah id (penyebab prompt hilang di
+   * histori Desktop).
+   */
+  beginLogicalTurn(turnId: number): void
   /** Dipanggil driver (runOnce) saat session.run reject — kernel diam di sini. */
   noteRunSettled(error: unknown, info: RunSettleInfo): void
   noteFileChanged(info: {
@@ -1036,6 +1052,7 @@ export function createPresentationAdapter(
   }
 
   let reuseCurrentTurnOnNextStart = false
+  let preassignedTurnOnNextStart = false
 
   sub("turn:started", (e: { turn?: unknown }) => {
     // Turn baru dengan tool yatim = anomali (kernel men-settle semua sebelum
@@ -1044,7 +1061,13 @@ export function createPresentationAdapter(
       diag.anomalies++
       cascadeOpenTools("parent-ended")
     }
-    if (reuseCurrentTurnOnNextStart && hasStartedTurn) {
+    if (preassignedTurnOnNextStart) {
+      // Host sudah menetapkan id logical turn (ledger). Pakai apa adanya; jangan
+      // percaya `e.turn` kernel yang bisa melompat karena sisa `turns` legacy.
+      preassignedTurnOnNextStart = false
+      reuseCurrentTurnOnNextStart = false
+      hasStartedTurn = true
+    } else if (reuseCurrentTurnOnNextStart && hasStartedTurn) {
       reuseCurrentTurnOnNextStart = false
       currentStep = 0
       stepText = ""
@@ -1053,16 +1076,17 @@ export function createPresentationAdapter(
       reasoningTruncated = false
       activeProviderAttempt = null
       return
-    }
-    reuseCurrentTurnOnNextStart = false
-    // Sesi yang baru saja gagal me-rollback `state.turnCount` di kernel sehingga turn
-    // berikutnya tetap memancarkan `e.turn` lama. Jaga `turnId` tetap monoton naik.
-    const reported = typeof e?.turn === "number" ? e.turn : undefined
-    if (!hasStartedTurn) {
-      currentTurn = reported ?? currentTurn
-      hasStartedTurn = true
     } else {
-      currentTurn = reported !== undefined && reported > currentTurn ? reported : currentTurn + 1
+      reuseCurrentTurnOnNextStart = false
+      // Sesi yang baru saja gagal me-rollback `state.turnCount` di kernel sehingga turn
+      // berikutnya tetap memancarkan `e.turn` lama. Jaga `turnId` tetap monoton naik.
+      const reported = typeof e?.turn === "number" ? e.turn : undefined
+      if (!hasStartedTurn) {
+        currentTurn = reported ?? currentTurn
+        hasStartedTurn = true
+      } else {
+        currentTurn = reported !== undefined && reported > currentTurn ? reported : currentTurn + 1
+      }
     }
     currentStep = 0
     stepText = ""
@@ -1648,6 +1672,26 @@ export function createPresentationAdapter(
     }
   }
 
+  const noteTurnContinued: PresentationAdapter["noteTurnContinued"] = (info) => {
+    try {
+      flushStepNarrative(currentStep)
+      cascadeOpenTools("parent-ended")
+      closeOpenApprovals()
+      const resolvedTurn = info.turnId ?? currentTurn
+      publish({
+        ...base(resolvedTurn),
+        type: "turn.continued",
+        turnId: resolvedTurn,
+        stepLimit: info.stepLimit,
+        stepsUsed: info.stepsUsed,
+        segmentIndex: info.segmentIndex,
+        nextStepLimit: info.nextStepLimit,
+      })
+    } catch {
+      diag.errors++
+    }
+  }
+
   const publishApproval: PresentationAdapter["publishApproval"] = (e) => {
     try {
       const identity = parseQualifiedName(String(e.call?.name ?? "tool"))
@@ -1818,6 +1862,7 @@ export function createPresentationAdapter(
 
   const noteRunSettled: PresentationAdapter["noteRunSettled"] = (error, info) => {
     reuseCurrentTurnOnNextStart = false
+    preassignedTurnOnNextStart = false
     try {
       diag.turnsSettled++
       flushStepNarrative(currentStep)
@@ -1896,8 +1941,21 @@ export function createPresentationAdapter(
       }
     },
     noteUserMessage,
+    noteTurnContinued,
     continueCurrentTurn() {
       reuseCurrentTurnOnNextStart = true
+    },
+    beginLogicalTurn(turnId) {
+      try {
+        if (typeof turnId !== "number" || !Number.isFinite(turnId)) return
+        currentTurn = Math.max(0, Math.floor(turnId))
+        hasStartedTurn = true
+        preassignedTurnOnNextStart = true
+        reuseCurrentTurnOnNextStart = false
+        turnStartTs = Date.now()
+      } catch {
+        diag.errors++
+      }
     },
     publishApproval,
     noteRunSettled,

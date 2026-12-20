@@ -1,7 +1,7 @@
 # Autonomous Scheduler & Open Work (eksperimental)
 
 > **Eksperimental.** Opt-in per invokasi, nonaktif secara bawaan, dan dipicu manual.
-> Tidak ada timer latar (no background timer). Tidak ada yang berjalan kecuali Anda memintanya.
+> Tidak ada timer latar (no background timer); satu-satunya timer adalah heartbeat lease (renew tiap menit) selama proses hidup. Tidak ada yang dijadwalkan kecuali Anda memintanya.
 
 Scheduler mengevaluasi task graph Anda dan, bila ada task yang siap, menyerahkannya
 ke sesi MiniCode otonom yang mengerjakannya tanpa Anda.
@@ -14,9 +14,10 @@ Tambahkan flag ke sembarang invokasi:
 minicode --enable-scheduler
 ```
 
-Itu satu-satunya cara menyalakannya. Tidak ada kunci config, tidak ada variabel
-environment, dan tidak ada cara mewarisinya dari proses induk — flag yang diketik
-di baris perintah adalah satu-satunya mekanismenya. `--enable-scheduler=false`
+Flag yang diketik di baris perintah adalah saklar utama. Tidak ada kunci config
+maupun variabel environment, tetapi ada dua jalur turunan: daemon ter-host dengan
+`--runtime owned` menyalakan scheduler tanpa flag, dan resume/undo/redo meneruskan
+`--enable-scheduler` bila sesi induk mengaktifkannya. `--enable-scheduler=false`
 **tidak** mengaktifkannya; flag tidak punya bentuk nilai, dan bare flag adalah
 satu-satunya bentuk yang dihitung.
 
@@ -66,7 +67,7 @@ Anda akan melihat satu dari lima state:
 | `scheduler ON but STOPPED` | Dihentikan, dimatikan, atau lease-nya hilang. Tidak akan menjadwalkan lagi di proses ini. |
 | `scheduler ON, last cycle failed` | Siklus gagal. Alasannya ada di baris berikutnya. |
 
-Event lifecycle juga muncul inline di transkrip sebagai baris `[scheduler] ...`.
+Event lifecycle juga muncul sebagai micro-toast satu baris di footer (`[scheduler] ...`).
 Itu entri sistem, bukan percakapan — tidak pernah dikirim ke model dan tidak
 pernah muncul sebagai output tool.
 
@@ -95,10 +96,10 @@ shutdown, bukan pengaturan.
 Bila sebuah proses mati sambil memegang lease, lease tidak dilepas. Penggantinya
 cukup menunggu:
 
-- durasi lease 5 menit
+- durasi lease = 2,5 × timeout sub-agent (default 1 jam → 150 menit; minimum 75 dtk bila `MINICODE_SUB_AGENT_TIMEOUT_MS` dikecilkan)
 - diperbarui tiap menit selama proses hidup
 
-Jadi scheduler yang crash membebaskan sesinya otomatis dalam 5 menit. Untuk
+Jadi scheduler yang crash membebaskan sesinya setelah lease kedaluwarsa (default 150 menit). Untuk
 memulihkan segera, hapus sesinya (`/sessions`), yang membatalkannya langsung.
 
 Bila lease hilang saat berjalan (proses lain mengambil alih, atau sesi dihapus),

@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.91.0] - 2026-12-20
+
+### Added — Auto-continue step limit jadi segmen `continued`, bukan turn gagal
+- **Keputusan lanjut/berhenti (`src/policy/step-escalation.ts`, `cli/setup.ts`):** `planStepLimitContinuation()` memvalidasi error `max_steps_exceeded` terhadap batas efektif sesi; `runPromptWithVerify` kini menerima `RunPromptOptions` (`kind`, `continuedFrom`, `onStepLimit`) dan mengembalikan `RunPromptOutcome` (`completed`/`skipped`/`continued`). Saat tangga langkah masih bisa naik, segmen ditutup `continued` dan host melanjutkan otomatis; di ceiling 6400 tetap berhenti jujur sebagai error.
+- **Event & presentasi `turn.continued` (`src/presentation/events.ts`, `src/presentation/adapter.ts`, `src/presentation/reducer.ts`, `src/presentation/model.ts`, `cli/bootstrap/presentation-bridge.ts`, `cli/commands/acp.ts`, `src/ui/tui/transcript.ts`, `src/ui/contract.ts`):** event durable/replayable baru dengan `stepLimit`/`stepsUsed`/`segmentIndex`/`nextStepLimit`; transcript TUI menampilkan penanda non-error lewat `msg.segmentContinued` (ID/EN) dan membersihkan akumulator segmen.
+- **Ledger & rewind (`src/session/db/schema.ts`, `src/session/persistence.ts`, `src/session/rewind.ts`):** migrasi aditif `turn_ledger.kind` + `continued_from`, status segmen `CONTINUED`; prompt internal continuation/autonomous tidak lagi diterbitkan sebagai `user.message` dan tersaring dari `listUserTurns`/rewind; `before_messages` segmen internal dipangkas agar WAL tidak membengkak.
+- **Daemon & hosted TUI (`cli/commands/daemon.ts`, `cli/daemon-tui-session.ts`, `cli/commands/daemon-interactive.ts`):** loop auto-continue memakai keputusan host dan me-reset akumulator usage per segmen (usage tiap segmen delta, bukan kumulatif); `turn.continued` mempertahankan status run `RUNNING` dan memicu emit metrik kumulatif.
+- **Identitas turn presentasi (`src/presentation/adapter.ts`, `cli/setup.ts`):** `beginLogicalTurn()` mengunci `turnId` kanonik per logical turn sehingga `user.message` dan `turn.started`/`turn.completed` tetap sinkron walau `e.turn` kernel melompat setelah resume sesi lama.
+
+### Changed — Desktop: notifikasi in-app, Settings ringkas, dan status `continued`
+- **Notifikasi (`desktop/src/shared/attention.ts`, `desktop/src/bun/attention.ts`, `desktop/src/bun/index.ts`, `desktop/src/shared/rpc.ts`):** toast attention/turn memakai judul "minicode" + status/ragam singkat, dedupe antrean berbasis `key` (bukan hanya jumlah), preferensi notifikasi tersinkron dua arah lewat RPC `uiPrefsChanged`/`saveUiPrefs` dan `DesktopAttention.setPrefs()`, toast OS hanya saat jendela tidak fokus, dan toast kegagalan tidak lagi `silent`.
+- **UI (`desktop/src/mainview/index.html`, `desktop/src/mainview/index.ts`, `desktop/src/mainview/styles.css`, `desktop/src/mainview/markdown.ts`):** tombol gerigi di topbar membuka Settings; `#notice-cards` untuk kartu notifikasi in-app (auto-dismiss, klik membuka sesi); Settings dirampingkan menjadi empat tab dengan bagian Umum berisi mode kerja, mode izin, bahasa, notifikasi On/Off, dan versi; konfirmasi hapus provider inline dengan tombol tampilkan API key; baris model satu baris dengan select reasoning; tombol gulir-ke-bawah pindah ke dock di atas composer berikon chevron; `ol start` markdown dihormati dan kode/tabel wrap; sidebar memakai keyed-diff sehingga baris tidak dibangun ulang tiap frame.
+- **Status & error (`desktop/src/mainview/store.ts`, `desktop/src/shared/errors.ts`):** status turn `continued` + penanganan `turn.continued` saat replay/live, `rekeyCollidingTurn` untuk `user.message` dengan `turnId` bentrok, notifikasi ditahan saat modal terbuka dan saat sesi attention dilihat (`attentionSessionViewed`); `formatFriendlyError` memetakan alasan stop loop otonom (no visible progress, step ceiling, rollover gagal, context still too large, step/token/cost/hourly/wall-clock budget) ke pesan spesifik dan menyertakan angka batas pada pesan step limit.
+
+### Changed — Dokumentasi dan identitas publik
+- **Docs ID+EN & README:** sinkronisasi fakta (batas prompt mengikuti jendela model, reserve hint aktual, fallback context window 131.072/128K, `MINICODE_ACTIVITY_PANEL` default ON di TUI, pemetaan nama event ke implementasi di `docs/OUTPUT_EVENT_MODEL.md`), README ditulis ulang lebih ringkas, dan field `homepage` npm memakai identitas `minilabs.id`.
+- **Pack budget (`scripts/pack-budget.ts`, `test/pack-integrity.test.ts`):** re-baseline 6.200 → 6.400 KiB atas persetujuan pemilik (2026-12-20) karena kandidat 0.91.0 tumbuh ke 6.213 KiB (370 file) dari kode auto-continue + sinkronisasi docs — seluruhnya source runtime/dokumen sah, tanpa artefak.
+
 ## [0.90.0] - 2026-12-18
 
 ### Changed — Default PermissionMode jadi ASK, popup ask konsisten, dan gate stabil
@@ -1620,13 +1638,12 @@ Integrasi tahap **P0–P2** dan penutupan **P2.3**, lalu **Final Integration & R
   anti-hardcode (lexer sadar-state: literal Indonesia di luar kamus dilarang).
 - Gate: tsc/lint hijau, 2317 pass / 0 fail, coverage 83,30/84,60, pack 22/0.
 
-## [0.9.29] - 2026-09-18 — Identitas publik: homepage npm → minicode.fun
+## [0.9.29] - 2026-09-18 — Identitas publik: homepage npm → minilabs.id
 
 ### Changed
-- **Field `homepage` paket npm `minicode-ai` kini `https://minicode.fun`**
+- **Field `homepage` paket npm `minicode-ai` kini `https://minilabs.id`**
   (dulu repo GitHub). Registry adalah halaman discoverability pertama
-  (`npm page` / `npm home`) — situs resmi harus jadi tujuannya. Situs sudah
-  live sejak 0.9.28, sitemap 40 halaman ter-deploy + IndexNow otomatis;
+  (`npm page` / `npm home`) — situs resmi harus jadi tujuannya.
   field `repository`/`bugs` tetap ke repo GitHub sesuai fungsinya.
 - `CHANGELOG.md` ikut ke tarball (`files`), jadi catatan ini tampil di npm.
 - Tanpa perubahan kode CLI/kernel; metadata + docs saja.

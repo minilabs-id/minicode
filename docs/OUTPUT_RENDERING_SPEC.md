@@ -46,7 +46,7 @@ Renderer tidak boleh:
 | `cli/commands/exec.ts` | Canonical lifecycle JSONL, text delta, versioned summary | Presentation events + text transport | Canonical machine projection |
 | `cli/commands/acp.ts` | Canonical lifecycle ACP, sanitized text delta | Presentation events + compatibility fallback | Canonical lifecycle projection |
 | `src/ui/approval/prompt.ts` | Human prompt/decision | DI/sink + policy-compatible fallback | Same decision event |
-| `src/ui/render/chat-column.ts` | Geometri chat kolom tengah v0.34: `chatCols` tetap 120 di 120 kolom, menyempit ke 100 (50%) di 200, lalu `floor(cols/2)`; padding kiri/kanan, footer/composer ter-centre; di bawah ambang chat penuh lebar. Sejak v0.36 satu sumber `composerWidth()`/`chatWidth()`; cap v0.37 = `min(chatCols, 100 + floor(max(0, chatCols-100)/4))` | viewport + policy | Satu sumber geometri kolom (menggantikan `sidebar-layout.ts`) |
+| `src/ui/render/chat-column.ts` | Geometri chat kolom tengah v0.34: `chatCols` tetap 120 di 120 kolom, menyempit ke 100 (50%) di 200, lalu `floor(cols/2)`; padding kiri/kanan, footer/composer ter-centre; di bawah ambang chat penuh lebar. Sejak v0.36 satu sumber `composerWidth()`/`chatWidth()`; cap v0.37 = `min(contentCols, 100 + floor(max(0, contentCols-100)/4))` dengan `contentCols = chatCols - 6` | viewport + policy | Satu sumber geometri kolom (menggantikan `sidebar-layout.ts`) |
 | `src/ui/render/agent-progress.ts` | Format agregat `✦` progres sub-agent di chat | child report + tool state | View adapter |
 | `src/ui/render/tool-label.ts` | Resolusi locale OS via `Intl` → label aktivitas tool `› …` (id/en), sumber tunggal TUI + linear (`simple.ts`); narasi/model tetap `/lang` | OS locale + view adapter | Label view adapter (v0.35) |
 | `src/ui/screens/window.ts` | Jendela/frame view murni untuk popup & picker | props + callback | View murni; controller di `cli/` |
@@ -146,7 +146,7 @@ popup tidak boleh membuat listener stdin kedua.
 
 ### Selection dan clipboard
 
-Selection adalah view concern, tetapi sumbernya adalah `SourceRef` semantic:
+Selection adalah view concern, tetapi sumbernya adalah `ContentRef` semantic:
 
 - anchor/focus menyimpan source ID + logical offset;
 - row visual menyimpan source range + display columns;
@@ -347,7 +347,7 @@ untuk regressions visual dan protocol.
 ## 12. Migration seams
 
 1. `PresentationAdapter` dapat tetap emit raw-compatible events.
-2. `ProjectionBridge` aktif untuk semua surface; flag `MINICODE_PRESENTATION_V2` dihapus di Phase 8.
+2. Proyeksi kanonik aktif untuk semua surface lewat `PresentationAdapter`; flag `MINICODE_PRESENTATION_V2` dihapus di Phase 8.
 3. TUI/linear dapat membandingkan canonical projection dengan legacy output pada test.
 4. Exec/ACP memakai canonical projection lebih dulu karena machine parity paling mudah
    diukur.
