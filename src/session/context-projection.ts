@@ -34,7 +34,11 @@ import { LIMITS } from "../constants.ts"
 // R10/A — pakai folder HOST (mempertahankan hasil tool) alih-alih folder kernel
 // (`mechanicalCompaction`) yang menulis `<result omitted>`; proyeksi durable
 // yang dipakai saat resume tidak boleh membuang fakta hasil tool.
-import { mechanicalKeepResults } from "../policy/compaction.ts"
+import {
+  isPersistedCompactionSummary,
+  mechanicalKeepResults,
+  registerCompactionSummary,
+} from "../policy/compaction.ts"
 import { renderFullHistoryFold } from "./full-history-fold.ts"
 import {
   buildProjection,
@@ -120,8 +124,24 @@ export function deriveSummaryFromCanonical(
     Number.isInteger(policy.keepRecentTurns) && policy.keepRecentTurns >= 1
       ? policy.keepRecentTurns
       : 1
+  // Ringkasan yang sudah dipersist di seq 0 bisa datang dari restart/legacy
+  // tanpa keanggotaan WeakSet. Daftarkan pada salinan fold agar
+  // `conversationDigest` memperlakukannya sebagai bukti prior, BUKAN user goal
+  // (kalau tidak, header `Previous context` bersarang tiap siklus kompaksi).
+  const firstSummaryText =
+    isKernelSummary && typeof first?.content === "string" ? first.content : null
+  const foldMessages: readonly Message[] =
+    firstSummaryText !== null
+      ? [
+          registerCompactionSummary(
+            { role: "user", content: firstSummaryText },
+            firstSummaryText,
+          ),
+          ...messages.slice(1),
+        ]
+      : messages
   const store = new ContextStore()
-  store.appendAll(messages)
+  store.appendAll(foldMessages)
   const folded = mechanicalKeepResults(store, keep)
   // Reuse ringkasan kernel apa adanya HANYA bila belum ada turn baru di luar `keepRecentTurns`.
   if (isKernelSummary && folded.length >= messages.length) {
@@ -135,6 +155,44 @@ export function deriveSummaryFromCanonical(
   const summaryText = summaryMsg && typeof summaryMsg.content === "string" ? summaryMsg.content : ""
   if (baseSeq <= 0 || summaryText.length === 0) return null
   return { summaryText, baseSeq }
+}
+
+export interface RecordedSummaryProvenance {
+  readonly summaryText: string
+  readonly coveredSeq: number
+  readonly canonicalFirstText: string | null
+}
+
+/**
+ * Tentukan provenance baris kanonik seq 0 saat resume.
+ *
+ * - `exact`: teks cocok persis dengan provenance yang tercatat (jalur normal).
+ * - `legacy`: ringkasan persis-berheader internal tetapi provenance belum tercatat
+ *   (sesi lama sebelum perbaikan / setelah restart): backfill provenance dan
+ *   daftarkan ulang sebagai sintetis agar tidak ikut diringkas sebagai user goal.
+ * - `null`: bukan ringkasan atau teks tidak cocok (fail-closed; jangan menebak).
+ */
+export function resumeSummaryProvenance(
+  firstContent: unknown,
+  recorded: RecordedSummaryProvenance | null,
+):
+  | { action: "exact"; summaryText: string }
+  | { action: "legacy"; summaryText: string; coveredSeq: number; canonicalFirstText: string }
+  | null {
+  if (typeof firstContent !== "string" || firstContent.length === 0) return null
+  if (recorded?.canonicalFirstText && recorded.summaryText) {
+    if (recorded.canonicalFirstText !== firstContent) return null
+    return { action: "exact", summaryText: recorded.summaryText }
+  }
+  if (!recorded?.canonicalFirstText && isPersistedCompactionSummary(firstContent)) {
+    return {
+      action: "legacy",
+      summaryText: firstContent,
+      coveredSeq: 1,
+      canonicalFirstText: firstContent,
+    }
+  }
+  return null
 }
 
 function boundProjectionSummary(text: string): string {

@@ -56,6 +56,21 @@ export interface ShadowChange {
 
 const REF_NAMESPACE = "refs/minicode"
 
+const SHADOW_GIT_TIMEOUT_MIN_MS = 5_000
+const SHADOW_GIT_TIMEOUT_MAX_MS = 300_000
+
+/** Deadline efektif shadow-git; override env dibatasi agar repo raksasa tak menggantung tanpa batas. */
+export function shadowGitTimeoutMs(): number {
+  const raw = process.env.MINICODE_SHADOW_GIT_TIMEOUT_MS
+  if (raw !== undefined && raw.trim() !== "") {
+    const n = Number(raw)
+    if (Number.isFinite(n) && n > 0) {
+      return Math.min(SHADOW_GIT_TIMEOUT_MAX_MS, Math.max(SHADOW_GIT_TIMEOUT_MIN_MS, Math.floor(n)))
+    }
+  }
+  return LIMITS.SHADOW_GIT_TIMEOUT_MS
+}
+
 // E-27: cache per-cwd HANYA untuk pembacaan konfigurasi (gitDir &
 // gitFilterNeutralizers). DILARANG cache ephemeralTree/write-tree/update-ref/
 // GIT_INDEX_FILE — itu state kerja yang berubah tiap operasi.
@@ -193,7 +208,7 @@ function git(
       // Pastikan promise selalu selesai saat timeout meski cucu mewarisi pipe
       // sehingga event `close` tidak kunjung datang.
       finish({ code: -1, stdout, stderr: stderr || "git timed out", stdoutTruncated })
-    }, opts.timeoutMs ?? LIMITS.SHADOW_GIT_TIMEOUT_MS)
+    }, opts.timeoutMs ?? shadowGitTimeoutMs())
     timer.unref?.()
     p.on("error", () => {
       finish({ code: -1, stdout: "", stderr: "git not available" })

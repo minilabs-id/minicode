@@ -62,6 +62,15 @@ export interface OpenAICompatConfig {
   reasoningEffort?: string;
   /** Per-model reasoning overrides; provider-wide effort remains the fallback. */
   reasoningEfforts?: Readonly<Record<string, string>>;
+  /**
+   * Seberapa jauh `reasoning_content` assistant dipantulkan ulang ke history.
+   * Default `current-turn`: hanya setelah user terakhir (tool-loop turn aktif),
+   * sehingga reasoning turn lama tidak membengkakkan prompt atau memicu model
+   * reasoning-only yang berakhir kosong. `all` = perilaku lama (provider seperti
+   * b.ai yang mewajibkan echo seluruh history); `none` = jangan pernah echo.
+   * Override env: MINICORE_REASONING_HISTORY (fallback MINICODE_REASONING_HISTORY).
+   */
+  reasoningHistory?: "current-turn" | "all" | "none";
 }
 
 /**
@@ -73,6 +82,7 @@ export interface OpenAICompatConfig {
 export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelProvider {
   const baseUrl = config.baseUrl.replace(/\/+$/, "");
   const endpoint = `${baseUrl}/chat/completions`;
+  const reasoningHistory = resolveReasoningHistory(config.reasoningHistory);
   const headers: Record<string, string> = {
     "content-type": "application/json",
     "accept": "text/event-stream",
@@ -104,11 +114,16 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
       const consumedMetaIds: string[] = [];
       const buildBody = (withUsage: boolean): string => {
         consumedMetaIds.length = 0;
-        const wireMessages = toMessages(request.messages, (id) => {
-          const meta = peekProviderMeta(id);
-          if (meta != null) consumedMetaIds.push(id);
-          return meta;
-        });
+        const wireMessages = toMessages(
+          request.messages,
+          (id) => {
+            const meta = peekProviderMeta(id);
+            if (meta != null) consumedMetaIds.push(id);
+            return meta;
+          },
+          // Panggilan sampingan (kompaksi/judul) tidak butuh reasoning history.
+          request.disableThinking ? "none" : reasoningHistory,
+        );
         // Kirim system prompt secara native dengan role "system" (OpenAI Chat Completions),
         // bukan diselipkan sebagai pesan user di router. Hindari duplikasi bila pesan awal
         // sudah membawa role "system".
@@ -194,6 +209,8 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
       // the accumulated tool calls and the finish event only once, otherwise
       // the kernel would see (and execute) the same tool call twice.
       let finished = false;
+      let emittedText = false;
+      let emittedToolCalls = false;
       const flushCalls = function* (): Generator<ProviderEvent> {
         for (const index of order) {
           const acc = calls.get(index) as unknown as { id: string; name: string; args: string; _extra?: unknown };
@@ -212,6 +229,7 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
           // provider metadata is filed in the side-map by call id.
           const callId = acc.id || `call_${index}`;
           if (acc._extra != null) stashProviderMeta(callId, acc._extra);
+          emittedToolCalls = true;
           yield { type: "tool_call", id: callId, name: acc.name, args };
         }
       };
@@ -271,7 +289,10 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
         // Beberapa provider (mis. b.ai/Gemini) mengirim chunk berisi content
         // SETELAH finish_reason — jangan di-forward (kernel tolak event setelah finish).
         const content = delta.content;
-        if (!finished && typeof content === "string" && content.length > 0) yield { type: "text", text: content };
+        if (!finished && typeof content === "string" && content.length > 0) {
+          emittedText = true;
+          yield { type: "text", text: content };
+        }
         // Reasoning is surfaced as an extension event, never a kernel
         // primitive. Handles DeepSeek-style delta.reasoning_content (string or
         // content-part array) and OpenAI o-series delta.reasoning (string).
@@ -340,7 +361,21 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
           if (first.finish_reason === "content_filter") {
             yield { type: "extension", kind: "content_filter", data: {} };
           }
-          yield { type: "finish", reason: mapFinishReason(first.finish_reason) };
+          const mappedReason = mapFinishReason(first.finish_reason);
+          // Jawaban kosong (mis. model hanya mengeluarkan reasoning lalu finish
+          // stop) bukan penyelesaian sah. Tanpa guard ini kernel menandai turn
+          // `completed` senyap tanpa teks/tool dan user tidak melihat kegagalan.
+          if (
+            (mappedReason === "stop" || mappedReason === "tool_calls") &&
+            !emittedText &&
+            !emittedToolCalls
+          ) {
+            throw new ProviderError(
+              "server",
+              "provider returned an empty response (no text or tool calls)",
+            );
+          }
+          yield { type: "finish", reason: mappedReason };
         }
       }
       // Provider quirky bisa berakhir tanpa finish_reason (mis. [DONE] langsung).
@@ -357,6 +392,12 @@ export function createOpenAICompatProvider(config: OpenAICompatConfig): ModelPro
         }
         const hasCalls = order.some((index) => Boolean(calls.get(index)?.name));
         yield* flushCalls();
+        if (!hasCalls && !emittedText && !emittedToolCalls) {
+          throw new ProviderError(
+            "server",
+            "provider returned an empty response (no text or tool calls)",
+          );
+        }
         yield { type: "finish", reason: hasCalls ? "tool_calls" : "stop" };
       }
     },
@@ -445,12 +486,39 @@ function syntheticImageUser(images: readonly ToolImage[]): unknown {
   return { role: "user", content }
 }
 
-function toMessages(messages: readonly Message[], takeMeta: (id: string) => unknown): unknown[] {
+function resolveReasoningHistory(
+  configured: "current-turn" | "all" | "none" | undefined,
+): "current-turn" | "all" | "none" {
+  if (configured === "current-turn" || configured === "all" || configured === "none") {
+    return configured
+  }
+  const raw = (process.env.MINICORE_REASONING_HISTORY ?? process.env.MINICODE_REASONING_HISTORY ?? "")
+    .trim()
+    .toLowerCase()
+  if (raw === "all" || raw === "none" || raw === "current-turn") return raw
+  return "current-turn"
+}
+
+function toMessages(
+  messages: readonly Message[],
+  takeMeta: (id: string) => unknown,
+  reasoningHistory: "current-turn" | "all" | "none" = "current-turn",
+): unknown[] {
   const out: unknown[] = []
+  let lastUserIndex = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]!.role === "user") {
+      lastUserIndex = i
+      break
+    }
+  }
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i]!
     if (message.role !== "tool") {
-      out.push(toNonToolWire(message, takeMeta))
+      const includeReasoning =
+        reasoningHistory === "all" ||
+        (reasoningHistory === "current-turn" && i > lastUserIndex)
+      out.push(toNonToolWire(message, takeMeta, includeReasoning))
       continue
     }
     // Kumpulkan run tool berurutan; synthetic user baru boleh setelah run
@@ -470,7 +538,11 @@ function toMessages(messages: readonly Message[], takeMeta: (id: string) => unkn
   return out
 }
 
-function toNonToolWire(message: Message, takeMeta: (id: string) => unknown): unknown {
+function toNonToolWire(
+  message: Message,
+  takeMeta: (id: string) => unknown,
+  includeReasoning = true,
+): unknown {
   if ((message as { role: string }).role === "system") {
     return {
       role: "system",
@@ -485,8 +557,11 @@ function toNonToolWire(message: Message, takeMeta: (id: string) => unknown): unk
         role: "assistant",
         content: toContent(message.content),
         // DeepSeek-style thinking: provider butuh reasoning_content di history
-        // saat thinking mode aktif, agar multi-turn tidak 400.
-        ...((message as { reasoning?: string }).reasoning
+        // saat thinking mode aktif, agar multi-turn tidak 400. Default hanya
+        // tool-loop turn aktif (`includeReasoning`) — reasoning turn lama yang
+        // dipantulkan ulang membengkakkan prompt dan memicu model tertentu
+        // membalas reasoning-only yang berakhir kosong.
+        ...(includeReasoning && (message as { reasoning?: string }).reasoning
           ? { reasoning_content: (message as { reasoning?: string }).reasoning }
           : {}),
         tool_calls: message.toolCalls?.length

@@ -252,10 +252,10 @@ function evidenceActivity(
     }
   > & { parentLink?: ChildSessionLink },
   diag: ReducerDiagnostics,
-): ActivityEntry {
+): { entry: ActivityEntry; created: boolean } {
   const key = activityKey(event.sessionId, event.toolCallId)
   const existing = state.activities.get(key)
-  if (existing) return existing
+  if (existing) return { entry: existing, created: false }
   if (event.type.startsWith("tool.")) diag.orphanTool++
   diag.orphanEvidence++
   ensureTurn(state, event.sessionId, event.turnId, event.eventSeq, event.ts)
@@ -277,7 +277,7 @@ function evidenceActivity(
   state.activities.set(key, entry)
   indexActivity(state, entry)
   addOrder(state, "tool", key, event.eventSeq)
-  return entry
+  return { entry, created: true }
 }
 
 export function deriveSupersedes(
@@ -602,8 +602,11 @@ export function reduce(
       case "tool.failed":
       case "tool.denied":
       case "tool.cancelled": {
-        const a = evidenceActivity(state, event, diag)
-        if (isToolTerminal(a.status)) {
+        const { entry: a, created } = evidenceActivity(state, event, diag)
+        // Entry yatim baru dimulai dengan placeholder `completed`; jangan
+        // salah anggap duplikat terminal — event terminal pertamanya justru
+        // yang menentukan status sebenarnya (mis. tool.denied pre-execution).
+        if (!created && isToolTerminal(a.status)) {
           diag.duplicateTerminal++
           return state
         }
@@ -646,7 +649,7 @@ export function reduce(
         // verifikasi susulan memperbarui tampilan), tanpa mengubah status,
         // summary, atau turn. Ketiadaan entry ini = UNKNOWN (diturunkan di
         // proyeksi, bukan di sini).
-        const a = evidenceActivity(state, event, diag)
+        const { entry: a } = evidenceActivity(state, event, diag)
         a.verification = {
           invocationId: event.invocationId,
           verdict: event.verdict,
@@ -746,7 +749,7 @@ export function reduce(
         return state
       }
       case "file.changed": {
-        const activity = evidenceActivity(state, event, diag)
+        const { entry: activity } = evidenceActivity(state, event, diag)
         const previous = activity.receipt
         const paths = [...new Set(event.paths.map(normalizedPath))].sort()
         if (
@@ -772,7 +775,7 @@ export function reduce(
         return state
       }
       case "test.completed": {
-        const activity = evidenceActivity(state, event, diag)
+        const { entry: activity } = evidenceActivity(state, event, diag)
         const receipt = activity.receipt ?? {
           toolCallId: event.toolCallId,
           sessionId: event.sessionId,

@@ -41,8 +41,12 @@ Dicatat agar saat vendor di-upgrade dari upstream, perubahan ini tidak hilang:
   diekspor sebagai `estimateImageTokens` untuk data URL teks.
 - `src/providers/openai-compat.ts` — tool result bergambar dipisah menjadi teks +
   placeholder di role `tool`, lalu synthetic `user` message setelah run tool (Chat
-  Completions tidak menerima `image_url` di role `tool`), serta pengabaian
-  `reasoning_effort` saat `request.disableThinking === true`.
+  Completions tidak menerima `image_url` di role `tool`), pengabaian
+  `reasoning_effort` saat `request.disableThinking === true`, echo
+  `reasoning_content` dibatasi ke tool-loop turn aktif secara default (override
+  `MINICORE_REASONING_HISTORY=all|none` untuk kompatibilitas provider), serta
+  jawaban kosong (tanpa teks/tool call, mis. reasoning-only + finish stop)
+  dilempar sebagai `ProviderError("server")` agar di-retry dan gagal eksplisit.
 - `src/core/provider.ts` — field opsional aditif `StreamRequest.disableThinking`
   dan `StreamRequest.purpose` untuk panggilan sampingan (kompaksi/judul).
 

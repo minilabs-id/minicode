@@ -176,8 +176,10 @@ export const LIMITS = {
   WORKSPACE_SNAPSHOT_LIMIT: 200,
   CHECKPOINT_MAX_COUNT: 20,
   /** Checkpoint shadow-git: operasi git punya deadline sendiri agar turn tak
-   * tergantung repo raksasa; batch path menghindari batas command-line Windows. */
-  SHADOW_GIT_TIMEOUT_MS: 20_000,
+   * tergantung repo raksasa; batch path menghindari batas command-line Windows.
+   * 60 dtk menampung repo besar di Windows yang `git add -A`-nya >20 dtk;
+   * override per mesin via MINICODE_SHADOW_GIT_TIMEOUT_MS (5–300 dtk). */
+  SHADOW_GIT_TIMEOUT_MS: 60_000,
   SHADOW_GIT_PATH_BATCH: 200,
   /** Tool git (status/diff/log/commit). Longgar karena `git_commit` menjalankan
    * beberapa operasi berurutan dan mesin sibuk membuat spawn git lambat. */

@@ -987,6 +987,61 @@ describe("phase 2 semantic state", () => {
     expect(first.activities.get(activityKey("s1", "t1"))?.tsEnd).toBe(3000)
   })
 
+  test("event terminal yatim (tanpa tool.started) tetap dihitung di ringkasan turn", () => {
+    const state = createInitialState("s1")
+    const diag = createReducerDiagnostics()
+    feed(
+      state,
+      [
+        turnStarted(1),
+        base({
+          type: "tool.denied",
+          toolCallId: "ghost-denied",
+          reason: "bash-guard",
+          message: "permission denied: bash-guard: missing required argument 'cmd'",
+        } as Partial<DomainEvent> & { type: DomainEvent["type"] }),
+        base({
+          type: "tool.failed",
+          toolCallId: "ghost-failed",
+          durationMs: 3,
+          cause: "exec",
+          message: "boom",
+          expandRef: { toolCallId: "ghost-failed", idx: 0 },
+        } as Partial<DomainEvent> & { type: DomainEvent["type"] }),
+        base({
+          type: "tool.cancelled",
+          toolCallId: "ghost-cancelled",
+          reason: "user",
+          outcome: "cancelled",
+        } as Partial<DomainEvent> & { type: DomainEvent["type"] }),
+        // Event terminal kedua untuk id yang sama tetap dianggap duplikat.
+        base({
+          type: "tool.denied",
+          toolCallId: "ghost-denied",
+          reason: "bash-guard",
+          message: "duplikat",
+        } as Partial<DomainEvent> & { type: DomainEvent["type"] }),
+      ],
+      diag,
+    )
+    expect(state.activities.get(activityKey("s1", "ghost-denied"))?.status).toBe("denied")
+    expect(state.activities.get(activityKey("s1", "ghost-denied"))?.denyReason).toBe("bash-guard")
+    expect(state.activities.get(activityKey("s1", "ghost-failed"))?.status).toBe("failed")
+    expect(state.activities.get(activityKey("s1", "ghost-cancelled"))?.status).toBe("cancelled")
+    expect(diag.duplicateTerminal).toBe(1)
+    expect(diag.orphanTool).toBe(3)
+    const summary = deriveTurnSummary(state, "s1", 1)
+    expect(summary).toMatchObject({
+      toolsOk: 0,
+      toolsFailed: 1,
+      toolsDenied: 1,
+      toolsCancelled: 1,
+      denialReasons: { "bash-guard": 1 },
+    })
+    const turn = state.turns.get(turnKey("s1", 1))
+    expect(turn?.summary).toMatchObject({ toolsFailed: 1, toolsDenied: 1, toolsCancelled: 1 })
+  })
+
   test("summary menghitung semua status terminal dan mengabaikan tool child", () => {
     const state = createInitialState("s1")
     feed(state, [

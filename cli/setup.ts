@@ -154,6 +154,7 @@ import { deriveFrontierFromDurable } from "../src/session/context-identity.ts"
 import {
   produceSummaryProjection,
   readConsumableSummaryProjection,
+  resumeSummaryProvenance,
 } from "../src/session/context-projection.ts"
 import { rowsToCanonicalRefs, selectContext } from "../src/session/context-selector.ts"
 import {
@@ -1772,14 +1773,28 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
           // Pencocokan PERSIS dengan teks yang dicatat lapisan persist. Bukan
           // heuristik gaya "Previous context": pesan user asli yang kebetulan
           // memuat kata itu tidak boleh pernah didaftarkan sebagai sintetis.
-          const exact = recordedSummary.canonicalFirstText
-          if (!exact || exact !== text) return mapped
+          // Jalur `legacy` hanya menerima header internal ringkasan kernel yang
+          // persis (sesi lama/provenance hilang) lalu mem-backfill provenance.
+          const provenance = resumeSummaryProvenance(text, recordedSummary)
+          if (!provenance) return mapped
+          if (provenance.action === "legacy") {
+            try {
+              saveHistorySummary(
+                sessionId,
+                defaultThread.thread_id,
+                provenance.summaryText,
+                provenance.coveredSeq,
+                cwd,
+                provenance.canonicalFirstText,
+              )
+            } catch {}
+          }
           return [
             {
               ...first,
               message: registerCompactionSummary(
                 first.message as Message,
-                recordedSummary.summaryText,
+                provenance.summaryText,
               ),
             },
             ...mapped.slice(1),

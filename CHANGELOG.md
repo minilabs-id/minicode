@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.91.1] - 2026-12-21
+
+### Fixed — Jawaban kosong, reasoning lintas-turn, provenance kompaksi, checkpoint, dan akuntansi turn
+- **Reasoning lintas-turn (`vendor/minicore/src/providers/openai-compat.ts`):** `reasoning_content` default hanya dipantulkan untuk tool-loop turn aktif (setelah user terakhir), bukan seluruh assistant history; override `MINICORE_REASONING_HISTORY=all|none` tetap tersedia untuk provider yang mewajibkan echo penuh. Mengurangi prompt membengkak dan mencegah model tertentu (mis. route `deepseek-v4.1-flash:free`) membalas reasoning-only yang berakhir kosong.
+- **Jawaban kosong terlihat (`vendor/minicore/src/providers/openai-compat.ts`):** stream `finish stop`/`tool_calls` tanpa teks maupun tool call kini dilempar sebagai `ProviderError("server", "provider returned an empty response …")` sehingga di-retry terbatas lalu gagal eksplisit — bukan turn `completed` senyap tanpa jawaban. Kontrak provider custom/FakeProvider tetap utuh.
+- **Provenance ringkasan kompaksi (`src/policy/compaction.ts`, `src/session/context-projection.ts`, `cli/setup.ts`):** sesi lama yang ringkasan seq 0-nya belum punya `canonical_first_text` dikenali lewat header internal persis lalu di-backfill saat resume; fold proyeksi mendaftarkan ringkasan persist sebagai sintetis dan membuang header dari evidence, sehingga nesting `Previous context:` berhenti dan `base=1` tidak berulang.
+- **Checkpoint shadow-git (`src/constants.ts`, `src/session/shadow-git.ts`):** deadline default naik 20 dtk → 60 dtk dengan override `MINICODE_SHADOW_GIT_TIMEOUT_MS` (dijepit 5–300 dtk), mengurangi `git-add-timeout` pada repo besar Windows.
+- **Akuntansi ringkasan turn (`src/presentation/reducer.ts`):** event terminal yatim (`tool.denied`/`tool.failed`/`tool.cancelled` tanpa `tool.started`) kini membentuk activity dengan status sebenarnya dan ikut dihitung di `toolsDenied`/`toolsFailed`/`toolsCancelled`, sementara guard duplikat terminal tetap berlaku.
+- **Gate rilis (`docs/contributing.md`, `docs-en/contributing.md`):** budget paket disinkronkan ke 6.400 KiB (6,25 MiB) mengikuti `scripts/pack-budget.ts`, memperbaiki kegagalan `gate:coverage` yang menahan publish npm v0.91.0.
+
+### Tests
+- Regresi baru: `test/provider-reasoning-empty.test.ts`, `test/compaction-provenance-restart.test.ts`, `test/shadow-git-timeout.test.ts`, dan perluasan `test/presentation-reducer.test.ts`; test lama `provider-audit`/`extreme` tetap utuh.
+
 ## [0.91.0] - 2026-12-20
 
 ### Added — Auto-continue step limit jadi segmen `continued`, bukan turn gagal
