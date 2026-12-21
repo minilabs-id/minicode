@@ -401,7 +401,7 @@ describe("pricing: ekstraksi models.dev", () => {
     })
     expect(out["x-win"]).toBe(200000)
     expect(out["x-win"]).not.toBe(128000)
-    expect(out["str"]).toBe(64000)
+    expect(out.str).toBe(64000)
     expect(out["X-Win"]).toBeUndefined()
   })
 })

@@ -1067,6 +1067,22 @@ export function isPersistedCompactionSummary(text: string): boolean {
   return false
 }
 
+/**
+ * True bila teks ringkasan masih mengandung ringkasan lain di dalamnya
+ * (nesting: header kedua di awal baris, atau bullet `- Previous context` /
+ * `- user: Previous context` yang menyalin ringkasan lama sebagai user goal).
+ * Dipakai untuk menolak proyeksi durable lama yang dibuat sebelum perbaikan.
+ */
+export function hasNestedCompactionSummary(text: string): boolean {
+  if (!text) return false
+  const headers =
+    text.match(
+      /(?:^|\n)Previous context(?::\r?\n| \((?:LLM summarized|mechanical summary)[^)]*\))/g,
+    ) ?? []
+  if (headers.length > 1) return true
+  return /(?:^|\n)- (?:user: )?Previous context(?::\r?\n| \()/.test(text)
+}
+
 /** Buang header ringkasan agar bukti prior tidak menggandakan marker saat difold ulang. */
 export function stripPersistedSummaryHeader(text: string): string {
   for (const header of [SUMMARY_HEADER, MECHANICAL_DIGEST_HEADER, ACTIVE_TURN_SUMMARY_HEADER]) {

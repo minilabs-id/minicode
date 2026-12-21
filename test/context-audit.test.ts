@@ -63,9 +63,12 @@ test("audit: openai-compat mengirim request.system native dengan role system (vi
     port: 0,
     fetch: async (req) => {
       bodies.push(await req.text())
-      return new Response('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n', {
-        headers: { "content-type": "text/event-stream" },
-      })
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+        {
+          headers: { "content-type": "text/event-stream" },
+        },
+      )
     },
   })
   try {

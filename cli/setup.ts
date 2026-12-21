@@ -1767,7 +1767,10 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
         const rowsWithProvenance = (() => {
           const mapped = rowsForSelector.map((r) => ({ seq: r.seq, message: r.message }))
           const first = mapped[0]
-          if (!recordedSummary || !first || first.seq !== 0) return mapped
+          // Tanpa recordedSummary pun baris seq 0 tetap diperiksa: sesi legacy
+          // bisa belum punya baris history_summaries sama sekali (insiden
+          // bfa81887). resumeSummaryProvenance fail-closed selain header persis.
+          if (first?.seq !== 0) return mapped
           const text = (first.message as { content?: unknown }).content
           if (typeof text !== "string" || text.length === 0) return mapped
           // Pencocokan PERSIS dengan teks yang dicatat lapisan persist. Bukan
@@ -1792,10 +1795,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
           return [
             {
               ...first,
-              message: registerCompactionSummary(
-                first.message as Message,
-                provenance.summaryText,
-              ),
+              message: registerCompactionSummary(first.message as Message, provenance.summaryText),
             },
             ...mapped.slice(1),
           ]

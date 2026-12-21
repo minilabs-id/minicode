@@ -161,9 +161,13 @@ Tidak ada commit/push/gate:fast tanpa permintaan pemilik.
 - P1 selesai: `reasoningHistory` default `current-turn` + guard jawaban kosong di
   adapter `openai-compat` (bukan kernel agar kontrak provider custom/FakeProvider lama
   tetap utuh); test baru `test/provider-reasoning-empty.test.ts`; test lama tidak diubah.
-- P2 selesai: helper header ringkasan ketat, backfill provenance legacy di resume,
-  registrasi sintetis pada fold proyeksi, sanitasi header evidence; test baru
-  `test/compaction-provenance-restart.test.ts`.
+- P2 selesai: helper header ringkasan ketat, backfill provenance legacy di resume
+  (termasuk saat `history_summaries` belum punya baris sama sekali — celah yang
+  ditemukan test integrasi), registrasi sintetis pada fold proyeksi, sanitasi
+  header evidence, dan penolakan proyeksi durable bersarang di
+  `readConsumableSummaryProjection`; test baru
+  `test/compaction-provenance-restart.test.ts` dan
+  `test/compaction-provenance-resume-integration.test.ts`.
 - P3 selesai: timeout default shadow-git 60 dtk + `MINICODE_SHADOW_GIT_TIMEOUT_MS`
   (5–300 dtk); test baru `test/shadow-git-timeout.test.ts`.
 - P4 selesai: event terminal yatim (denied/failed/cancelled tanpa started) dihitung

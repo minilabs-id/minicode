@@ -3,8 +3,8 @@
 // tidak boleh lolos sebagai turn selesai yang sukses.
 import { afterEach, expect, test } from "bun:test"
 import * as minicore from "#minicore"
-import type { Message } from "#minicore/core/types.ts"
 import type { ProviderEvent } from "#minicore/core/provider.ts"
+import type { Message } from "#minicore/core/types.ts"
 import { createOpenAICompatProvider } from "#minicore/providers/openai-compat.ts"
 
 const origFetch = globalThis.fetch
@@ -57,10 +57,7 @@ function wireMessages(): Message[] {
 }
 
 async function captureRequest(
-  opts: {
-    reasoningHistory?: "current-turn" | "all" | "none"
-    disableThinking?: boolean
-  } = {},
+  opts: { reasoningHistory?: "current-turn" | "all" | "none"; disableThinking?: boolean } = {},
 ): Promise<Array<Record<string, unknown>>> {
   let captured: Array<Record<string, unknown>> = []
   globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {

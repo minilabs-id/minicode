@@ -35,6 +35,7 @@ import { LIMITS } from "../constants.ts"
 // (`mechanicalCompaction`) yang menulis `<result omitted>`; proyeksi durable
 // yang dipakai saat resume tidak boleh membuang fakta hasil tool.
 import {
+  hasNestedCompactionSummary,
   isPersistedCompactionSummary,
   mechanicalKeepResults,
   registerCompactionSummary,
@@ -133,10 +134,7 @@ export function deriveSummaryFromCanonical(
   const foldMessages: readonly Message[] =
     firstSummaryText !== null
       ? [
-          registerCompactionSummary(
-            { role: "user", content: firstSummaryText },
-            firstSummaryText,
-          ),
+          registerCompactionSummary({ role: "user", content: firstSummaryText }, firstSummaryText),
           ...messages.slice(1),
         ]
       : messages
@@ -401,5 +399,10 @@ export function readConsumableSummaryProjection(
   if (row.base_seq <= 0 || typeof row.summary_text !== "string" || row.summary_text.length === 0) {
     return null
   }
+  // Proyeksi lama dibuat sebelum perbaikan provenance bisa membawa ringkasan
+  // bersarang (ringkasan lama tersalin sebagai user goal). Tolak agar resume
+  // jatuh ke kanonik yang provenance-nya sudah di-backfill, lalu produsen
+  // berikutnya menulis proyeksi bersih.
+  if (hasNestedCompactionSummary(row.summary_text)) return null
   return { summaryText: row.summary_text, baseSeq: row.base_seq }
 }

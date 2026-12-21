@@ -15,7 +15,7 @@ async function capture(messages: unknown[]): Promise<Record<string, unknown>[]> 
       body = (await req.json()) as typeof body
       return new Response(
         [
-          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}`,
           "",
           "data: [DONE]",
           "",

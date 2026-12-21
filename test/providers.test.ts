@@ -74,7 +74,11 @@ test("openai-compat [DONE] melepas body stream (cancel) — F2", async () => {
     new Response(
       new ReadableStream<Uint8Array>({
         start(controller) {
-          controller.enqueue(new TextEncoder().encode('data: {"choices":[]}\n\ndata: [DONE]\n\n'))
+          controller.enqueue(
+            new TextEncoder().encode(
+              'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+            ),
+          )
         },
         cancel() {
           cancelled = true
@@ -516,10 +520,13 @@ test("openai-compat reasoning per-model override mengalahkan nilai provider", as
   const origFetch = globalThis.fetch
   globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
     body = JSON.parse(String(init?.body)) as Record<string, unknown>
-    return new Response("data: [DONE]\n\n", {
-      status: 200,
-      headers: { "content-type": "text/event-stream" },
-    })
+    return new Response(
+      'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      },
+    )
   }) as typeof fetch
   try {
     const p = createOpenAICompatProvider({
@@ -716,10 +723,13 @@ test("P1-6: openai-compat retry 401 jatuh ke getApiKey bila refreshApiKey mengem
     reqCount++
     seenAuths.push(init?.headers?.authorization ?? null)
     if (reqCount === 1) return new Response("unauthorized", { status: 401 })
-    return new Response("data: [DONE]\n\n", {
-      status: 200,
-      headers: { "content-type": "text/event-stream" },
-    })
+    return new Response(
+      'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      },
+    )
   }
   try {
     let current = "stale-token"

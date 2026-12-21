@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.91.2] - 2026-12-21
+
+### Fixed
+- **Lint rilis (`cli/setup.ts`, `src/session/context-projection.ts`, `test/*`):** rapikan format Biome 2.5.10, urutan import, dan `useLiteralKeys` di `test/phase4-auth-git-pricing.test.ts` yang menahan job `publish-npm` pada rilis 0.91.1. Tidak ada perubahan perilaku.
+- **Provenance ringkasan saat resume (`cli/setup.ts`, `src/policy/compaction.ts`, `src/session/context-projection.ts`):** backfill provenance legacy kini tetap diperiksa walau `history_summaries` belum punya baris sama sekali (kondisi sesi `bfa81887`), dan proyeksi durable yang ringkasannya bersarang (`hasNestedCompactionSummary`) ditolak saat resume sehingga jatuh ke kanonik yang sudah di-backfill lalu produsen berikutnya menulis proyeksi bersih.
+
+### Tests
+- `test/compaction-provenance-resume-integration.test.ts`: resume nyata lewat `createCliSession` mem-backfill `canonical_first_text` tanpa mengubah kanonik; proyeksi bersarang ditolak, proyeksi bersih tetap dipakai.
+
 ## [0.91.1] - 2026-12-21
 
 ### Fixed — Jawaban kosong, reasoning lintas-turn, provenance kompaksi, checkpoint, dan akuntansi turn
