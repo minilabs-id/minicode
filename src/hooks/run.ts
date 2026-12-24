@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { existsSync, readdirSync } from "node:fs"
+import { existsSync, readdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { killProcessTree, signalProcessGroupGraceful } from "../lib/process-tree.ts"
@@ -88,18 +88,38 @@ function hookDirs(cwd?: string, opts: RunHooksOptions = {}): { dir: string; jail
   return dirs
 }
 
+// Daftar nama berkas per direktori di-cache dengan stamp mtime: hookFiles
+// dipanggil 4x per tool call (pre/post x global/local) dan isi direktori
+// hooks jarang berubah.
+const hookEntryCache = new Map<string, { stamp: string; entries: string[] }>()
+
 /** Daftar berkas hook yang layak dijalankan di satu direktori hook. */
 function hookFiles(dir: string, jail: boolean, accept: (name: string) => boolean): string[] {
   if (!existsSync(dir)) return []
-  let entries: string[]
+  let stamp = "none"
   try {
-    entries = readdirSync(dir)
-  } catch {
-    return []
+    const st = statSync(dir)
+    stamp = `${st.mtimeMs}:${st.size}`
+  } catch {}
+  const cached = hookEntryCache.get(dir)
+  let entries: string[]
+  if (cached && cached.stamp === stamp) {
+    entries = cached.entries
+  } else {
+    try {
+      entries = readdirSync(dir).sort()
+      if (hookEntryCache.size >= 64) {
+        const oldest = hookEntryCache.keys().next().value
+        if (oldest !== undefined) hookEntryCache.delete(oldest)
+      }
+      hookEntryCache.set(dir, { stamp, entries })
+    } catch {
+      return []
+    }
   }
   const out: string[] = []
   // Urutan deterministik: dulu bergantung urutan readdir (FS-dependent).
-  for (const f of entries.sort()) {
+  for (const f of entries) {
     if (!f.endsWith(".js")) continue
     if (!accept(f)) continue
     const full = join(dir, f)

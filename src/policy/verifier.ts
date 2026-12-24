@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { extname, resolve } from "node:path"
+import { StringDecoder } from "node:string_decoder"
 import { LIMITS } from "../constants.ts"
 import { sanitizeGitInternalEnv } from "../lib/git-hardening.ts"
 import { killProcessTree } from "../lib/process-tree.ts"
@@ -101,6 +102,9 @@ export async function runVerify(
     let aborted = false
     let stdoutBuf = ""
     let stderrBuf = ""
+    const outDecoder = new StringDecoder("utf8")
+    const errDecoder = new StringDecoder("utf8")
+    let decodedFlushed = false
     let capturedBytes = 0
     let settleBackstop: ReturnType<typeof setTimeout> | undefined
 
@@ -130,6 +134,11 @@ export async function runVerify(
     }
 
     const buildOutput = (fallback = ""): string => {
+      if (!decodedFlushed) {
+        decodedFlushed = true
+        stdoutBuf += outDecoder.end()
+        stderrBuf += errDecoder.end()
+      }
       const raw = `${stdoutBuf}${stderrBuf ? `\n${stderrBuf}` : ""}`.trim() || fallback
       return scrubSecrets(raw)
     }
@@ -185,10 +194,17 @@ export async function runVerify(
       timer.unref?.()
     }
     let lastVerifyBeatAt = 0
+    let lastVerifyRearmAt = 0
+    const rearmIntervalMs = Math.min(250, Math.max(10, Math.floor(timeoutMs / 4)))
     const touchVerify = () => {
       if (settled || timedOut || aborted) return
-      armTimer()
       const now = Date.now()
+      // Chunk output deras tidak perlu clearTimeout/setTimeout tiap chunk;
+      // re-arm berkala sudah menjaga timeout reset tanpa churn timer.
+      if (now - lastVerifyRearmAt >= rearmIntervalMs) {
+        lastVerifyRearmAt = now
+        armTimer()
+      }
       if (onActivity && now - lastVerifyBeatAt >= 1500) {
         lastVerifyBeatAt = now
         try {
@@ -203,14 +219,14 @@ export async function runVerify(
       if (capturedBytes >= VERIFY_MAX_CAPTURE_BYTES) return
       const take = chunk.subarray(0, VERIFY_MAX_CAPTURE_BYTES - capturedBytes)
       capturedBytes += take.byteLength
-      stdoutBuf += take.toString("utf8")
+      stdoutBuf += outDecoder.write(take)
     })
     p.stderr?.on("data", (chunk: Buffer) => {
       touchVerify()
       if (capturedBytes >= VERIFY_MAX_CAPTURE_BYTES) return
       const take = chunk.subarray(0, VERIFY_MAX_CAPTURE_BYTES - capturedBytes)
       capturedBytes += take.byteLength
-      stderrBuf += take.toString("utf8")
+      stderrBuf += errDecoder.write(take)
     })
 
     p.on("error", (err) => {

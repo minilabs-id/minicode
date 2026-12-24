@@ -1,12 +1,11 @@
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
-import { resolve } from "node:path"
+import { readMainviewSource } from "./eol.ts"
 import { shouldPinTranscriptBottom } from "../src/mainview/format.ts"
 
 // Guard pola untuk "follow scroll" thinking expand & perbaikan scroll macet.
 // Logika DOM tidak bisa di-unit test tanpa webview; test ini menjaga mekanisme
 // kunci tidak hilang tanpa sengaja saat refactor.
-const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+const mainTs = readMainviewSource()
 
 describe("follow scroll thinking expand (pola)", () => {
   test("panel thinking baru yang di-expand saat streaming mulai dari bottom (follow)", () => {

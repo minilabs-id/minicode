@@ -591,6 +591,9 @@ export function openSessionHandle(cwd?: string, local = false): Database {
     CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, started_at);
     CREATE INDEX IF NOT EXISTS idx_runs_thread ON runs(thread_id, started_at);
     CREATE UNIQUE INDEX IF NOT EXISTS udx_runs_single_running ON runs(session_id) WHERE status = 'RUNNING';
+    -- Query lintas-sesi WHERE status='RUNNING' ORDER BY started_at (listRunningSessions)
+    -- tidak bisa memakai partial index berprefiks session_id di atas.
+    CREATE INDEX IF NOT EXISTS idx_runs_status_started ON runs(status, started_at);
     CREATE TABLE IF NOT EXISTS history_projections (session_id TEXT NOT NULL, thread_id TEXT NOT NULL, projection_id TEXT NOT NULL, base_seq INTEGER NOT NULL DEFAULT 0, summary_text TEXT NOT NULL DEFAULT '', included_ranges TEXT NOT NULL DEFAULT '[]', built_at INTEGER NOT NULL, anchor_event_id TEXT NULL, PRIMARY KEY(session_id, thread_id, projection_id), CHECK(base_seq >= 0));
     CREATE INDEX IF NOT EXISTS idx_projections_thread ON history_projections(session_id, thread_id);
     -- Provenance ringkasan yang TAHAN RESTART.

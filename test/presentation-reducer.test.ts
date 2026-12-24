@@ -1069,6 +1069,38 @@ describe("phase 2 semantic state", () => {
     expect(state.turns.has(turnKey("missing", 99))).toBe(false)
   })
 
+  test("ringkasan inkremental tetap sama dengan derive setelah update receipt & eviction", () => {
+    const state = createInitialState("s1")
+    feed(state, [turnStarted(1)])
+    feed(state, [
+      toolStarted("m1", { qualified: "write_file", target: "a.ts" }),
+      toolTerminal("m1", "completed"),
+    ])
+    const turn = state.turns.get(turnKey("s1", 1))
+    expect(turn?.summary).toEqual(deriveTurnSummary(state, "s1", 1))
+    expect(turn?.summary?.evidenceComplete).toBe(false)
+    feed(state, [
+      base({ type: "file.changed", toolCallId: "m1", paths: ["a.ts", "./b.ts", "a.ts"] }),
+      base({ type: "test.completed", toolCallId: "m1", passed: 2, failed: 0, summary: "ok" }),
+    ])
+    expect(turn?.summary).toEqual(deriveTurnSummary(state, "s1", 1))
+    expect(turn?.summary).toMatchObject({
+      filesChanged: 2,
+      testSummary: { passed: 2, failed: 0, summary: "ok" },
+    })
+    const total = MAX_STATE_ENTRIES + 12
+    for (let i = 0; i < total; i++) {
+      const id = `t${i}`
+      reduce(state, toolStarted(id))
+      reduce(state, toolTerminal(id, "completed"))
+      if (i % 700 === 0 || i === total - 1) {
+        expect(turn?.summary).toEqual(deriveTurnSummary(state, "s1", 1))
+      }
+    }
+    reduce(state, turnCompleted(1))
+    expect(turn?.summary).toEqual(deriveTurnSummary(state, "s1", 1))
+  })
+
   test("mutation tanpa receipt ditandai evidence partial", () => {
     const state = createInitialState("s1")
     feed(state, [

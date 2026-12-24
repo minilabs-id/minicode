@@ -238,22 +238,15 @@ function parseRewindLock(raw: string): Partial<RewindLockContent> | null {
   return Number.isSafeInteger(pid) && pid >= 1 ? { pid } : null
 }
 
-/** Klaim lock basi (boot beda / terlalu tua / PID mati); lock hidup dilempar. */
-async function reclaimRewindLock(path: string): Promise<FileHandle> {
-  let raw: string
-  let mtimeMs: number
-  try {
-    raw = await readFile(path, "utf8")
-    mtimeMs = (await stat(path)).mtimeMs
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      // Berkas hilang di antara EEXIST dan baca — langsung coba acquire lagi.
-      return await open(path, "wx", 0o600)
-    }
-    throw error
-  }
-  const lock = parseRewindLock(raw)
-  const now = Date.now()
+type RewindLockVerdict = "fresh" | "stale" | "invalid-fresh"
+
+/** Nilai status lock: basi (boot beda / terlalu tua / PID mati) atau masih hidup. */
+function rewindLockVerdict(
+  lock: Partial<RewindLockContent> | null,
+  raw: string,
+  mtimeMs: number,
+  now: number,
+): RewindLockVerdict {
   if (!lock) {
     // Lock kosong/terpotong (crash tepat di antara open("wx") dan writeFile):
     // tunggu hanya grace pendek agar proses aktif sempat menulis isinya, lalu
@@ -261,9 +254,7 @@ async function reclaimRewindLock(path: string): Promise<FileHandle> {
     const emptyGraceMs = 5_000
     const ageMs = now - mtimeMs
     const maxWait = raw.trim() === "" ? emptyGraceMs : REWIND_LOCK_MAX_AGE_MS
-    if (ageMs <= maxWait) throw new Error("invalid rewind lock; recovery required")
-    await rm(path, { force: true })
-    return await open(path, "wx", 0o600)
+    return ageMs <= maxWait ? "invalid-fresh" : "stale"
   }
   // Format lama tak punya createdAt — jangan menyumbang staleness (mtime saja
   // yang dipakai). Sentinel Infinity justru membuat semua lock lama selalu basi.
@@ -275,13 +266,132 @@ async function reclaimRewindLock(path: string): Promise<FileHandle> {
     // Masih segar: pertahankan pemeriksaan PID liveness yang sudah ada.
     try {
       process.kill(lock.pid!, 0)
-      throw new Error("another rewind operation is active")
+      return "fresh"
     } catch (failure) {
       if ((failure as NodeJS.ErrnoException).code !== "ESRCH") throw failure
     }
   }
-  await rm(path)
-  return await open(path, "wx", 0o600)
+  return "stale"
+}
+
+async function openRewindLock(path: string, content: RewindLockContent): Promise<FileHandle> {
+  const handle = await open(path, "wx", 0o600)
+  try {
+    await handle.writeFile(JSON.stringify(content))
+    return handle
+  } catch (error) {
+    await handle.close().catch(() => {})
+    await rm(path, { force: true }).catch(() => {})
+    throw error
+  }
+}
+
+const REWIND_RECLAIM_GUARD_SUFFIX = ".reclaim"
+
+/**
+ * Guard O_EXCL yang menyerialisasi takeover lock basi. Tanpa ini dua penantang
+ * bisa sama-sama menilai lock basi, lalu saling menghapus lock baru (TOCTOU).
+ */
+async function acquireReclaimGuard(
+  guardPath: string,
+): Promise<{ handle: FileHandle; token: string }> {
+  const token = randomUUID()
+  const content: RewindLockContent = {
+    pid: process.pid,
+    bootId: rewindBootMarker(),
+    createdAt: Date.now(),
+    token,
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const handle = await open(guardPath, "wx", 0o600)
+      try {
+        await handle.writeFile(JSON.stringify(content))
+        return { handle, token }
+      } catch (error) {
+        await handle.close().catch(() => {})
+        await rm(guardPath, { force: true }).catch(() => {})
+        throw error
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      let raw: string
+      let mtimeMs: number
+      try {
+        raw = await readFile(guardPath, "utf8")
+        mtimeMs = (await stat(guardPath)).mtimeMs
+      } catch (readError) {
+        if ((readError as NodeJS.ErrnoException).code === "ENOENT") continue
+        throw readError
+      }
+      const verdict = rewindLockVerdict(parseRewindLock(raw), raw, mtimeMs, Date.now())
+      if (verdict !== "stale") throw new Error("another rewind operation is active")
+      // Guard basi (pemegang mati/boot lama/terlalu tua): bersihkan sekali lalu coba lagi.
+      await rm(guardPath, { force: true }).catch(() => {})
+    }
+  }
+  throw new Error("another rewind operation is active")
+}
+
+async function acquireOperationLock(path: string, content: RewindLockContent): Promise<FileHandle> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await openRewindLock(path, content)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+    }
+    let raw: string
+    let mtimeMs: number
+    try {
+      raw = await readFile(path, "utf8")
+      mtimeMs = (await stat(path)).mtimeMs
+    } catch (error) {
+      // Berkas hilang di antara EEXIST dan baca — coba create lagi.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
+      throw error
+    }
+    const verdict = rewindLockVerdict(parseRewindLock(raw), raw, mtimeMs, Date.now())
+    if (verdict === "invalid-fresh") throw new Error("invalid rewind lock; recovery required")
+    if (verdict === "fresh") throw new Error("another rewind operation is active")
+
+    // Lock basi: klaim hak reclaim dulu (O_EXCL), baru hapus + buat lock baru.
+    const guardPath = `${path}${REWIND_RECLAIM_GUARD_SUFFIX}`
+    const guard = await acquireReclaimGuard(guardPath)
+    try {
+      let recheckRaw: string
+      let recheckMtime: number
+      try {
+        recheckRaw = await readFile(path, "utf8")
+        recheckMtime = (await stat(path)).mtimeMs
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
+        throw error
+      }
+      const recheckVerdict = rewindLockVerdict(
+        parseRewindLock(recheckRaw),
+        recheckRaw,
+        recheckMtime,
+        Date.now(),
+      )
+      if (recheckVerdict === "invalid-fresh")
+        throw new Error("invalid rewind lock; recovery required")
+      if (recheckVerdict !== "stale") throw new Error("another rewind operation is active")
+      await rm(path, { force: true })
+      try {
+        return await openRewindLock(path, content)
+      } catch (openError) {
+        if ((openError as NodeJS.ErrnoException).code !== "EEXIST") throw openError
+        // Kontender lain menyelinap membuat lock di sela rm→create; evaluasi ulang.
+      }
+    } finally {
+      await guard.handle.close().catch(() => {})
+      try {
+        const current = parseRewindLock(await readFile(guardPath, "utf8"))
+        if (current?.token === guard.token) await rm(guardPath, { force: true })
+      } catch {}
+    }
+  }
+  throw new Error("another rewind operation is active")
 }
 
 async function withOperation<T>(cwd: string, action: () => Promise<T>): Promise<T> {
@@ -289,34 +399,22 @@ async function withOperation<T>(cwd: string, action: () => Promise<T>): Promise<
   if (isRealPathOutsideRoot(dir, cwd)) throw new Error("rewind state is outside the workspace")
   await mkdir(dir, { recursive: true })
   const path = join(dir, "operation.lock")
-  const acquire = async (): Promise<FileHandle> => {
-    try {
-      return await open(path, "wx", 0o600)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") return await reclaimRewindLock(path)
-      throw error
-    }
-  }
-  let handle: FileHandle
-  try {
-    handle = await acquire()
-  } catch (error) {
-    // TOCTOU: proses lain menghapus/buat lock tepat setelah pengecekan EEXIST.
-    // Satu retry menutup jendela ini tanpa memutar loop tak terbatas.
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-    handle = await acquire()
-  }
   const content: RewindLockContent = {
     pid: process.pid,
     bootId: rewindBootMarker(),
     createdAt: Date.now(),
     token: randomUUID(),
   }
-  await handle.writeFile(JSON.stringify(content))
+  const handle = await acquireOperationLock(path, content)
   // Operasi rewind besar bisa melewati batas usia lock. Heartbeat menjaga
   // mtime/createdAt segar supaya proses lain tidak merebut lock yang aktif.
   const heartbeatMs = Math.min(60_000, Math.max(10, Math.floor(REWIND_LOCK_MAX_AGE_MS / 4)))
+  // Serialkan heartbeat: bila tick sebelumnya belum selesai, lewati tick ini
+  // agar penulisan lock tidak tumpang-tindih saat I/O lambat.
+  let heartbeatInFlight = false
   const heartbeat = setInterval(() => {
+    if (heartbeatInFlight) return
+    heartbeatInFlight = true
     // Cek kepemilikan dulu: bila lock sempat direklamasi saat proses tertunda,
     // heartbeat buta akan menimpa lock proses penerus.
     void (async () => {
@@ -325,7 +423,10 @@ async function withOperation<T>(cwd: string, action: () => Promise<T>): Promise<
         if (!current || current.token !== content.token) return
         content.createdAt = Date.now()
         await writeFile(path, JSON.stringify(content))
-      } catch {}
+      } catch {
+      } finally {
+        heartbeatInFlight = false
+      }
     })()
   }, heartbeatMs)
   heartbeat.unref?.()

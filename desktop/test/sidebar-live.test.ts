@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readText, readMainviewSource } from "./eol.ts"
 import { resolve } from "node:path"
 import {
   deriveLiveSidebarItems,
@@ -252,7 +252,7 @@ describe("urutan proyek persisten (folder tidak bergerak saat pindah sesi)", () 
 
 describe("section Live sidebar (pola integrasi)", () => {
   test("index.html: #sb-live ada dan berada DI ATAS list proyek", () => {
-    const html = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
+    const html = readText(resolve(import.meta.dir, "..", "src", "mainview", "index.html"), "utf8")
     const liveIdx = html.indexOf('id="sb-live"')
     const listIdx = html.indexOf('id="sb-sessions"')
     expect(liveIdx).toBeGreaterThan(-1)
@@ -261,7 +261,7 @@ describe("section Live sidebar (pola integrasi)", () => {
   })
 
   test("list proyek dirender keyed-diff + order beku; klik Live berbagi handler", () => {
-    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    const mainTs = readMainviewSource()
     expect(mainTs).toContain("function renderSidebarGroups(")
     expect(mainTs).toContain("sidebarRowEls")
     expect(mainTs).toContain("stabilizeSidebarOrder(groups, sidebarOrderFrozen)")
@@ -288,7 +288,7 @@ describe("section Live sidebar (pola integrasi)", () => {
   })
 
   test("styles.css punya stile section live (termasuk status tersembunyi nol-tinggi)", () => {
-    const css = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
+    const css = readText(resolve(import.meta.dir, "..", "src", "mainview", "styles.css"), "utf8")
     expect(css).toContain(".sb-live.hidden")
     expect(css).not.toContain(".sb-project-grip")
     expect(css).toContain("body.project-row-press")
@@ -298,12 +298,12 @@ describe("section Live sidebar (pola integrasi)", () => {
     expect(css).toContain("transform 120ms")
     // Dot berdenyut di Live DIHAPUS atas permintaan pengguna.
     expect(css).not.toContain(".sb-live-dot")
-    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    const mainTs = readMainviewSource()
     expect(mainTs).not.toContain("sb-live-dot")
   })
 
   test("gate daftar sidebar memakai signature baris (satu sumber kebenaran)", () => {
-    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    const mainTs = readMainviewSource()
     // Dulu `nextSig`/`archivedSig` ditulis manual dan tertinggal dari
     // `sessionRowSig` → badge persetujuan tidak pernah memicu render ulang.
     const nextStart = mainTs.indexOf("const nextSig =")
@@ -320,7 +320,7 @@ describe("section Live sidebar (pola integrasi)", () => {
   })
 
   test("dialog tertunda dijadwalkan me-render ulang saat kedaluwarsa", () => {
-    const mainTs = readFileSync(resolve(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+    const mainTs = readMainviewSource()
     expect(mainTs).toContain("function scheduleSidebarPendingExpiry(")
     expect(mainTs).toContain("sidebarPendingExpiryTimer = setTimeout(")
     expect(mainTs).toContain("scheduleSidebarPendingExpiry()")

@@ -143,6 +143,23 @@ export class DaemonClient {
       }
       for (const raw of msgs) {
         if (!raw || typeof raw !== "object" || !("t" in raw)) continue
+        if ((raw as { t?: unknown }).t === "event_batch") {
+          const batch = raw as Extract<ServerMessage, { t: "event_batch" }>
+          for (const item of batch.events) {
+            this.#emit({
+              kind: "message",
+              msg: {
+                t: "event",
+                sid: batch.sid,
+                consumer: batch.consumer,
+                seq: item.seq,
+                provenance: item.provenance,
+                event: item.event,
+              },
+            })
+          }
+          continue
+        }
         const msg = raw as ServerMessage
         // Latch fase stream per-sesi (dari wire, bukan tebakan).
         if (msg.t === "subscribed") this.#phases.set(msg.sid, msg.phase)
@@ -250,22 +267,42 @@ export class DaemonClient {
 
   /** Tunggu pesan tertentu (untuk test & handshake berurutan). */
   next(pred: (m: ServerMessage) => boolean, timeoutMs = 3_000): Promise<ServerMessage> {
-    return withTimeout(
-      new Promise<ServerMessage>((resolve) => {
-        const off = this.on((e) => {
-          if (e.kind === "message" && pred(e.msg)) {
-            off()
-            resolve(e.msg)
-          }
-        })
-      }),
-      timeoutMs,
-      "menunggu pesan timeout",
-    )
+    return new Promise<ServerMessage>((resolve, reject) => {
+      let done = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const off = this.on((e) => {
+        if (done) return
+        if (e.kind === "message" && pred(e.msg)) {
+          done = true
+          if (timer) clearTimeout(timer)
+          off()
+          resolve(e.msg)
+        }
+      })
+      timer = setTimeout(() => {
+        if (done) return
+        done = true
+        // Lepas listener saat timeout agar tidak menumpuk di #listeners.
+        off()
+        reject(new Error("menunggu pesan timeout"))
+      }, timeoutMs)
+      timer.unref?.()
+    })
   }
 
-  subscribe(sid: string, from: SubscribeFrom): void {
-    this.#send({ t: "subscribe", sid, from, consumer: this.welcome?.consumer ?? "" })
+  subscribe(
+    sid: string,
+    from: SubscribeFrom,
+    opts?: { snapshot?: boolean; batch?: boolean },
+  ): void {
+    this.#send({
+      t: "subscribe",
+      sid,
+      from,
+      consumer: this.welcome?.consumer ?? "",
+      ...(opts?.snapshot === false ? { snapshot: false } : {}),
+      ...(opts?.batch === true ? { batch: true } : {}),
+    })
   }
 
   /** Berhenti berlangganan sesi agar event sesi lama tidak terus dikirim daemon saat pindah sesi. */

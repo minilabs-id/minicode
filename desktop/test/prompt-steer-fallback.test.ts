@@ -6,7 +6,7 @@
 //    terminal lokal yang lebih baru.
 
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readText } from "./eol.ts"
 import { join } from "node:path"
 
 import {
@@ -17,7 +17,7 @@ import {
   type DesktopStoreState,
 } from "../src/mainview/store.ts"
 
-const mainTs = readFileSync(join(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
+const mainTs = readText(join(import.meta.dir, "..", "src", "mainview", "index.ts"), "utf8")
 const SID = "sid-prompt-fallback"
 
 function liveBase(runState: DesktopLiveSummary["runState"]): DesktopLiveSummary {
@@ -64,7 +64,7 @@ describe("fallback steer → submit turn baru", () => {
 
     const submit = mainTs.slice(submitStart, mainTs.indexOf("async function startNewSession()", submitStart))
     expect(submit).toContain('if (state.live.runState.status === "RUNNING")')
-    expect(submit).toContain("rpc.request.steerTurn({ sid: steerSid, text: raw })")
+    expect(submit).toMatch(/rpc\.request\.steerTurn\(\{\s*sid: steerSid,\s*text: raw,/)
 
     const steerStart = submit.indexOf("const res = await rpc.request.steerTurn(")
     const steerEnd = submit.indexOf("} catch (e) {", steerStart)

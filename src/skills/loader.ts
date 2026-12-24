@@ -1,4 +1,4 @@
-import { type Dirent, realpathSync } from "node:fs"
+import { type Dirent, realpathSync, statSync } from "node:fs"
 import { readdir, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
@@ -342,6 +342,16 @@ async function loadSkillAssets(
 
 let skillsCache: { key: string; at: number; skills: Skill[] } | undefined
 const SKILLS_CACHE_TTL_MS = 5 * 60 * 1000
+const SKILLS_LOCAL_CACHE_TTL_MS = 10 * 1000
+
+function localSkillsStamp(dir: string): string {
+  try {
+    const st = statSync(dir)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return "none"
+  }
+}
 
 export interface LoadSkillsOptions {
   /** Izinkan pemuatan skill lokal `<cwd>/.minicode/skills` (butuh `--allow-local-config`). */
@@ -352,18 +362,15 @@ export async function loadSkills(
   cwd = process.cwd(),
   opts: LoadSkillsOptions = {},
 ): Promise<Skill[]> {
-  // Cache hanya untuk skill global. Skill repo bisa diedit kapan saja dan
-  // TTL 5 menit membuat katalog basi; biayanya kecil (setup/REPL).
+  // Skill repo bisa diedit kapan saja: cache lokal memakai stamp mtime direktori
+  // + TTL pendek (10 dtk) agar tidak memindai ulang tiap perakitan prompt.
   const now = Date.now()
   const allowLocal = opts.allowLocal === true
   const globalDir = skillsRoot()
-  const cacheKey = `${globalDir}::local=${allowLocal ? 1 : 0}`
-  if (
-    !allowLocal &&
-    skillsCache &&
-    skillsCache.key === cacheKey &&
-    now - skillsCache.at < SKILLS_CACHE_TTL_MS
-  ) {
+  const localDir = resolve(cwd, LOCAL_SKILLS)
+  const cacheKey = `${globalDir}::local=${allowLocal ? 1 : 0}::${allowLocal ? `${localDir}::${localSkillsStamp(localDir)}` : ""}`
+  const ttl = allowLocal ? SKILLS_LOCAL_CACHE_TTL_MS : SKILLS_CACHE_TTL_MS
+  if (skillsCache && skillsCache.key === cacheKey && now - skillsCache.at < ttl) {
     return skillsCache.skills
   }
   const skills: Skill[] = []
@@ -391,7 +398,7 @@ export async function loadSkills(
   const map = new Map<string, Skill>()
   for (const s of skills) map.set(s.name, s)
   const result = [...map.values()]
-  if (!allowLocal) skillsCache = { key: cacheKey, at: now, skills: result }
+  skillsCache = { key: cacheKey, at: now, skills: result }
   return result
 }
 

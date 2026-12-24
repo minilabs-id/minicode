@@ -82,6 +82,8 @@
   --dur-splash: 220ms;
   /* Satu putaran sapuan kilau (dipakai penanda selesai; putaran dibatasi). */
   --dur-sheen: 2.2s;
+  /* Satu napas ambient untuk shimmer live; cukup pelan agar tidak gelisah. */
+  --dur-ambient: 3.6s;
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -174,9 +176,6 @@ button:focus-visible,
 .model-search-toggle,
 .model-option,
 .provider-action,
-.sess-open-btn,
-.sess-del-btn,
-.sess-rename-btn,
 .md-copy-btn,
 .turn-copy-btn,
 .turn-continue-btn,
@@ -210,8 +209,6 @@ button:focus-visible,
 .settings-link:active:not(:disabled),
 .model-search-toggle:active:not(:disabled),
 .provider-action:active:not(:disabled),
-.sess-open-btn:active:not(:disabled),
-.sess-del-btn:active:not(:disabled),
 .banner-action-btn:active:not(:disabled),
 .banner-dismiss-btn:active:not(:disabled),
 .turn-continue-btn:active:not(:disabled),
@@ -294,11 +291,6 @@ button:focus-visible,
 /* Putaran ikon chip footer dimatikan saat gerakan minimal; aturan tampilan
    reduced-motion untuk kilau turn dipindah ke akhir file (lihat catatan di
    sana) karena blok media di sini berada SEBELUM aturan dasarnya. */
-
-@keyframes footer-timer-shimmer {
-  from { background-position: 100% 0; }
-  to { background-position: -120% 0; }
-}
 
 .inline-flex-row {
   display: inline-flex;
@@ -538,11 +530,12 @@ body {
 }
 
 .sb-sessions-head {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  min-height: 26px;
+  min-height: 28px;
   flex-shrink: 0;
   padding-right: 2px;
 }
@@ -557,6 +550,8 @@ body {
   font-family: var(--sans);
   font-size: var(--font-xs);
   font-weight: 500;
+  opacity: 1;
+  transition: opacity var(--dur-exit) var(--ease-out) var(--dur-instant);
 }
 
 .sb-head-actions {
@@ -564,6 +559,26 @@ body {
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity var(--dur-exit) var(--ease-out) var(--dur-instant),
+    transform var(--dur-smooth) var(--ease-out);
+}
+
+.sb-sessions-head.is-search-open > .sb-head-label {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-instant) var(--ease-out);
+}
+
+.sb-sessions-head.is-search-open > .sb-head-actions {
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.92);
+  transition:
+    opacity var(--dur-instant) var(--ease-out),
+    transform var(--dur-exit) var(--ease-morph);
 }
 
 .sb-head-icon-btn {
@@ -589,16 +604,46 @@ body {
   font-size: 16px;
 }
 
+/* Sama seperti .model-search-control di Settings: melebar mulus lewat
+   clip-path + translate3d (GPU compositor) tanpa reflow header atau tombol X. */
 .sb-search-wrap {
-  flex: 1 1 auto;
-  min-width: 0;
+  position: absolute;
+  inset: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
-  height: 26px;
-  background: transparent;
-  border-radius: 0;
-  padding: 0 2px 0 0;
+  gap: 5px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  background: var(--surface-inset);
+  border-radius: var(--radius-sm);
+  pointer-events: none;
+  opacity: 0;
+  clip-path: inset(0 0 0 calc(100% - 28px) round var(--radius-sm));
+  transform: translate3d(4px, 0, 0);
+  will-change: clip-path, opacity, transform;
+  transition:
+    clip-path var(--dur-smooth) var(--ease-morph),
+    opacity var(--dur-fast) var(--ease-morph),
+    transform var(--dur-smooth) var(--ease-morph),
+    background var(--dur-fast) var(--ease-out);
+}
+
+.sb-search-wrap.is-open {
+  z-index: 2;
+  pointer-events: auto;
+  opacity: 1;
+  clip-path: inset(0 0 0 0 round var(--radius-sm));
+  transform: translate3d(0, 0, 0);
+  transition:
+    clip-path var(--dur-splash) var(--ease-out),
+    opacity var(--dur-exit) var(--ease-out),
+    transform var(--dur-splash) var(--ease-out),
+    background var(--dur-fast) var(--ease-out);
+}
+
+.sb-search-wrap:focus-within {
+  background: var(--surface-focus);
 }
 
 /* ── Section Live: sesi yang sedang berjalan, pinned di atas list proyek ──
@@ -623,8 +668,8 @@ body {
 
 @keyframes sb-live-enter {
   from {
-    opacity: 0.55;
-    transform: translateY(-4px);
+    opacity: 0.7;
+    transform: translateY(-2px);
   }
   to {
     opacity: 1;
@@ -676,8 +721,8 @@ body {
 
 @keyframes sb-live-row-enter {
   from {
-    opacity: 0.55;
-    transform: translateY(-3px);
+    opacity: 0.7;
+    transform: translateY(-2px);
   }
   to {
     opacity: 1;
@@ -690,16 +735,15 @@ body {
   .sb-live-item.is-new {
     animation: none;
   }
-}
-
-
-.sb-search-wrap:not(.hidden),
-.sb-head-label:not(.hidden) {
-  animation: soft-fade-in var(--dur-fast) var(--ease-out);
+  .sb-search-wrap,
+  .sb-head-label,
+  .sb-head-actions {
+    transition: none;
+  }
 }
 
 .sb-search-wrap > .bi-icon {
-  font-size: 15px;
+  font-size: 13px;
   color: var(--faint);
   flex-shrink: 0;
 }
@@ -724,10 +768,10 @@ body {
   color: var(--faint);
 }
 
-/* Fokus pencarian: ikon dan teks menguat ke --text-strong (flat, tanpa ring). */
+/* Fokus pencarian: ikon dan teks menguat (flat, tanpa ring). */
 .sb-search-wrap:focus-within > .bi-icon,
 .sb-search-input:focus-visible {
-  color: var(--text-strong);
+  color: var(--text);
 }
 
 .sidebar-sessions {
@@ -786,7 +830,7 @@ body {
 /* Tutup: isi memudar dulu, lalu JS men-snap tinggi ke 0 sekali. */
 .sb-project-sessions.is-collapsing {
   opacity: 0;
-  transform: translateY(-4px);
+  transform: translateY(-2px);
   transition:
     opacity var(--dur-fast) var(--ease-morph),
     transform var(--dur-fast) var(--ease-morph);
@@ -795,7 +839,7 @@ body {
 @keyframes sb-sessions-reveal {
   from {
     opacity: 0;
-    transform: translateY(-4px);
+    transform: translateY(-2px);
   }
   to {
     opacity: 1;
@@ -886,8 +930,8 @@ body.project-dragging * {
 /* Animasi ringan (160ms) saat folder baru disisipkan atau selesai digeser. */
 @keyframes sb-group-settle {
   from {
-    opacity: 0.55;
-    transform: translateY(-4px);
+    opacity: 0.7;
+    transform: translateY(-2px);
   }
   to {
     opacity: 1;
@@ -1104,7 +1148,7 @@ body.project-dragging * {
   background: var(--proj-accent, var(--accent));
   transform-origin: left center;
   transform: scaleX(var(--sess-load-progress, 0));
-  transition: transform var(--dur-fast) var(--ease-morph);
+  transition: transform var(--dur-instant) linear;
 }
 
 .sb-sess-item.loading .sb-sess-loading {
@@ -1285,7 +1329,7 @@ body.project-dragging * {
   background-repeat: repeat-x;
   background-clip: text;
   -webkit-background-clip: text;
-  animation: running-shimmer-sweep 2.8s linear infinite;
+  animation: running-shimmer-sweep var(--dur-ambient) linear infinite;
 }
 
 
@@ -1643,9 +1687,14 @@ body.project-dragging * {
   width: 100%;
   min-height: 18px;
   align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
+  justify-content: flex-start;
+  gap: 8px;
   margin-top: 4px;
+}
+
+/* Undo di kiri, copy selalu menempel di kanan (termasuk saat undo disembunyikan). */
+.user-prompt-action[data-copy-prompt] {
+  margin-left: auto;
 }
 
 .user-prompt-action {
@@ -1741,10 +1790,21 @@ body.project-dragging * {
 }
 
 .act-chip-chev {
-  font-size: 12px;
+  font-size: 10px;
+  line-height: 1;
   color: var(--faint);
   flex-shrink: 0;
-  transition: color var(--dur-fast) var(--ease-out);
+  align-self: center;
+  margin-left: 1px;
+  transform: rotate(0deg);
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-morph);
+}
+
+.act-chip.open .act-chip-chev,
+.act-chip[aria-expanded="true"] .act-chip-chev {
+  transform: rotate(90deg);
 }
 
 .act-chip-status {
@@ -1817,6 +1877,118 @@ body.project-dragging * {
   transition: color var(--dur-fast) var(--ease-out);
 }
 
+/* Morph angka 0–9: tiap digit punya sel 1em; glyph lama & baru digeser
+   vertikal saat nilainya berubah (rekap tool). Tanpa loop, hanya saat update. */
+.num-morph {
+  display: inline-flex;
+  align-items: baseline;
+  vertical-align: baseline;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+}
+
+.num-morph-digit {
+  display: inline-grid;
+  place-items: center;
+  height: 1em;
+  line-height: 1;
+  overflow: hidden;
+}
+
+.num-morph-glyph {
+  grid-area: 1 / 1;
+  display: block;
+  line-height: 1;
+}
+
+.num-morph.is-morphing[data-morph-dir="up"] .num-morph-old {
+  animation: num-morph-out-up var(--dur-fast) var(--ease-out) both;
+}
+
+.num-morph.is-morphing[data-morph-dir="up"] .num-morph-new {
+  animation: num-morph-in-up var(--dur-fast) var(--ease-out) both;
+}
+
+.num-morph.is-morphing[data-morph-dir="down"] .num-morph-old {
+  animation: num-morph-out-down var(--dur-fast) var(--ease-out) both;
+}
+
+.num-morph.is-morphing[data-morph-dir="down"] .num-morph-new {
+  animation: num-morph-in-down var(--dur-fast) var(--ease-out) both;
+}
+
+@keyframes num-morph-out-up {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(-1em);
+  }
+}
+
+@keyframes num-morph-in-up {
+  from {
+    transform: translateY(1em);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+@keyframes num-morph-out-down {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(1em);
+  }
+}
+
+@keyframes num-morph-in-down {
+  from {
+    transform: translateY(-1em);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .num-morph .num-morph-glyph {
+    animation: none !important;
+  }
+  .num-morph.is-morphing .num-morph-old {
+    display: none;
+  }
+}
+
+/* Ketikan narasi/jawaban: tiap unit muncul berurutan tanpa fade. Blok yang
+   sedang dianimasikan punya overflow clip sendiri; unit memakai visibility. */
+.type-glyph {
+  visibility: hidden;
+}
+
+.type-glyph.is-visible {
+  visibility: visible;
+}
+
+@keyframes type-glyph-reveal {
+  from {
+    visibility: hidden;
+  }
+  to {
+    visibility: visible;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .type-glyph {
+    visibility: visible !important;
+    animation: none !important;
+  }
+}
+
 .tool-recap-cat {
   color: var(--muted);
   transition: color var(--dur-fast) var(--ease-out);
@@ -1844,6 +2016,13 @@ body.project-dragging * {
   color: var(--muted);
   font-size: var(--font-xs);
   overflow-wrap: anywhere;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.turn-expand-panel.is-animating,
+.tool-recap-detail.is-animating {
+  overflow: hidden !important;
+  will-change: height, opacity, transform;
 }
 
 .turn-expand-think {
@@ -1900,8 +2079,17 @@ body.project-dragging * {
 .tool-recap-chevron {
   flex: 0 0 auto;
   color: var(--faint);
-  font-size: 11px;
-  transition: color var(--dur-fast) var(--ease-out);
+  font-size: 9px;
+  line-height: 1;
+  margin-left: 2px;
+  transform: rotate(0deg);
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-morph);
+}
+
+.tool-recap-row[aria-expanded="true"] .tool-recap-chevron {
+  transform: rotate(90deg);
 }
 
 .tool-recap-name {
@@ -1945,7 +2133,8 @@ body.project-dragging * {
 .tool-recap-row:hover .tool-recap-status,
 .tool-recap-row:hover .tool-recap-row-meta,
 .tool-recap-row:hover .tool-recap-chevron,
-.tool-recap-row[aria-expanded="true"] .tool-recap-name {
+.tool-recap-row[aria-expanded="true"] .tool-recap-name,
+.tool-recap-row[aria-expanded="true"] .tool-recap-chevron {
   color: var(--text-strong);
 }
 
@@ -2116,6 +2305,17 @@ body.project-dragging * {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.approval-detail {
+  max-height: 180px;
+  overflow-y: auto;
+  padding-right: 2px;
+  font-family: var(--mono);
+  font-size: var(--font-xs);
+  line-height: 1.45;
+  color: var(--text);
+  overflow-wrap: anywhere;
 }
 
 .approval-actions {
@@ -2556,8 +2756,9 @@ body.project-dragging * {
 }
 
 .scroll-bottom-btn.closing {
+  animation: none;
   opacity: 0;
-  transform: translateY(4px);
+  transform: translateY(2px);
   pointer-events: none;
 }
 
@@ -2582,16 +2783,10 @@ body.project-dragging * {
   font-size: 18px;
 }
 
-/* Chevron berkilau: sapuan sheen yang sama dengan penanda selesai, berulang
-   pelan selama tombol tampil. Glyph ada di ::before (background-clip: text). */
+/* Chevron scroll statis: indikator running sudah dipegang banner/sidebar;
+   tidak perlu loop paint ketiga di area yang sama. */
 .scroll-bottom-btn .bi-icon::before {
   display: inline-block;
-  background-image: linear-gradient(100deg, currentColor 18%, #fff 50%, currentColor 82%);
-  background-size: 260% 100%;
-  background-clip: text;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  animation: sheen-sweep var(--dur-sheen) linear infinite;
 }
 
 .dropdown {
@@ -2613,8 +2808,9 @@ body.project-dragging * {
 }
 
 .dropdown.closing {
+  animation: none;
   opacity: 0;
-  transform: translateY(4px);
+  transform: translateY(2px);
   pointer-events: none;
 }
 
@@ -2690,8 +2886,9 @@ body.project-dragging * {
 }
 
 .ctx-menu.closing {
+  animation: none;
   opacity: 0;
-  transform: translateY(3px) scale(0.985);
+  transform: translateY(2px) scale(0.994);
   pointer-events: none;
 }
 
@@ -2830,7 +3027,7 @@ body.project-dragging * {
   background-repeat: repeat-x;
   background-clip: text;
   -webkit-background-clip: text;
-  animation: running-shimmer-sweep 2.8s linear infinite;
+  animation: running-shimmer-sweep var(--dur-ambient) linear infinite;
 }
 
 .running-banner-dur {
@@ -2895,8 +3092,9 @@ body.project-dragging * {
 .outage-banner.closing,
 .watch-banner.closing,
 .failure-banner.closing {
+  animation: none;
   opacity: 0;
-  transform: translateY(3px);
+  transform: translateY(2px);
   pointer-events: none;
 }
 
@@ -2962,23 +3160,24 @@ body.project-dragging * {
   transition: background var(--dur-fast) var(--ease-out);
 }
 
-.composer-drop-overlay {
+.app-drop-overlay {
   position: absolute;
   inset: 0;
-  z-index: 2;
+  z-index: 30;
   display: none;
   align-items: center;
   justify-content: center;
-  border-radius: inherit;
-  background: color-mix(in srgb, var(--surface-focus) 94%, transparent);
+  padding: 24px;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
   color: var(--accent);
   font-family: var(--sans);
-  font-size: var(--font-xs);
+  font-size: var(--font-sm);
   font-weight: 600;
+  text-align: center;
   pointer-events: none;
 }
 
-.composer-box.drag-over .composer-drop-overlay {
+.app-main.drag-over .app-drop-overlay {
   display: flex;
 }
 
@@ -3024,6 +3223,18 @@ body.project-dragging * {
    kelas dasar berputar ulang untuk semua chip saat satu lampiran berubah (motion M2). */
 .attach-chip.is-new {
   animation: soft-pop var(--dur-fast) var(--ease-morph);
+}
+
+.attach-inline {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.attach-inline .bi-icon {
+  font-size: 13px;
 }
 
 .attach-chip .bi-icon {
@@ -3084,6 +3295,11 @@ body.project-dragging * {
   line-height: 20px;
   max-height: 104px;
   overflow-y: auto;
+}
+
+.composer-input.is-resizing,
+#ask-input.is-resizing {
+  overflow-y: hidden;
 }
 
 .composer-input::placeholder {
@@ -3299,17 +3515,26 @@ body.project-dragging * {
 .f-timer { color: var(--faint); }
 .f-timer.active { color: var(--text-strong); }
 .f-timer.active .timer-value {
-  color: transparent;
-  background-image: linear-gradient(105deg, var(--text-strong) 32%, #fff 48%, var(--text-strong) 64%);
-  background-size: 220% 100%;
-  background-clip: text;
-  -webkit-background-clip: text;
-  animation: footer-timer-shimmer 2.8s ease-in-out infinite;
+  color: var(--text-strong);
+  background: none;
+  -webkit-text-fill-color: currentColor;
 }
 .f-meta { color: var(--muted); overflow-wrap: anywhere; }
 
 .f-btn .bi-icon {
   font-size: 14px;
+}
+
+/* Ikon brand model di footer selalu monokrom dan ikut menguat saat hover/fokus
+   agar senada dengan .bi-icon; tetap memakai <img> supaya fallback error aman. */
+.f-model .model-brand-icon {
+  filter: brightness(0) invert(0.68);
+  transition: filter var(--dur-fast) var(--ease-out);
+}
+
+.f-model:hover .model-brand-icon,
+.f-model:focus-visible .model-brand-icon {
+  filter: brightness(0) invert(0.95);
 }
 
 .f-btn {
@@ -3392,24 +3617,24 @@ body.project-dragging * {
 }
 
 .modal-backdrop.closing {
+  animation: none;
   opacity: 0;
   pointer-events: none;
 }
 
 .modal-backdrop.closing .modal {
+  animation: none;
   opacity: 0;
-  transform: scale(0.985) translateY(4px);
+  transform: scale(0.992) translateY(2px);
   transition:
-    opacity var(--dur-fast) var(--ease-morph),
-    transform var(--dur-fast) var(--ease-morph);
+    opacity var(--dur-exit) var(--ease-morph),
+    transform var(--dur-exit) var(--ease-morph);
 }
 
 .modal-backdrop.runtime {
   z-index: 60;
   align-items: center;
-  background: rgba(10, 8, 6, 0.32);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: rgba(10, 8, 6, 0.42);
 }
 
 /* Konfirmasi destruktif inline (tanpa dialog/bingkai): pemicu diganti
@@ -3467,28 +3692,6 @@ body.project-dragging * {
   padding: 4px 8px;
 }
 
-/* Editor judul inline di halaman Settings → Sesi (di tempat, tanpa modal). */
-.sess-rename-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  width: 100%;
-  padding: 3px 6px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: var(--surface-inset);
-  color: var(--text-strong);
-  font-family: var(--sans);
-  font-size: var(--font-xs);
-  font-weight: 600;
-  line-height: 1.35;
-  outline: none;
-  transition: background var(--dur-fast) var(--ease-out);
-}
-
-.sess-rename-input:focus {
-  background: color-mix(in srgb, var(--accent) 16%, var(--surface-inset));
-}
-
 .dialog-actions {
   display: flex;
   justify-content: flex-end;
@@ -3534,9 +3737,9 @@ body.project-dragging * {
 }
 
 .modal.settings-modal {
-  width: min(640px, 100%);
-  max-width: 640px;
-  height: min(480px, 100%);
+  width: min(680px, 100%);
+  max-width: 680px;
+  height: min(560px, calc(100% - 16px));
   max-height: 100%;
   background: var(--bg);
   /* Container query halaman Provider (@container max-width 560/420) mengukur
@@ -3778,7 +3981,6 @@ body.project-dragging * {
 
 /* Ritme vertikal kartu: daftar tanpa judul mulai rata atas tanpa padding ganda,
    dan baris terakhir tidak menyisakan ruang sebelum gap kartu berikutnya. */
-.settings-card > .sess-list:first-child > .list-item:first-child,
 .provider-list > .provider-row:first-child .provider-state {
   padding-top: 0;
 }
@@ -3787,8 +3989,6 @@ body.project-dragging * {
   padding-bottom: 0;
 }
 
-.settings-pane .sess-list > .list-item:last-child,
-.status-task-row:last-child,
 .kbd-row:last-child {
   padding-bottom: 0;
 }
@@ -3899,70 +4099,9 @@ body.project-dragging * {
   flex: 1 1 200px;
 }
 
-/* Daftar tugas Status: baris rapat seperti list, bukan heading tebal. */
 /* Bar konteks butuh napas dari judul kartu dan pemisah jelas ke teks angkanya. */
 .settings-card > .ctx-bar {
   margin: 8px 0 4px;
-}
-
-.status-task-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.status-task-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 0;
-}
-
-.status-task-row:first-child {
-  padding-top: 0;
-}
-
-.status-task-main {
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.status-task-title {
-  font-size: var(--font-sm);
-  font-weight: 400;
-  line-height: 1.45;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-
-.status-task-reason {
-  margin-top: 2px;
-  font-size: var(--font-xs);
-  line-height: 1.45;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-
-.status-task-state {
-  flex-shrink: 0;
-  font-family: var(--mono);
-  font-size: var(--font-xs);
-  font-variant-numeric: tabular-nums;
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-.status-task-more {
-  padding-top: 6px;
-  font-size: var(--font-xs);
-  line-height: 1.45;
-  color: var(--muted);
-}
-
-.status-task-empty {
-  font-size: var(--font-xs);
-  line-height: 1.45;
-  color: var(--muted);
 }
 
 .settings-version-value {
@@ -4049,16 +4188,26 @@ body.project-dragging * {
 }
 
 .model-picker-heading {
+  --settings-head-pad-x: clamp(12px, 1.8vw, 16px);
+  position: relative;
   flex-direction: row;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 10px 12px;
-  min-height: 32px;
+  padding-inline: var(--settings-head-pad-x);
 }
 
-/* Tombol search sejajar judul di kanan; saat aktif slot melebar halus menjadi
-   field ketik. Tinggi tetap supaya daftar di bawah tidak ikut melompat. */
+.model-picker-heading .pane-section-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Tombol search sejajar judul di kanan. Kolom input diposisikan absolut pada
+   lebar final 50% area header dan dibuka lewat clip-path + transform/opacity
+   (GPU compositor) agar tidak ada reflow flex atau jitter saat melebar/menutup. */
 .model-search-slot {
-  position: relative;
+  position: static;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -4067,64 +4216,55 @@ body.project-dragging * {
   height: 28px;
   min-width: 0;
   margin-left: auto;
-  overflow: hidden;
-  transition: width var(--dur-smooth) var(--ease-morph);
 }
 
-.model-search-slot.is-open {
-  width: min(280px, 100%);
-}
-
-/* Saat mode search aktif judul halaman disembunyikan agar kolom search bisa
-   memakai seluruh lebar baris tanpa berebut ruang / melompat. */
 .model-picker-heading.is-search-open {
-  gap: 0;
+  flex-wrap: nowrap;
 }
 
-.model-picker-heading.is-search-open .settings-page-head-text {
+.model-picker-heading.is-search-open > .settings-page-head-text {
+  max-width: calc(50% - 12px);
+}
+
+.model-picker-heading.is-search-open > .settings-inline-actions {
   display: none;
 }
 
-.model-picker-heading.is-search-open .model-search-slot.is-open {
-  width: 100%;
-}
-
 .model-search-slot > .model-search-toggle {
-  position: absolute;
-  top: 50%;
-  right: 0;
+  position: relative;
   width: 26px;
   height: 26px;
-  transform: translateY(-50%);
   opacity: 1;
+  transform: scale(1);
   transition:
-    opacity var(--dur-fast) var(--ease-out),
-    transform var(--dur-smooth) var(--ease-morph);
+    opacity var(--dur-exit) var(--ease-out) var(--dur-instant),
+    transform var(--dur-smooth) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
 }
 
 .model-search-slot.is-open > .model-search-toggle {
   opacity: 0;
   pointer-events: none;
-  transform: translateY(-50%) scale(0.92);
+  transform: scale(0.88);
+  transition:
+    opacity var(--dur-instant) var(--ease-out),
+    transform var(--dur-exit) var(--ease-morph);
 }
 
 .model-search-bar {
+  position: absolute;
+  top: var(--settings-head-pad-y);
+  right: var(--settings-head-pad-x);
+  bottom: 4px;
   display: flex;
   align-items: center;
-  width: 100%;
+  width: calc((100% - 2 * var(--settings-head-pad-x)) * 0.5);
   min-width: 0;
-  opacity: 0;
   pointer-events: none;
-  transform: translateX(6px);
-  transition:
-    opacity var(--dur-fast) var(--ease-out),
-    transform var(--dur-smooth) var(--ease-morph);
 }
 
 .model-search-slot.is-open .model-search-bar {
-  opacity: 1;
   pointer-events: auto;
-  transform: translateX(0);
 }
 
 .model-search-control {
@@ -4138,7 +4278,26 @@ body.project-dragging * {
   padding: 0 8px;
   background: var(--surface-inset);
   border-radius: var(--radius-sm);
-  transition: background var(--dur-fast) var(--ease-out);
+  opacity: 0;
+  clip-path: inset(0 0 0 calc(100% - 28px) round var(--radius-sm));
+  transform: translate3d(4px, 0, 0);
+  will-change: clip-path, opacity, transform;
+  transition:
+    clip-path var(--dur-smooth) var(--ease-morph),
+    opacity var(--dur-fast) var(--ease-morph),
+    transform var(--dur-smooth) var(--ease-morph),
+    background var(--dur-fast) var(--ease-out);
+}
+
+.model-search-slot.is-open .model-search-control {
+  opacity: 1;
+  clip-path: inset(0 0 0 0 round var(--radius-sm));
+  transform: translate3d(0, 0, 0);
+  transition:
+    clip-path var(--dur-splash) var(--ease-out),
+    opacity var(--dur-exit) var(--ease-out),
+    transform var(--dur-splash) var(--ease-out),
+    background var(--dur-fast) var(--ease-out);
 }
 
 .model-search-control:focus-within {
@@ -4571,6 +4730,17 @@ body.project-dragging * {
   padding-right: 36px;
 }
 
+/* Edge/WebView2 punya tombol reveal bawaan (ikon mata gelap) di input password.
+   Sembunyikan agar hanya ikon custom di kanan yang tampil. */
+.provider-key-wrap .input-box::-ms-reveal,
+.provider-key-wrap .input-box::-ms-clear {
+  display: none;
+}
+
+.provider-clear-key {
+  flex: 0 0 auto;
+}
+
 .provider-key-eye {
   position: absolute;
   top: 50%;
@@ -4584,14 +4754,14 @@ body.project-dragging * {
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: #fff;
+  color: var(--muted);
   transform: translateY(-50%);
   cursor: pointer;
 }
 
 .provider-key-eye:hover,
 .provider-key-eye:focus-visible {
-  color: #fff;
+  color: var(--text-strong);
 }
 
 .provider-key-eye:disabled {
@@ -4607,27 +4777,17 @@ body.project-dragging * {
   animation: provider-drill-enter var(--dur-smooth) var(--ease-morph);
 }
 
-.provider-drill-leave {
-  animation: provider-drill-leave var(--dur-smooth) var(--ease-morph);
-}
-
 @keyframes provider-drill-enter {
   from {
-    transform: translateX(16px);
+    opacity: 0;
+    transform: translateX(10px);
   }
   to {
+    opacity: 1;
     transform: translateX(0);
   }
 }
 
-@keyframes provider-drill-leave {
-  from {
-    transform: translateX(-16px);
-  }
-  to {
-    transform: translateX(0);
-  }
-}
 
 @media (prefers-reduced-motion: reduce) {
   .provider-state {
@@ -4635,7 +4795,19 @@ body.project-dragging * {
   }
   .provider-drill-enter,
   .provider-drill-leave {
-    animation: none;
+    animation: none !important;
+  }
+  .settings-modal,
+  .settings-pane[data-enter="1"] .settings-page-body > * {
+    animation: none !important;
+  }
+  .model-search-slot,
+  .model-search-slot > .model-search-toggle,
+  .model-search-control {
+    transition: none !important;
+  }
+  .settings-pane .btn .bi-icon.spin {
+    animation: none !important;
   }
 }
 
@@ -4830,179 +5002,6 @@ body.project-dragging * {
   font-size: var(--font-xs);
 }
 
-/* == Settings · halaman Sesi (perapihan 2026-12-12) ==
-   Baris flat mengikuti .list-item di settings-pane; penanda status berupa
-   chip kecil (bukan frame), meta ringkas satu baris, detail di tooltip. */
-.sess-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-/* Seluruh baris jadi target klik buka sesi; tombol aksi di kanan menangani
-   kliknya sendiri (buka eksplisit / hapus) sehingga tidak memicu buka dua kali. */
-.sess-row {
-  cursor: pointer;
-}
-
-.sess-row-main {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.sess-row-title {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 6px;
-  min-width: 0;
-}
-
-.sess-row-title strong {
-  min-width: 0;
-  overflow-wrap: anywhere;
-  color: var(--text);
-  font-size: var(--font-sm);
-  font-weight: 500;
-  line-height: 1.4;
-}
-
-.sess-flag {
-  flex: 0 0 auto;
-  padding: 0 6px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-2);
-  color: var(--muted);
-  font-size: var(--font-xs);
-  font-weight: 500;
-  line-height: 16px;
-  white-space: nowrap;
-}
-
-.sess-flag.is-live {
-  background: color-mix(in srgb, var(--info) 16%, transparent);
-  color: var(--info);
-}
-
-.sess-row-meta {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Hover baris: judul & metadata menyala lebih terang (tanpa frame), ikon aksi
-   di kanan muncul — sinyal "baris ini bisa dibuka". */
-.sess-row .sess-row-title strong,
-.sess-row .sess-row-meta {
-  transition: color var(--dur-fast) var(--ease-out);
-}
-
-.sess-row:hover .sess-row-title strong {
-  color: var(--text-strong);
-}
-
-.sess-row:hover .sess-row-meta {
-  color: var(--text);
-}
-
-.sess-turn {
-  align-items: center;
-}
-
-.sess-turn-ord {
-  flex: 0 0 auto;
-  min-width: 28px;
-  font-family: var(--mono);
-  font-size: var(--font-xs);
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.sess-turn-prompt {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--font-sm);
-  line-height: 1.4;
-  color: var(--text);
-}
-
-.sess-turn-time {
-  flex: 0 0 auto;
-  font-size: var(--font-xs);
-  line-height: 1.4;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-/* Tombol aksi ikon-saja (buka + hapus) di kanan baris: tersembunyi secara
-   default, muncul saat hover/fokus baris; layar sentuh (hover: none) selalu
-   menampilkannya. Sesi aktif memakai centang yang tampil terus. */
-.sess-open-btn,
-.sess-del-btn,
-.sess-rename-btn {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-  opacity: 0;
-}
-
-.sess-row:hover .sess-open-btn,
-.sess-row:focus-within .sess-open-btn,
-.sess-row:hover .sess-del-btn,
-.sess-row:focus-within .sess-del-btn,
-.sess-row:hover .sess-rename-btn,
-.sess-row:focus-within .sess-rename-btn,
-.sess-open-btn:focus-visible,
-.sess-del-btn:focus-visible,
-.sess-rename-btn:focus-visible,
-.sess-open-btn.is-current {
-  opacity: 1;
-}
-
-.sess-open-btn:hover,
-.sess-open-btn:focus-visible,
-.sess-del-btn:hover,
-.sess-del-btn:focus-visible,
-.sess-rename-btn:hover,
-.sess-rename-btn:focus-visible {
-  color: var(--text-strong);
-}
-
-.sess-del-btn:hover,
-.sess-del-btn:focus-visible {
-  color: var(--err);
-}
-
-.sess-open-btn.is-current {
-  color: var(--info);
-}
-
-@media (hover: none) {
-  .sess-open-btn,
-  .sess-del-btn,
-  .sess-rename-btn {
-    opacity: 1;
-  }
-}
-
 .ctx-bar {
   width: 100%;
   height: 5px;
@@ -5012,6 +5011,7 @@ body.project-dragging * {
 }
 
 .ctx-bar-fill {
+  --ctx-fill: 0;
   width: 100%;
   height: 100%;
   background: var(--info);
@@ -5044,36 +5044,6 @@ body.project-dragging * {
 
 .settings-version-value[data-level="err"] {
   color: var(--err);
-}
-
-/* Log Status: jam di kolom tetap, pesan boleh membungkus seperti terminal. */
-.log-view {
-  max-height: 200px;
-  overflow-y: auto;
-}
-
-.settings-card .log-view {
-  margin-top: 4px;
-}
-
-.log-line {
-  display: grid;
-  grid-template-columns: 56px 1fr;
-  gap: var(--space-2);
-  font-family: var(--mono);
-  font-size: var(--font-xs);
-  line-height: 1.55;
-}
-
-.log-time {
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.log-msg {
-  color: var(--text);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 
 .diff-line { display: block; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
@@ -5121,7 +5091,6 @@ kbd {
 }
 
 @container (max-width: 560px) {
-  .providers-heading,
   .provider-form-heading {
     flex-wrap: wrap;
     align-items: flex-start;
@@ -5207,7 +5176,7 @@ kbd {
 @keyframes soft-pop {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    transform: translateY(2px);
   }
   to {
     opacity: 1;
@@ -5219,7 +5188,7 @@ kbd {
 @keyframes ctx-confirm-soft {
   from {
     opacity: 0;
-    transform: translateY(-4px) scale(0.985);
+    transform: translateY(-2px) scale(0.994);
   }
   to {
     opacity: 1;
@@ -5236,7 +5205,7 @@ kbd {
 @keyframes scroll-bottom-pop {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    transform: translateY(2px);
   }
   to {
     opacity: 1;
@@ -5265,7 +5234,7 @@ kbd {
 @keyframes soft-modal-pop {
   from {
     opacity: 0;
-    transform: scale(0.985) translateY(4px);
+    transform: scale(0.992) translateY(2px);
   }
   to {
     opacity: 1;
@@ -5276,7 +5245,7 @@ kbd {
 @keyframes settings-pane-rise {
   from {
     opacity: 0;
-    transform: translateY(3px);
+    transform: translateY(2px);
   }
   to {
     opacity: 1;
@@ -5287,7 +5256,7 @@ kbd {
 @keyframes toast-rise {
   from {
     opacity: 0;
-    transform: translate(-50%, 4px);
+    transform: translate(-50%, 2px);
   }
   to {
     opacity: 1;
@@ -5486,6 +5455,16 @@ kbd {
   text-align: left;
   cursor: pointer;
   animation: soft-pop var(--dur-fast) var(--ease-morph);
+  transition:
+    opacity var(--dur-exit) var(--ease-morph),
+    transform var(--dur-exit) var(--ease-morph);
+}
+
+.notice-card.closing {
+  animation: none;
+  opacity: 0;
+  transform: translateY(-2px) scale(0.985);
+  pointer-events: none;
 }
 
 .notice-card-head {
@@ -5530,6 +5509,16 @@ kbd {
   line-height: 1.4;
   pointer-events: none;
   animation: toast-rise var(--dur-fast) var(--ease-morph);
+  transition:
+    opacity var(--dur-exit) var(--ease-morph),
+    transform var(--dur-exit) var(--ease-morph);
+}
+
+.toast-layer.closing {
+  animation: none;
+  opacity: 0;
+  transform: translate(-50%, 4px);
+  pointer-events: none;
 }
 
 /* Saat modal ber-header (Settings/history) terbuka, toast ditempel di dalam
@@ -5623,5 +5612,13 @@ kbd {
 body.doc-hidden *,
 body.doc-hidden *::before,
 body.doc-hidden *::after {
+  animation-play-state: paused !important;
+}
+
+/* Jendela terlihat tapi tidak fokus (di belakang aplikasi lain): hentikan
+   shimmer ambient yang memicu paint tiap frame; status tetap terbaca statis. */
+body.doc-inactive .sb-sess-item.running:not(.active) .sb-sess-title,
+body.doc-inactive .running-banner-text,
+body.doc-inactive .sb-sess-mark--done .bi-icon::before {
   animation-play-state: paused !important;
 }

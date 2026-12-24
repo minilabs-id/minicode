@@ -211,6 +211,46 @@ test("P3.3-12: summary-plus-tail → ringkasan durable + ekor kanonik", () => {
   })
 })
 
+test("P3.3-12b: proyeksi cakupan penuh (baseSeq == head+1) tidak menduplikasi baris terakhir", () => {
+  const msgs = [u("A"), a("B"), u("C")]
+  const input = base({
+    rows: rows(msgs),
+    projection: { baseSeq: 3, summaryText: "ringkas [0,3)" },
+  })
+  expect(safeBaseSeq(rows(msgs), 3)).toBe(3)
+  const sel = selectContext(input)
+  expect(sel.selectionBasis).toBe("summary-plus-tail")
+  expect(sel.coveredSeq).toBe(3)
+  expect(sel.frontier?.baseSeq).toBe(3)
+  expect(sel.messages).toHaveLength(1)
+  expect(String((sel.messages[0] as { content?: unknown }).content)).toContain(
+    "Previous context [0,3):",
+  )
+  expect(contents(sel.messages)).not.toContain("C")
+  expect(sel.detail).toContain("full canonical history")
+})
+
+test("P3.3-12c: cakupan penuh dengan ekor toolCalls tak terlindungi tetap fallback aman", () => {
+  // Baris terakhir assistant(toolCalls) tanpa hasil → boundaryIsSafe menolak.
+  const orphanBatch: Message[] = [
+    u("A"),
+    {
+      role: "assistant",
+      content: "",
+      toolCalls: [{ id: "c1", name: "read_file", args: {} }],
+    } as Message,
+  ]
+  const sel = selectContext(
+    base({
+      rows: rows(orphanBatch),
+      projection: { baseSeq: 2, summaryText: "ringkas lengkap" },
+    }),
+  )
+  expect(sel.selectionBasis).toBe("full-history")
+  expect(sel.coveredSeq).toBe(0)
+  expect(sel.messages).toHaveLength(2)
+})
+
 test("P3.3-13: summary dengan batas TAK AMAN → jatuh ke histori penuh (bukan split tool)", () => {
   // Pasangan assistant(toolCalls) di seq 2 + tool-result di seq 3; base=3 memotong.
   const toolHistory: Message[] = [

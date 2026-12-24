@@ -374,11 +374,18 @@ export async function syncPricing(url: string = MODELS_DEV_URL): Promise<SyncRes
 // + sort semula dijalankan setiap `findPrice` (per event token). BUILTIN_PRICING
 // adalah const (cache stabil); overlay di-REASSIGN (bukan di-mutasi), jadi
 // WeakMap otomatis miss saat overlay diganti objek baru.
-const priceKeyOrderCache = new WeakMap<Record<string, ModelPrice>, string[]>()
-function priceKeysDescLength(table: Record<string, ModelPrice>): string[] {
+const priceKeyOrderCache = new WeakMap<
+  Record<string, ModelPrice>,
+  { k: string; kl: string; len: number }[]
+>()
+function priceKeysLowerDescLength(
+  table: Record<string, ModelPrice>,
+): { k: string; kl: string; len: number }[] {
   let keys = priceKeyOrderCache.get(table)
   if (!keys) {
-    keys = Object.keys(table).sort((a, b) => b.length - a.length)
+    keys = Object.keys(table)
+      .map((k) => ({ k, kl: k.toLowerCase(), len: k.length }))
+      .sort((a, b) => b.len - a.len)
     priceKeyOrderCache.set(table, keys)
   }
   return keys
@@ -408,9 +415,8 @@ export function findPrice(
   const segments = m.split(/[/:]/)
 
   for (const table of [overlayMap, BUILTIN_PRICING]) {
-    const keys = priceKeysDescLength(table)
-    for (const k of keys) {
-      const kl = k.toLowerCase()
+    const keys = priceKeysLowerDescLength(table)
+    for (const { k, kl } of keys) {
       for (const s of segments) {
         if (
           s === kl ||

@@ -380,13 +380,27 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
         const chosen = await Utils.openFileDialog({
           startingFolder: daemon.cwd,
           canChooseFiles: true,
-          canChooseDirectory: false,
+          canChooseDirectory: true,
           allowsMultipleSelection: true,
         })
-        return daemon.pickAttachmentFiles(params.sid, chosen)
+        return await daemon.pickAttachmentFiles(params.sid, chosen, { mode: "linked" })
+      },
+      pickAttachmentFolder: async (params) => {
+        const chosen = await Utils.openFileDialog({
+          startingFolder: daemon.cwd,
+          canChooseFiles: false,
+          canChooseDirectory: true,
+          allowsMultipleSelection: false,
+        })
+        return await daemon.pickAttachmentFiles(params.sid, chosen, { mode: "linked" })
       },
       stageClipboardImage: async (params) => daemon.stageClipboardAttachment(params),
       stageDroppedFiles: async (params) => daemon.stageDroppedFiles(params),
+      stageDroppedFolder: async (params) => daemon.stageDroppedFolder(params),
+      beginDroppedFolder: async (params) => daemon.beginDroppedFolder(params),
+      appendDroppedFolderChunk: async (params) => daemon.appendDroppedFolderChunk(params),
+      finishDroppedFolder: async (params) => daemon.finishDroppedFolder(params),
+      cancelDroppedFolder: async (params) => daemon.cancelDroppedFolder(params),
       discardAttachment: async (params) => daemon.discardAttachmentSelection(params.sid, params.selectionId),
       openWorkspace: async (params) => {
         const requested = resolve(params.cwd)
@@ -423,6 +437,7 @@ const rpc: ReturnType<typeof BrowserView.defineRPC<MinicodeDesktopRPC>> =
         return state
       },
       listSessions: async () => daemon.listSessions(),
+      loadEarlierHistory: async (params) => daemon.loadEarlierHistory(params),
       setProjectHidden: async (params) => setDesktopProjectHidden(params.cwd, params.hidden),
       manageSession: async (params) => daemon.manageSession(params),
       submitPrompt: async (params) => daemon.submitPrompt(params),

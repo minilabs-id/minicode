@@ -5,11 +5,11 @@
 // pola ini sama dengan test Desktop lain yang belum punya DOM shim.
 
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readText } from "./eol.ts"
 import { join } from "node:path"
 import { shouldIgnoreRuntimeHotkey } from "../src/mainview/format.ts"
 
-const main = readFileSync(
+const main = readText(
   join(import.meta.dir, "..", "src", "mainview", "index.ts"),
   "utf8",
 )

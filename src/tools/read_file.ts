@@ -72,6 +72,7 @@ async function formatHandleRange(
   limit: number,
   signal: AbortSignal,
   fileLabel: string,
+  stopAfterEnd = false,
 ): Promise<string> {
   const chunk = Buffer.alloc(64 * 1024)
   const decoder = new TextDecoder()
@@ -84,6 +85,7 @@ async function formatHandleRange(
   let sawBytes = false
   let checkedBinary = false
   let endedWithNewline = false
+  let hasMore = false
 
   const appendSegment = (segment: string): void => {
     if (!segment) return
@@ -100,6 +102,12 @@ async function formatHandleRange(
     if (!text) return
     let start = 0
     for (let i = 0; i < text.length; i++) {
+      // Pada file raksasa, berhenti begitu ada data setelah baris `end` agar
+      // pembacaan halaman kecil tidak memindai seluruh sisa file sampai EOF.
+      if (stopAfterEnd && lineNumber > end) {
+        hasMore = true
+        return
+      }
       if (text[i] !== "\n") continue
       appendSegment(text.slice(start, i))
       finishLine()
@@ -107,12 +115,16 @@ async function formatHandleRange(
       start = i + 1
     }
     if (start < text.length) {
+      if (stopAfterEnd && lineNumber > end) {
+        hasMore = true
+        return
+      }
       appendSegment(text.slice(start))
       endedWithNewline = false
     }
   }
 
-  while (true) {
+  while (!hasMore) {
     signal.throwIfAborted()
     const { bytesRead } = await handle.read(chunk, 0, chunk.length, position)
     if (bytesRead === 0) break
@@ -126,10 +138,12 @@ async function formatHandleRange(
     position += bytesRead
     consume(decoder.decode(chunk.subarray(0, bytesRead), { stream: true }))
   }
-  consume(decoder.decode())
-  // String.split treats an empty file as one empty line and does not add a
-  // phantom line after a final newline; keep the same paging contract.
-  if (!endedWithNewline || !sawBytes) finishLine()
+  if (!hasMore) {
+    consume(decoder.decode())
+    // String.split treats an empty file as one empty line and does not add a
+    // phantom line after a final newline; keep the same paging contract.
+    if (!endedWithNewline || !sawBytes) finishLine()
+  }
   totalLines = Math.max(1, totalLines)
 
   if (from > totalLines)
@@ -147,8 +161,9 @@ async function formatHandleRange(
     })
     .join("\n")
   const remaining = totalLines - to
-  const footer =
-    remaining > 0
+  const footer = hasMore
+    ? `\n… more lines (continue: offset=${to + 1})`
+    : remaining > 0
       ? `\n… ${remaining} more lines (continue: offset=${to + 1})`
       : from > 1
         ? "\n(end of file)"
@@ -204,7 +219,16 @@ export const readFileTool: Tool = {
         const pageLimit = Number.isFinite(rawLimit)
           ? Math.min(Math.max(1, Math.floor(rawLimit)), LIMITS.READ_FILE_MAX_LINE_LIMIT)
           : LIMITS.READ_FILE_DEFAULT_LINE_LIMIT
-        return scrubSecrets(await formatHandleRange(handle, from, pageLimit, ctx.signal, p))
+        return scrubSecrets(
+          await formatHandleRange(
+            handle,
+            from,
+            pageLimit,
+            ctx.signal,
+            p,
+            st.size > LIMITS.READ_FILE_MAX_BYTES,
+          ),
+        )
       }
       const buf = await handle.readFile()
       if (buf.subarray(0, 8192).includes(0)) {

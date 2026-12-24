@@ -12,6 +12,8 @@ import type {
   DesktopApprovalDto,
   DesktopAskDto,
   DesktopDaemonInfo,
+  DesktopHistoryPageDto,
+  DesktopHistoryWindowDto,
   DesktopLang,
   DesktopLiveSummary,
   DesktopReadOnlyWatchDto,
@@ -188,6 +190,7 @@ export interface DesktopStoreState {
   streamPhase: "replay" | "live"
   turns: DesktopTurnView[]
   durableTurns: DesktopTurnRecord[]
+  historyWindow: DesktopHistoryWindowDto | null
   logs: string[]
   pendingApprovals: DesktopApprovalDto[]
   pendingAsks: DesktopAskDto[]
@@ -231,6 +234,7 @@ export function createInitialDesktopStore(): DesktopStoreState {
     streamPhase: "live",
     turns: [],
     durableTurns: [],
+    historyWindow: null,
     logs: [],
     pendingApprovals: [],
     pendingAsks: [],
@@ -545,6 +549,14 @@ function lastToolsIndex(turn: DesktopTurnView): number {
   return -1
 }
 
+function isLastSegmentOfKind(turn: DesktopTurnView, seg: DesktopTurnSegment): boolean {
+  for (let i = turn.segments.length - 1; i >= 0; i--) {
+    const s = turn.segments[i]!
+    if (s.kind === seg.kind) return s === seg
+  }
+  return true
+}
+
 function appendThinkingSegment(turn: DesktopTurnView, delta: string): void {
   if (!delta) return
   const boundary = lastToolsIndex(turn)
@@ -555,7 +567,15 @@ function appendThinkingSegment(turn: DesktopTurnView, delta: string): void {
     const seg = turn.segments[i]!
     if (seg.kind === "thinking") {
       seg.text += delta
-      syncTurnDerived(turn)
+      // Fast path streaming: bila blok ini yang terakhir dari jenisnya,
+      // delta cukup ditempel ke derived text — join seluruh segmen O(n) per
+      // token terbuang.
+      if (isLastSegmentOfKind(turn, seg)) {
+        turn.thinkingText += delta
+        turn.revision++
+      } else {
+        syncTurnDerived(turn)
+      }
       return
     }
   }
@@ -577,7 +597,12 @@ function appendTextSegment(turn: DesktopTurnView, delta: string, ts?: number): v
         seg.endedAt = ts
         delete seg.completedAt
       }
-      syncTurnDerived(turn)
+      if (isLastSegmentOfKind(turn, seg)) {
+        turn.assistantText += delta
+        turn.revision++
+      } else {
+        syncTurnDerived(turn)
+      }
       return
     }
   }
@@ -634,6 +659,74 @@ export function findTurnActivity(
 
 function findActivity(turn: DesktopTurnView, toolCallId: string): DesktopActivityItem | undefined {
   return findTurnActivity(turn, toolCallId)
+}
+
+function isTerminalActivityStatus(status: ActivityStatus): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "denied" ||
+    status === "cancelled" ||
+    status === "interrupted"
+  )
+}
+
+/**
+ * Pastikan event terminal tool punya activity walau `tool.started` tidak ada
+ * (mis. permission deny pre-execution / replay parsial). Mirip fallback reducer
+ * presentasi: nama tool yang tak diketahui memakai toolCallId.
+ */
+function ensureTerminalToolActivity(
+  turn: DesktopTurnView,
+  ev: {
+    toolCallId?: unknown
+    identity?: unknown
+    argsSummary?: unknown
+    parentLink?: unknown
+  },
+  ts: number,
+): { item: DesktopActivityItem; created: boolean } | null {
+  const toolCallId = String(ev.toolCallId ?? "")
+  if (!toolCallId) return null
+  const existing = findActivity(turn, toolCallId)
+  if (existing) return { item: existing, created: false }
+  const identity = (ev.identity ?? {}) as { name?: unknown; qualified?: unknown }
+  const argsSummary = (ev.argsSummary ?? {}) as { target?: unknown; intent?: unknown }
+  const parentLink = ev.parentLink as
+    | { parentToolCallId?: unknown; childSessionId?: unknown; label?: unknown }
+    | undefined
+  const name =
+    typeof identity.name === "string" && identity.name.length > 0 ? identity.name : toolCallId
+  const qualified =
+    typeof identity.qualified === "string" && identity.qualified.length > 0
+      ? identity.qualified
+      : name
+  const item: DesktopActivityItem = {
+    toolCallId,
+    name,
+    qualified,
+    ...(typeof argsSummary.target === "string" && argsSummary.target
+      ? { target: argsSummary.target }
+      : {}),
+    ...(typeof argsSummary.intent === "string" && argsSummary.intent
+      ? { intent: argsSummary.intent }
+      : {}),
+    status: "running",
+    tsStart: ts,
+    receiptPaths: [],
+    childCount: 0,
+    ...(typeof parentLink?.parentToolCallId === "string" && parentLink.parentToolCallId
+      ? { parentToolCallId: parentLink.parentToolCallId }
+      : {}),
+    ...(typeof parentLink?.childSessionId === "string" && parentLink.childSessionId
+      ? { childSessionId: parentLink.childSessionId }
+      : {}),
+    ...(typeof parentLink?.label === "string" && parentLink.label
+      ? { label: parentLink.label }
+      : {}),
+  }
+  appendToolToTurn(turn, item)
+  return { item, created: true }
 }
 
 function extractContentPartsText(content: unknown): string {
@@ -843,9 +936,19 @@ function parseToolCallArgs(rawArgs: unknown): {
   return { ...(target ? { target } : {}), ...(intent ? { intent } : {}) }
 }
 
-function buildTurnsFromMessages(messages: readonly unknown[]): DesktopTurnView[] {
+function buildTurnsFromMessages(
+  messages: readonly unknown[],
+  turnRecords?: readonly DesktopTurnRecord[],
+  fallbackBase?: number,
+): DesktopTurnView[] {
   const out: DesktopTurnView[] = []
   let turnCounter = 0
+  let recordCursor = 0
+  let fallbackId =
+    fallbackBase ??
+    (turnRecords && turnRecords.length > 0
+      ? Math.max(...turnRecords.map((r) => r.turnId)) + 1
+      : 1)
   let cur: DesktopTurnView | null = null
   for (const raw of messages) {
     if (!raw || typeof raw !== "object") continue
@@ -859,8 +962,30 @@ function buildTurnsFromMessages(messages: readonly unknown[]): DesktopTurnView[]
       isError?: boolean
     }
     if (msg.role === "user") {
-      turnCounter++
-      cur = createTurn(turnCounter, Date.now(), extractContentPartsText(msg.content))
+      const prompt = extractContentPartsText(msg.content)
+      const normPrompt = prompt.trim()
+      let rec: DesktopTurnRecord | undefined
+      if (turnRecords && turnRecords.length > 0) {
+        for (let i = recordCursor; i < turnRecords.length; i++) {
+          const candidate = turnRecords[i]!
+          if (candidate.prompt.trim() === normPrompt) {
+            rec = candidate
+            recordCursor = i + 1
+            break
+          }
+        }
+      }
+      if (rec) {
+        turnCounter = rec.turnId
+        cur = createTurn(
+          rec.turnId,
+          typeof rec.ts === "number" && rec.ts > 0 ? rec.ts : Date.now(),
+          prompt,
+        )
+      } else {
+        turnCounter = fallbackId++
+        cur = createTurn(turnCounter, Date.now(), prompt)
+      }
       cur.status = "completed"
       cur.provenance = "replay"
       out.push(cur)
@@ -1145,6 +1270,7 @@ export function hydrateFromSessionState(state: DesktopStoreState, dto: DesktopSe
   state.pendingSid = targetSid
   state.lang = dto.lang
   state.durableTurns = dto.turns ?? []
+  state.historyWindow = dto.historyWindow ?? null
   const snapshotApprovals = dto.live.openApprovals ?? []
   const snapshotAsks = dto.live.openAsks ?? []
   // Event approval/ask bisa tiba setelah snapshot RPC dibuat tetapi sebelum
@@ -1172,7 +1298,11 @@ export function hydrateFromSessionState(state: DesktopStoreState, dto: DesktopSe
     }
   }
 
-  const hydratedTurns = buildTurnsFromMessages(dto.messages)
+  // Window histori terpaginasi memakai ID global dari durableTurns agar
+  // penyisipan halaman lebih lama dan event replay tetap satu namespace ID.
+  const hydratedTurns = dto.historyWindow
+    ? buildTurnsFromMessages(dto.messages, dto.turns ?? [])
+    : buildTurnsFromMessages(dto.messages)
   if (alreadyReplayedSameSid) {
     // Subscribe replay sudah tiba lebih dulu dari response RPC: jangan timpa
     // durationMs & receipt replay — cukup sisipkan narasi step antaranya dan
@@ -1388,6 +1518,47 @@ export function reconcileSettledRunAfterReplay(
     setStatus("INTERRUPTED")
   }
   return null
+}
+
+/**
+ * Sisipkan halaman histori yang lebih lama di depan turn yang sudah terlihat.
+ * Turn dibangun dari `page.messages` dengan ID global dari `page.turns` agar
+ * rewind/event berikutnya tetap memakai ordinal yang sama. Hanya dipakai saat
+ * pengguna meminta "tampilkan lebih awal"; narasi window lama tidak diubah.
+ */
+export function applyEarlierHistoryPage(
+  state: DesktopStoreState,
+  page: DesktopHistoryPageDto,
+): number {
+  if (!page.ok) return 0
+  const records = page.turns ?? []
+  const existingIds = new Set(state.turns.map((t) => t.turnId))
+  const maxExistingId = Math.max(-1, ...existingIds)
+  const fallbackBase = Math.max(
+    maxExistingId + 1,
+    records.length > 0 ? Math.max(...records.map((r) => r.turnId)) + 1 : 1,
+  )
+  const older = buildTurnsFromMessages(page.messages ?? [], records, fallbackBase).filter(
+    (t) => !existingIds.has(t.turnId),
+  )
+  if (older.length > 0) {
+    state.turns = [...older, ...state.turns]
+    turnIndexByState.delete(state)
+  }
+  if (records.length > 0) {
+    const existingOrdinals = new Set(state.durableTurns.map((d) => d.ordinal))
+    const merged = [
+      ...records.filter((r) => !existingOrdinals.has(r.ordinal)),
+      ...state.durableTurns,
+    ]
+    merged.sort((a, b) => a.ordinal - b.ordinal)
+    state.durableTurns = merged
+  }
+  if (page.historyWindow) state.historyWindow = page.historyWindow
+  else if (state.historyWindow) {
+    state.historyWindow = { ...state.historyWindow, hasMore: false, nextBeforeOrdinal: null }
+  }
+  return older.length
 }
 
 export function setStreamPhase(state: DesktopStoreState, phase: "replay" | "live"): SettledRunOutcome | null {
@@ -1611,64 +1782,68 @@ export function applyDomainEventToStore(
     }
     case "tool.completed": {
       const turn = ensureTurn(state, turnId, ts)
-      const item = findActivity(turn, String(ev.toolCallId ?? ""))
-      if (item) {
-        item.status = "completed"
-        item.tsEnd = ts
-        if (typeof ev.durationMs === "number") item.durationMs = ev.durationMs
-        const outcome = readDesktopToolOutcome(ev.outcome)
-        if (outcome) item.outcome = outcome
-        if (typeof ev.outcomeCode === "string" && /^[a-z0-9_-]{1,64}$/i.test(ev.outcomeCode)) {
-          item.outcomeCode = ev.outcomeCode
-        }
-        if (typeof ev.summary === "string") item.summary = ev.summary
-        const receipt = ev.receipt as { paths?: string[] } | undefined
-        if (Array.isArray(receipt?.paths)) item.receiptPaths = receipt.paths
-        turn.revision++
+      const ensured = ensureTerminalToolActivity(turn, ev, ts)
+      if (!ensured) break
+      const { item, created } = ensured
+      if (!created && isTerminalActivityStatus(item.status)) break
+      item.status = "completed"
+      item.tsEnd = ts
+      if (typeof ev.durationMs === "number") item.durationMs = ev.durationMs
+      const outcome = readDesktopToolOutcome(ev.outcome)
+      if (outcome) item.outcome = outcome
+      if (typeof ev.outcomeCode === "string" && /^[a-z0-9_-]{1,64}$/i.test(ev.outcomeCode)) {
+        item.outcomeCode = ev.outcomeCode
       }
+      if (typeof ev.summary === "string") item.summary = ev.summary
+      const receipt = ev.receipt as { paths?: string[] } | undefined
+      if (Array.isArray(receipt?.paths)) item.receiptPaths = receipt.paths
+      turn.revision++
       break
     }
     case "tool.failed": {
       const turn = ensureTurn(state, turnId, ts)
-      const item = findActivity(turn, String(ev.toolCallId ?? ""))
-      if (item) {
-        item.status = "failed"
-        item.tsEnd = ts
-        if (typeof ev.durationMs === "number") item.durationMs = ev.durationMs
-        item.outcome = readDesktopToolOutcome(ev.outcome) ?? "failure"
-        if (typeof ev.outcomeCode === "string" && /^[a-z0-9_-]{1,64}$/i.test(ev.outcomeCode)) {
-          item.outcomeCode = ev.outcomeCode
-        }
-        if (typeof ev.message === "string") {
-          item.errorMessage = formatCompactErrorDetail(ev.message, state.lang)
-        }
-        turn.revision++
+      const ensured = ensureTerminalToolActivity(turn, ev, ts)
+      if (!ensured) break
+      const { item, created } = ensured
+      if (!created && isTerminalActivityStatus(item.status)) break
+      item.status = "failed"
+      item.tsEnd = ts
+      if (typeof ev.durationMs === "number") item.durationMs = ev.durationMs
+      item.outcome = readDesktopToolOutcome(ev.outcome) ?? "failure"
+      if (typeof ev.outcomeCode === "string" && /^[a-z0-9_-]{1,64}$/i.test(ev.outcomeCode)) {
+        item.outcomeCode = ev.outcomeCode
       }
+      if (typeof ev.message === "string") {
+        item.errorMessage = formatCompactErrorDetail(ev.message, state.lang)
+      }
+      turn.revision++
       break
     }
     case "tool.denied": {
       const turn = ensureTurn(state, turnId, ts)
-      const item = findActivity(turn, String(ev.toolCallId ?? ""))
-      if (item) {
-        item.status = "denied"
-        item.tsEnd = ts
-        if (typeof ev.reason === "string") item.denyReason = ev.reason
-        if (typeof ev.message === "string") {
-          item.errorMessage = formatCompactErrorDetail(ev.message, state.lang)
-        }
-        turn.revision++
+      const ensured = ensureTerminalToolActivity(turn, ev, ts)
+      if (!ensured) break
+      const { item, created } = ensured
+      if (!created && isTerminalActivityStatus(item.status)) break
+      item.status = "denied"
+      item.tsEnd = ts
+      if (typeof ev.reason === "string") item.denyReason = ev.reason
+      if (typeof ev.message === "string") {
+        item.errorMessage = formatCompactErrorDetail(ev.message, state.lang)
       }
+      turn.revision++
       break
     }
     case "tool.cancelled": {
       const turn = ensureTurn(state, turnId, ts)
-      const item = findActivity(turn, String(ev.toolCallId ?? ""))
-      if (item) {
-        item.status = "cancelled"
-        item.tsEnd = ts
-        item.outcome = "cancelled"
-        turn.revision++
-      }
+      const ensured = ensureTerminalToolActivity(turn, ev, ts)
+      if (!ensured) break
+      const { item, created } = ensured
+      if (!created && isTerminalActivityStatus(item.status)) break
+      item.status = "cancelled"
+      item.tsEnd = ts
+      item.outcome = "cancelled"
+      turn.revision++
       break
     }
     case "turn.continued": {
@@ -1823,6 +1998,64 @@ export function applyDomainEventToStore(
   }
 }
 
+interface AttemptSnapshotSegment {
+  id: string
+  kind: DesktopTurnSegment["kind"]
+  textLength: number
+}
+
+interface AttemptSnapshot {
+  attemptId: number
+  segments: AttemptSnapshotSegment[]
+}
+
+const attemptSnapshots = new WeakMap<DesktopTurnView, AttemptSnapshot>()
+
+/** Rollback segmen live milik provider attempt yang dibuang (mirror TUI). */
+function applyAttemptRollback(
+  turn: DesktopTurnView,
+  attempt: { phase?: string; attemptId?: number; hadVisibleOutput?: boolean },
+): void {
+  const id = attempt.attemptId
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) return
+  if (attempt.phase === "started") {
+    attemptSnapshots.set(turn, {
+      attemptId: id,
+      segments: turn.segments.map((seg) => ({
+        id: seg.id,
+        kind: seg.kind,
+        textLength: seg.kind === "tools" ? 0 : seg.text.length,
+      })),
+    })
+    return
+  }
+  const snap = attemptSnapshots.get(turn)
+  if (!snap || snap.attemptId !== id) return
+  if (attempt.phase === "completed") {
+    attemptSnapshots.delete(turn)
+    return
+  }
+  if (attempt.phase !== "invalidated") return
+  attemptSnapshots.delete(turn)
+  const byId = new Map(snap.segments.map((s) => [s.id, s] as const))
+  let changed = false
+  for (let i = turn.segments.length - 1; i >= 0; i--) {
+    const seg = turn.segments[i]!
+    if (seg.kind !== "text" && seg.kind !== "thinking") continue
+    const before = byId.get(seg.id)
+    if (!before || before.kind !== seg.kind) {
+      turn.segments.splice(i, 1)
+      changed = true
+      continue
+    }
+    if (seg.text.length > before.textLength) {
+      seg.text = seg.text.slice(0, before.textLength)
+      changed = true
+    }
+  }
+  if (changed) syncTurnDerived(turn)
+}
+
 export function applyLiveDeltaToStore(
   state: DesktopStoreState,
   delta: {
@@ -1836,6 +2069,7 @@ export function applyLiveDeltaToStore(
     metrics?: unknown
     notice?: string
     sessionTitle?: string
+    attempt?: { phase?: string; attemptId?: number; hadVisibleOutput?: boolean }
   },
 ): void {
   // Delta lintas sesi ditolak sejak boot: guard lama hanya aktif bila `live`
@@ -1855,6 +2089,10 @@ export function applyLiveDeltaToStore(
   if (delta.thinkingDelta) {
     const turn = lastRunningTurn(state, delta.turnId)
     if (turn) appendThinkingSegment(turn, delta.thinkingDelta)
+  }
+  if (delta.attempt) {
+    const turn = lastRunningTurn(state, delta.turnId)
+    if (turn) applyAttemptRollback(turn, delta.attempt)
   }
   if (delta.progress) {
     const turn = lastActiveTurn(state, delta.turnId)

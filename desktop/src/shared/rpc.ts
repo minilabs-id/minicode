@@ -107,6 +107,25 @@ export interface DesktopTurnRecord {
   status?: string
 }
 
+/** Metadata window histori yang dikirim daemon saat `session.history` dipaginasi. */
+export interface DesktopHistoryWindowDto {
+  fromSeq: number
+  fromEventSeq: number
+  fromOrdinal: number | null
+  hasMore: boolean
+  nextBeforeOrdinal: number | null
+  turnLimit: number
+  totalTurns: number
+}
+
+export interface DesktopHistoryPageDto {
+  ok: boolean
+  messages: unknown[]
+  turns: DesktopTurnRecord[]
+  historyWindow?: DesktopHistoryWindowDto
+  error?: string
+}
+
 export interface DesktopSessionOwnerDto {
   source: "daemon" | "cli"
   pid: number
@@ -252,6 +271,8 @@ export interface DesktopSessionStateDto {
   promptHistory?: string[]
   /** Preferensi tata letak UI Desktop yang tersimpan persisten di `~/.minicode/desktop-state.json`. */
   uiPrefs?: DesktopUiPrefsDto
+  /** Metadata window histori paginasi (additive; absen = histori penuh/legacy). */
+  historyWindow?: DesktopHistoryWindowDto
 }
 
 export type MinicodeDesktopRPC = {
@@ -286,6 +307,10 @@ export type MinicodeDesktopRPC = {
         params: { sid: string }
         response: { selections: DesktopAttachmentSelectionDto[]; error?: string }
       }
+      pickAttachmentFolder: {
+        params: { sid: string }
+        response: { selections: DesktopAttachmentSelectionDto[]; error?: string }
+      }
       stageClipboardImage: {
         params: { sid: string; mimeType: string; base64: string; name?: string }
         response: { ok: boolean; selection?: DesktopAttachmentSelectionDto; error?: string }
@@ -293,6 +318,36 @@ export type MinicodeDesktopRPC = {
       stageDroppedFiles: {
         params: { sid: string; files: Array<{ name: string; sizeBytes: number; base64: string }> }
         response: { selections: DesktopAttachmentSelectionDto[]; error?: string }
+      }
+      stageDroppedFolder: {
+        params: {
+          sid: string
+          name: string
+          files: Array<{ relativePath: string; sizeBytes: number; base64: string }>
+        }
+        response: { selections: DesktopAttachmentSelectionDto[]; error?: string }
+      }
+      beginDroppedFolder: {
+        params: { sid: string; name: string; fileCount: number; totalBytes: number }
+        response: { uploadId?: string; error?: string }
+      }
+      appendDroppedFolderChunk: {
+        params: {
+          sid: string
+          uploadId: string
+          relativePath: string
+          offset: number
+          base64: string
+        }
+        response: { ok: boolean; error?: string }
+      }
+      finishDroppedFolder: {
+        params: { sid: string; uploadId: string }
+        response: { selections: DesktopAttachmentSelectionDto[]; error?: string }
+      }
+      cancelDroppedFolder: {
+        params: { sid: string; uploadId: string }
+        response: { ok: boolean }
       }
       discardAttachment: {
         params: { sid: string; selectionId: string }
@@ -325,6 +380,11 @@ export type MinicodeDesktopRPC = {
         params: undefined
         response: DesktopSessionListDto
       }
+      /** Muat halaman histori lebih lama untuk sesi aktif (paginasi window). */
+      loadEarlierHistory: {
+        params: { sid: string; beforeOrdinal: number; turnLimit?: number }
+        response: DesktopHistoryPageDto
+      }
       setProjectHidden: {
         params: { cwd: string; hidden: boolean }
         response: { recentWorkspaces: DesktopRecentWorkspaceDto[]; hiddenProjects: string[] }
@@ -340,7 +400,7 @@ export type MinicodeDesktopRPC = {
         response: { ok: boolean; error?: string; mentionNotes?: string[]; deduplicated?: boolean }
       }
       steerTurn: {
-        params: { sid: string; text: string }
+        params: { sid: string; text: string; attachmentSelectionIds?: string[] }
         response: { steered: boolean; refusal?: string }
       }
       interruptRun: {
@@ -406,7 +466,7 @@ export type MinicodeDesktopRPC = {
       }
       saveConfig: {
         params: {
-          action: "lang" | "provider.save" | "provider.remove" | "provider.sync" | "model.reasoning"
+          action: "lang" | "provider.save" | "provider.remove" | "provider.clearKey" | "provider.test" | "provider.sync" | "model.reasoning"
           lang?: DesktopLang
           id?: string
           providerId?: string
@@ -424,6 +484,7 @@ export type MinicodeDesktopRPC = {
           ok: boolean
           error?: string
           models?: string[]
+          secretDeleted?: boolean
           updated?: Array<{ id: string; from: number; to: number }>
           failed?: Array<{ id: string; reason: string }>
         }
@@ -481,6 +542,12 @@ export type MinicodeDesktopRPC = {
         notice?: string
         sessionTitle?: string
         sessionReleased?: { sid: string; reason?: string }
+        attempt?: {
+          phase?: string
+          attemptId?: number
+          hadVisibleOutput?: boolean
+          reason?: string
+        }
       }
       approvalRequested: DesktopApprovalDto
       approvalSettled: { approvalId: string; sid: string; state: string }

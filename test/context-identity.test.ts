@@ -419,6 +419,8 @@ describe("P3.2 fail-closed + revision helper", () => {
       deriveContextIdentity({ sessionId: "s", baseSeq: -1, head: row(0, "a") }),
     ).toThrow()
     expect(() => deriveContextIdentity({ sessionId: "s", baseSeq: 3, head: row(0, "a") })).toThrow()
+    // baseSeq == head+1 adalah cakupan penuh (ringkasan [0,head+1)), bukan inversi.
+    expect(deriveContextIdentity({ sessionId: "s", baseSeq: 1, head: row(0, "a") }).baseSeq).toBe(1)
     expect(() =>
       deriveContextFrontier({
         sessionId: "s",

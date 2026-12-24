@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { existsSync, rmSync } from "node:fs"
 import { mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises"
@@ -376,6 +377,44 @@ async function walkFiles(
   }
 }
 
+function runGitStatusAsync(
+  git: string,
+  args: string[],
+  cwd: string,
+  env: Record<string, string | undefined>,
+): Promise<{ status: number | null; stdout: string }> {
+  return new Promise((resolvePromise) => {
+    let settled = false
+    let stdout = ""
+    const finish = (status: number | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolvePromise({ status, stdout })
+    }
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(git, args, { cwd, env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true })
+    } catch {
+      resolvePromise({ status: null, stdout: "" })
+      return
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {}
+      finish(null)
+    }, 2000)
+    ;(timer as unknown as { unref?: () => void }).unref?.()
+    child.stdout?.setEncoding("utf8")
+    child.stdout?.on("data", (chunk: string) => {
+      stdout += chunk
+    })
+    child.on("error", () => finish(null))
+    child.on("close", (code) => finish(code))
+  })
+}
+
 export async function snapshotWorkspace(
   cwd: string = process.cwd(),
   limit = 200,
@@ -384,20 +423,14 @@ export async function snapshotWorkspace(
   // Audit #10: status menjalankan fsmonitor repo tanpa netralisasi; git
   // di-resolve absolut agar `git.bat` repo tak dieksekusi dari cwd (Windows).
   try {
-    const { spawnSync } = await import("node:child_process")
     const { sanitizeGitInternalEnv } = await import("../lib/git-hardening.ts")
     const { resolveTrustedExecutable } = await import("../lib/trusted-exec.ts")
     const neutral = await gitFilterNeutralizers(cwd)
-    const r = spawnSync(
+    const r = await runGitStatusAsync(
       resolveTrustedExecutable("git"),
       [...GIT_SAFE_BASE, ...neutral, "status", "--porcelain", "-z"],
-      {
-        cwd,
-        timeout: 2000,
-        encoding: "utf8",
-        env: sanitizeGitInternalEnv(process.env),
-        windowsHide: true,
-      },
+      cwd,
+      sanitizeGitInternalEnv(process.env),
     )
     if (r.status === 0 && r.stdout) {
       const tokens = r.stdout.split("\0")

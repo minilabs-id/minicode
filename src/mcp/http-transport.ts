@@ -48,6 +48,18 @@ export interface HttpTransportOptions {
   allowPrivateHost?: boolean
 }
 
+/**
+ * Sesi Streamable HTTP dihentikan server (HTTP 404 saat request membawa
+ * `mcp-session-id`). Spec 2025-03-26: klien wajib initialize ulang; request
+ * yang dibalas 404 tidak dieksekusi sehingga aman diulang setelah sesi baru.
+ */
+export class McpHttpSessionExpiredError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "McpHttpSessionExpiredError"
+  }
+}
+
 interface JsonRpcResponse {
   jsonrpc?: string
   id?: string | number | null
@@ -217,6 +229,16 @@ export class McpHttpTransport implements McpTransportLike {
         // F-15 sekelas: snippet error via readCapped (bounded), bukan
         // res.text() mentah yang mem-buffer body utuh sebelum slice.
         const snippet = (await readCapped(res).catch(() => "")).slice(0, 400)
+        if (res.status === 404 && this.sessionId) {
+          // Sesi sudah tidak dikenal server. Buang state sesi supaya request
+          // berikutnya memulai handshake baru, dan lempar error khusus agar
+          // McpConnection bisa reconnect lalu mengulang sekali.
+          this.sessionId = null
+          this.protocolVersion = null
+          throw new McpHttpSessionExpiredError(
+            `MCP http: ${method} → HTTP 404: MCP session expired; reinitialize required${snippet ? `: ${snippet}` : ""}`,
+          )
+        }
         throw new Error(`MCP http: ${method} → HTTP ${res.status}${snippet ? `: ${snippet}` : ""}`)
       }
 

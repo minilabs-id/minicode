@@ -24,7 +24,18 @@ import { resolveTrustedExecutable } from "../lib/trusted-exec.ts"
 import { canonicalArgsHash } from "./no-progress.ts"
 
 /** Tool yang TARGET-nya file di workspace — satu-satunya yang bisa di-fingerprint. */
-const FILE_TARGET_TOOLS = new Set(["write_file", "edit", "apply_patch", "delete_file", "move_file"])
+const FILE_TARGET_TOOLS = new Set([
+  "write_file",
+  "edit",
+  "apply_patch",
+  "delete_file",
+  "move_file",
+  "git_restore",
+  "git_checkout",
+  "lsp_rename",
+  "lsp_code_action",
+  "lsp_format",
+])
 const GIT_STATE_TOOLS = new Set(["git_commit", "git_push"])
 
 /**
@@ -143,13 +154,17 @@ function captureGitDigest(cwd: string): string | null {
       env,
       windowsHide: true,
     })
-    const status = spawnSync(git, [...GIT_SAFE_BASE, ...neutral, "status", "--porcelain"], {
-      cwd,
-      encoding: "utf8",
-      timeout: 2_000,
-      env,
-      windowsHide: true,
-    })
+    const status = spawnSync(
+      git,
+      [...GIT_SAFE_BASE, ...neutral, "status", "--porcelain", "--untracked-files=all"],
+      {
+        cwd,
+        encoding: "utf8",
+        timeout: 2_000,
+        env,
+        windowsHide: true,
+      },
+    )
     if (status.status !== 0) return null
     const headOut = head.status === 0 ? head.stdout.trim() : "UNBORN"
     return createHash("sha256").update(`${headOut}\0${status.stdout}`).digest("hex")

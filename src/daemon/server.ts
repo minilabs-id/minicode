@@ -99,6 +99,8 @@ interface Conn {
   capExp: number | null
   capNonce: string | null
   subs: Map<string, Subscription>
+  /** Sesi yang meminta replay dibatch (subscribe.batch=true). */
+  batchSids: Set<string>
   paused: boolean
   closed: boolean
   /** P2.3: replay yang berhenti karena socket backpressure; dilanjutkan saat drain. */
@@ -203,6 +205,7 @@ export class DaemonServer {
       capExp: null,
       capNonce: null,
       subs: new Map(),
+      batchSids: new Set(),
       paused: false,
       closed: false,
     }
@@ -281,9 +284,14 @@ export class DaemonServer {
   }
 
   #send(conn: Conn, msg: ServerMessage): boolean {
+    return this.#sendFrame(conn, encodeFrame(msg))
+  }
+
+  /** Kirim frame yang sudah di-encode (dipakai broadcast agar serialisasi sekali). */
+  #sendFrame(conn: Conn, frame: Uint8Array): boolean {
     if (conn.closed) return false
     try {
-      const ok = conn.socket.write(encodeFrame(msg))
+      const ok = conn.socket.write(frame)
       if (!ok) conn.paused = true
       return true
     } catch {
@@ -352,7 +360,7 @@ export class DaemonServer {
         this.#onControl(conn, raw)
         return
       case "interactive":
-        void this.#onInteractive(conn, raw)
+        void this.#onInteractive(conn, raw).catch(() => {})
         return
       default:
         this.#sendError(
@@ -491,17 +499,23 @@ export class DaemonServer {
       (c, s) => readConsumerOffset(c, s, this.#deps.cwd),
     )
     conn.subs.set(sid, sub)
+    if (raw.batch === true) conn.batchSids.add(sid)
+    else conn.batchSids.delete(sid)
     this.#deps.telemetry.inc("subscribe.attached")
 
     // Pasang listener live sebelum replay: event yang tiba lebih dulu masuk
     // antrean lalu difilter oleh cursor replay agar tidak ada celah di antara keduanya.
     this.#ensureLive(sid)
 
-    // 1) frontiers  2) snapshot  3) cursor
+    // 1) frontiers  2) snapshot (default; opt-out additive via subscribe.snapshot=false) 3) cursor
     const frontiers = feed.frontiers()
     this.#send(conn, { t: "frontiers", sid, frontiers })
-    const { snapshot, rejected } = buildSnapshot(feed, undefined, frontiers)
-    this.#send(conn, { t: "snapshot", sid, consumer, snapshot })
+    let rejected = 0
+    if (raw.snapshot !== false) {
+      const built = buildSnapshot(feed, undefined, frontiers)
+      rejected = built.rejected
+      this.#send(conn, { t: "snapshot", sid, consumer, snapshot: built.snapshot })
+    }
     this.#send(conn, {
       t: "subscribed",
       sid,
@@ -530,6 +544,7 @@ export class DaemonServer {
     if (sub) {
       sub.close()
       conn.subs.delete(sid)
+      conn.batchSids.delete(sid)
       this.#subs.drop(sid, scope)
     }
     if (conn.pendingReplay?.sid === sid) {
@@ -548,6 +563,23 @@ export class DaemonServer {
     let replayTo = sub.cursor
     if (fromSeq <= head) {
       let cursor = fromSeq - 1
+      const batchMode = conn.batchSids.has(sid)
+      const MAX_BATCH_BYTES = 256 * 1024
+      let batchEvents: Array<{ seq: number; provenance: "REPLAY"; event: unknown }> = []
+      let batchBytes = 0
+      const flushBatch = (): boolean => {
+        if (batchEvents.length === 0) return true
+        const events = batchEvents
+        batchEvents = []
+        batchBytes = 0
+        this.#send(conn, { t: "event_batch", sid, consumer, events })
+        return !conn.paused
+      }
+      const pauseReplay = (): boolean => {
+        conn.pendingReplay = { sid, consumer, fromSeq: cursor + 1, head }
+        this.#deps.telemetry.inc("replay.paused")
+        return false
+      }
       for (;;) {
         const prevCursor = cursor
         const page = feed.readRange(cursor + 1, REPLAY_PAGE_LIMIT)
@@ -556,16 +588,30 @@ export class DaemonServer {
         for (const ev of page.events) {
           const seq = numberOr(ev.eventSeq, -1)
           if (seq < fromSeq) continue
-          this.#send(conn, { t: "event", sid, consumer, seq, provenance: "REPLAY", event: ev })
-          cursor = seq
-          sub.cursor = seq
-          this.#deps.telemetry.inc("events.replayed")
-          if (conn.paused) {
-            conn.pendingReplay = { sid, consumer, fromSeq: cursor + 1, head }
-            this.#deps.telemetry.inc("replay.paused")
-            return false
+          if (batchMode) {
+            const eventBytes = Buffer.byteLength(JSON.stringify(ev) ?? "null", "utf8")
+            if (batchEvents.length > 0 && batchBytes + eventBytes > MAX_BATCH_BYTES) {
+              if (!flushBatch()) return pauseReplay()
+            }
+            batchEvents.push({ seq, provenance: "REPLAY", event: ev })
+            batchBytes += eventBytes
+            cursor = seq
+            sub.cursor = seq
+            this.#deps.telemetry.inc("events.replayed")
+            if (batchEvents.length >= 64) {
+              cursor = batchEvents[batchEvents.length - 1]!.seq
+              sub.cursor = Math.max(sub.cursor, cursor)
+              if (!flushBatch()) return pauseReplay()
+            }
+          } else {
+            this.#send(conn, { t: "event", sid, consumer, seq, provenance: "REPLAY", event: ev })
+            cursor = seq
+            sub.cursor = seq
+            this.#deps.telemetry.inc("events.replayed")
+            if (conn.paused) return pauseReplay()
           }
         }
+        if (!flushBatch()) return pauseReplay()
         // Majukan kursor melewati baris yang ditolak di ujung halaman agar halaman berikutnya
         // tidak berulang atau memutus replay di tengah sesi saat `page.rejected > 0`.
         if (typeof page.lastSeq === "number" && page.lastSeq > cursor) {
@@ -639,28 +685,49 @@ export class DaemonServer {
   }
 
   async #onInteractive(conn: Conn, raw: Record<string, unknown>): Promise<void> {
-    if (!this.#ensureCapAlive(conn)) return
     const id = String(raw.id ?? "")
-    const args = isRecord(raw.args) ? (sanitizeJsonObject(raw.args) as Record<string, unknown>) : {}
-    const outcome = await dispatchInteractive(
-      {
-        consumerId: conn.consumerId ?? `consumer-${conn.id}`,
-        scopes: conn.scopes,
-        op: String(raw.op ?? ""),
+    try {
+      if (!this.#ensureCapAlive(conn)) return
+      const args = isRecord(raw.args)
+        ? (sanitizeJsonObject(raw.args) as Record<string, unknown>)
+        : {}
+      const outcome = await dispatchInteractive(
+        {
+          consumerId: conn.consumerId ?? `consumer-${conn.id}`,
+          scopes: conn.scopes,
+          op: String(raw.op ?? ""),
+          id,
+          args,
+        },
+        {
+          actions: this.#deps.interactive ?? null,
+          approvals: this.#deps.approvals,
+          asks: this.#asks,
+          telemetry: this.#deps.control.telemetry,
+          storageOk: this.#deps.control.storageOk,
+          shuttingDown: this.#deps.control.shuttingDown,
+        } satisfies InteractiveDeps,
+      )
+      if (conn.closed) return
+      this.#send(conn, toInteractiveMessage(outcome, id))
+    } catch (e) {
+      // Aksi host bisa melempar (mis. EPERM/disk penuh saat saveConfig). Jangan
+      // biarkan promise fire-and-forget ini menjadi unhandledRejection yang
+      // mematikan proses daemon, dan jangan biarkan klien menggantung sampai
+      // interactive timeout: balas refusal eksplisit.
+      this.#deps.telemetry.inc("control.refused")
+      if (conn.closed) return
+      const detail = String((e as Error)?.message ?? e)
+      this.#send(conn, {
+        t: "interactive_result",
         id,
-        args,
-      },
-      {
-        actions: this.#deps.interactive ?? null,
-        approvals: this.#deps.approvals,
-        asks: this.#asks,
-        telemetry: this.#deps.control.telemetry,
-        storageOk: this.#deps.control.storageOk,
-        shuttingDown: this.#deps.control.shuttingDown,
-      } satisfies InteractiveDeps,
-    )
-    if (conn.closed) return
-    this.#send(conn, toInteractiveMessage(outcome, id))
+        ok: false,
+        refusal: {
+          code: "INTERNAL",
+          message: sanitizeLabel(`operasi interaktif gagal: ${detail}`, 400),
+        },
+      })
+    }
   }
 
   /**
@@ -725,11 +792,13 @@ export class DaemonServer {
   }
 
   #fanoutLiveDelta(sid: string, kind: LiveDeltaKind, data: unknown): void {
+    let frame: Uint8Array | null = null
     for (const conn of [...this.#conns.values()]) {
       if (conn.closed || conn.paused) continue
       const sub = conn.subs.get(sid)
       if (!sub || sub.closed || sub.phase !== "live") continue
-      this.#send(conn, { t: "live_delta", sid, kind, data })
+      frame ??= encodeFrame({ t: "live_delta", sid, kind, data })
+      this.#sendFrame(conn, frame)
     }
   }
 
@@ -822,14 +891,20 @@ export class DaemonServer {
       | Extract<ServerMessage, { t: "approval_settled" | "ask_settled" }>,
   ): number {
     let n = 0
+    if (msg.t === "approval_settled" || msg.t === "ask_settled") {
+      const settledFrame = encodeFrame(msg)
+      for (const conn of [...this.#conns.values()]) {
+        if (conn.closed || !conn.scopes.includes("approve")) continue
+        if (this.#sendFrame(conn, settledFrame)) n++
+      }
+      return n
+    }
     for (const conn of [...this.#conns.values()]) {
       if (conn.closed || !conn.scopes.includes("approve")) continue
       const wire: ServerMessage =
         msg.t === "approval"
           ? { t: "approval", consumer: conn.consumerId ?? "", approval: msg.approval }
-          : msg.t === "ask"
-            ? { t: "ask", consumer: conn.consumerId ?? "", ask: msg.ask }
-            : msg
+          : { t: "ask", consumer: conn.consumerId ?? "", ask: msg.ask }
       if (this.#send(conn, wire)) n++
     }
     return n
@@ -845,10 +920,10 @@ export class DaemonServer {
     providersChanged?: boolean
   }): number {
     let n = 0
-    const wire: ServerMessage = { t: "state_changed", ...payload }
+    const frame = encodeFrame({ t: "state_changed", ...payload })
     for (const conn of [...this.#conns.values()]) {
       if (conn.closed || conn.state !== "ready" || !conn.scopes.includes("subscribe")) continue
-      if (this.#send(conn, wire)) n++
+      if (this.#sendFrame(conn, frame)) n++
     }
     return n
   }

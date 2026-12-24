@@ -14,6 +14,7 @@ import { createSession as createCoreSession } from "#minicore/core/index.ts"
 import { defaultRecoveryPolicy } from "#minicore/core/recovery.ts"
 import {
   estimateMessages,
+  estimateMessagesDual,
   estimateSystem,
   estimateTools,
   safeStringify,
@@ -1572,23 +1573,47 @@ export async function createMinicodeSession(
       const schemaByName = new Map(tools.map((t) => [t.name, t.parameters]))
       const __estT = perfEnabled() ? performance.now() : 0
       let localInputTokens = 0
+      let inputTokens = 0
       try {
-        localInputTokens =
-          estimateMessages(messages, minicodeEstimator) +
-          estimateSystem(system, minicodeEstimator) +
-          estimateTools(tools, minicodeEstimator)
+        const hasBpe = Boolean(activeEstModel && getCachedTokenizer(activeEstModel))
+        if (hasBpe) {
+          // BPE adalah estimator aktif; jangan memindai histori dua kali
+          // hanya untuk mengisi angka diagnostik heuristik.
+          inputTokens =
+            estimateMessages(messages, estimator) +
+            estimateSystem(system, estimator) +
+            estimateTools(tools, estimator)
+          localInputTokens = inputTokens
+        } else if (admittedFactor > 1) {
+          // Dual-count satu pass + cache per pesan: pembulatan identik dengan
+          // estimator terkalibrasi, tanpa scan ulang histori setiap request.
+          const dualMessages = estimateMessagesDual(messages, minicodeEstimator, admittedFactor)
+          let rawTotal = dualMessages.raw
+          let calibratedTotal = dualMessages.calibrated
+          if (system) {
+            const raw = minicodeEstimator(system)
+            rawTotal += raw
+            calibratedTotal += Math.ceil(raw * admittedFactor)
+          }
+          for (const tool of tools) {
+            for (const text of [tool.name, tool.description, safeStringify(tool.parameters)]) {
+              const raw = minicodeEstimator(text)
+              rawTotal += raw
+              calibratedTotal += Math.ceil(raw * admittedFactor)
+            }
+          }
+          localInputTokens = rawTotal
+          inputTokens = calibratedTotal
+        } else {
+          localInputTokens =
+            estimateMessages(messages, minicodeEstimator) +
+            estimateSystem(system, minicodeEstimator) +
+            estimateTools(tools, minicodeEstimator)
+          inputTokens = localInputTokens
+        }
       } finally {
         perfCount("session.estimateLocalInput", perfEnabled() ? performance.now() - __estT : 0)
       }
-      // Ketika BPE belum termuat dan factor kalibrasi === 1, nilainya identik
-      // dengan `localInputTokens` sehingga tidak perlu memindai histori ulang.
-      const hasBpe = Boolean(activeEstModel && getCachedTokenizer(activeEstModel))
-      let inputTokens =
-        !hasBpe && admittedFactor <= 1
-          ? localInputTokens
-          : estimateMessages(messages, estimator) +
-            estimateSystem(system, estimator) +
-            estimateTools(tools, estimator)
       // Jangan biarkan estimasi (chars/4, under-count 2–5×) jatuh di bawah anchor
       // provider. Reset anchor bila pesan menyusut (kompaksi/rewind/clear).
       if (messages.length < lastRequestMessageCount) {
@@ -1871,6 +1896,7 @@ export async function createMinicodeSession(
       getAuthorizationVersion: () => authorizationVersion,
       concurrency: safeConcurrency ?? LIMITS.EXECUTOR_CONCURRENCY,
       writeConcurrency: safeWriteConcurrency ?? LIMITS.EXECUTOR_WRITE_CONCURRENCY,
+      maxToolsPerBatch: LIMITS.EXECUTOR_MAX_TOOLS_PER_BATCH,
     }),
     cwd: defaultCwd,
     ...(turnCount !== undefined ? { turnCount } : {}),
@@ -2085,6 +2111,9 @@ export async function createMinicodeSession(
   return {
     get state() {
       return core.state
+    },
+    get stateSummary() {
+      return core.stateSummary
     },
     get events() {
       return core.events

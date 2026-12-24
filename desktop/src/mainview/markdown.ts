@@ -415,9 +415,17 @@ function parseListBlock(lines: string[], start: number): { html: string; nextInd
 }
 
 const MAX_CODE_CACHE = 128
-const MAX_MD_CACHE = 192
+const MAX_MD_CACHE = 96
+/** Batas total karakter source+HTML di cache Markdown (LRU) agar tetap hemat memori. */
+const MAX_MD_CACHE_CHARS = 4_000_000
 const codeHighlightCache = new Map<string, string>()
-const markdownCache = new Map<string, string>()
+const markdownCache = new Map<string, { html: string; cost: number }>()
+let markdownCacheChars = 0
+
+/** Diagnostik test: apakah source ini tersimpan di cache Markdown. */
+export function __markdownCacheHasForTest(source: string): boolean {
+  return markdownCache.has(source)
+}
 
 function highlightCodeHtmlCached(rawCode: string, lang: string): string {
   if (rawCode.length > 24_000) return highlightCodeHtml(rawCode, lang)
@@ -431,6 +439,33 @@ function highlightCodeHtmlCached(rawCode: string, lang: string): string {
   }
   codeHighlightCache.set(key, rendered)
   return rendered
+}
+
+/**
+ * Kerangka blok kode untuk fence yang MASIH terbuka saat streaming. Isi kode
+ * dipecah dua span (`done` = baris selesai, `live` = baris aktif) supaya patch
+ * DOM bisa menambah baris selesai secara inkremental tanpa render ulang O(n²).
+ * Tombol salin sengaja tanpa `data-copy-text` (besar & berubah tiap delta);
+ * handler salin membacanya dari `pre code` saat diklik.
+ */
+export function renderStreamingCodeBlockHtml(opts: {
+  lang: string
+  marker: string
+  id: string
+  doneHtml: string
+  liveHtml: string
+}): string {
+  const lang = opts.lang || "text"
+  const dev = resolveDeviconForLang(lang)
+  const langIcon = dev
+    ? renderDeviconImgHtml(dev, 14)
+    : `<i class="bi bi-code bi-icon" aria-hidden="true"></i>`
+  return (
+    `<div class="md-code-block" data-md-stream-fence="${escapeHtml(opts.id)}" data-fence-marker="${escapeHtml(opts.marker)}">` +
+    `<div class="md-code-head"><span class="md-code-title">${langIcon}<span class="md-code-lang">${escapeHtml(lang)}</span></span>` +
+    `<button type="button" class="md-copy-btn" title="Copy code"><i class="bi bi-copy bi-icon" aria-hidden="true"></i><span>copy</span></button></div>` +
+    `<pre><code><span data-md-code-done>${opts.doneHtml}</span><span data-md-code-live>${opts.liveHtml}</span></code></pre></div>`
+  )
 }
 
 /** Ubah Markdown teks polos menjadi HTML aman yang siap dipasang ke elemen narasi. */
@@ -573,15 +608,31 @@ export function renderMarkdownHtml(source: string): string {
 
 /** Versi ter-cache untuk segmen Markdown statis agar re-render dan perpindahan sesi instan. */
 export function renderMarkdownHtmlCached(source: string): string {
-  if (source.length > 48_000) return renderMarkdownHtml(source)
   const hit = markdownCache.get(source)
-  if (hit !== undefined) return hit
-  const html = renderMarkdownHtml(source)
-  if (markdownCache.size >= MAX_MD_CACHE) {
-    const oldest = markdownCache.keys().next().value
-    if (oldest !== undefined) markdownCache.delete(oldest)
+  if (hit !== undefined) {
+    // Touch MRU.
+    markdownCache.delete(source)
+    markdownCache.set(source, hit)
+    return hit.html
   }
-  markdownCache.set(source, html)
+  const html = renderMarkdownHtml(source)
+  const cost = source.length + html.length
+  // Cache jawaban panjang juga (dulu >48k selalu bypass → outerHTML/reflow
+  // streaming menjadi mahal), tetapi tetap dibatasi total karakter (LRU).
+  if (cost <= MAX_MD_CACHE_CHARS) {
+    while (
+      markdownCache.size > 0 &&
+      (markdownCache.size >= MAX_MD_CACHE || markdownCacheChars + cost > MAX_MD_CACHE_CHARS)
+    ) {
+      const oldest = markdownCache.keys().next().value
+      if (oldest === undefined) break
+      const old = markdownCache.get(oldest)
+      markdownCache.delete(oldest)
+      markdownCacheChars -= old?.cost ?? 0
+    }
+    markdownCache.set(source, { html, cost })
+    markdownCacheChars += cost
+  }
   return html
 }
 

@@ -42,6 +42,7 @@ import type { Message } from "#minicore/core/types.ts"
 import { extractXmlConstraintHeader } from "../policy/compaction.ts"
 import {
   boundaryIsSafe,
+  boundaryIsSafeIndexed,
   type ContextOnlyArtifact,
   type ContextSource,
   syntheticSummaryMessage,
@@ -254,11 +255,11 @@ function sumTokens(messages: readonly Message[], est: TokenEstimator): number {
 }
 
 /**
- * Batas cakupan parsial yang aman: terima `rawBaseSeq` HANYA bila batas itu
- * tidak memisahkan pasangan assistant(toolCalls)/tool-result. Batas sah ada di
- * [1, head] — P3.2 `deriveContextFrontier` menolak baseSeq > head ("view is
- * never inverted"), jadi cakupan PENUH P2.8 (base_seq == head+1) DICAP ke head
- * (ringkasan [0,head) + ekor [head]; tetap valid & lengkap).
+ * Batas cakupan aman: terima `rawBaseSeq` HANYA bila batas itu tidak
+ * memisahkan pasangan assistant(toolCalls)/tool-result. Batas sah ada di
+ * [1, head+1]: `head+1` = ringkasan cakupan PENUH [0, head+1) tanpa ekor
+ * (kontrak P2.8 `assembleContext`/`full-history` fold). Nilai > head+1 =
+ * cakupan di luar histori → ditolak.
  *
  * KENAPA batas TIDAK digeser, melainkan ditolak: `summaryText` dibuat HANYA
  * dari [0, rawBaseSeq). Menggeser batas NAIK ke b > rawBaseSeq membuat baris
@@ -275,12 +276,12 @@ export function safeBaseSeq(rows: readonly SelectableRow[], rawBaseSeq: number):
   if (rawBaseSeq <= 0) return 0
   if (rows.length === 0) return 0
   const head = rows[rows.length - 1]!.seq
-  // Cap ke head: base_seq == head+1 (cakupan penuh P2.8) tetap representable
-  // sebagai ringkasan [0,head) + ekor [head].
-  const boundary = Math.min(rawBaseSeq, head)
-  // Tolak, jangan geser: geser maju = baris [rawBaseSeq, b) hilang dari view.
-  if (!boundaryIsSafe(rows as { seq: number; message: unknown }[], boundary)) return 0
-  return boundary
+  // Cakupan penuh P2.8 (base_seq == head+1) dipertahankan apa adanya: summary
+  // sudah mencakup SEMUA baris, jadi tidak boleh di-cap ke head lalu baris
+  // terakhir ditambahkan ulang sebagai tail (duplikasi + coveredSeq bohong).
+  if (rawBaseSeq > head + 1) return 0
+  if (!boundaryIsSafe(rows as { seq: number; message: unknown }[], rawBaseSeq)) return 0
+  return rawBaseSeq
 }
 
 /** Bangun frontier + materialisasi atas cakupan [baseSeq, head]. */
@@ -289,17 +290,21 @@ function coverageOf(
   rows: readonly SelectableRow[],
   baseSeq: number,
 ): { frontier: ContextFrontier; messages: Message[] } {
-  const covered = baseSeq <= 0 ? rows : rows.filter((r) => r.seq >= baseSeq)
   const headRow = rows[rows.length - 1]!
+  const fullCoverage = baseSeq > headRow.seq
+  // Cakupan penuh = ringkasan atas seluruh baris, tanpa tail kanonik; frontier
+  // tetap mengikat isi seluruh rows yang dirangkum. Parsial = tail [baseSeq,head].
+  const frontierRows = baseSeq <= 0 || fullCoverage ? rows : rows.filter((r) => r.seq >= baseSeq)
+  const tailRows = fullCoverage ? [] : frontierRows
   const frontier = deriveContextFrontier({
     sessionId: input.sessionId,
     threadId: input.threadId,
     baseSeq,
     head: toRef(headRow),
     revision: input.revision,
-    historyCommit: deriveHistoryCommit(covered.map(toRef)),
+    historyCommit: deriveHistoryCommit(frontierRows.map(toRef)),
   })
-  return { frontier, messages: covered.map((r) => r.message as Message) }
+  return { frontier, messages: tailRows.map((r) => r.message as Message) }
 }
 
 /**
@@ -379,9 +384,14 @@ export function selectContext(input: SelectContextInput): ContextSelection {
           selectionBasis: "summary-plus-tail" as SelectionBasis,
           freshness: selectionFreshness(frontier, input.canonicalFrontier),
           budget: report(msgs),
-          detail: truncated
-            ? `durable summary covers [0,${b}) + canonical tail [${b},${headSeq}]; summary tail truncated to fit budget`
-            : `durable summary covers [0,${b}) + canonical tail [${b},${headSeq}]`,
+          detail:
+            b > headSeq
+              ? truncated
+                ? `durable summary covers full canonical history [0,${b}); summary tail truncated to fit budget`
+                : `durable summary covers full canonical history [0,${b}) (no canonical tail)`
+              : truncated
+                ? `durable summary covers [0,${b}) + canonical tail [${b},${headSeq}]; summary tail truncated to fit budget`
+                : `durable summary covers [0,${b}) + canonical tail [${b},${headSeq}]`,
           contextOnly: artifact,
         })
       }
@@ -527,8 +537,9 @@ export function selectContext(input: SelectContextInput): ContextSelection {
   }
   // Batas aman: geser NAIK hanya MENYUSUT segmen (tetap <= budget).
   let safeBase = rows[firstKeptIdx]!.seq
+  const rowBySeq = new Map(boundaryRows.map((r) => [r.seq, r]))
   while (safeBase <= headSeq) {
-    if (boundaryIsSafe(boundaryRows, safeBase)) break
+    if (boundaryIsSafeIndexed(rowBySeq, safeBase)) break
     safeBase++
   }
   const selectedRows = safeBase > headSeq ? [] : rows.filter((r) => r.seq >= safeBase)

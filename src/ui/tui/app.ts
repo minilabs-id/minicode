@@ -1770,7 +1770,7 @@ export class TuiApp {
         ? []
         : this.activeSuggestions(
             line,
-            line === this.state.line ? this.state.cursor : toGraphemes(line).length,
+            line === this.state.line ? this.state.cursor : pointLength(line),
           ).items
     // Fast path kursor: panah/Home/End hanya memindahkan kursor — isi frame
     // (transkrip, menu, footer) tak berubah satu sel pun. Menyusun ulang frame
@@ -3132,7 +3132,9 @@ export class TuiApp {
         items: this.host.listCommands(line),
       }
     }
-    if (this.host.listFiles) {
+    if (this.host.listFiles && line.includes("@")) {
+      // Tanpa '@' tidak mungkin ada mention aktif; hindari segmentasi grapheme
+      // seluruh baris pada setiap ketikan biasa (hot path komposer).
       const pts = toGraphemes(line)
       const bounded = Math.max(0, Math.min(cursor, pts.length))
       const before = pts.slice(0, bounded).join("")

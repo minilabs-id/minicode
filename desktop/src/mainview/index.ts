@@ -9,7 +9,12 @@ import {
   redactErrorSecrets,
   sanitizeSingleLine,
 } from "../shared/errors.ts"
-import { validateAttachmentSizes } from "../shared/attachments.ts"
+import {
+  MAX_ATTACHMENT_FOLDER_DEPTH,
+  MAX_ATTACHMENT_FOLDER_FILES,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+  validateAttachmentEntries,
+} from "../shared/attachments.ts"
 import {
   deriveAttentionItems,
   sessionStatusMarker,
@@ -31,6 +36,7 @@ import {
   renderDeviconImgHtml,
   resolveDeviconForPath,
 } from "./devicons.ts"
+import { renderModelBrandIconHtml } from "./model-icons.ts"
 import {
   buildTurnDisplayBlocks,
   clampContextMenuPosition,
@@ -74,7 +80,6 @@ import {
   sidebarAutoZone,
   resolveRunningBannerView,
   resolveSidebarSessionTitle,
-  resolveStatusUsage,
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
@@ -107,24 +112,44 @@ import {
   type PasteTokenHit,
 } from "./paste-token.ts"
 import { planTurnPatch } from "./turn-patch.ts"
+import { escapeHtml, formatApprovalSummaryHtml, renderMarkdownHtmlCached } from "./markdown.ts"
 import {
-  escapeHtml,
-  renderMarkdownHtml,
-  renderMarkdownHtmlCached,
-} from "./markdown.ts"
+  buildSettingsTabs,
+  preferredSettingsTab,
+  rememberSettingsTab,
+  type SettingsTab,
+  type SettingsTabItem,
+} from "./settings-tabs.ts"
+import { filterModelOptions, type ModelOptionItem } from "./settings-models.ts"
+import { validateProviderInput } from "./settings-providers.ts"
+import {
+  resetProviderRuntime,
+  resetSettingsRuntime,
+  settingsRuntime,
+  shouldCloseSettingsSearch,
+} from "./settings-state.ts"
+import { buildSettingsShellHtml } from "./settings-shell.ts"
+import { renderShortcutsBody } from "./settings-shortcuts.ts"
+import {
+  buildGeneralSettingsBody,
+  buildProviderRowInfoHtml,
+  providerKeyPlaceholder,
+  settingsPageHead as buildSettingsPageHead,
+  settingsPageShell as buildSettingsPageShell,
+} from "./settings-parts.ts"
+import {
+  renderStreamingTextSegment,
+  type StreamMdFencePatch,
+  type StreamMdPart,
+} from "./streaming-md.ts"
+import { nextLiveRenderMinGapMs, resolveMotionTokens, type MotionTokens } from "./motion.ts"
+import { renderMorphNumberHtml } from "./number-morph.ts"
 import { normalizeSessionTitle, normalizeUserSessionTitle } from "../../../src/session/title.ts"
-import {
-  resolveMcpServersView,
-  resolveStatusHealth,
-  STATUS_TASK_LIMIT,
-  statusTaskTitle,
-  taskStatusLabel,
-  type StatusHealthRow,
-} from "./status-health.ts"
 import {
   addRuntimeApproval,
   addRuntimeAsk,
   applyDomainEventToStore,
+  applyEarlierHistoryPage,
   applyLiveDeltaToStore,
   applyReplayBatchToStore,
   collectPromptHistory,
@@ -135,7 +160,6 @@ import {
   formatElapsed,
   hydrateFromSessionState,
   markDaemonDisconnectedInStore,
-  parseLogLine,
   pendingRuntimeCount,
   pushOptimisticUserTurn,
   reconcileLiveRunState,
@@ -207,7 +231,7 @@ let lastDaemonConnected = false
 let lastDaemonIncarnation: string | null = null
 let runtimeReconcileInFlight = false
 let activeModal:
-  | { kind: "settings"; tab: "workspace" | "models" | "providers" | "sessions" | "status" | "help" }
+  | { kind: "settings"; tab: SettingsTab }
   | { kind: "histSearch"; query: string; idx: number }
   | null = null
 let cachedMeta: DesktopWorkspaceMetaDto | null = null
@@ -218,6 +242,7 @@ let projectPickerOpen = false
 let expectedSwitchSid: string | null = null
 let switchingSessionDepth = 0
 let activeSwitchEpoch = 0
+let permissionModeBusy = false
 let loadingSidebarTarget: { sid?: string; projectKey?: string } | null = null
 let sidebarLoadSid: string | null = null
 let sidebarLoadProgress = 0
@@ -230,34 +255,9 @@ let lastBootHadNoProvider = false
 let ddItems: Array<{ kind: "file"; label: string; desc: string; value: string }> = []
 let ddIndex = 0
 let turnTickTimer: ReturnType<typeof setInterval> | null = null
-let modelFilterQuery = ""
-let modelNavIdx = 0
-let modelSearchOpen = false
-let providerFormOpen = false
-let editingProviderId: string | null = null
-let providerSaving = false
-let providerSyncing = false
-let providerFormMorph: "enter" | "leave" | null = null
-let pendingDeleteProviderId: string | null = null
-let providerDeleting = false
-let providerFormError = ""
-let permissionModeBusy = false
-let providerDraft = {
-  baseUrl: "",
-  apiKey: "",
-}
-/** Nilai awal form provider; dasar deteksi perubahan belum disimpan. */
-let providerDraftBaseline = { baseUrl: "", apiKey: "" }
 
 function resetProviderFormState(): void {
-  providerFormOpen = false
-  editingProviderId = null
-  providerSaving = false
-  pendingDeleteProviderId = null
-  providerDeleting = false
-  providerFormError = ""
-  providerDraft = { baseUrl: "", apiKey: "" }
-  providerDraftBaseline = { baseUrl: "", apiKey: "" }
+  resetProviderRuntime()
 }
 type ClusterPanelKind = "thinking" | "tools" | "subagent"
 const expandedClusterPanels = new Map<string, ClusterPanelKind>()
@@ -265,6 +265,159 @@ const expandedClusterPanels = new Map<string, ClusterPanelKind>()
 const expandedActivityDetails = new Map<string, Set<string>>()
 type ClusterFilterMode = "all" | "failed"
 const expandedClusterFilters = new Map<string, ClusterFilterMode>()
+// Animasi expand/collapse & height-morph per elemen / kunci cluster (WAAPI).
+const activeExpandAnims = new WeakMap<HTMLElement, Animation>()
+const collapsingClusterSeq = new Map<string, number>()
+const collapsingDetailSeq = new Map<string, number>()
+
+function cancelExpandAnim(el: HTMLElement): void {
+  const prev = activeExpandAnims.get(el)
+  if (!prev) return
+  activeExpandAnims.delete(el)
+  try {
+    prev.cancel()
+  } catch {}
+  el.classList.remove("is-animating")
+}
+
+function animateExpandOpen(el: HTMLElement, durationMs = getMotionTokens().smoothMs): void {
+  if (prefersReducedMotion() || typeof el.animate !== "function") return
+  cancelExpandAnim(el)
+  const cs = getComputedStyle(el)
+  const targetH = el.getBoundingClientRect().height
+  if (targetH <= 0.5) return
+  const padTop = cs.paddingTop
+  const padBottom = cs.paddingBottom
+  const marTop = cs.marginTop
+  const marBottom = cs.marginBottom
+  el.classList.add("is-animating")
+  const anim = el.animate(
+    [
+      {
+        height: "0px",
+        paddingTop: "0px",
+        paddingBottom: "0px",
+        marginTop: "0px",
+        marginBottom: "0px",
+        opacity: 0,
+        transform: "translate3d(0, -3px, 0)",
+      },
+      {
+        height: `${targetH}px`,
+        paddingTop: padTop,
+        paddingBottom: padBottom,
+        marginTop: marTop,
+        marginBottom: marBottom,
+        opacity: 1,
+        transform: "translate3d(0, 0, 0)",
+      },
+    ],
+    { duration: durationMs, easing: getMotionTokens().easeOut },
+  )
+  activeExpandAnims.set(el, anim)
+  const done = () => {
+    if (activeExpandAnims.get(el) === anim) activeExpandAnims.delete(el)
+    el.classList.remove("is-animating")
+  }
+  anim.addEventListener("finish", done)
+  anim.addEventListener("cancel", done)
+}
+
+function animateExpandCollapse(
+  el: HTMLElement,
+  onDone: () => void,
+  durationMs = getMotionTokens().exitMs,
+): void {
+  if (prefersReducedMotion() || typeof el.animate !== "function") {
+    onDone()
+    return
+  }
+  cancelExpandAnim(el)
+  const cs = getComputedStyle(el)
+  const startH = el.getBoundingClientRect().height
+  if (startH <= 0.5) {
+    onDone()
+    return
+  }
+  el.dataset.collapsing = "1"
+  el.classList.add("is-animating")
+  const anim = el.animate(
+    [
+      {
+        height: `${startH}px`,
+        paddingTop: cs.paddingTop,
+        paddingBottom: cs.paddingBottom,
+        marginTop: cs.marginTop,
+        marginBottom: cs.marginBottom,
+        opacity: 1,
+        transform: "translate3d(0, 0, 0)",
+      },
+      {
+        height: "0px",
+        paddingTop: "0px",
+        paddingBottom: "0px",
+        marginTop: "0px",
+        marginBottom: "0px",
+        opacity: 0,
+        transform: "translate3d(0, -2px, 0)",
+      },
+    ],
+    { duration: durationMs, easing: getMotionTokens().easeMorph, fill: "forwards" },
+  )
+  activeExpandAnims.set(el, anim)
+  let settled = false
+  const finish = (cancelled: boolean) => {
+    if (settled) return
+    settled = true
+    if (activeExpandAnims.get(el) === anim) activeExpandAnims.delete(el)
+    el.classList.remove("is-animating")
+    delete el.dataset.collapsing
+    if (!cancelled) onDone()
+  }
+  anim.addEventListener("finish", () => finish(false))
+  anim.addEventListener("cancel", () => finish(true))
+}
+
+function animatePanelHeightMorph(
+  el: HTMLElement,
+  fromHeight: number,
+  toHeight: number,
+  durationMs = getMotionTokens().smoothMs,
+): void {
+  if (prefersReducedMotion() || typeof el.animate !== "function") return
+  if (Math.abs(toHeight - fromHeight) < 4) return
+  cancelExpandAnim(el)
+  el.classList.add("is-animating")
+  const anim = el.animate(
+    [{ height: `${fromHeight}px` }, { height: `${toHeight}px` }],
+    { duration: durationMs, easing: getMotionTokens().easeMorph },
+  )
+  activeExpandAnims.set(el, anim)
+  const done = () => {
+    if (activeExpandAnims.get(el) === anim) activeExpandAnims.delete(el)
+    el.classList.remove("is-animating")
+  }
+  anim.addEventListener("finish", done)
+  anim.addEventListener("cancel", done)
+}
+
+function animatePanelContentSwap(container: HTMLElement | null): void {
+  if (!container || prefersReducedMotion() || typeof container.animate !== "function") return
+  cancelExpandAnim(container)
+  const anim = container.animate(
+    [
+      { opacity: 0, transform: "translate3d(0, 3px, 0)" },
+      { opacity: 1, transform: "translate3d(0, 0, 0)" },
+    ],
+    { duration: getMotionTokens().fastMs, easing: getMotionTokens().easeOut },
+  )
+  activeExpandAnims.set(container, anim)
+  const done = () => {
+    if (activeExpandAnims.get(container) === anim) activeExpandAnims.delete(container)
+  }
+  anim.addEventListener("finish", done)
+  anim.addEventListener("cancel", done)
+}
 interface PendingPromptRecovery {
   prompt: string
   attachments: DesktopAttachmentSelectionDto[]
@@ -274,6 +427,9 @@ interface PendingPromptRecovery {
 const promptRecoveries = new WeakMap<DesktopTurnView, PendingPromptRecovery>()
 let liveRenderScheduled = false
 let pendingLiveScroll = false
+let liveRenderTimer: ReturnType<typeof setTimeout> | null = null
+let liveRenderMinGapMs = 0
+let liveRenderLastEndAt = 0
 let footerReflowScheduled = false
 let lastSendStopMode = ""
 let lastSendStopDisabled = false
@@ -291,8 +447,6 @@ let sidebarArchivedEl: HTMLElement | null = null
 const sidebarGroupEls = new Map<string, HTMLElement>()
 const sidebarRowEls = new Map<string, HTMLElement>()
 let lastFooterSig = ""
-/** Signature terakhir angka tab Status; mencegah tulisan DOM saat nilai tak berubah. */
-let lastStatusPaneSig = ""
 /** Signature isi pane Settings; mencegah pane dibangun ulang saat datanya identik. */
 let lastSettingsPaneSig = ""
 /** Tab Settings yang terakhir dirender; animasi masuk hanya saat tab/pane baru. */
@@ -301,6 +455,10 @@ let lastSettingsPaneTab: SettingsTab | null = null
 let lastRuntimeDialogSig = ""
 /** Epoch pembukaan Settings: panggilan async usang tidak boleh menimpa tampilan baru. */
 let settingsOpenEpoch = 0
+let closeSettingsSearchOnExternalClick: (() => void) | null = null
+let cancelProviderDeleteOnExternalClick: (() => void) | null = null
+let providerMorphTimerId: number | null = null
+let providerTestEpoch = 0
 let desktopAppVersion = ""
 let desktopUpdateStatus: DesktopUpdateStatusDto = { state: "checking" }
 /** Cek manual sedang berjalan (timer otomatis tetap tiap 6 jam). */
@@ -323,7 +481,6 @@ const TRANSCRIPT_LOAD_STEP = 14
 let visibleTurnsLimit = TRANSCRIPT_INITIAL_WINDOW
 /** Sesi yang transkripnya terakhir dilukis; dipakai mendeteksi pindah sesi. */
 let transcriptRenderedSid: string | null = null
-let transcriptSwitchAnim: Animation | null = null
 let pinBottomUntilUserScroll = false
 let pinBottomFrameSeq = 0
 let lastProgrammaticScrollAt = 0
@@ -340,7 +497,9 @@ const elLayout = $<HTMLElement>("layout")
 const elSidebar = $<HTMLElement>("sidebar")
 const elSidebarUpdate = $<HTMLButtonElement>("sb-update")
 const elSidebarUpdateLabel = $<HTMLElement>("sb-update-label")
+const elSidebarHead = $<HTMLElement>("sb-head")
 const elSidebarHeadLabel = $<HTMLElement>("sb-head-label")
+const elSidebarHeadActions = $<HTMLElement>("sb-head-actions")
 const elSidebarAddProject = $<HTMLButtonElement>("sb-add-project")
 const elSidebarSearchToggle = $<HTMLButtonElement>("sb-search-toggle")
 const elSidebarSearchWrap = $<HTMLElement>("sb-search-wrap")
@@ -373,36 +532,82 @@ const elModalBackdrop = $<HTMLElement>("modal-backdrop")
 const elRuntimeBackdrop = $<HTMLElement>("runtime-backdrop")
 const elContextMenu = $<HTMLElement>("app-context-menu")
 
-const smoothVisibilityState = new WeakMap<
-  HTMLElement,
-  { seq: number; timer: ReturnType<typeof setTimeout> | null }
->()
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  )
+type SmoothVisibilityState = {
+  seq: number
+  timer: ReturnType<typeof setTimeout> | null
+  cancel?: () => void
 }
 
-// Kurva & durasi morph UI: ease-in-out tanpa overshoot, terasa tenang dan native.
-const MOTION_DURATION_MORPH = 200
-const MOTION_EASE_MORPH = "cubic-bezier(0.4, 0, 0.2, 1)"
+const smoothVisibilityState = new WeakMap<HTMLElement, SmoothVisibilityState>()
+let reducedMotionMedia: MediaQueryList | undefined
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false
+  if (reducedMotionMedia === undefined) {
+    reducedMotionMedia = window.matchMedia("(prefers-reduced-motion: reduce)")
+  }
+  return reducedMotionMedia.matches
+}
+
+// Token gerak dibaca dari CSS sekali di boot supaya tuning CSS dan animasi
+// WAAPI (FLIP, switch sesi, morph menu) tidak pernah berbeda tempo.
+let motionTokensCache: MotionTokens | null = null
+function getMotionTokens(): MotionTokens {
+  if (motionTokensCache) return motionTokensCache
+  const style =
+    typeof window !== "undefined" &&
+    typeof document !== "undefined" &&
+    typeof getComputedStyle === "function"
+      ? getComputedStyle(document.documentElement)
+      : null
+  motionTokensCache = resolveMotionTokens((name) => (style ? style.getPropertyValue(name) : ""))
+  return motionTokensCache
+}
+
+function nowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now()
+}
+
+const activeLayoutAnimations = new WeakMap<HTMLElement, Animation>()
+/** Animasi transform layout (FLIP/morph) dengan cancel otomatis & reduced-motion. */
+function playLayoutAnimation(
+  el: HTMLElement,
+  keyframes: Keyframe[],
+  options: KeyframeAnimationOptions,
+): Animation | null {
+  if (prefersReducedMotion() || typeof el.animate !== "function") return null
+  const prev = activeLayoutAnimations.get(el)
+  if (prev) {
+    try {
+      prev.cancel()
+    } catch {}
+  }
+  const anim = el.animate(keyframes, options)
+  activeLayoutAnimations.set(el, anim)
+  const clear = (): void => {
+    if (activeLayoutAnimations.get(el) === anim) activeLayoutAnimations.delete(el)
+  }
+  anim.addEventListener("finish", clear)
+  anim.addEventListener("cancel", clear)
+  return anim
+}
 
 /**
  * Kelola tampil/sembunyi elemen dengan fade/scale keluar (.closing) tanpa
- * bentrok saat elemen dibuka-tutup cepat berulang kali.
+ * bentrok saat elemen dibuka-tutup cepat berulang kali. Hide menunggu
+ * transitionend (dengan fallback timer) agar frame terakhir tidak terpotong.
  */
 function setSmoothVisible(
   el: HTMLElement,
   visible: boolean,
-  closeMs = 150,
+  closeMs?: number,
   onAfterHide?: () => void,
 ): void {
   const prev = smoothVisibilityState.get(el) ?? { seq: 0, timer: null }
+  prev.cancel?.()
   const nextSeq = prev.seq + 1
-  if (prev.timer) clearTimeout(prev.timer)
   smoothVisibilityState.set(el, { seq: nextSeq, timer: null })
 
   if (visible) {
@@ -416,7 +621,9 @@ function setSmoothVisible(
     return
   }
 
-  if (closeMs <= 0 || prefersReducedMotion()) {
+  const tokens = getMotionTokens()
+  const ms = closeMs ?? tokens.exitMs
+  if (ms <= 0 || prefersReducedMotion()) {
     el.classList.remove("closing")
     el.classList.add("hidden")
     onAfterHide?.()
@@ -424,15 +631,42 @@ function setSmoothVisible(
   }
 
   el.classList.add("closing")
-  const timer = setTimeout(() => {
+  let finished = false
+  let timer: ReturnType<typeof setTimeout> | null = null
+  function finish(): void {
+    if (finished) return
+    finished = true
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    el.removeEventListener("transitionend", onEnd)
     const cur = smoothVisibilityState.get(el)
     if (!cur || cur.seq !== nextSeq) return
     cur.timer = null
+    cur.cancel = undefined
     el.classList.remove("closing")
     el.classList.add("hidden")
     onAfterHide?.()
-  }, closeMs)
-  smoothVisibilityState.set(el, { seq: nextSeq, timer })
+  }
+  function onEnd(event: TransitionEvent): void {
+    if (event.target !== el) return
+    if (event.propertyName !== "opacity" && event.propertyName !== "transform") return
+    finish()
+  }
+  timer = setTimeout(finish, Math.max(0, ms + 48))
+  const state: SmoothVisibilityState = {
+    seq: nextSeq,
+    timer,
+    cancel: () => {
+      finished = true
+      if (timer) clearTimeout(timer)
+      timer = null
+      el.removeEventListener("transitionend", onEnd)
+    },
+  }
+  smoothVisibilityState.set(el, state)
+  el.addEventListener("transitionend", onEnd)
 }
 
 let activeInlineConfirmCancel: (() => void) | null = null
@@ -867,9 +1101,33 @@ function formatContextWindow(tokens: number): string {
   return tokens.toLocaleString()
 }
 
+function syncSidebarToggleLabel(): void {
+  const isEn = state.lang === "en"
+  const expanded = sidebarOpen
+  elSidebarToggle.title = expanded
+    ? isEn
+      ? "Hide sidebar (Ctrl+B)"
+      : "Sembunyikan sidebar (Ctrl+B)"
+    : isEn
+      ? "Show sidebar (Ctrl+B)"
+      : "Tampilkan sidebar (Ctrl+B)"
+  elSidebarToggle.setAttribute(
+    "aria-label",
+    expanded
+      ? isEn
+        ? "Hide sidebar"
+        : "Sembunyikan sidebar"
+      : isEn
+        ? "Show sidebar"
+        : "Tampilkan sidebar",
+  )
+  elSidebarToggle.setAttribute("aria-expanded", String(expanded))
+}
+
 function syncStaticLangUi(): void {
   const isEn = state.lang === "en"
   document.documentElement.lang = isEn ? "en" : "id"
+  syncSidebarToggleLabel()
   elComposer.placeholder = isEn
     ? "Type a message or @file..."
     : "Ketik pesan atau @file..."
@@ -878,25 +1136,25 @@ function syncStaticLangUi(): void {
     sbSearch.placeholder = isEn ? "Search sessions..." : "Cari sesi..."
   }
   elSidebarHeadLabel.textContent = isEn ? "Projects" : "Proyek"
-  const searchTitle = sidebarSearchOpen
-    ? isEn ? "Close search" : "Tutup pencarian"
-    : isEn ? "Search sessions" : "Cari sesi"
+  const searchTitle = isEn ? "Search sessions" : "Cari sesi"
   elSidebarSearchToggle.title = searchTitle
   elSidebarSearchToggle.setAttribute("aria-label", searchTitle)
   elSidebarSearchToggle.setAttribute("aria-expanded", String(sidebarSearchOpen))
-  elSidebarSearch.setAttribute("aria-label", isEn ? "Search sessions" : "Cari sesi")
+  elSidebarSearch.setAttribute("aria-label", searchTitle)
   const searchIcon = elSidebarSearchToggle.querySelector<HTMLElement>(".bi-icon")
   if (searchIcon) {
-    searchIcon.className = `bi bi-icon ${sidebarSearchOpen ? "bi-x-lg" : "bi-search"}`
+    searchIcon.className = "bi bi-icon bi-search"
   }
   elSidebarAddProject.title = isEn ? "Add project folder (Ctrl+Shift+O)" : "Tambah folder proyek (Ctrl+Shift+O)"
   elSidebarAddProject.setAttribute("aria-label", isEn ? "Add project folder" : "Tambah folder proyek")
   const tbNewSess = document.getElementById("tb-new-session") as HTMLButtonElement | null
   if (tbNewSess) {
-  tbNewSess.title = isEn ? "Start new session" : "Mulai sesi baru"
+    tbNewSess.title = isEn ? "Start new session" : "Mulai sesi baru"
     tbNewSess.setAttribute("aria-label", isEn ? "New session" : "Sesi baru")
   }
   elSidebarSessions.setAttribute("aria-label", isEn ? "Projects" : "Proyek")
+  const noticeCards = document.getElementById("notice-cards")
+  if (noticeCards) noticeCards.setAttribute("aria-label", isEn ? "Notifications" : "Notifikasi")
   const sbResizer = document.getElementById("sb-resizer")
   if (sbResizer) {
     sbResizer.setAttribute("aria-label", isEn ? "Resize sidebar" : "Ubah lebar sidebar")
@@ -909,9 +1167,9 @@ function syncStaticLangUi(): void {
   const attachBtn = document.getElementById("btn-attach") as HTMLButtonElement | null
   if (attachBtn) {
     attachBtn.title = isEn
-      ? "Attach files (or Ctrl+V screenshot)"
-      : "Lampirkan file (atau Ctrl+V screenshot)"
-    attachBtn.setAttribute("aria-label", isEn ? "Attach files" : "Lampirkan file")
+      ? "Attach file or folder (or Ctrl+V screenshot)"
+      : "Lampirkan file atau folder (atau Ctrl+V screenshot)"
+    attachBtn.setAttribute("aria-label", isEn ? "Attach file or folder" : "Lampirkan file atau folder")
   }
   $("f-workmode").title = isEn ? "Switch WorkMode (Tab)" : "Ganti WorkMode (Tab)"
   elComposer.setAttribute("aria-label", isEn ? "Message composer" : "Kolom pesan")
@@ -946,16 +1204,25 @@ function syncStaticLangUi(): void {
   lastFooterSig = ""
   lastSidebarSig = ""
   syncDesktopUpdateButton()
+  syncBootSplashCopy()
   renderOutageBanner()
   renderFailureBanner()
+  renderWatchBanner()
+  renderRunningBanner()
 }
 
-function scheduleLiveRender(scrollToBottom: boolean): void {
+function scheduleLiveRender(scrollToBottom: boolean, urgent = false): void {
   if (scrollToBottom) pendingLiveScroll = true
+  if (urgent && liveRenderTimer !== null) {
+    clearTimeout(liveRenderTimer)
+    liveRenderTimer = null
+    liveRenderScheduled = false
+  }
   if (liveRenderScheduled) return
   liveRenderScheduled = true
   const flush = () => {
     liveRenderScheduled = false
+    const startedAt = nowMs()
     // Jangan bertarung dengan user: baru saja scroll ke atas (<1.2s) → skip snap;
     // follow otomatis pulih saat ia kembali ke bottom (takeover di-reset listener).
     // Snap EKSPLISIT (kirim prompt / pindah sesi → pendingLiveScroll) selalu menang.
@@ -965,12 +1232,30 @@ function scheduleLiveRender(scrollToBottom: boolean): void {
     renderTranscript(shouldScroll)
     renderFooter()
     renderOutageBanner()
+    const endedAt = nowMs()
+    liveRenderMinGapMs = nextLiveRenderMinGapMs(endedAt - startedAt, liveRenderMinGapMs)
+    liveRenderLastEndAt = endedAt
   }
-  if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(flush)
-  } else {
-    flush()
+  const scheduleFrame = () => {
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(flush)
+    } else {
+      flush()
+    }
   }
+  if (urgent) {
+    scheduleFrame()
+    return
+  }
+  const wait = liveRenderMinGapMs > 0 ? liveRenderLastEndAt + liveRenderMinGapMs - nowMs() : 0
+  if (wait > 0) {
+    liveRenderTimer = setTimeout(() => {
+      liveRenderTimer = null
+      scheduleFrame()
+    }, Math.ceil(wait))
+    return
+  }
+  scheduleFrame()
 }
 
 function scheduleFooterReflow(): void {
@@ -1021,8 +1306,6 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
         if (activeModal?.kind === "settings" && activeModal.tab === "workspace") {
           renderSettingsPane("workspace", true, true)
         }
-        // Tab Status ikut hidup saat status daemon berubah (putus/sambung).
-        syncStatusPaneLive()
         if (wasRunning && (!info.alive || !info.connected)) {
           // Event terminal tidak akan datang saat putus; pulihkan prompt dari jalur status.
           recoverPromptsAfterDaemonLoss()
@@ -1064,6 +1347,8 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
         const activeSid = state.pendingSid ?? state.live?.sid
         if (activeSid && p.sid !== activeSid) return
         const ev = p.event as { type?: string; toolCallId?: string; turnId?: number } | undefined
+        const terminalTurnEvent =
+          ev?.type === "turn.completed" || ev?.type === "turn.failed" || ev?.type === "turn.cancelled"
         applyDomainEventToStore(state, p.seq, p.provenance, p.event)
         liveStateTick += 1
         if (
@@ -1121,7 +1406,7 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
             void refreshSidebarSessions()
           }
           syncTurnTimer()
-          scheduleLiveRender(isNearBottom())
+          scheduleLiveRender(isNearBottom(), terminalTurnEvent)
         }
       },
       replayBatch: (p) => {
@@ -1181,14 +1466,14 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
         if (activeSid && d.sid !== activeSid) return
         applyLiveDeltaToStore(state, d)
         liveStateTick += 1
-        syncStatusPaneLive()
         if (
           d.textDelta ||
           d.thinkingDelta ||
           d.progress ||
           d.retry ||
           d.metrics ||
-          d.notice
+          d.notice ||
+          d.attempt
         ) {
           scheduleLiveRender(isNearBottom())
         }
@@ -1242,7 +1527,6 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
               : false
             syncTurnTimer()
             renderFooter()
-            syncStatusPaneLive()
             renderSendStopBtn()
             renderRunningBanner()
             renderWatchBanner()
@@ -1253,7 +1537,7 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
           return
         }
         if (p.kind === "sessions_changed") {
-          void refreshSidebarSessions()
+          scheduleSidebarRefresh()
           return
         }
         if (p.kind === "config_changed") {
@@ -1275,9 +1559,30 @@ const rpc = Electroview.defineRPC<MinicodeDesktopRPC>({
 new Electroview({ rpc })
 
 /** Ringkasan kerja nyata saat ini (sumber bersama dot footer, chip, & Settings). */
+// Memo hasil hitung "real work" untuk footer: renderFooter dipanggil tiap
+// flush live, sedangkan daftar sesi + status berubah jarang.
+let realWorkMemoKey: unknown[] | null = null
+let realWorkMemoValue: ReturnType<typeof countRealWork> | null = null
+
 function currentRealWork() {
   const curSid = state.live?.sid ?? ""
   const hosted = cachedSessions?.hosted ?? []
+  const memoKey = [
+    curSid,
+    state.live?.runState.status ?? "",
+    state.readOnlyWatch?.mode ?? "",
+    state.readOnlyWatch?.running ?? false,
+    cachedSessions,
+  ]
+  if (
+    realWorkMemoValue &&
+    realWorkMemoKey &&
+    realWorkMemoKey.length === memoKey.length &&
+    memoKey.every((v, i) => v === realWorkMemoKey![i])
+  ) {
+    return realWorkMemoValue
+  }
+  realWorkMemoKey = memoKey
   const hostedSids = new Set(hosted.map((h) => h.sid))
   // Sesi berjalan di proyek lain / dipegang CLI hanya terlihat di
   // `stored.activeOwner` — tanpa ikut dihitung, chip footer diam sementara
@@ -1290,7 +1595,7 @@ function currentRealWork() {
         ) && !hostedSids.has(s.sid),
     )
     .map((s) => s.sid)
-  return countRealWork({
+  const computed = countRealWork({
     curSid,
     currentRunning:
       state.live?.runState.status === "RUNNING" ||
@@ -1298,18 +1603,21 @@ function currentRealWork() {
     hosted,
     externalRunning,
   })
+  realWorkMemoValue = computed
+  return computed
 }
 
 function isNearBottom(): boolean {
   return elTranscript.scrollHeight - elTranscript.scrollTop - elTranscript.clientHeight < 60
 }
 
-function updateScrollBottomBtn(): void {
-  const dist = elTranscript.scrollHeight - elTranscript.scrollTop - elTranscript.clientHeight
+function updateScrollBottomBtn(distOverride?: number): void {
+  const dist =
+    distOverride ?? elTranscript.scrollHeight - elTranscript.scrollTop - elTranscript.clientHeight
   const dropdownHidden =
     elDropdown.classList.contains("hidden") || elDropdown.classList.contains("closing")
   const canShow = state.turns.length > 0 && dist > 120 && dropdownHidden
-  setSmoothVisible(elScrollBottom, canShow, 140)
+  setSmoothVisible(elScrollBottom, canShow, getMotionTokens().fastMs)
   elScrollBottom.classList.toggle("running", canShow && state.live?.runState.status === "RUNNING")
   // Status running transkrip dipakai CSS/alat bantu; tulis hanya saat berubah agar
   // scroll event tidak memicu invalidasi style tiap frame.
@@ -1355,8 +1663,23 @@ function dismissNoticeCard(id: string): void {
   const entry = noticeCardEls.get(id)
   if (!entry) return
   clearTimeout(entry.timer)
-  entry.el.remove()
   noticeCardEls.delete(id)
+  const el = entry.el
+  if (prefersReducedMotion() || !el.isConnected) {
+    el.remove()
+    return
+  }
+  el.classList.add("closing")
+  let removed = false
+  const remove = (): void => {
+    if (removed) return
+    removed = true
+    el.remove()
+  }
+  el.addEventListener("transitionend", (e) => {
+    if (e.target === el && e.propertyName === "opacity") remove()
+  })
+  setTimeout(remove, getMotionTokens().exitMs + 60)
 }
 
 /** Satu kartu minimal: teks saja — header "minicode" + status. */
@@ -1454,13 +1777,8 @@ function syncToastLayer(): void {
   lastToastOverlayOpen = overlayOpen
   const notice = activeStatusNotice
   const show = notice !== null && overlayOpen
-  layer.classList.toggle("hidden", !show)
-  if (!show) {
-    clearToastLayerAnchor(layer)
-    if (layer.innerHTML) layer.innerHTML = ""
-    layer.removeAttribute("data-tone")
-    delete layer.dataset.sig
-  } else {
+  if (show) {
+    setSmoothVisible(layer, true, getMotionTokens().exitMs)
     positionToastLayer(layer)
     const sig = `${notice!.id}:${notice!.tone}:${notice!.msg}`
     layer.dataset.tone = notice!.tone
@@ -1468,6 +1786,14 @@ function syncToastLayer(): void {
       layer.dataset.sig = sig
       layer.innerHTML = `${noticeIconForTone(notice!.tone)}<span>${escapeHtml(notice!.msg)}</span>`
     }
+  } else {
+    setSmoothVisible(layer, false, getMotionTokens().exitMs, () => {
+      if (activeStatusNotice !== null && isModalOverlayOpen()) return
+      clearToastLayerAnchor(layer)
+      if (layer.innerHTML) layer.innerHTML = ""
+      layer.removeAttribute("data-tone")
+      delete layer.dataset.sig
+    })
   }
   if (overlayChanged) renderRunningBanner()
 }
@@ -1570,7 +1896,7 @@ function renderOutageBanner(): void {
     const hadBanner =
       !elOutageBanner.classList.contains("hidden") && !elOutageBanner.classList.contains("closing")
     state.retryToast = null
-    setSmoothVisible(elOutageBanner, false, 140, () => {
+    setSmoothVisible(elOutageBanner, false, getMotionTokens().fastMs, () => {
       elOutageBanner.innerHTML = ""
       delete elOutageBanner.dataset.outageShell
     })
@@ -1603,7 +1929,7 @@ function renderOutageBanner(): void {
   if (outageMainEl && outageMainEl.textContent !== main) outageMainEl.textContent = main
   const outageHintEl = elOutageBanner.querySelector<HTMLElement>("[data-outage-hint]")
   if (outageHintEl && outageHintEl.textContent !== hint) outageHintEl.textContent = hint
-  setSmoothVisible(elOutageBanner, true, 140)
+  setSmoothVisible(elOutageBanner, true, getMotionTokens().fastMs)
   if (!outageTickTimer) {
     outageTickTimer = setInterval(() => renderOutageBanner(), 1_000)
   }
@@ -1612,7 +1938,7 @@ function renderOutageBanner(): void {
 function renderFailureBanner(): void {
   const fb = state.failureBanner
   if (!fb || !fb.message.trim()) {
-    setSmoothVisible(elFailureBanner, false, 140, () => {
+    setSmoothVisible(elFailureBanner, false, getMotionTokens().fastMs, () => {
       elFailureBanner.innerHTML = ""
     })
     return
@@ -1626,7 +1952,7 @@ function renderFailureBanner(): void {
     `<span class="failure-banner-main">${biIcon("exclamation-circle")}<span>${escapeHtml(text)}</span></span>` +
     `<span class="failure-banner-actions">${retryBtnHtml}` +
     `<button type="button" class="banner-dismiss-btn" data-failure-dismiss title="${tr("Tutup", "Dismiss")}" aria-label="${tr("Tutup", "Dismiss")}">${biIcon("x-lg")}</button></span>`
-  setSmoothVisible(elFailureBanner, true, 140)
+  setSmoothVisible(elFailureBanner, true, getMotionTokens().fastMs)
   const retryBtn = elFailureBanner.querySelector<HTMLButtonElement>("[data-failure-retry]")
   if (retryBtn) {
     retryBtn.onclick = () => {
@@ -1747,7 +2073,7 @@ function renderWatchBanner(): void {
   const btnAttach = document.getElementById("btn-attach") as HTMLButtonElement | null
   const btnSendStop = document.getElementById("btn-send-stop") as HTMLButtonElement | null
   if (!watch) {
-    setSmoothVisible(elWatchBanner, false, 140, () => {
+    setSmoothVisible(elWatchBanner, false, getMotionTokens().fastMs, () => {
       elWatchBanner.innerHTML = ""
     })
     elComposer.disabled = false
@@ -1845,7 +2171,7 @@ function renderWatchBanner(): void {
       }
     }
   }
-  setSmoothVisible(elWatchBanner, true, 140)
+  setSmoothVisible(elWatchBanner, true, getMotionTokens().fastMs)
 }
 
 /**
@@ -1883,6 +2209,7 @@ function renderRunningBanner(): void {
       elRunningBanner.classList.remove("running-banner--notice")
       elRunningBanner.innerHTML = ""
       delete elRunningBanner.dataset.sig
+      delete elRunningBanner.dataset.runningLabel
     }
     return
   }
@@ -1893,12 +2220,15 @@ function renderRunningBanner(): void {
       elRunningBanner.innerHTML =
         `<span class="running-banner-notice tone-${view.tone}" title="${escapeHtml(view.msg)}">${noticeIconForTone(view.tone)}<span>${escapeHtml(view.msg)}</span></span>`
       elRunningBanner.dataset.sig = sig
+      delete elRunningBanner.dataset.runningLabel
     }
     elRunningBanner.classList.remove("hidden")
     return
   }
   const sig = `running:${view.label}:${view.startedAt}`
   if (elRunningBanner.dataset.sig !== sig) {
+    const prevLabel = elRunningBanner.dataset.runningLabel ?? ""
+    const labelChanged = prevLabel !== view.label
     elRunningBanner.classList.remove("running-banner--notice")
     const durHtml =
       view.startedAt > 0
@@ -1906,6 +2236,16 @@ function renderRunningBanner(): void {
         : ""
     elRunningBanner.innerHTML = `<span class="running-banner-text">${escapeHtml(view.label)}</span>${durHtml}`
     elRunningBanner.dataset.sig = sig
+    elRunningBanner.dataset.runningLabel = view.label
+    if (labelChanged && view.label && !prefersReducedMotion()) {
+      const labelEl = elRunningBanner.querySelector<HTMLElement>(".running-banner-text")
+      if (labelEl) {
+        const typed = wrapTypewriterTextNodes(labelEl)
+        if (typed.units > 0) {
+          enqueueStreamTypewriter(labelEl, typed.unitNodes)
+        }
+      }
+    }
   }
   elRunningBanner.classList.remove("hidden")
 }
@@ -2042,8 +2382,10 @@ function renderFooter(): void {
   const fModel = $("f-model")
   const rawModel = state.live?.model || ""
   const modelDisplay = formatModelDisplay(rawModel, cachedMeta?.providers)
-  // Footer cukup nama model saja (tanpa nama router/provider) agar tidak melebar.
-  setCachedInnerHtml("f-model", fModel, `${biIcon("robot")}<span class="f-btn-label">${escapeHtml(modelDisplay.modelLabel)}</span>`)
+  // Footer cukup nama model saja (tanpa nama router/provider) agar tidak melebar;
+  // ikon brand terdeteksi otomatis dari Lobe Icons, fallback ke robot bila tak dikenal.
+  const modelIconHtml = renderModelBrandIconHtml(rawModel, cachedMeta?.providers, 14) ?? biIcon("robot")
+  setCachedInnerHtml("f-model", fModel, `${modelIconHtml}<span class="f-btn-label">${escapeHtml(modelDisplay.modelLabel)}</span>`)
   const modelTitle = rawModel || "no-model"
   if (fModel.title !== modelTitle) fModel.title = modelTitle
 
@@ -2099,7 +2441,10 @@ function renderFooter(): void {
   renderSendStopBtn()
   // "Nanti" pada pembaruan: pasang otomatis begitu tidak ada turn berjalan.
   maybeInstallPendingUpdate()
-  const footerSig = `${elFooter.clientWidth}|${running ? 1 : 0}|${wm}|${modelDisplay.modelLabel}|${bgRunningCount}|${ctxText}|${pmLabel}`
+  // Jangan baca clientWidth di sini: renderFooter dipanggil tiap frame streaming,
+  // dan pembacaan setelah mutasi DOM memaksa layout. ResizeObserver(elFooter) +
+  // resize/sidebar sudah memanggil layoutResponsiveFooter saat lebar berubah.
+  const footerSig = `${running ? 1 : 0}|${wm}|${modelDisplay.modelLabel}|${bgRunningCount}|${ctxText}|${pmLabel}`
   if (footerSig !== lastFooterSig) {
     lastFooterSig = footerSig
     layoutResponsiveFooter()
@@ -2189,7 +2534,6 @@ function syncSidebarLayout(): void {
   }
 
   const expanded = sidebarOpen
-  const isEn = state.lang === "en"
   const collapsed = !expanded
   if (collapsed && elSidebar.contains(document.activeElement)) {
     elSidebarToggle.focus()
@@ -2198,24 +2542,7 @@ function syncSidebarLayout(): void {
   elSidebar.toggleAttribute("inert", collapsed)
   if (collapsed) elSidebar.setAttribute("aria-hidden", "true")
   else elSidebar.removeAttribute("aria-hidden")
-  elSidebarToggle.title = expanded
-    ? isEn
-      ? "Hide sidebar (Ctrl+B)"
-      : "Sembunyikan sidebar (Ctrl+B)"
-    : isEn
-      ? "Show sidebar (Ctrl+B)"
-      : "Tampilkan sidebar (Ctrl+B)"
-  elSidebarToggle.setAttribute(
-    "aria-label",
-    expanded
-      ? isEn
-        ? "Hide sidebar"
-        : "Sembunyikan sidebar"
-      : isEn
-        ? "Show sidebar"
-        : "Tampilkan sidebar",
-  )
-  elSidebarToggle.setAttribute("aria-expanded", String(expanded))
+  syncSidebarToggleLabel()
   const toggleIcon = elSidebarToggle.querySelector(".bi-icon")
   if (toggleIcon) {
     // Ikon panel (bukan panah) agar tombol terbaca sebagai kontrol sidebar.
@@ -2268,26 +2595,27 @@ function syncSidebarSessionLoadProgress(): void {
 
 function setSidebarLoadingTarget(target: { sid?: string; projectKey?: string } | null): void {
   loadingSidebarTarget = target
-  for (const el of elSidebarSessions.querySelectorAll<HTMLElement>(".sb-sess-item.loading, .sb-group.loading")) {
-    el.classList.remove("loading")
-  }
-  for (const el of elSidebarLiveList.querySelectorAll<HTMLElement>(".sb-sess-item.loading")) {
-    el.classList.remove("loading")
-  }
-  if (!target) return
-  if (target.sid) {
-    const rows = new Set<HTMLElement>()
+  const desired = new Set<HTMLElement>()
+  if (target?.sid) {
     for (const btn of findSidebarSessionButtons(target.sid)) {
       const row = btn.closest<HTMLElement>(".sb-sess-item")
-      if (row) rows.add(row)
+      if (row) desired.add(row)
     }
-    for (const row of rows) row.classList.add("loading")
-    syncSidebarSessionLoadProgress()
-  } else if (target.projectKey) {
+  } else if (target?.projectKey) {
     for (const grp of elSidebarSessions.querySelectorAll<HTMLElement>(".sb-group[data-project-key]")) {
-      if (grp.dataset.projectKey === target.projectKey) grp.classList.add("loading")
+      if (grp.dataset.projectKey === target.projectKey) desired.add(grp)
     }
   }
+  for (const el of elSidebarSessions.querySelectorAll<HTMLElement>(".sb-sess-item.loading, .sb-group.loading")) {
+    if (!desired.has(el)) el.classList.remove("loading")
+  }
+  for (const el of elSidebarLiveList.querySelectorAll<HTMLElement>(".sb-sess-item.loading")) {
+    if (!desired.has(el)) el.classList.remove("loading")
+  }
+  for (const el of desired) {
+    if (!el.classList.contains("loading")) el.classList.add("loading")
+  }
+  if (target?.sid) syncSidebarSessionLoadProgress()
 }
 
 /** Loading pindah sesi: garis di nama sesi merambat ke 90%, lalu 100% setelah render. */
@@ -2704,12 +3032,12 @@ async function commitInlineSessionRename(sid: string, value: string, targetCwd?:
 }
 
 function syncBackgroundSessionPoll(shouldPoll: boolean): void {
-  // Adaptif, TIDAK pernah berhenti selama app terbuka: saat ada run aktif poll
-  // cepat (3 dtk), saat idle poll lambat (12 dtk). Tanpa timer idle, run baru di
-  // proyek lain / CLI tidak terdeteksi sampai window difokuskan lagi — section
-  // Live jadi buta padahal fitur intinya menampilkan run yang sedang berjalan.
-  const BG_POLL_ACTIVE_MS = 3_000
-  const BG_POLL_IDLE_MS = 12_000
+  // Fallback poll setelah push `sessions_changed` + debounce refresh sidebar.
+  // Push menangani perubahan proyek aktif; poll tetap ada untuk proyek lain/CLI
+  // yang tidak terhubung, tetapi interval dilonggarkan agar tidak membuka DB
+  // semua workspace tiap 3-12 detik.
+  const BG_POLL_ACTIVE_MS = 8_000
+  const BG_POLL_IDLE_MS = 30_000
   const ms = shouldPoll ? BG_POLL_ACTIVE_MS : BG_POLL_IDLE_MS
   if (bgSessionPollTimer && bgSessionPollMs === ms) return
   if (bgSessionPollTimer) clearInterval(bgSessionPollTimer)
@@ -3132,7 +3460,7 @@ function renderSidebarSessionsList(): void {
         .map((s) => sessionRowSig(s, curSid, s.projectLabel ?? "", renamingSid === s.sid))
         .join(",")
     : ""
-  const fullSig = `${state.lang}:${hasSearch ? "q" : showArchivedSessions ? "A" : "a"}:${sidebarSearchOpen ? "s" : "h"}:${archivedCount}:${cachedHiddenProjects.join("|")}:${(projectOrder ?? []).join("|")}:${nextSig}#${archivedSig}`
+  const fullSig = `${state.lang}:${hasSearch ? "q" : showArchivedSessions ? "A" : "a"}:${archivedCount}:${cachedHiddenProjects.join("|")}:${(projectOrder ?? []).join("|")}:${nextSig}#${archivedSig}`
   elSidebarHeadLabel.textContent = tr("Proyek", "Projects")
   // Status dialog tertunda memakai jam (`expiresAt`), jadi saat kedaluwarsa
   // signature tidak berubah dengan sendirinya — jadwalkan satu render tepat
@@ -3177,11 +3505,14 @@ function applyLiveVisibility(visible: boolean): void {
   elSidebarLive.classList.toggle("hidden", !visible)
   const after = elSidebarSessions.getBoundingClientRect().top
   const dy = before - after
-  if (dy !== 0 && !prefersReducedMotion() && typeof elSidebarSessions.animate === "function") {
-    elSidebarSessions.animate([{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }], {
-      duration: MOTION_DURATION_MORPH,
-      easing: MOTION_EASE_MORPH,
-    })
+  if (dy !== 0) {
+    const tokens = getMotionTokens()
+
+    playLayoutAnimation(
+      elSidebarSessions,
+      [{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }],
+      { duration: tokens.smoothMs, easing: tokens.easeMorph },
+    )
   }
 }
 
@@ -3211,6 +3542,35 @@ function setSidebarLiveVisible(visible: boolean): void {
 
 /** Baris Live di-cache per sid: keyed-diff, bukan rebuild (audit sidebar S4). */
 const liveRowEls = new Map<string, HTMLElement>()
+const liveRowNewCleanup = new WeakMap<HTMLElement, () => void>()
+
+function clearLiveRowNew(row: HTMLElement): void {
+  liveRowNewCleanup.get(row)?.()
+  liveRowNewCleanup.delete(row)
+}
+
+/** Entrance hanya untuk baris baru; selalu bersihkan meski reduced-motion/tanpa animationend. */
+function markLiveRowNew(row: HTMLElement): void {
+  clearLiveRowNew(row)
+  if (prefersReducedMotion()) return
+  row.classList.add("is-new")
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const cleanup = (): void => {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    row.removeEventListener("animationend", onEnd)
+    row.classList.remove("is-new")
+    liveRowNewCleanup.delete(row)
+  }
+  const onEnd = (event: AnimationEvent): void => {
+    if (event.target === row) cleanup()
+  }
+  row.addEventListener("animationend", onEnd)
+  timer = setTimeout(cleanup, getMotionTokens().smoothMs + 80)
+  liveRowNewCleanup.set(row, cleanup)
+}
 
 /**
  * Section "Live" sidebar: cermin sesi yang sedang berjalan (daemon/CLI/watch), pinned di
@@ -3218,6 +3578,7 @@ const liveRowEls = new Map<string, HTMLElement>()
  * sendiri dengan signature sendiri — tidak menyentuh DOM list proyek.
  */
 function renderLiveSidebarSection(items: LiveSidebarItem[]): void {
+  elSidebarLive.setAttribute("aria-label", tr("Sesi berjalan", "Running sessions"))
   const hasSearch = sidebarSearchQuery.trim().length > 0
   if (hasSearch || items.length === 0) {
     setSidebarLiveVisible(false)
@@ -3229,7 +3590,6 @@ function renderLiveSidebarSection(items: LiveSidebarItem[]): void {
     return
   }
   const isEn = state.lang === "en"
-  elSidebarLive.setAttribute("aria-label", tr("Sesi berjalan", "Running sessions"))
   // Ringkas sengaja: satu baris per run — judul (+ badge CLI), tanpa label
   // status/durasi panjang. Sesi aktif tetap tampil (area Live harus eksis saat
   // turn berjalan); judulnya sudah memakai warna shimmer baris running.
@@ -3284,16 +3644,14 @@ function renderLiveSidebarSection(items: LiveSidebarItem[]): void {
         if (accentStyle) row.setAttribute("style", accentStyle)
         else row.removeAttribute("style")
       }
+      clearLiveRowNew(row)
       row.className = `sb-sess-item sb-live-item running${it.isCurrent ? " active" : ""}${loadingRow ? " loading" : ""}`
       const openBtn = row.querySelector<HTMLButtonElement>(".sb-sess-open")
       if (openBtn) {
         if (it.isCurrent) openBtn.setAttribute("aria-current", "page")
         else openBtn.removeAttribute("aria-current")
       }
-      if (fresh) {
-        row.classList.add("is-new")
-        row.addEventListener("animationend", () => row!.classList.remove("is-new"), { once: true })
-      }
+      if (fresh) markLiveRowNew(row)
       desired.push(row)
     }
     // Pola sama dengan daftar proyek: pasang dulu, lalu urutkan dari belakang.
@@ -3309,17 +3667,21 @@ function renderLiveSidebarSection(items: LiveSidebarItem[]): void {
       row.remove()
       liveRowEls.delete(key)
     }
-    if (!prefersReducedMotion()) {
-      for (const [key, row] of liveRowEls) {
-        const before = beforeTops.get(key)
-        if (before === undefined || !row.isConnected || typeof row.animate !== "function") continue
-        const dy = before - row.getBoundingClientRect().top
-        if (dy === 0) continue
-        row.animate([{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }], {
-          duration: MOTION_DURATION_MORPH,
-          easing: MOTION_EASE_MORPH,
-        })
-      }
+    const flipTokens = getMotionTokens()
+
+    for (const [key, row] of liveRowEls) {
+      const before = beforeTops.get(key)
+      if (before === undefined || !row.isConnected) continue
+      const dy = before - row.getBoundingClientRect().top
+      if (dy === 0) continue
+      // Entrance baris baru memakai transform juga; lepaskan dulu agar FLIP
+      // tidak bertabrakan dengan animation CSS yang masih berjalan.
+      clearLiveRowNew(row)
+      playLayoutAnimation(
+        row,
+        [{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }],
+        { duration: flipTokens.smoothMs, easing: flipTokens.easeMorph },
+      )
     }
   }
   if (loadingSidebarTarget?.sid) setSidebarLoadingTarget(loadingSidebarTarget)
@@ -3502,13 +3864,34 @@ function sessionStatusMarkHtml(sid: string, isEn: boolean): string {
 }
 
 /** Animasi "settle" ringan (160ms) untuk folder yang baru disisipkan atau digeser. */
+const groupSettleCleanup = new WeakMap<HTMLElement, () => void>()
+
 function animateGroupSettle(key: string): void {
   const el = sidebarGroupEls.get(key)
   if (!el) return
+  const wasSettling = el.classList.contains("sb-group-settle")
+  groupSettleCleanup.get(el)?.()
+  groupSettleCleanup.delete(el)
   el.classList.remove("sb-group-settle")
-  void el.offsetWidth
+  if (prefersReducedMotion()) return
+  if (wasSettling) void el.offsetWidth
   el.classList.add("sb-group-settle")
-  el.addEventListener("animationend", () => el.classList.remove("sb-group-settle"), { once: true })
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const cleanup = (): void => {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    el.removeEventListener("animationend", onEnd)
+    el.classList.remove("sb-group-settle")
+    groupSettleCleanup.delete(el)
+  }
+  const onEnd = (event: AnimationEvent): void => {
+    if (event.target === el) cleanup()
+  }
+  el.addEventListener("animationend", onEnd)
+  timer = setTimeout(cleanup, getMotionTokens().exitMs + 80)
+  groupSettleCleanup.set(el, cleanup)
 }
 
 /**
@@ -3841,15 +4224,62 @@ function renderSidebarGroups(
   if (sidebarLoadSid) syncSidebarSessionLoadProgress()
 }
 
+let sidebarRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let sidebarRefreshInFlight: Promise<void> | null = null
+let sidebarRefreshQueued = false
+
+/** Debounce push `sessions_changed` agar burst event tidak memicu listSessions berulang. */
+function scheduleSidebarRefresh(): void {
+  if (sidebarRefreshTimer) return
+  sidebarRefreshTimer = setTimeout(() => {
+    sidebarRefreshTimer = null
+    void refreshSidebarSessions()
+  }, 150)
+}
+
 async function refreshSidebarSessions(): Promise<void> {
+  if (sidebarRefreshInFlight) {
+    sidebarRefreshQueued = true
+    return sidebarRefreshInFlight
+  }
+  const run = (async () => {
+    try {
+      cachedSessions = await rpc.request.listSessions()
+      renderSidebarSessionsList()
+      // Chip footer / hitungan "N proses berjalan" membaca cachedSessions yang
+      // sama; tanpa renderFooter ia basi sampai poll berikutnya setelah sesi latar selesai.
+      renderFooter()
+    } catch {}
+  })()
+  sidebarRefreshInFlight = run
+  await run
+  sidebarRefreshInFlight = null
+  if (sidebarRefreshQueued) {
+    sidebarRefreshQueued = false
+    scheduleSidebarRefresh()
+  }
+}
+
+let earlierHistoryInFlight = false
+async function loadEarlierHistoryPage(): Promise<boolean> {
+  const win = state.historyWindow
+  const sid = state.live?.sid
+  if (!sid || !win?.hasMore || win.nextBeforeOrdinal == null || earlierHistoryInFlight) return false
+  earlierHistoryInFlight = true
   try {
-    cachedSessions = await rpc.request.listSessions()
-    renderSidebarSessionsList()
-    // Chip footer / hitungan "N proses berjalan" membaca cachedSessions yang
-    // sama; tanpa renderFooter ia basi sampai poll berikutnya (12 dtk saat idle)
-    // setelah sesi latar selesai.
-    renderFooter()
-  } catch {}
+    const page = await rpc.request.loadEarlierHistory({
+      sid,
+      beforeOrdinal: win.nextBeforeOrdinal,
+    })
+    if (state.live?.sid !== sid) return false
+    if (!page.ok) return false
+    const added = applyEarlierHistoryPage(state, page)
+    return added > 0 || Boolean(page.historyWindow && page.historyWindow.hasMore !== win.hasMore)
+  } catch {
+    return false
+  } finally {
+    earlierHistoryInFlight = false
+  }
 }
 
 /** Pulihkan draft composer milik sid (kosongkan bila tak ada) — lampiran selalu per sid. */
@@ -4120,7 +4550,14 @@ function renderAttachments(): void {
       const fresh = !seenAttachmentChips.has(file.selectionId)
       seenAttachmentChips.add(file.selectionId)
       const cls = fresh ? "attach-chip is-new" : "attach-chip"
-      return `<span class="${cls}" title="${escapeHtml(name)}">${attachmentIconHtml(name)}<span class="attach-name">${escapeHtml(name)}</span><button type="button" class="attach-rm" data-rm-file="${idx}" title="${escapeHtml(tr("Hapus lampiran", "Remove attachment"))}" aria-label="${escapeHtml(tr("Hapus lampiran", "Remove attachment"))}">${biIcon("x-lg")}</button></span>`
+      const linked = file.mode === "linked"
+      const chipTitle = linked
+        ? `${name} · ${tr("ditautkan ke path asli", "linked to original path")}`
+        : name
+      const linkBadge = linked
+        ? `<span class="attach-link-badge" aria-label="${escapeHtml(tr("Lampiran tautan", "Linked attachment"))}" title="${escapeHtml(tr("Ditautkan ke path asli", "Linked to original path"))}">${biIcon("link-45deg")}</span>`
+        : ""
+      return `<span class="${cls}" title="${escapeHtml(chipTitle)}">${attachmentIconHtml(name, file.kind)}<span class="attach-name">${escapeHtml(name)}</span>${linkBadge}<button type="button" class="attach-rm" data-rm-file="${idx}" title="${escapeHtml(tr("Hapus lampiran", "Remove attachment"))}" aria-label="${escapeHtml(tr("Hapus lampiran", "Remove attachment"))}">${biIcon("x-lg")}</button></span>`
     })
     .join("")
 }
@@ -4139,7 +4576,13 @@ function appendAttachmentSelections(files: readonly DesktopAttachmentSelectionDt
     return false
   }
   const combined = [...attachedFiles, ...files]
-  const quotaError = validateAttachmentSizes(combined.map((file) => file.sizeBytes))
+  const quotaError = validateAttachmentEntries(
+    combined.map((file) => ({
+      sizeBytes: file.sizeBytes,
+      kind: file.kind === "folder" ? ("folder" as const) : ("file" as const),
+      mode: file.mode === "linked" ? ("linked" as const) : ("inline" as const),
+    })),
+  )
   if (quotaError) {
     discardAttachmentSelections(files)
     toastError(quotaError)
@@ -4164,7 +4607,8 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary)
 }
 
-function attachmentIconHtml(name: string): string {
+function attachmentIconHtml(name: string, kind?: "file" | "folder"): string {
+  if (kind === "folder") return biIcon("folder-fill")
   const ext = name.includes(".") ? name.slice(name.lastIndexOf(".")).toLowerCase() : ""
   if ([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif"].includes(ext)) {
     return biIcon("image")
@@ -4175,6 +4619,19 @@ function attachmentIconHtml(name: string): string {
     return biIcon("file-earmark-code")
   }
   return biIcon("file-earmark")
+}
+
+const lastMorphNumberValues = new Map<string, number>()
+
+/** Hitungan rekap tool: simpan nilai terakhir per kategori agar digit berubah beranimasi. */
+function morphToolCountHtml(count: number, key: string): string {
+  const prev = lastMorphNumberValues.get(key)
+  lastMorphNumberValues.set(key, count)
+  if (lastMorphNumberValues.size > 1_000) {
+    const oldest = lastMorphNumberValues.keys().next().value
+    if (oldest !== undefined) lastMorphNumberValues.delete(oldest)
+  }
+  return renderMorphNumberHtml(count, prev).html
 }
 
 function buildActivityClusterHtml(turn: DesktopTurnView, cluster: TurnActivityCluster): string {
@@ -4196,8 +4653,8 @@ function buildActivityClusterHtml(turn: DesktopTurnView, cluster: TurnActivityCl
     const isOpen = openTab === "thinking"
     chips.push(
       `<button type="button" class="act-chip act-chip-think${isOpen ? " open" : ""}" data-toggle-cluster="${escapeHtml(clusterKey)}" data-cluster-tab="thinking" aria-expanded="${isOpen ? "true" : "false"}">` +
-        biIcon(isOpen ? "chevron-down" : "chevron-right", "act-chip-chev") +
         `<span class="act-chip-text">${isEn ? "Thinking" : "Berpikir"}</span>` +
+        biIcon("chevron-right", "act-chip-chev") +
         `</button>`,
     )
   }
@@ -4212,22 +4669,43 @@ function buildActivityClusterHtml(turn: DesktopTurnView, cluster: TurnActivityCl
     const toolSummary = summarizeToolGroup(cluster.rootTools)
     const issueFailCount = toolSummary.failedCount + toolSummary.deniedCount
     const unconfirmedCount = cluster.rootTools.filter((a) => a.outcome === "timeout_unknown").length
-    const partHtml = (count: number, label: string, index: number, extra = ""): string =>
-      `<span class="tool-recap-part${extra}">${index > 0 ? `<span class="tool-recap-sep">·</span>` : ""}<span class="tool-recap-num">${count}</span><span class="tool-recap-cat">${escapeHtml(label)}</span></span>`
+    const partHtml = (
+      count: number,
+      label: string,
+      index: number,
+      key: string,
+      extra = "",
+    ): string => {
+      const countKey = `${clusterKey}:${key}`
+      return `<span class="tool-recap-part${extra}" data-recap-key="${escapeHtml(key)}">${index > 0 ? `<span class="tool-recap-sep">·</span>` : ""}${morphToolCountHtml(count, countKey)}<span class="tool-recap-cat">${escapeHtml(label)}</span></span>`
+    }
     let catHtml = toolSummary.categoryParts
-      .map((p, index) => partHtml(p.count, formatCompactCategoryLabel(p.category, state.lang), index))
+      .map((p, index) =>
+        partHtml(
+          p.count,
+          formatCompactCategoryLabel(p.category, state.lang),
+          index,
+          `cat:${p.category}`,
+        ),
+      )
       .join("")
     const extraIndex = toolSummary.categoryParts.length
     if (issueFailCount > 0) {
-      catHtml += partHtml(issueFailCount, isEn ? "failed" : "gagal", extraIndex, " tool-recap-issue")
+      catHtml += partHtml(issueFailCount, isEn ? "failed" : "gagal", extraIndex, "issue", " tool-recap-issue")
     } else if (unconfirmedCount > 0) {
-      catHtml += partHtml(unconfirmedCount, isEn ? "unconfirmed" : "belum pasti", extraIndex, " tool-recap-warn")
+      catHtml += partHtml(
+        unconfirmedCount,
+        isEn ? "unconfirmed" : "belum pasti",
+        extraIndex,
+        "warn",
+        " tool-recap-warn",
+      )
     }
     const isOpen = openTab === "tools"
     chips.push(
       `<button type="button" class="act-chip act-chip-tools${isOpen ? " open" : ""}" data-toggle-cluster="${escapeHtml(clusterKey)}" data-cluster-tab="tools" aria-expanded="${isOpen ? "true" : "false"}" aria-label="${escapeHtml(recapLabel)}" title="${escapeHtml(recapLabel)}">` +
-        biIcon(isOpen ? "chevron-down" : "chevron-right", "act-chip-chev") +
         `<span class="act-chip-text"><span class="tool-recap-categories">${catHtml}</span></span>` +
+        biIcon("chevron-right", "act-chip-chev") +
         `</button>`,
     )
   }
@@ -4251,9 +4729,9 @@ function buildActivityClusterHtml(turn: DesktopTurnView, cluster: TurnActivityCl
     const isOpen = openTab === "subagent"
     chips.push(
       `<button type="button" class="act-chip act-chip-sub${isOpen ? " open" : ""}" data-toggle-cluster="${escapeHtml(clusterKey)}" data-cluster-tab="subagent" aria-expanded="${isOpen ? "true" : "false"}">` +
-        biIcon(isOpen ? "chevron-down" : "chevron-right", "act-chip-chev") +
         subIconHtml +
         `<span class="act-chip-text">${escapeHtml(subLabel)}</span>` +
+        biIcon("chevron-right", "act-chip-chev") +
         `</button>`,
     )
   }
@@ -4313,61 +4791,8 @@ function buildActivityClusterHtml(turn: DesktopTurnView, cluster: TurnActivityCl
 }
 
 function renderTextSegmentHtml(seg: { id: string; text: string }, isTailStreamingText = false): string {
-  let html: string
-  if (isTailStreamingText) {
-    const split = splitCompletedMarkdownPrefix(seg.text)
-    if (split) {
-      if (streamMdPrefixCacheKey !== split.prefix) {
-        streamMdPrefixCacheHtml = renderMarkdownHtml(split.prefix)
-        streamMdPrefixCacheKey = split.prefix
-      }
-      html = streamMdPrefixCacheHtml + renderMarkdownHtml(split.tail)
-    } else {
-      html = renderMarkdownHtml(seg.text)
-    }
-  } else {
-    html = renderMarkdownHtmlCached(seg.text)
-  }
-  return `<div class="assistant-md">${html}</div>`
-}
-
-let streamMdPrefixCacheKey = ""
-let streamMdPrefixCacheHtml = ""
-
-function splitCompletedMarkdownPrefix(raw: string): { prefix: string; tail: string } | null {
-  if (raw.length < 1800) return null
-  const lines = raw.split("\n")
-  let inFence = false
-  let fenceChar = ""
-  let offset = 0
-  let bestSplit = -1
-  const maxPrefixEnd = raw.length - 280
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!
-    const trimmed = line.trim()
-    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/)
-    if (fenceMatch) {
-      const marker = fenceMatch[1]![0]!
-      if (!inFence) {
-        inFence = true
-        fenceChar = marker
-      } else if (marker === fenceChar && trimmed === fenceMatch[1]) {
-        inFence = false
-        fenceChar = ""
-      }
-    }
-    offset += line.length + (i < lines.length - 1 ? 1 : 0)
-    if (!inFence && trimmed === "" && offset >= 800 && offset <= maxPrefixEnd) {
-      const prevTrim = (lines[i - 1] ?? "").trim()
-      const nextTrim = (lines[i + 1] ?? "").trim()
-      const unsafeContinuation =
-        /^[-*+]\s+|^\d+[.)]\s+|^>\s?|^\|/.test(nextTrim) || /^\|/.test(prevTrim)
-      if (!unsafeContinuation) bestSplit = offset
-    }
-  }
-  if (bestSplit <= 0) return null
-  return { prefix: raw.slice(0, bestSplit), tail: raw.slice(bestSplit) }
+  if (isTailStreamingText) return renderStreamingTextSegment(seg).html
+  return `<div class="assistant-md">${renderMarkdownHtmlCached(seg.text)}</div>`
 }
 
 function safeActivityText(value: string | undefined, max = 360): string {
@@ -4447,17 +4872,45 @@ function renderActivityRecapHtml(a: DesktopActivityItem, clusterKey: string): st
   return (
     `<div class="tool-recap-entry">` +
     `<button type="button" class="tool-recap-row" data-toggle-activity-detail="${escapeHtml(clusterKey)}" data-activity-id="${escapeHtml(a.toolCallId)}" aria-expanded="${expanded ? "true" : "false"}"${expanded ? ` aria-controls="${escapeHtml(detailId)}"` : ""} aria-label="${escapeHtml(accessibleLabel)}">` +
-    `${biIcon(expanded ? "chevron-down" : "chevron-right", "tool-recap-chevron")}<span class="tool-recap-name">${escapeHtml(safeActivityText(a.name, 100))}</span>` +
+    `<span class="tool-recap-name">${escapeHtml(safeActivityText(a.name, 100))}</span>` +
     `<span class="tool-recap-row-meta">${escapeHtml(visibleTarget)}</span>${durHtml}` +
     `<span class="tool-recap-status" data-activity-status="${escapeHtml(statusTone)}">${escapeHtml(status)}</span>` +
+    biIcon("chevron-right", "tool-recap-chevron") +
     `</button>${detailHtml}</div>`
   )
+}
+
+interface TurnInnerParts {
+  parts: string[]
+  streaming?: StreamMdPart & { index: number }
 }
 
 /** Potongan HTML per blok turn: user-row, tiap segmen/klaster, error, footer.
  *  Dipisah agar render bisa mem-patch blok yang berubah saja (streaming tidak
  *  menghancurkan blok lama + seleksi teks di dalamnya). */
-function buildTurnInnerHtmlParts(turn: DesktopTurnView): string[] {
+/** Tampilkan marker lampiran di prompt sebagai ikon berkas, bukan path mentah/link. */
+function renderUserPromptTextHtml(raw: string): string {
+  const marker = /\[Attached (file|image|folder)(?: \(linked\))?: ([^\]\n]+?)(?:\s+—[^\]]*)?\]/g
+  let out = ""
+  let last = 0
+  for (const match of raw.matchAll(marker)) {
+    const index = match.index ?? 0
+    out += escapeHtml(raw.slice(last, index))
+    const kind = match[1] === "folder" ? "folder" : "file"
+    const linked = match[0].includes("(linked)")
+    const path = match[2] ?? ""
+    const base = path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path
+    const title = linked ? `${path} · linked` : path
+    out +=
+      `<span class="attach-inline" title="${escapeHtml(title)}">` +
+      `${attachmentIconHtml(base, kind)}<span>${escapeHtml(base)}</span></span>`
+    last = index + match[0].length
+  }
+  out += escapeHtml(raw.slice(last))
+  return out
+}
+
+function buildTurnInnerHtmlParts(turn: DesktopTurnView): TurnInnerParts {
   const isEn = state.lang === "en"
   const turnOrdinal = state.durableTurns.find((record) => record.turnId === turn.turnId)?.ordinal
   const isRewindable = Boolean(
@@ -4469,10 +4922,10 @@ function buildTurnInnerHtmlParts(turn: DesktopTurnView): string[] {
   const userHtml = hasUserPrompt
     ? `<div class="user-row">` +
       `<div class="user-prompt-block">` +
-      `<div class="user-line"><span class="user-text">${escapeHtml(turn.userPrompt)}</span></div>` +
+      `<div class="user-line"><span class="user-text">${renderUserPromptTextHtml(turn.userPrompt)}</span></div>` +
       `<div class="user-prompt-actions">` +
-      `<button type="button" class="user-prompt-action" data-copy-prompt="${turn.turnId}" title="${isEn ? "Copy prompt" : "Salin prompt"}" aria-label="${isEn ? "Copy prompt" : "Salin prompt"}">${biIcon("copy")}</button>` +
       `${isRewindable ? `<button type="button" class="user-prompt-action" data-undo-prompt="${turnOrdinal}" title="${undoTitle}" aria-label="${undoTitle}">${biIcon("arrow-counterclockwise")}</button>` : ""}` +
+      `<button type="button" class="user-prompt-action" data-copy-prompt="${turn.turnId}" title="${isEn ? "Copy prompt" : "Salin prompt"}" aria-label="${isEn ? "Copy prompt" : "Salin prompt"}">${biIcon("copy")}</button>` +
       `</div></div></div>`
     : ""
 
@@ -4480,11 +4933,25 @@ function buildTurnInnerHtmlParts(turn: DesktopTurnView): string[] {
   // Timer/durasi sengaja TIDAK per-segmen; satu footer turn di bawah jadi sumber tunggal waktu.
   const blocks = buildTurnDisplayBlocks(turn)
   const lastIdx = blocks.length - 1
-  const segmentParts = blocks.map((b, idx) =>
-    b.kind === "cluster"
-      ? buildActivityClusterHtml(turn, b.cluster)
-      : renderTextSegmentHtml(b.seg, turn.status === "running" && idx === lastIdx),
-  )
+  const parts: string[] = []
+  let streaming: (StreamMdPart & { index: number }) | undefined
+  if (userHtml) parts.push(userHtml)
+  for (let idx = 0; idx < blocks.length; idx++) {
+    const b = blocks[idx]!
+    if (b.kind === "cluster") {
+      parts.push(buildActivityClusterHtml(turn, b.cluster))
+      continue
+    }
+    if (turn.status === "running" && idx === lastIdx) {
+      const rendered = renderStreamingTextSegment(b.seg)
+      if (rendered.streaming) {
+        streaming = { ...rendered.streaming, index: parts.length }
+      }
+      parts.push(rendered.html)
+      continue
+    }
+    parts.push(renderTextSegmentHtml(b.seg, false))
+  }
 
   const turnStatusText =
     turn.errorText ||
@@ -4539,10 +5006,390 @@ function buildTurnInnerHtmlParts(turn: DesktopTurnView): string[] {
     }
   }
 
-  return [userHtml, ...segmentParts, errHtml, footerHtml].filter((part) => part.length > 0)
+  if (errHtml) parts.push(errHtml)
+  if (footerHtml) parts.push(footerHtml)
+  return { parts, ...(streaming ? { streaming } : {}) }
 }
 
 const turnArticleParts = new WeakMap<HTMLElement, string[]>()
+const streamMdDomPrefix = new WeakMap<HTMLElement, string>()
+const streamFenceDom = new WeakMap<HTMLElement, { id: string; doneLen: number }>()
+
+type StreamTailShape = { tag: string; attrs: string; inner: string }
+const streamTailShapes = new WeakMap<HTMLElement, StreamTailShape[] | null>()
+
+function streamTailShapesOf(html: string): StreamTailShape[] | null {
+  const tpl = document.createElement("template")
+  tpl.innerHTML = html
+  const elements = Array.from(tpl.content.children)
+  for (const node of Array.from(tpl.content.childNodes)) {
+    if (node.nodeType === 1) continue
+    if (node.nodeType === 3 && !(node.textContent ?? "").trim()) continue
+    return null
+  }
+  return elements.map((el) => {
+    const attrs = el
+      .getAttributeNames()
+      .sort()
+      .map((name) => `${name}=${el.getAttribute(name) ?? ""}`)
+      .join("")
+    return { tag: el.tagName, attrs, inner: el.innerHTML }
+  })
+}
+
+function sameStreamTailShape(a: StreamTailShape, b: StreamTailShape): boolean {
+  return a.tag === b.tag && a.attrs === b.attrs && a.inner === b.inner
+}
+
+const STREAM_TYPE_MAX_UNITS = 36
+const STREAM_TYPE_TICK_MS = 10
+
+interface StreamTypeState {
+  root: Element
+  queue: HTMLElement[]
+  head: number
+  timer: ReturnType<typeof setTimeout> | null
+}
+
+const streamTypeStates = new WeakMap<object, StreamTypeState>()
+
+function streamTypeRoot(el: Element): Element {
+  return el.closest(".assistant-md") ?? el
+}
+
+function streamTypeStateFor(el: Element): StreamTypeState {
+  const root = streamTypeRoot(el)
+  let state = streamTypeStates.get(root)
+  if (!state) {
+    state = { root, queue: [], head: 0, timer: null }
+    streamTypeStates.set(root, state)
+  }
+  return state
+}
+
+function stopStreamTypewriter(el: Element): void {
+  const root = streamTypeRoot(el)
+  const state = streamTypeStates.get(root)
+  if (!state) return
+  if (state.timer !== null) clearTimeout(state.timer)
+  state.queue = []
+  streamTypeStates.delete(root)
+}
+
+function finishStreamTypewriter(root: Element): void {
+  unwrapTypewriterUnits(root)
+  for (const span of Array.from(root.querySelectorAll(".stream-flow"))) {
+    const frag = document.createDocumentFragment()
+    while (span.firstChild) frag.appendChild(span.firstChild)
+    span.replaceWith(frag)
+  }
+}
+
+function drainStreamTypewriter(state: StreamTypeState): void {
+  state.timer = null
+  if (!state.root.isConnected) {
+    state.queue = []
+    streamTypeStates.delete(state.root)
+    return
+  }
+  const queue = state.queue
+  const remaining = queue.length - state.head
+  // Laju adaptif: antrean pendek 1 unit/10ms, antrean panjang dipercepat
+  // bertahap tanpa reset/burst agar urutan dan spasi tetap terjaga.
+  const batch = remaining > 48 ? 4 : remaining > 20 ? 2 : 1
+  for (let i = 0; i < batch && state.head < queue.length; i++) {
+    const unit = queue[state.head++]!
+    if (unit.isConnected) unit.classList.add("is-visible")
+  }
+  if (state.head < queue.length) {
+    state.timer = setTimeout(() => drainStreamTypewriter(state), STREAM_TYPE_TICK_MS)
+    return
+  }
+  finishStreamTypewriter(state.root)
+  streamTypeStates.delete(state.root)
+}
+
+function enqueueStreamTypewriter(el: Element, unitNodes: readonly HTMLElement[]): void {
+  if (unitNodes.length === 0) return
+  const state = streamTypeStateFor(el)
+  // Koalesens: bila antrean menumpuk (delta lebih cepat dari laju ketik),
+  // tampilkan sisanya langsung agar tidak tertinggal jauh dari streaming.
+  if (state.queue.length - state.head > 240) {
+    const rest = state.queue.slice(state.head)
+    state.queue = []
+    state.head = 0
+    for (const unit of rest) if (unit.isConnected) unit.classList.add("is-visible")
+  }
+  state.queue.push(...unitNodes)
+  if (state.timer === null) {
+    state.timer = setTimeout(() => drainStreamTypewriter(state), STREAM_TYPE_TICK_MS)
+  }
+}
+
+function unwrapTypewriterNodes(units: readonly HTMLElement[]): void {
+  for (const unit of units) {
+    if (!unit.isConnected || !unit.classList.contains("type-glyph")) continue
+    unit.replaceWith(document.createTextNode(unit.textContent ?? ""))
+  }
+}
+
+function unwrapTypewriterUnits(root: ParentNode): void {
+  unwrapTypewriterNodes(Array.from(root.querySelectorAll<HTMLElement>(".type-glyph")))
+}
+
+/** Bungkus text node dengan unit ketik bertahap (visibility, tanpa fade).
+ *  Spasi dipertahankan sebagai text node langsung agar tidak pernah hilang. */
+function wrapTypewriterTextNodes(root: HTMLElement): {
+  units: number
+  unitNodes: HTMLElement[]
+} {
+  const textNodes: Text[] = []
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  let node = walker.nextNode()
+  let totalVisible = 0
+  while (node) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const data = (node as Text).data
+      if (data.length > 0) {
+        textNodes.push(node as Text)
+        for (const ch of data) if (!/\s/.test(ch)) totalVisible++
+      }
+    }
+    node = walker.nextNode()
+  }
+  if (totalVisible === 0) return { units: 0, unitNodes: [] }
+  const groupSize = Math.max(1, Math.ceil(totalVisible / STREAM_TYPE_MAX_UNITS))
+  const unitNodes: HTMLElement[] = []
+  for (const textNode of textNodes) {
+    const chars = Array.from(textNode.data)
+    if (chars.length === 0) continue
+    const frag = document.createDocumentFragment()
+    let buffer = ""
+    let bufferCount = 0
+    const flush = (): void => {
+      if (!buffer) return
+      const span = document.createElement("span")
+      span.className = "type-glyph"
+      span.textContent = buffer
+      frag.appendChild(span)
+      unitNodes.push(span)
+      buffer = ""
+      bufferCount = 0
+    }
+    for (const ch of chars) {
+      if (/\s/.test(ch)) {
+        flush()
+        frag.appendChild(document.createTextNode(ch))
+      } else {
+        buffer += ch
+        bufferCount++
+        if (bufferCount >= groupSize) flush()
+      }
+    }
+    flush()
+    textNode.replaceWith(frag)
+  }
+  return { units: unitNodes.length, unitNodes }
+}
+
+/** Teks delta baru masuk antrean ketik global; tanpa delay CSS per-span. */
+function appendStreamFlowDelta(container: Element, deltaHtml: string): void {
+  if (!deltaHtml) return
+  const hasBlockHtml = /<\/?(?:div|p|ul|ol|li|h[1-6]|pre|table|blockquote)\b/i.test(deltaHtml)
+  if (
+    prefersReducedMotion() ||
+    hasBlockHtml ||
+    !(container instanceof HTMLElement) ||
+    typeof container.append !== "function"
+  ) {
+    container.insertAdjacentHTML("beforeend", deltaHtml)
+    return
+  }
+  const span = document.createElement("span")
+  span.className = "stream-flow"
+  span.innerHTML = deltaHtml
+  const typed = wrapTypewriterTextNodes(span)
+  if (typed.units === 0) {
+    container.insertAdjacentHTML("beforeend", deltaHtml)
+    return
+  }
+  container.appendChild(span)
+  enqueueStreamTypewriter(container, typed.unitNodes)
+}
+
+function animateStreamTailBlock(el: Element | null): void {
+  if (!(el instanceof HTMLElement)) return
+  if (prefersReducedMotion()) return
+  const tokens = getMotionTokens()
+  // Blok teks baru (paragraf/heading/list) masuk antrean ketik yang sama;
+  // blok kompleks (kode/tabel) cukup reveal clip agar highlight tidak dibungkus.
+  if (/^(P|H[1-6]|LI)$/.test(el.tagName) && !el.querySelector("pre, code, table")) {
+    const typed = wrapTypewriterTextNodes(el)
+    if (typed.units > 0) {
+      enqueueStreamTypewriter(el, typed.unitNodes)
+      return
+    }
+  }
+  playLayoutAnimation(
+    el,
+    [{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0 0 0)" }],
+    { duration: tokens.fastMs, easing: tokens.easeOut },
+  )
+}
+
+function rememberStreamFenceDom(el: HTMLElement, fence: StreamMdFencePatch | undefined): void {
+  if (!fence) return
+  const block = el.querySelector<HTMLElement>("[data-md-stream-fence]")
+  if (block) streamFenceDom.set(block, { id: fence.id, doneLen: fence.doneLen })
+}
+
+/**
+ * Patch assistant streaming di tempat: tambah hanya node prefix baru + ganti
+ * isi [data-md-tail], tanpa parse ulang HTML jawaban yang sudah selesai. Untuk
+ * fence kode yang masih terbuka, baris selesai ditambah inkremental ke span
+ * done dan hanya baris aktif yang diganti.
+ */
+function patchStreamingMarkdownEl(el: HTMLElement, streaming: StreamMdPart): boolean {
+  if (!el.classList.contains("assistant-md")) return false
+  const oldTail = el.querySelector<HTMLElement>(":scope > [data-md-tail]")
+  const oldPrefix = streamMdDomPrefix.get(el)
+  if (!oldTail || oldPrefix === undefined || !streaming.prefixHtml.startsWith(oldPrefix)) return false
+  const deltaHtml = streaming.prefixHtml.slice(oldPrefix.length)
+  if (deltaHtml) {
+    const tpl = document.createElement("template")
+    tpl.innerHTML = deltaHtml
+    el.insertBefore(tpl.content, oldTail)
+  }
+  if (streaming.fence) {
+    streamTailShapes.delete(oldTail)
+    const fence = streaming.fence
+    const block = oldTail.querySelector<HTMLElement>("[data-md-stream-fence]")
+    if (block && block.dataset.mdStreamFence === fence.id) {
+      const doneEl = block.querySelector<HTMLElement>("[data-md-code-done]")
+      const liveEl = block.querySelector<HTMLElement>("[data-md-code-live]")
+      if (doneEl && liveEl) {
+        const state = streamFenceDom.get(block)
+        if (state && state.id === fence.id && state.doneLen <= fence.doneLen) {
+          const deltaDone = fence.doneHtml.slice(state.doneLen)
+          if (deltaDone) doneEl.insertAdjacentHTML("beforeend", deltaDone)
+        } else {
+          doneEl.innerHTML = fence.doneHtml
+        }
+        liveEl.innerHTML = fence.liveHtml
+        streamFenceDom.set(block, { id: fence.id, doneLen: fence.doneLen })
+      } else {
+        stopStreamTypewriter(el)
+        oldTail.innerHTML = streaming.tailHtml
+        rememberStreamFenceDom(oldTail, fence)
+      }
+    } else {
+      oldTail.innerHTML = streaming.tailHtml
+      rememberStreamFenceDom(oldTail, fence)
+    }
+  } else {
+    const nextShapes = streamTailShapesOf(streaming.tailHtml)
+    const prevShapes = streamTailShapes.get(oldTail) ?? streamTailShapesOf(oldTail.innerHTML)
+    let appended = false
+    if (nextShapes && prevShapes && nextShapes.length === prevShapes.length && nextShapes.length > 0) {
+      const lastIdx = nextShapes.length - 1
+      let prefixSame = true
+      for (let i = 0; i < lastIdx; i++) {
+        if (!sameStreamTailShape(prevShapes[i]!, nextShapes[i]!)) {
+          prefixSame = false
+          break
+        }
+      }
+      const prevLast = prevShapes[lastIdx]!
+      const nextLast = nextShapes[lastIdx]!
+      if (
+        prefixSame &&
+        prevLast.tag === nextLast.tag &&
+        prevLast.attrs === nextLast.attrs &&
+        nextLast.inner.startsWith(prevLast.inner)
+      ) {
+        const child = oldTail.children[lastIdx]
+        if (child && child.tagName === prevLast.tag) {
+          appendStreamFlowDelta(child, nextLast.inner.slice(prevLast.inner.length))
+          streamTailShapes.set(oldTail, nextShapes)
+          appended = true
+        }
+      }
+    }
+    if (
+      !appended &&
+      nextShapes &&
+      prevShapes &&
+      nextShapes.length > prevShapes.length &&
+      prevShapes.every((shape, i) => sameStreamTailShape(shape, nextShapes[i]!))
+    ) {
+      const tpl = document.createElement("template")
+      tpl.innerHTML = streaming.tailHtml
+      const nextChildren = Array.from(tpl.content.children)
+      if (nextChildren.length === nextShapes.length) {
+        for (let i = prevShapes.length; i < nextChildren.length; i++) {
+          oldTail.appendChild(nextChildren[i]!.cloneNode(true))
+        }
+        streamTailShapes.set(oldTail, nextShapes)
+        const newLast = oldTail.lastElementChild
+        if (newLast) animateStreamTailBlock(newLast)
+        appended = true
+      }
+    }
+    if (!appended) {
+      const hadChildren = oldTail.childElementCount > 0
+      const prevLast = oldTail.lastElementChild
+      stopStreamTypewriter(el)
+      oldTail.innerHTML = streaming.tailHtml
+      streamTailShapes.set(oldTail, nextShapes)
+      if (hadChildren) {
+        const nextLast = oldTail.lastElementChild
+        if (nextLast && nextLast !== prevLast) animateStreamTailBlock(nextLast)
+      }
+    }
+  }
+  streamMdDomPrefix.set(el, streaming.prefixHtml)
+  return true
+}
+
+function rememberStreamMdPrefix(article: HTMLElement, next: TurnInnerParts): void {
+  if (!next.streaming) return
+  const el = article.children[next.streaming.index]
+  if (el instanceof HTMLElement && el.classList.contains("assistant-md")) {
+    streamMdDomPrefix.set(el, next.streaming.prefixHtml)
+    rememberStreamFenceDom(el, next.streaming.fence)
+  }
+}
+
+/** Finalisasi turn: streaming .assistant-md dipakai ulang bila HTML final sudah sama. */
+function tryFinalizeStreamingAssistant(el: HTMLElement, finalHtml: string): boolean {
+  if (!el.classList.contains("assistant-md") || el.dataset.mdStream !== "1") return false
+  if (el.querySelector("[data-md-stream-fence]")) return false
+  const tail = el.querySelector<HTMLElement>(":scope > [data-md-tail]")
+  if (!tail) return false
+  for (const child of Array.from(el.childNodes)) {
+    if (child === tail) continue
+    if (child.nodeType === 3 && !(child.textContent ?? "").trim()) continue
+    return false
+  }
+  stopStreamTypewriter(el)
+  unwrapTypewriterUnits(tail)
+  for (const span of Array.from(tail.querySelectorAll(".stream-flow"))) {
+    const frag = document.createDocumentFragment()
+    while (span.firstChild) frag.appendChild(span.firstChild)
+    span.replaceWith(frag)
+  }
+  const tpl = document.createElement("template")
+  tpl.innerHTML = finalHtml
+  const finalEl = tpl.content.firstElementChild
+  if (!(finalEl instanceof HTMLElement) || !finalEl.classList.contains("assistant-md")) return false
+  if (finalEl.innerHTML !== tail.innerHTML) return false
+  while (tail.firstChild) el.insertBefore(tail.firstChild, tail)
+  tail.remove()
+  el.removeAttribute("data-md-stream")
+  streamMdDomPrefix.delete(el)
+  streamTailShapes.delete(el)
+  return true
+}
 
 /**
  * Patch isi article per blok: hanya blok yang HTML-nya berubah yang diparse ulang.
@@ -4550,20 +5397,187 @@ const turnArticleParts = new WeakMap<HTMLElement, string[]>()
  * (beserta seleksi teks di dalamnya) tidak ikut hancur. Fallback ke rebuild penuh
  * saat jumlah blok berubah, sehingga perilaku lama tetap menjadi jaring aman.
  */
-function patchTurnArticle(article: HTMLElement, parts: string[]): void {
-  const plan = planTurnPatch(turnArticleParts.get(article), parts, article.children.length)
-  if (plan.mode === "rebuild") {
+function footerPartHtml(parts: readonly string[] | undefined): string | undefined {
+  if (!parts) return undefined
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i]!
+    if (part.startsWith('<div class="turn-footer"')) return part
+  }
+  return undefined
+}
+
+/** Footer narasi berubah (mis. selesai turn: Copy · durasi · berkas): geser masuk. */
+function animateTurnFooterChange(
+  article: HTMLElement,
+  prevParts: readonly string[] | undefined,
+  nextParts: readonly string[],
+): void {
+  if (!prevParts) return
+  const prevFooter = footerPartHtml(prevParts)
+  const nextFooter = footerPartHtml(nextParts)
+  if (!nextFooter || prevFooter === nextFooter) return
+  const footerEl = article.querySelector<HTMLElement>(":scope > .turn-footer")
+  if (!footerEl) return
+  const tokens = getMotionTokens()
+  playLayoutAnimation(
+    footerEl,
+    [
+      { opacity: 0.45, transform: "translateX(-5px)" },
+      { opacity: 1, transform: "translateX(0)" },
+    ],
+    { duration: tokens.fastMs, easing: tokens.easeOut },
+  )
+}
+
+/** Posisi kiri tiap part rekap per klaster, diukur SEBELUM DOM diganti. */
+type RecapPartLayout = Map<string, Map<string, number>>
+
+function snapshotRecapLayout(root: ParentNode): RecapPartLayout {
+  const out: RecapPartLayout = new Map()
+  for (const chip of root.querySelectorAll<HTMLElement>(".act-chip-tools[data-toggle-cluster]")) {
+    const clusterKey = chip.dataset.toggleCluster
+    if (!clusterKey) continue
+    const cats = chip.querySelector<HTMLElement>(".tool-recap-categories")
+    if (!cats) continue
+    const parts = new Map<string, number>()
+    for (const part of cats.querySelectorAll<HTMLElement>(":scope > .tool-recap-part[data-recap-key]")) {
+      const key = part.dataset.recapKey
+      if (!key || typeof part.getBoundingClientRect !== "function") continue
+      parts.set(key, part.getBoundingClientRect().left)
+    }
+    out.set(clusterKey, parts)
+  }
+  return out
+}
+
+/**
+ * Motion rekap tool:
+ * - part lama bergeser ke kanan mengikuti ruang baru (FLIP translateX);
+ * - part jenis tool baru mengalir masuk lewat clip-path (tanpa fade).
+ * Part yang sama tidak dianimasikan ulang kecuali posisinya benar-benar berubah.
+ * Angka yang berubah sudah membawa markup `.num-morph` (roll vertikal) sendiri.
+ */
+function recapHtmlChanged(prev: readonly string[] | undefined, next: readonly string[]): boolean {
+  if (!prev) return false
+  const prevRecap = prev.filter((p) => p.includes("tool-recap-categories"))
+  const nextRecap = next.filter((p) => p.includes("tool-recap-categories"))
+  if (prevRecap.length !== nextRecap.length) return true
+  for (let i = 0; i < prevRecap.length; i++) {
+    if (prevRecap[i] !== nextRecap[i]) return true
+  }
+  return false
+}
+
+function animateRecapTransition(
+  root: ParentNode,
+  prev: RecapPartLayout | null,
+): void {
+  if (!prev || prefersReducedMotion()) return
+  const tokens = getMotionTokens()
+  // Batch semua pembacaan layout SEBELUM menulis animasi agar tidak
+  // memicu layout thrash per part saat update rekap.
+  type RecapJob =
+    | { kind: "new"; part: HTMLElement }
+    | { kind: "shift"; part: HTMLElement; dx: number }
+  const jobs: RecapJob[] = []
+  for (const chip of root.querySelectorAll<HTMLElement>(".act-chip-tools[data-toggle-cluster]")) {
+    const clusterKey = chip.dataset.toggleCluster
+    if (!clusterKey) continue
+    const cats = chip.querySelector<HTMLElement>(".tool-recap-categories")
+    if (!cats) continue
+    const prevParts = prev.get(clusterKey)
+    for (const part of cats.querySelectorAll<HTMLElement>(":scope > .tool-recap-part[data-recap-key]")) {
+      const key = part.dataset.recapKey
+      if (!key || typeof part.getBoundingClientRect !== "function") continue
+      const oldLeft = prevParts?.get(key)
+      if (oldLeft === undefined) {
+        jobs.push({ kind: "new", part })
+        continue
+      }
+      const dx = oldLeft - part.getBoundingClientRect().left
+      if (Math.abs(dx) >= 0.5) jobs.push({ kind: "shift", part, dx })
+    }
+  }
+  for (const job of jobs) {
+    if (job.kind === "new") {
+      playLayoutAnimation(
+        job.part,
+        [{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0 0 0)" }],
+        { duration: tokens.smoothMs, easing: tokens.easeOut },
+      )
+    } else {
+      playLayoutAnimation(
+        job.part,
+        [{ transform: `translateX(${job.dx}px)` }, { transform: "translateX(0)" }],
+        { duration: tokens.smoothMs, easing: tokens.easeMorph },
+      )
+    }
+  }
+}
+
+function patchTurnArticle(article: HTMLElement, next: TurnInnerParts): void {
+  const parts = next.parts
+  const prevParts = turnArticleParts.get(article)
+  // Jangan membaca rect rekap pada setiap delta teks: animasi rekap hanya
+  // dibutuhkan bila HTML blok rekap memang berubah.
+  const recapChanged = recapHtmlChanged(prevParts, parts)
+  const prevRecap = recapChanged ? snapshotRecapLayout(article) : null
+  const prevCount = prevParts?.length ?? 0
+  const plan = planTurnPatch(prevParts, parts, article.children.length)
+  // Blok baru di ekor (mis. footer selesai turn / klaster tool pertama):
+  // pertahankan blok lama, finalisasi streaming di tempat, lalu append sisanya.
+  const tailAppend =
+    plan.mode === "rebuild" &&
+    Boolean(prevParts) &&
+    prevCount > 0 &&
+    parts.length > prevCount &&
+    article.children.length === prevCount &&
+    prevParts!.slice(0, prevCount - 1).every((part, i) => part === parts[i])
+  if (tailAppend) {
+    const lastOld = article.children[prevCount - 1]
+    const nextLastHtml = parts[prevCount - 1]!
+    if (lastOld instanceof HTMLElement) {
+      const unchanged = prevParts![prevCount - 1] === nextLastHtml
+      if (!unchanged && !tryFinalizeStreamingAssistant(lastOld, nextLastHtml)) {
+        lastOld.outerHTML = nextLastHtml
+      }
+    }
+    const tailHtml = parts.slice(prevCount).join("")
+    if (tailHtml) {
+      const tpl = document.createElement("template")
+      tpl.innerHTML = tailHtml
+      article.appendChild(tpl.content)
+    }
+    rememberStreamMdPrefix(article, next)
+  } else if (plan.mode === "rebuild") {
     article.innerHTML = parts.join("")
+    rememberStreamMdPrefix(article, next)
   } else {
     for (const i of plan.indices) {
       const el = article.children[i]
       if (!el) {
         article.innerHTML = parts.join("")
+        rememberStreamMdPrefix(article, next)
         break
       }
+      const streamEl = el instanceof HTMLElement ? el : null
+      if (
+        next.streaming &&
+        next.streaming.index === i &&
+        streamEl &&
+        patchStreamingMarkdownEl(streamEl, next.streaming)
+      ) {
+        continue
+      }
+      if (streamEl && tryFinalizeStreamingAssistant(streamEl, parts[i]!)) {
+        continue
+      }
       el.outerHTML = parts[i]!
+      rememberStreamMdPrefix(article, next)
     }
   }
+  if (recapChanged) animateRecapTransition(article, prevRecap)
+  animateTurnFooterChange(article, prevParts, parts)
   turnArticleParts.set(article, parts)
 }
 
@@ -4606,7 +5620,8 @@ function buildWelcomeHtml(): string {
 function snapTranscriptToBottomNow(): void {
   lastProgrammaticScrollAt = Date.now()
   elTranscript.scrollTop = elTranscript.scrollHeight
-  updateScrollBottomBtn()
+  // Setelah snap kita pasti di dasar: lewati pembacaan layout kedua di update tombol.
+  updateScrollBottomBtn(0)
 }
 
 /**
@@ -4637,10 +5652,6 @@ function beginTranscriptBottomPin(): void {
     requestAnimationFrame(() => {
       if (seq !== pinBottomFrameSeq || !pinBottomUntilUserScroll) return
       snapTranscriptToBottomNow()
-      requestAnimationFrame(() => {
-        if (seq !== pinBottomFrameSeq || !pinBottomUntilUserScroll) return
-        snapTranscriptToBottomNow()
-      })
     })
   }
   setTimeout(() => {
@@ -4651,18 +5662,12 @@ function beginTranscriptBottomPin(): void {
 
 /** Pindah sesi: riwayat baru settles naik tipis (transform-only, tanpa fade/bounce). */
 function animateTranscriptSessionSwitch(): void {
-  if (prefersReducedMotion() || typeof elTranscript.animate !== "function") return
-  transcriptSwitchAnim?.cancel()
-  const anim = elTranscript.animate(
-    [{ transform: "translateY(4px)" }, { transform: "translateY(0)" }],
-    { duration: MOTION_DURATION_MORPH, easing: MOTION_EASE_MORPH },
+  const tokens = getMotionTokens()
+  playLayoutAnimation(
+    elTranscript,
+    [{ transform: "translateY(2px)" }, { transform: "translateY(0)" }],
+    { duration: tokens.fastMs, easing: tokens.easeOut },
   )
-  transcriptSwitchAnim = anim
-  const clear = (): void => {
-    if (transcriptSwitchAnim === anim) transcriptSwitchAnim = null
-  }
-  anim.addEventListener("finish", clear)
-  anim.addEventListener("cancel", clear)
 }
 
 function renderTranscript(scrollToBottom: boolean): void {
@@ -4672,6 +5677,7 @@ function renderTranscript(scrollToBottom: boolean): void {
     transcriptRenderedSid && nextRenderedSid && transcriptRenderedSid !== nextRenderedSid,
   )
   transcriptRenderedSid = nextRenderedSid
+  if (sessionChanged) lastMorphNumberValues.clear()
   const prevScroll = elTranscript.scrollTop
   if (state.turns.length === 0) {
     for (const m of elTranscript.querySelectorAll(".transcript-history-more")) m.remove()
@@ -4691,17 +5697,24 @@ function renderTranscript(scrollToBottom: boolean): void {
   const hasSel = Boolean(sel && !sel.isCollapsed)
 
   const startIdx = Math.max(0, state.turns.length - visibleTurnsLimit)
+  const canFetchEarlier =
+    startIdx === 0 &&
+    state.historyWindow?.hasMore === true &&
+    state.historyWindow.nextBeforeOrdinal !== null
   let moreBox = elTranscript.querySelector<HTMLElement>(".transcript-history-more")
-  if (startIdx > 0) {
+  if (startIdx > 0 || canFetchEarlier) {
     if (!moreBox) {
       moreBox = document.createElement("div")
       moreBox.className = "transcript-history-more"
     }
     const stepCount = Math.min(TRANSCRIPT_LOAD_STEP, startIdx)
-    const label = tr(
-      `Tampilkan ${stepCount} dari ${startIdx} pesan sebelumnya`,
-      `Show ${stepCount} of ${startIdx} earlier turns`,
-    )
+    const label =
+      startIdx > 0
+        ? tr(
+            `Tampilkan ${stepCount} dari ${startIdx} pesan sebelumnya`,
+            `Show ${stepCount} of ${startIdx} earlier turns`,
+          )
+        : tr("Tampilkan pesan sebelumnya", "Show earlier turns")
     const btnHtml = `<button type="button" class="transcript-load-more-btn" data-load-earlier-turns>${biIcon("chevron-up")}<span>${label}</span></button>`
     if (moreBox.innerHTML !== btnHtml) moreBox.innerHTML = btnHtml
     if (elTranscript.firstElementChild !== moreBox) {
@@ -4726,6 +5739,29 @@ function renderTranscript(scrollToBottom: boolean): void {
   // (`<tid>#n`) supaya KEDUA turn tetap terlihat; handler klik yang membaca
   // Number(dataset.turnId) dengan aman no-op (NaN) untuk kunci gabungan.
   const tidOccurrences = new Map<string, number>()
+  // Kelompokkan entri expanded per turn SEKALI agar per-turn signature tidak
+  // memindai seluruh Map tiap frame.
+  const turnKeyOf = (k: string): string => {
+    const i = k.indexOf(":")
+    return i > 0 ? k.slice(0, i) : ""
+  }
+  const panelsByTurn = new Map<string, string[]>()
+  for (const [k, v] of expandedClusterPanels) {
+    const base = turnKeyOf(k)
+    ;(panelsByTurn.get(base) ?? panelsByTurn.set(base, []).get(base)!).push(`${k}=${v}`)
+  }
+  const detailsByTurn = new Map<string, string[]>()
+  for (const [k, v] of expandedActivityDetails) {
+    const base = turnKeyOf(k)
+    ;(detailsByTurn.get(base) ?? detailsByTurn.set(base, []).get(base)!).push(
+      `${k}=${[...v].sort().join("+")}`,
+    )
+  }
+  const filtersByTurn = new Map<string, string[]>()
+  for (const [k, v] of expandedClusterFilters) {
+    const base = turnKeyOf(k)
+    ;(filtersByTurn.get(base) ?? filtersByTurn.set(base, []).get(base)!).push(`${k}=${v}`)
+  }
   for (let i = startIdx; i < state.turns.length; i++) {
     const turn = state.turns[i]!
     const baseKey = String(turn.turnId)
@@ -4747,18 +5783,9 @@ function renderTranscript(scrollToBottom: boolean): void {
       elTranscript.insertBefore(article, refNode)
     }
 
-    const openPanelsSig = [...expandedClusterPanels.entries()]
-      .filter(([k]) => k.startsWith(`${tidKey}:`))
-      .map(([k, v]) => `${k}=${v}`)
-      .join(",")
-    const openDetailsSig = [...expandedActivityDetails.entries()]
-      .filter(([k]) => k.startsWith(`${tidKey}:`))
-      .map(([k, v]) => `${k}=${[...v].sort().join("+")}`)
-      .join(",")
-    const openFiltersSig = [...expandedClusterFilters.entries()]
-      .filter(([k]) => k.startsWith(`${tidKey}:`))
-      .map(([k, v]) => `${k}=${v}`)
-      .join(",")
+    const openPanelsSig = (panelsByTurn.get(tidKey) ?? []).join(",")
+    const openDetailsSig = (detailsByTurn.get(tidKey) ?? []).join(",")
+    const openFiltersSig = (filtersByTurn.get(tidKey) ?? []).join(",")
     const continueSig =
       i === state.turns.length - 1 &&
       (turn.status === "failed" || turn.status === "cancelled") &&
@@ -4780,14 +5807,15 @@ function renderTranscript(scrollToBottom: boolean): void {
         }
         panelGestureActive = false
       }
-      // Pertahankan posisi scroll internal panel expand yang sedang dibuka agar tidak jitter saat update live.
-      const panelScrolls = new Map<string, { top: number; atBottom: boolean }>()
+      // Pertahankan posisi scroll & tinggi panel expand yang sedang dibuka agar tidak jitter saat update live.
+      const panelScrolls = new Map<string, { top: number; atBottom: boolean; height: number }>()
       for (const box of article.querySelectorAll<HTMLElement>("[data-expand-scroll]")) {
         const sid = box.dataset.expandScroll
         if (sid) {
           panelScrolls.set(sid, {
             top: box.scrollTop,
             atBottom: box.scrollHeight - box.scrollTop - box.clientHeight < 12,
+            height: box.getBoundingClientRect().height,
           })
         }
       }
@@ -4805,6 +5833,7 @@ function renderTranscript(scrollToBottom: boolean): void {
         turn.segments[turn.segments.length - 1]?.kind === "thinking"
       // Batch read → satu write: membaca scrollHeight di tengah loop tulis memaksa
       // layout ulang tiap panel (thrash). Ukur semua target dulu, lalu tulis sekali.
+      // Selama streaming aktif, jangan restart height-morph agar panel tidak memompa.
       const scrollTargets: Array<{ box: HTMLElement; top: number }> = []
       for (const box of article.querySelectorAll<HTMLElement>("[data-expand-scroll]")) {
         const sid = box.dataset.expandScroll
@@ -4848,6 +5877,51 @@ const COMPOSER_LINE_HEIGHT = 20
 const COMPOSER_MAX_LINES = 5
 const COMPOSER_MAX_HEIGHT = COMPOSER_MAX_LINES * COMPOSER_LINE_HEIGHT + 4
 
+/** Ubah tinggi textarea secara halus tanpa loncatan atau kilatan scrollbar. */
+function setTextareaHeightSmooth(
+  el: HTMLTextAreaElement,
+  minHeight: number,
+  maxHeight: number,
+  isEmpty: boolean,
+): void {
+  const fromH = el.isConnected ? el.getBoundingClientRect().height : 0
+  // Batalkan animasi tinggi sebelumnya agar pembacaan scrollHeight mengukur
+  // tinggi konten asli, bukan frame animasi yang sedang berjalan.
+  const prevAnim = activeLayoutAnimations.get(el)
+  if (prevAnim) {
+    activeLayoutAnimations.delete(el)
+    try {
+      prevAnim.cancel()
+    } catch {}
+    el.classList.remove("is-resizing")
+  }
+  const nextH = isEmpty
+    ? minHeight
+    : (() => {
+        el.style.height = "auto"
+        return Math.min(maxHeight, Math.max(minHeight, el.scrollHeight))
+      })()
+  el.style.height = `${nextH}px`
+  if (fromH <= 0 || Math.abs(nextH - fromH) < 1) return
+  const hideScrollbar = Math.max(fromH, nextH) < maxHeight
+  if (hideScrollbar) el.classList.add("is-resizing")
+  const tokens = getMotionTokens()
+  const anim = playLayoutAnimation(
+    el,
+    [{ height: `${fromH}px` }, { height: `${nextH}px` }],
+    { duration: tokens.fastMs, easing: tokens.easeOut },
+  )
+  if (!anim) {
+    el.classList.remove("is-resizing")
+    return
+  }
+  const clearResize = (): void => {
+    if (activeLayoutAnimations.get(el) === undefined) el.classList.remove("is-resizing")
+  }
+  anim.addEventListener("finish", clearResize)
+  anim.addEventListener("cancel", clearResize)
+}
+
 function autoResizeComposer(): void {
   const val = elComposer.value
   const w = elComposer.clientWidth
@@ -4857,18 +5931,9 @@ function autoResizeComposer(): void {
   }
   lastComposerVal = val
   lastComposerWidth = w
-  if (!val) {
-    elComposer.style.height = `${COMPOSER_MIN_HEIGHT}px`
-    renderSendStopBtn()
-    return
-  }
-  elComposer.style.height = "auto"
   // Komposer tumbuh hingga 5 baris lalu menggulir; footer ikut di dalam kotak
   // sehingga tinggi total tetap ringkas. Maksimum harus sama dengan max-height CSS.
-  elComposer.style.height = `${Math.min(
-    COMPOSER_MAX_HEIGHT,
-    Math.max(COMPOSER_MIN_HEIGHT, elComposer.scrollHeight),
-  )}px`
+  setTextareaHeightSmooth(elComposer, COMPOSER_MIN_HEIGHT, COMPOSER_MAX_HEIGHT, !val)
   renderSendStopBtn()
 }
 
@@ -4899,7 +5964,7 @@ function updateDropdown(): void {
   if (ddItems.length === 0) {
     elComposer.setAttribute("aria-expanded", "false")
     elComposer.removeAttribute("aria-activedescendant")
-    setSmoothVisible(elDropdown, false, 100, () => {
+    setSmoothVisible(elDropdown, false, getMotionTokens().instantMs, () => {
       elDropdown.innerHTML = ""
       updateScrollBottomBtn()
     })
@@ -4908,7 +5973,7 @@ function updateDropdown(): void {
     return
   }
   if (ddIndex >= ddItems.length) ddIndex = 0
-  setSmoothVisible(elDropdown, true, 100)
+  setSmoothVisible(elDropdown, true, getMotionTokens().instantMs)
   updateScrollBottomBtn()
   elDropdown.setAttribute("aria-label", tr("Saran file", "File suggestions"))
   elComposer.setAttribute("aria-expanded", "true")
@@ -5070,10 +6135,8 @@ function schedulePendingStopFlush(sid: string): void {
       return
     }
     pendingStopRetryTimer = setTimeout(tick, PENDING_STOP_FLUSH_MS)
-    pendingStopRetryTimer.unref?.()
   }
   pendingStopRetryTimer = setTimeout(tick, PENDING_STOP_FLUSH_MS)
-  pendingStopRetryTimer.unref?.()
 }
 
 /** Daemon putus di tengah turn: event terminal tak akan datang, pulihkan prompt dari jalur status. */
@@ -5377,15 +6440,28 @@ async function submitComposer(): Promise<void> {
     const steerAttempt = { prompt: raw }
     recovery?.steers.push(steerAttempt)
     renderSendStopBtn()
+    const steerAttachments = [...attachedFiles]
     try {
-      const res = await rpc.request.steerTurn({ sid: steerSid, text: raw })
+      const res = await rpc.request.steerTurn({
+        sid: steerSid,
+        text: raw,
+        ...(steerAttachments.length > 0
+          ? { attachmentSelectionIds: steerAttachments.map((file) => file.selectionId) }
+          : {}),
+      })
       if (state.live?.sid !== steerSid) return
       if (res.steered) {
+        if (steerAttachments.length > 0) {
+          // Host sudah mengirim path lampiran di belakang layar dan mengonsumsi tiketnya.
+          attachedFiles = []
+          renderAttachments()
+          renderSendStopBtn()
+        }
         showToast(
-          attachedFiles.length > 0
+          steerAttachments.length > 0
             ? tr(
-                "Steer disisipkan (lampiran disimpan untuk turn berikutnya)",
-                "Steer queued (attachments kept for the next turn)",
+                "Steer dan lampiran dikirim ke step berikutnya",
+                "Steer and attachments queued for the next step",
               )
             : tr("Steer disisipkan ke step berikutnya", "Steer queued for the next step"),
         )
@@ -5579,28 +6655,9 @@ async function togglePermissionMode(): Promise<void> {
   }
 }
 
-type SettingsTab = "workspace" | "models" | "providers" | "sessions" | "status" | "help"
 
-type SettingsTabGroup = "workspace" | "help"
-
-type SettingsTabItem = {
-  id: SettingsTab
-  label: string
-  key: string
-  icon: string
-  group: SettingsTabGroup
-}
-
-// Urutan array = urutan sidebar = nomor Alt+1..4. Tab dikelompokkan supaya
-// konfigurasi workspace dan bantuan tidak bercampur.
 function getSettingsTabs(): SettingsTabItem[] {
-  const isEn = state.lang === "en"
-  return [
-    { id: "workspace", label: isEn ? "General" : "Umum", key: "1", icon: "sliders", group: "workspace" },
-    { id: "models", label: isEn ? "Models" : "Model", key: "2", icon: "robot", group: "workspace" },
-    { id: "providers", label: isEn ? "Providers" : "Provider", key: "3", icon: "plug", group: "workspace" },
-    { id: "help", label: isEn ? "Shortcuts" : "Pintasan", key: "4", icon: "keyboard", group: "help" },
-  ]
+  return buildSettingsTabs(state.lang === "en")
 }
 
 function restoreFocusAfterModal(): void {
@@ -5725,13 +6782,14 @@ function renderRuntimeDialogs(): void {
       ttlMs !== null
         ? `<div class="approval-ttl" aria-hidden="true" style="--ttl-ms:${ttlMs}ms"><span></span></div>`
         : ""
-    setSmoothVisible(elRuntimeBackdrop, true, 160)
+    setSmoothVisible(elRuntimeBackdrop, true, getMotionTokens().exitMs)
     elRuntimeBackdrop.innerHTML =
       `<div class="modal approval-mini" role="alertdialog" aria-modal="true" aria-labelledby="apr-question">` +
       `<button type="button" class="approval-close" id="apr-close" aria-label="${isEn ? "Close (deny)" : "Tutup (tolak)"}"${busy ? " disabled" : ""}>${biIcon("x-lg")}</button>` +
       `<div class="approval-body">` +
       `<div class="approval-question" id="apr-question">${escapeHtml(desc.title)}</div>` +
       `${desc.subject ? `<div class="approval-context" title="${escapeHtml(desc.subject)}">${escapeHtml(desc.subject)}</div>` : ""}` +
+      `${desc.detail ? `<div class="approval-detail" data-approval-detail>${formatApprovalSummaryHtml(desc.detail)}</div>` : ""}` +
       `<div class="dialog-actions approval-actions">` +
       `${pendingApproval.canAlways ? `<button type="button" class="btn" id="apr-always" title="${isEn ? "Always allow (Shift+A)" : "Izinkan selalu (Shift+A)"}"${busy ? " disabled" : ""}>${isEn ? "Always allow" : "Izinkan selalu"}</button>` : ""}` +
       `<button type="button" class="btn primary" id="apr-allow" title="${isEn ? "Allow (A)" : "Izinkan (A)"}"${busy ? " disabled" : ""}>${isEn ? "Allow" : "Izinkan"}</button>` +
@@ -5768,7 +6826,7 @@ function renderRuntimeDialogs(): void {
       ttlMs !== null
         ? `<div class="approval-ttl" aria-hidden="true" style="--ttl-ms:${ttlMs}ms"><span></span></div>`
         : ""
-    setSmoothVisible(elRuntimeBackdrop, true, 160)
+    setSmoothVisible(elRuntimeBackdrop, true, getMotionTokens().exitMs)
     const opts = pendingAsk.options ?? []
     const optsHtml = opts.length
       ? `<div class="dialog-options">${opts
@@ -5799,9 +6857,15 @@ function renderRuntimeDialogs(): void {
       `</div>`
     const askInput = $<HTMLTextAreaElement>("ask-input")
     askInput.value = previousAskValue
+    let lastAskVal = ""
+    let lastAskWidth = -1
     const growAskInput = (): void => {
-      askInput.style.height = "auto"
-      askInput.style.height = `${Math.min(askInput.scrollHeight || 0, 96)}px`
+      const val = askInput.value
+      const w = askInput.clientWidth
+      if (val === lastAskVal && w === lastAskWidth) return
+      lastAskVal = val
+      lastAskWidth = w
+      setTextareaHeightSmooth(askInput, 36, 96, !val)
     }
     growAskInput()
     askInput.oninput = growAskInput
@@ -5844,7 +6908,7 @@ function renderRuntimeDialogs(): void {
   }
 
   const wasRuntimeOpen = !elRuntimeBackdrop.classList.contains("hidden")
-  setSmoothVisible(elRuntimeBackdrop, false, 160, () => {
+  setSmoothVisible(elRuntimeBackdrop, false, getMotionTokens().exitMs, () => {
     elRuntimeBackdrop.innerHTML = ""
     // Dialog hilang karena event/reconcile (bukan RPC): pulihkan fokus setelah
     // animasi tutup agar fokus tidak jatuh ke body.
@@ -6022,10 +7086,15 @@ async function pushAttention(): Promise<void> {
 }
 
 function isEditingProviderForm(): boolean {
-  if (providerFormOpen || Boolean(editingProviderId)) return true
+  if (settingsRuntime.provider.open || Boolean(settingsRuntime.provider.editingId)) return true
   const ae = document.activeElement as HTMLElement | null
   if (!ae) return false
-  return ae.id === "p-url" || ae.id === "p-key" || ae.id === "model-filter"
+  return (
+    ae.id === "p-url" ||
+    ae.id === "p-key" ||
+    ae.id === "model-filter" ||
+    ae.id === "provider-filter"
+  )
 }
 
 /** Muat data yang dipakai pane Settings (satu jalur untuk semua tab). */
@@ -6049,39 +7118,83 @@ async function loadSettingsData(): Promise<void> {
 /** Tutup Pengaturan: kalau form provider punya perubahan belum disimpan, minta
  *  konfirmasi inline dulu — jangan buang draft diam-diam. Saat menyimpan,
  *  penutupan ditolak dengan pesan singkat (bukan diam). */
-function closeSettingsModal(): void {
+function handleSettingsSearchExternalEvent(
+  phase: "pointerdown" | "click",
+  event: Event,
+): void {
+  if (activeModal?.kind !== "settings") return
+  const target = event.target as HTMLElement | null
+  if (!target) return
+  const shouldClose = shouldCloseSettingsSearch(phase, {
+    inSearchSlot: Boolean(target.closest(".model-search-slot")),
+    inModelEntry: Boolean(target.closest(".model-entry")),
+    inProviderRow: Boolean(target.closest(".provider-row")),
+    inInteractiveControl: Boolean(target.closest("button, input, select, option")),
+  })
+  if (shouldClose) closeSettingsSearchOnExternalClick?.()
+  // Klik di luar baris konfirmasi hapus provider membatalkan mode konfirmasi
+  // (konsisten dengan inlineConfirm yang otomatis batal saat klik luar).
   if (
-    activeModal?.kind === "settings" &&
-    activeModal.tab === "providers" &&
-    (providerFormOpen || editingProviderId)
+    phase === "pointerdown" &&
+    settingsRuntime.provider.pendingDeleteId &&
+    !settingsRuntime.provider.deleting &&
+    !target.closest(".provider-row-confirming")
   ) {
-    if (providerSaving) {
-      showToast(tr("Menyimpan provider… tunggu sebentar.", "Saving provider… please wait."), 1_800, "warn")
+    cancelProviderDeleteOnExternalClick?.()
+  }
+}
+
+document.addEventListener("pointerdown", (event) => handleSettingsSearchExternalEvent("pointerdown", event), true)
+document.addEventListener("click", (event) => handleSettingsSearchExternalEvent("click", event), true)
+
+function closeSettingsModal(): void {
+  if (activeModal?.kind === "settings" && activeModal.tab === "providers") {
+    if (settingsRuntime.provider.deleting) {
+      showToast(tr("Menghapus provider… tunggu sebentar.", "Removing provider… please wait."), 1_800, "warn")
       return
     }
-    if (isProviderDraftDirty(providerDraftBaseline, providerDraft)) {
-      const cancelBtn = document.getElementById("p-cancel-edit")
-      if (cancelBtn instanceof HTMLElement && cancelBtn.isConnected) {
-        void inlineConfirm(cancelBtn, {
-          question: tr("Buang perubahan?", "Discard changes?"),
-          confirmLabel: tr("Buang", "Discard"),
-          danger: true,
-        }).then((confirmed) => {
-          if (!confirmed) return
-          resetProviderFormState()
-          // Tombol X/backdrop/Esc berlabel "Tutup pengaturan": setelah membuang
-          // form, lanjutkan menutup modal (bukan hanya kembali ke daftar).
-          activeModal = null
-          renderModal()
-          elComposer.focus()
-        })
+    if (settingsRuntime.provider.open || settingsRuntime.provider.editingId) {
+      if (settingsRuntime.provider.saving) {
+        showToast(tr("Menyimpan provider… tunggu sebentar.", "Saving provider… please wait."), 1_800, "warn")
         return
       }
+      if (settingsRuntime.provider.testing) {
+        showToast(tr("Menguji koneksi… tunggu sebentar.", "Testing connection… please wait."), 1_800, "warn")
+        return
+      }
+      if (isProviderDraftDirty(settingsRuntime.provider.baseline, settingsRuntime.provider.draft)) {
+        const cancelBtn = document.getElementById("p-cancel-edit")
+        if (cancelBtn instanceof HTMLElement && cancelBtn.isConnected) {
+          void inlineConfirm(cancelBtn, {
+            question: tr("Buang perubahan?", "Discard changes?"),
+            confirmLabel: tr("Buang", "Discard"),
+            danger: true,
+          }).then((confirmed) => {
+            if (!confirmed) return
+            resetProviderFormState()
+            // Tombol X/backdrop/Esc berlabel "Tutup pengaturan": setelah membuang
+            // form, lanjutkan menutup modal (bukan hanya kembali ke daftar).
+            activeModal = null
+            closeSettingsSearchOnExternalClick = null
+            cancelProviderDeleteOnExternalClick = null
+            renderModal()
+            elComposer.focus()
+          })
+          return
+        }
+      }
+      resetProviderFormState()
     }
-    resetProviderFormState()
   }
   activeModal = null
-  resetProviderFormState()
+  closeSettingsSearchOnExternalClick = null
+  cancelProviderDeleteOnExternalClick = null
+  if (providerMorphTimerId !== null) {
+    window.clearTimeout(providerMorphTimerId)
+    providerMorphTimerId = null
+  }
+  providerTestEpoch++
+  resetSettingsRuntime()
   renderModal()
   elComposer.focus()
 }
@@ -6094,7 +7207,15 @@ async function openSettings(
   const previousSettingsTab = activeModal?.kind === "settings" ? activeModal.tab : null
   const wasSameSettings = activeModal?.kind === "settings" && elModalBackdrop.querySelector(".settings-modal") !== null
   if (previousSettingsTab === "providers" && tab !== "providers") {
-    if (providerSaving) {
+    if (settingsRuntime.provider.deleting) {
+      showToast(
+        tr("Menghapus provider… tunggu sebentar.", "Removing provider… please wait."),
+        1_800,
+        "warn",
+      )
+      return
+    }
+    if (settingsRuntime.provider.saving) {
       showToast(
         tr("Menyimpan provider… tunggu sebentar.", "Saving provider… please wait."),
         1_800,
@@ -6102,7 +7223,15 @@ async function openSettings(
       )
       return
     }
-    if (isProviderDraftDirty(providerDraftBaseline, providerDraft)) {
+    if (settingsRuntime.provider.testing) {
+      showToast(
+        tr("Menguji koneksi… tunggu sebentar.", "Testing connection… please wait."),
+        1_800,
+        "warn",
+      )
+      return
+    }
+    if (isProviderDraftDirty(settingsRuntime.provider.baseline, settingsRuntime.provider.draft)) {
       const providerBackBtn = document.getElementById("p-cancel-edit")
       const trigger =
         (providerBackBtn instanceof HTMLElement && providerBackBtn.isConnected ? providerBackBtn : null) ??
@@ -6129,12 +7258,14 @@ async function openSettings(
     resetProviderFormState()
   }
   if (tab !== "models" || previousSettingsTab !== "models") {
-    modelSearchOpen = false
-    modelFilterQuery = ""
+    settingsRuntime.models.searchOpen = false
+    settingsRuntime.models.query = ""
   }
   if (tab !== "providers" || previousSettingsTab !== "providers") {
-    pendingDeleteProviderId = null
-    providerDeleting = false
+    settingsRuntime.provider.pendingDeleteId = null
+    settingsRuntime.provider.deleting = false
+    settingsRuntime.provider.searchOpen = false
+    settingsRuntime.provider.search = ""
   }
   // Cache kosong (buka pertama setelah boot): muat dulu, baru paint sekali.
   // Tanpa ini pane tampil dengan placeholder lalu diganti data = kedip.
@@ -6149,6 +7280,7 @@ async function openSettings(
     prefetched = true
   }
   activeModal = { kind: "settings", tab }
+  rememberSettingsTab(tab)
   if (wasSameSettings) {
     updateSettingsSidebarSelection(tab)
     renderSettingsPane(tab)
@@ -6163,10 +7295,8 @@ async function openSettings(
     if (activeModal?.kind === "settings" && activeModal.tab === tab) {
       // Jangan timpa input pengguna bila sedang mengetik di form provider atau filter.
       if (!isEditingProviderForm()) {
-        // Hanya repaint bila strukturnya benar-benar berubah; angka hidup
-        // (token/biaya/health) dipatch di tempat supaya tidak ada paint kedua.
+        // Hanya repaint bila strukturnya benar-benar berubah.
         renderSettingsPane(tab, true, true)
-        syncStatusPaneLive()
       }
     }
   } catch {}
@@ -6183,201 +7313,12 @@ function updateSettingsSidebarSelection(tab: SettingsTab): void {
 
 /** Header halaman settings yang menetap: judul (+ aksi kanan). Tanpa keterangan di bawah judul. */
 function settingsPageHead(titleHtml: string, actionsHtml: string): string {
-  return (
-    `<div class="settings-page-head">` +
-    `<div class="settings-page-head-text"><h2 class="pane-section-title">${titleHtml}</h2></div>` +
-    (actionsHtml ? `<div class="settings-inline-actions">${actionsHtml}</div>` : "") +
-    `</div>`
-  )
+  return buildSettingsPageHead(titleHtml, actionsHtml)
 }
 
 /** Bungkus isi tab: header tetap di atas + body yang scroll sendiri. */
 function settingsPageShell(headHtml: string, bodyHtml: string): string {
-  return headHtml + `<div class="settings-page-body">${bodyHtml}</div>`
-}
-
-/** Judul kartu log: sebutkan totalnya bila hanya ekor yang ditampilkan. */
-function logTitleText(total: number, shown: number, isEn: boolean): string {
-  if (total > shown) return isEn ? `Logs (${shown} of ${total})` : `Log (${shown} dari ${total})`
-  return isEn ? `Logs (${total})` : `Log (${total})`
-}
-
-/**
- * Baris log Status: jam di kolom tetap, pesan boleh membungkus.
- *
- * Dipisah dari render halaman supaya sinkronisasi live bisa menulis ulang
- * badan log saja, tanpa membangun ulang DOM pane (fokus & scroll aman).
- */
-function renderLogLines(lines: readonly string[], isEn: boolean): string {
-  if (lines.length === 0) {
-    return `<div class="log-line"><span class="log-msg">${isEn ? "(no logs yet)" : "(belum ada log)"}</span></div>`
-  }
-  return lines
-    .map((line) => {
-      const { time, text } = parseLogLine(line)
-      return (
-        `<div class="log-line"><span class="log-time">${escapeHtml(time || "—")}</span>` +
-        `<span class="log-msg">${escapeHtml(text)}</span></div>`
-      )
-    })
-    .join("")
-}
-/**
- * Segarkan angka tab Status **di tempat** — tanpa membangun ulang DOM.
- *
- * Re-render penuh pada setiap delta akan menghapus fokus tombol dan
- * mengembalikan posisi scroll panel log, padahal halaman ini justru harus
- * mengikuti turn yang sedang berjalan. Karena itu hanya nilai yang ditulis
- * ulang, dan hanya bila signature-nya berubah.
- */
-function syncStatusPaneLive(): void {
-  if (activeModal?.kind !== "settings" || activeModal.tab !== "status") return
-  const pane = elModalBackdrop.querySelector<HTMLElement>("#settings-pane")
-  if (!pane) return
-  const isEn = state.lang === "en"
-  const view = resolveStatusUsage({
-    live: state.live,
-    kernelKnown: Boolean(state.live) && !state.kernelPartial,
-    lang: state.lang,
-  })
-  const logShown = state.logs.slice(-60)
-  const tasks = cachedMeta?.tasks ?? []
-  const mcpCount = cachedMeta?.mcpServers?.length ?? 0
-  const lspCount = cachedMeta?.lspServers?.length ?? 0
-  const mcpView = resolveMcpServersView({
-    configured: cachedMeta?.mcpServers ?? [],
-    statuses: cachedMeta?.mcpStatus ?? [],
-    lang: state.lang,
-  })
-  const taskTitle = statusTaskTitle(tasks.length, Math.min(tasks.length, STATUS_TASK_LIMIT), state.lang)
-  const health = resolveStatusHealth({
-    daemon: state.daemon,
-    live: state.live,
-    readOnlyWatch: state.readOnlyWatch,
-    kernelPartial: state.kernelPartial || !state.live,
-    pendingApprovals: state.pendingApprovals.length,
-    pendingAsks: state.pendingAsks.length,
-    lastError: state.failureBanner
-      ? {
-          message: state.failureBanner.message,
-          ...(state.failureBanner.hint ? { hint: state.failureBanner.hint } : {}),
-        }
-      : null,
-    lang: state.lang,
-  })
-  const workModeShown =
-    (state.live?.workMode ?? "DISCUSS") === "BUILD" ? tr("Bangun", "Build") : tr("Diskusi", "Discuss")
-  const permissionShown = permissionModeLabel(state.live?.permissionMode ?? "ask")
-  const sig = [
-    state.live?.sid ?? "",
-    view.contextLine,
-    String(view.contextPct),
-    view.contextLevel,
-    view.input.text,
-    view.output.text,
-    view.total.text,
-    view.cacheVisible ? `${view.cacheRead.text}/${view.cacheWrite.text}` : "hidden",
-    view.cost.text,
-    view.unknown ? "1" : "0",
-    `${logShown.length}/${state.logs.length}/${logShown[logShown.length - 1] ?? ""}`,
-    health.rows.map((r) => `${r.key}:${r.value}:${r.level}`).join(","),
-    workModeShown,
-    permissionShown,
-    String(state.live?.toolsCount ?? 0),
-    `${mcpCount}/${lspCount}`,
-    mcpView.map((m) => `${m.id}:${m.value}:${m.level}`).join(","),
-    taskTitle,
-  ].join("|")
-  if (sig === lastStatusPaneSig) return
-  lastStatusPaneSig = sig
-
-  const setText = (key: string, text: string): void => {
-    const el = pane.querySelector<HTMLElement>(`[data-status-value="${key}"]`)
-    if (el && el.textContent !== text) el.textContent = text
-  }
-  setText("sid", state.live?.sid ?? "—")
-  setText("ctx-text", view.contextLine)
-  setText("input", view.input.text)
-  setText("output", view.output.text)
-  setText("total", view.total.text)
-  setText("cache", `${view.cacheRead.text} / ${view.cacheWrite.text}`)
-  setText("cost", view.cost.text)
-  setText("log-title", logTitleText(state.logs.length, logShown.length, isEn))
-  // Badan log: hanya baris baru yang disisipkan. Menulis ulang 60 baris tiap kali
-  // satu peringatan masuk membuat panel ini berkedip dan scroll melompat.
-  const logBody = pane.querySelector<HTMLElement>("[data-status-logs]")
-  if (logBody) {
-    const atBottom = logBody.scrollHeight - logBody.scrollTop - logBody.clientHeight < 24
-    const renderedCount = Number(logBody.dataset.logCount ?? "-1")
-    const firstLine = logShown[0] ?? ""
-    const lastLine = logShown[logShown.length - 1] ?? ""
-    // Jendela 60 baris bergeser (baris pertama berubah) atau jumlah menyusut
-    // (log dibersihkan) -> satu-satunya kondisi yang butuh rebuild penuh.
-    const windowSlid = renderedCount >= 0 && renderedCount > 0 && logBody.dataset.logFirst !== firstLine
-    if (renderedCount > 0 && !windowSlid && logShown.length > renderedCount) {
-      logBody.insertAdjacentHTML("beforeend", renderLogLines(logShown.slice(renderedCount), isEn))
-      logBody.dataset.logCount = String(logShown.length)
-      logBody.dataset.logLast = lastLine
-    } else if (renderedCount > 0 && !windowSlid && logShown.length === renderedCount) {
-      // Jumlah sama tapi baris terakhir berubah: penghitung pengulangan (xN) naik.
-      if (logBody.dataset.logLast !== lastLine) {
-        const parsed = parseLogLine(lastLine)
-        const lastEl = logBody.lastElementChild
-        if (lastEl) {
-          lastEl.innerHTML =
-            `<span class="log-time">${escapeHtml(parsed.time || "\u2014")}</span>` +
-            `<span class="log-msg">${escapeHtml(parsed.text)}</span>`
-        }
-        logBody.dataset.logLast = lastLine
-      }
-    } else {
-      logBody.innerHTML = renderLogLines(logShown, isEn)
-      logBody.dataset.logCount = String(logShown.length)
-      logBody.dataset.logLast = lastLine
-    }
-    logBody.dataset.logFirst = firstLine
-    if (atBottom) logBody.scrollTop = logBody.scrollHeight
-  }
-  setText("workmode", workModeShown)
-  setText("permission", permissionShown)
-  setText("tools", String(state.live?.toolsCount ?? 0))
-  setText("servers", String(mcpCount + lspCount))
-  const mcpEls = pane.querySelectorAll<HTMLElement>("[data-status-mcp-id]")
-  for (const el of mcpEls) {
-    const row = mcpView.find((m) => m.id === el.dataset.statusMcpId)
-    if (!row) continue
-    if (el.textContent !== row.value) el.textContent = row.value
-    el.dataset.level = row.level
-    el.title = row.value
-  }
-  setText("task-title", taskTitle)
-  for (const row of health.rows) {
-    setText(`health-${row.key}`, row.value)
-    const el = pane.querySelector<HTMLElement>(`[data-status-value="health-${row.key}"]`)
-    if (el) {
-      el.dataset.level = row.level
-      el.title = row.value
-    }
-  }
-
-  const cacheRow = pane.querySelector<HTMLElement>('[data-status-row="cache"]')
-  if (cacheRow) cacheRow.hidden = !view.cacheVisible
-  const note = pane.querySelector<HTMLElement>("[data-status-note]")
-  if (note) note.hidden = !view.unknown
-
-  const bar = pane.querySelector<HTMLElement>("[data-status-bar]")
-  if (bar) {
-    const pct = Math.min(100, Math.max(0, view.contextPct ?? 0))
-    const fill = bar.querySelector<HTMLElement>(".ctx-bar-fill")
-    // scaleX (compositor) alih-alih width (layout): audit motion M6.
-    if (fill) fill.style.setProperty("--ctx-fill", String(Math.min(1, Math.max(0, pct / 100))))
-    bar.setAttribute("aria-valuenow", String(pct))
-    bar.setAttribute(
-      "aria-valuetext",
-      view.contextPct === null ? (isEn ? "unknown" : "tidak diketahui") : `${view.contextPct}%`,
-    )
-    bar.dataset.level = view.unknown ? "unknown" : view.contextLevel
-  }
+  return buildSettingsPageShell(headHtml, bodyHtml)
 }
 
 /**
@@ -6403,21 +7344,6 @@ function settingsPaneSig(tab: SettingsTab): string {
         tasks: (meta.tasks ?? []).map((t) => [t.taskId, t.status, t.title]),
         turns: (meta.turns ?? []).length,
         partial: meta.metaPartial === true,
-      })
-    : "null"
-  const sessionsPart = cachedSessions
-    ? JSON.stringify({
-        stored: (cachedSessions.stored ?? []).map((s) => [
-          s.sid,
-          s.title ?? "",
-          s.turnCount ?? 0,
-          s.hasContent ? 1 : 0,
-          s.activeOwner?.source ?? "",
-          s.activeOwner?.running ? 1 : 0,
-          s.pinned ? 1 : 0,
-          s.archived ? 1 : 0,
-        ]),
-        hosted: (cachedSessions.hosted ?? []).map((h) => [h.sid, h.runStatus ?? "", h.hosted ? 1 : 0]),
       })
     : "null"
   const parts: Array<string | number> = [
@@ -6450,21 +7376,20 @@ function settingsPaneSig(tab: SettingsTab): string {
     parts.push(state.daemon?.cwd ?? "", state.daemon?.pid ?? "", state.daemon?.port ?? "")
   }
   if (tab === "models") {
-    parts.push(modelFilterQuery, modelSearchOpen ? 1 : 0, modelNavIdx)
+    parts.push(settingsRuntime.models.query, settingsRuntime.models.searchOpen ? 1 : 0, settingsRuntime.models.navIndex)
   }
   if (tab === "providers") {
     parts.push(
-      providerFormOpen ? 1 : 0,
-      editingProviderId ?? "",
-      providerSaving ? 1 : 0,
-      providerSyncing ? 1 : 0,
-      pendingDeleteProviderId ?? "",
-      providerDeleting ? 1 : 0,
-      providerFormError,
+      settingsRuntime.provider.open ? 1 : 0,
+      settingsRuntime.provider.editingId ?? "",
+      settingsRuntime.provider.saving ? 1 : 0,
+      settingsRuntime.provider.syncing ? 1 : 0,
+      settingsRuntime.provider.pendingDeleteId ?? "",
+      settingsRuntime.provider.deleting ? 1 : 0,
+      settingsRuntime.provider.error,
+      settingsRuntime.provider.search,
+      settingsRuntime.provider.searchOpen ? 1 : 0,
     )
-  }
-  if (tab === "sessions") {
-    parts.push(state.durableTurns.length, sessionsPart)
   }
   return parts.join("\u0001")
 }
@@ -6473,7 +7398,22 @@ function settingsPaneSig(tab: SettingsTab): string {
 function settingsFocusKey(pane: HTMLElement): string | null {
   const el = document.activeElement
   if (!(el instanceof HTMLElement) || !pane.contains(el)) return null
-  for (const attr of ["data-set-wm", "data-set-pm", "data-set-lang", "data-set-notify", "data-provider", "data-daemon-action", "id"]) {
+  for (const attr of [
+    "data-set-wm",
+    "data-set-pm",
+    "data-set-lang",
+    "data-set-notify",
+    "data-provider",
+    "data-daemon-action",
+    "data-toggle-model-search",
+    "data-toggle-provider-search",
+    "data-edit-prov",
+    "data-rm-prov",
+    "data-delete-cancel",
+    "data-delete-confirm",
+    "data-pick-model",
+    "id",
+  ]) {
     const value = el.getAttribute(attr)
     if (value) return `${attr}=${value}`
   }
@@ -6495,7 +7435,6 @@ function restoreSettingsFocus(pane: HTMLElement, key: string | null): void {
 function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIfSame = false): void {
   const pane = elModalBackdrop.querySelector<HTMLElement>("#settings-pane")
   if (!pane) return
-  pane.onpointerdown = null
   if (activeModal?.kind === "settings" && activeModal.tab !== tab) return
   // Pemicu berbasis event (RPC saat open, status daemon, ganti mode akses) boleh
   // dilewati bila isi pane akan sama persis; aksi pengguna tetap selalu repaint.
@@ -6503,11 +7442,15 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
   if (skipIfSame && sig === lastSettingsPaneSig) {
     return
   }
+  // Reset handler hanya saat DOM benar-benar dibangun ulang — jangan hapus
+  // handler klik-luar search sebelum early return (skipIfSame / tab lain).
+  pane.onpointerdown = null
+  pane.onclick = null
+  closeSettingsSearchOnExternalClick = null
+  cancelProviderDeleteOnExternalClick = null
   lastSettingsPaneSig = sig
   pane.setAttribute("role", "tabpanel")
   pane.setAttribute("aria-labelledby", `settings-tab-${tab}`)
-  // Bangun ulang DOM = signature lama tidak berlaku lagi.
-  lastStatusPaneSig = ""
   const prevScroll = preservePaneScroll
     ? (pane.querySelector<HTMLElement>(".settings-page-body")?.scrollTop ?? 0)
     : 0
@@ -6543,37 +7486,19 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
     // tidak ada lompatan tata letak 8px saat fase berubah.
     pane.innerHTML = settingsPageShell(
       settingsPageHead(isEn ? "General" : "Umum", ""),
-      `<section class="settings-card">` +
-      `<div class="field-row"><div><strong>${isEn ? "Work mode" : "Mode kerja"}</strong></div>` +
-      `<div class="seg-group" role="group" aria-label="${isEn ? "Work mode" : "Mode kerja"}">` +
-      `<button type="button" class="seg-btn ${wm === "DISCUSS" ? "active" : ""}" data-set-wm="DISCUSS" aria-pressed="${wm === "DISCUSS"}" ${!hasSession || permissionModeBusy ? "disabled" : ""}>${isEn ? "Discuss" : "Diskusi"}</button>` +
-      `<button type="button" class="seg-btn ${wm === "BUILD" ? "active" : ""}" data-set-wm="BUILD" aria-pressed="${wm === "BUILD"}" ${!hasSession || permissionModeBusy ? "disabled" : ""}>${isEn ? "Build" : "Bangun"}</button>` +
-      `</div></div>` +
-      `<div class="field-row access-row"><div><strong>${isEn ? "Permission mode" : "Mode izin"}</strong></div>` +
-      `<div class="seg-group" role="group" aria-label="${isEn ? "Permission mode" : "Mode izin"}">` +
-      `${(["auto", "ask"] as const)
-        .map((m) => {
-          const label = isEn
-            ? m === "auto" ? "Auto" : "Ask first"
-            : m === "auto" ? "Otomatis" : "Tanya dulu"
-          return `<button type="button" class="seg-btn ${pm === m ? "active" : ""}" data-set-pm="${m}" aria-pressed="${pm === m}" ${!hasSession || permissionModeBusy ? "disabled" : ""}>${label}</button>`
-        })
-        .join("")}` +
-      `</div></div>` +
-      `<div class="field-row"><div><strong>${isEn ? "Language" : "Bahasa"}</strong></div>` +
-      `<div class="seg-group" role="group" aria-label="${isEn ? "Interface language" : "Bahasa antarmuka"}">` +
-      `<button type="button" class="seg-btn ${state.lang === "id" ? "active" : ""}" data-set-lang="id" aria-pressed="${state.lang === "id"}">Indonesia</button>` +
-      `<button type="button" class="seg-btn ${state.lang === "en" ? "active" : ""}" data-set-lang="en" aria-pressed="${state.lang === "en"}">English</button>` +
-      `</div></div>` +
-      `<div class="field-row"><div><strong>${isEn ? "Notifications" : "Notifikasi"}</strong></div>` +
-      `<div class="seg-group" role="group" aria-label="${isEn ? "Notifications" : "Notifikasi"}">` +
-      `<button type="button" class="seg-btn ${notificationsEnabledPref ? "active" : ""}" data-set-notify="1" aria-pressed="${notificationsEnabledPref}">${isEn ? "On" : "Aktif"}</button>` +
-      `<button type="button" class="seg-btn ${!notificationsEnabledPref ? "active" : ""}" data-set-notify="0" aria-pressed="${!notificationsEnabledPref}">${isEn ? "Off" : "Mati"}</button>` +
-      `</div></div>` +
-      `<div class="field-row update-row"><div><strong>${isEn ? "Version" : "Versi"}</strong></div>` +
-      `<div class="settings-inline-actions"><span class="settings-version-value" id="settings-app-version">${escapeHtml(formatDesktopAppVersion(desktopAppVersion || desktopUpdateStatus.currentVersion))}</span>` +
-      `${updateInstallActions}${updateDesc.canCheck ? `<button type="button" class="btn" id="settings-check-update" title="${isEn ? "Check for updates now" : "Periksa pembaruan sekarang"}" ${updateCheckInFlight ? "disabled aria-busy=\"true\"" : ""}>${biIcon("arrow-repeat", updateCheckInFlight ? "spin" : "")}<span>${updateCheckInFlight ? (isEn ? "Checking…" : "Memeriksa…") : isEn ? "Check now" : "Periksa"}</span></button>` : ""}</div></div>` +
-      `</section>`
+      buildGeneralSettingsBody({
+        isEn,
+        workMode: wm,
+        permissionMode: pm,
+        hasSession,
+        permissionModeBusy,
+        lang: state.lang,
+        notificationsEnabled: notificationsEnabledPref,
+        appVersion: formatDesktopAppVersion(desktopAppVersion || desktopUpdateStatus.currentVersion),
+        canCheckUpdate: updateDesc.canCheck,
+        updateCheckInFlight,
+        updateInstallActions,
+      }),
     )
 
       for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-set-wm]")) {
@@ -6725,20 +7650,22 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       }
     }
   } else if (tab === "models" || tab === "providers") {
-    const providerSurfaceMorph = providerFormMorph
+    const providerSurfaceMorph = settingsRuntime.provider.morph
     if (providerSurfaceMorph) {
-      // Pertahankan penanda selama durasi animasi supaya repaint cepat (mis. setelah
-      // openSettings memuat data) tetap memakai kelas morph yang sama, bukan kedip.
-      window.setTimeout(() => {
-        if (providerFormMorph === providerSurfaceMorph) providerFormMorph = null
+      // Pertahankan penanda selama durasi animasi supaya repaint cepat tetap
+      // memakai kelas morph yang sama; bersihkan timer lama agar tidak tumpang tindih.
+      if (providerMorphTimerId !== null) window.clearTimeout(providerMorphTimerId)
+      providerMorphTimerId = window.setTimeout(() => {
+        providerMorphTimerId = null
+        if (settingsRuntime.provider.morph === providerSurfaceMorph) settingsRuntime.provider.morph = null
       }, 600)
     }
     const providers = cachedMeta?.providers ?? []
-    const pendingDeleteEntry = pendingDeleteProviderId
-      ? providers.find((p) => p.id === pendingDeleteProviderId)
+    const pendingDeleteEntry = settingsRuntime.provider.pendingDeleteId
+      ? providers.find((p) => p.id === settingsRuntime.provider.pendingDeleteId)
       : undefined
-    if (pendingDeleteProviderId && !pendingDeleteEntry) pendingDeleteProviderId = null
-    const isProviderFormVisible = providerFormOpen || Boolean(editingProviderId)
+    if (settingsRuntime.provider.pendingDeleteId && !pendingDeleteEntry) settingsRuntime.provider.pendingDeleteId = null
+    const isProviderFormVisible = settingsRuntime.provider.open || Boolean(settingsRuntime.provider.editingId)
     const providerRowModelCount = (p: (typeof providers)[number]): number =>
       Array.isArray(p.models) ? p.models.length : 0
     const providerRowNormalInfoContent = (
@@ -6746,8 +7673,14 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       provSite: string,
       modelCountLabel: string,
     ): string =>
-      `<strong title="${escapeHtml(p.id)}">${escapeHtml(provSite)}</strong>` +
-      `<span class="provider-meta">${escapeHtml(p.baseUrl)} · ${modelCountLabel}</span>`
+      buildProviderRowInfoHtml({
+        id: p.id,
+        site: provSite,
+        baseUrl: p.baseUrl,
+        modelCountLabel,
+        hasApiKey: p.hasApiKey,
+        isEn,
+      })
     const providerRowNormalActionsContent = (
       p: (typeof providers)[number],
       provSite: string,
@@ -6761,8 +7694,8 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       return `<strong class="provider-delete-title">${escapeHtml(deleteQuestion)}</strong>`
     }
     const providerRowConfirmingActionsContent = (): string =>
-      `<button type="button" class="btn" data-delete-cancel ${providerDeleting ? "disabled" : ""}>${isEn ? "Cancel" : "Batal"}</button>` +
-      `<button type="button" class="btn danger" data-delete-confirm ${providerDeleting ? "disabled aria-busy=\"true\"" : ""}>${biIcon(providerDeleting ? "arrow-repeat spin" : "trash")}<span>${providerDeleting ? (isEn ? "Removing…" : "Menghapus…") : isEn ? "Remove" : "Hapus"}</span></button>`
+      `<button type="button" class="btn" data-delete-cancel ${settingsRuntime.provider.deleting ? "disabled" : ""}>${isEn ? "Cancel" : "Batal"}</button>` +
+      `<button type="button" class="btn danger" data-delete-confirm ${settingsRuntime.provider.deleting ? "disabled aria-busy=\"true\"" : ""}>${biIcon(settingsRuntime.provider.deleting ? "arrow-repeat spin" : "trash")}<span>${settingsRuntime.provider.deleting ? (isEn ? "Removing…" : "Menghapus…") : isEn ? "Remove" : "Hapus"}</span></button>`
     const provList = providers
       .map((p) => {
         const provSite = formatProviderDisplayName(p.id, p.baseUrl)
@@ -6789,48 +7722,60 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       })
       .join("")
 
-    const editingLabel = editingProviderId
-      ? formatProviderDisplayName(
-          editingProviderId,
-          providers.find((x) => x.id === editingProviderId)?.baseUrl,
-        )
+    const editingProviderEntry = settingsRuntime.provider.editingId
+      ? providers.find((x) => x.id === settingsRuntime.provider.editingId)
+      : undefined
+    const editingLabel = editingProviderEntry
+      ? formatProviderDisplayName(editingProviderEntry.id, editingProviderEntry.baseUrl)
       : ""
+    const editingHasKey = Boolean(editingProviderEntry?.hasApiKey)
     // Header tab provider: form/daftar berbagi header tetap di atas, body scroll sendiri.
     const providerDrillClass = providerSurfaceMorph ? ` provider-drill-${providerSurfaceMorph}` : ""
+    const providerFormBusy = settingsRuntime.provider.saving || settingsRuntime.provider.testing
     const providerPanelHead = isProviderFormVisible
       ? `<div class="settings-page-head provider-form-heading${providerDrillClass}">` +
-        `<div class="settings-page-head-text"><h2 class="pane-section-title">${editingProviderId ? (isEn ? `Edit ${escapeHtml(editingLabel)}` : `Ubah ${escapeHtml(editingLabel)}`) : isEn ? "New provider" : "Provider baru"}</h2></div>` +
-        `<button type="button" class="btn" id="p-cancel-edit" ${providerSaving ? "disabled" : ""}>${biIcon("arrow-left")}<span>${isEn ? "Back" : "Kembali"}</span></button></div>`
-      : `<div class="settings-page-head providers-heading${providerDrillClass}">` +
+        `<div class="settings-page-head-text"><h2 class="pane-section-title">${settingsRuntime.provider.editingId ? (isEn ? `Edit ${escapeHtml(editingLabel)}` : `Ubah ${escapeHtml(editingLabel)}`) : isEn ? "New provider" : "Provider baru"}</h2></div>` +
+        `<button type="button" class="btn" id="p-cancel-edit" ${providerFormBusy ? "disabled" : ""}>${biIcon("arrow-left")}<span>${isEn ? "Back" : "Kembali"}</span></button></div>`
+      : `<div class="settings-page-head model-picker-heading${settingsRuntime.provider.searchOpen ? " is-search-open" : ""}${providerDrillClass}">` +
         `<div class="settings-page-head-text"><h2 class="pane-section-title">${isEn ? "Providers" : "Provider"}</h2></div>` +
-        `<div class="settings-inline-actions"><button type="button" class="btn primary" id="p-add">${biIcon("plus-lg")}<span>${isEn ? "Add provider" : "Tambah"}</span></button>` +
-        `${providers.length > 0 ? `<button type="button" class="btn" id="p-sync" title="${isEn ? "Sync models" : "Sinkronkan model"}" ${providerSyncing ? "disabled aria-busy=\"true\"" : ""}>${biIcon("arrow-repeat", providerSyncing ? "spin" : "")}<span>${providerSyncing ? (isEn ? "Syncing…" : "Menyinkronkan…") : isEn ? "Sync models" : "Sinkronkan model"}</span></button>` : ""}</div></div>`
+        `<div class="settings-inline-actions">` +
+        `<button type="button" class="btn primary" id="p-add">${biIcon("plus-lg")}<span>${isEn ? "Add" : "Tambah"}</span></button>` +
+        `${providers.length > 0 ? `<button type="button" class="btn" id="p-sync" title="${isEn ? "Sync" : "Sinkronkan"}" ${settingsRuntime.provider.syncing ? "disabled aria-busy=\"true\"" : ""}>${biIcon("arrow-repeat", settingsRuntime.provider.syncing ? "spin" : "")}<span>${settingsRuntime.provider.syncing ? (isEn ? "Syncing…" : "Menyinkronkan…") : isEn ? "Sync" : "Sinkronkan"}</span></button>` : ""}` +
+        `</div>` +
+        `<div class="model-search-slot${settingsRuntime.provider.searchOpen ? " is-open" : ""}">` +
+        `<button type="button" class="model-search-toggle" data-toggle-provider-search aria-expanded="${settingsRuntime.provider.searchOpen}" aria-controls="provider-search-field" tabindex="${settingsRuntime.provider.searchOpen ? "-1" : "0"}" aria-hidden="${settingsRuntime.provider.searchOpen ? "true" : "false"}" title="${isEn ? "Search providers" : "Cari provider"}" aria-label="${isEn ? "Search providers" : "Cari provider"}">${biIcon("search")}</button>` +
+        `<div class="model-search-bar" id="provider-search-field"><div class="model-search-control">${biIcon("search")}<input id="provider-filter" type="search" class="sb-search-input model-search-input" value="${escapeHtml(settingsRuntime.provider.search)}" aria-label="${isEn ? "Search providers" : "Cari provider"}" placeholder="${isEn ? "Search providers..." : "Cari provider..."}" autocomplete="off" spellcheck="false" tabindex="${settingsRuntime.provider.searchOpen ? "0" : "-1"}" /></div></div></div>` +
+        `</div>`
 
     const providerPanelBody = isProviderFormVisible
       ? `<div class="provider-form${providerDrillClass}">` +
         `<div class="provider-field">` +
         `<label class="provider-field-label" for="p-url">Base URL</label>` +
-        `<input id="p-url" class="input-box mono" type="url" autocomplete="off" spellcheck="false" value="${escapeHtml(providerDraft.baseUrl)}" ${providerSaving ? "disabled" : ""} placeholder="${isEn ? "https://api.provider.com/v1" : "https://api.provider.com/v1"}" />` +
+        `<input id="p-url" class="input-box mono" type="url" autocomplete="off" spellcheck="false" value="${escapeHtml(settingsRuntime.provider.draft.baseUrl)}" ${providerFormBusy ? "disabled" : ""} placeholder="https://api.provider.com/v1" />` +
         `</div>` +
         `<div class="provider-field">` +
         `<label class="provider-field-label" for="p-key">API Key</label>` +
         `<div class="provider-key-wrap">` +
-        `<input id="p-key" class="input-box mono" type="password" autocomplete="off" spellcheck="false" value="${escapeHtml(providerDraft.apiKey)}" ${providerSaving ? "disabled" : ""} placeholder="${editingProviderId ? (isEn ? "Leave blank to keep current key" : "Kosongkan untuk tetap memakai kunci lama") : "sk-..."}" />` +
-        `<button type="button" class="provider-key-eye" id="p-key-eye" aria-label="${isEn ? "Show API key" : "Tampilkan API key"}" title="${isEn ? "Show API key" : "Tampilkan API key"}" aria-pressed="false" ${providerSaving ? "disabled" : ""}>${biIcon("eye")}</button>` +
-        `</div></div>` +
-        `${providerFormError ? `<div class="provider-form-error" role="alert">${escapeHtml(providerFormError)}</div>` : ""}` +
+        `<input id="p-key" class="input-box mono" type="password" autocomplete="off" spellcheck="false" value="${escapeHtml(settingsRuntime.provider.draft.apiKey)}" ${providerFormBusy ? "disabled" : ""} placeholder="${escapeHtml(providerKeyPlaceholder(Boolean(settingsRuntime.provider.editingId), editingHasKey, isEn))}" />` +
+        `<button type="button" class="provider-key-eye" id="p-key-eye" aria-label="${isEn ? "Show API key" : "Tampilkan API key"}" title="${isEn ? "Show API key" : "Tampilkan API key"}" aria-pressed="false" ${providerFormBusy ? "disabled" : ""}>${biIcon("eye")}</button>` +
+        `</div>` +
+        `</div>` +
+        `${settingsRuntime.provider.error ? `<div class="provider-form-error" role="alert">${escapeHtml(settingsRuntime.provider.error)}</div>` : ""}` +
         `<div class="provider-form-actions">` +
-        `<button type="button" class="btn primary" id="p-save" ${providerSaving ? "disabled" : ""}>${biIcon(providerSaving ? "arrow-repeat spin" : "floppy2-fill")}<span>${providerSaving ? (isEn ? "Saving…" : "Menyimpan…") : "Save"}</span></button>` +
+        `${editingHasKey ? `<button type="button" class="btn danger provider-clear-key" id="p-clear-key" ${settingsRuntime.provider.saving || settingsRuntime.provider.testing ? "disabled" : ""}>${isEn ? "Clear key" : "Hapus kunci"}</button>` : ""}` +
+        `<button type="button" class="btn" id="p-test" ${settingsRuntime.provider.saving || settingsRuntime.provider.testing ? "disabled" : ""}>${biIcon(settingsRuntime.provider.testing ? "arrow-repeat spin" : "plug")}<span>${settingsRuntime.provider.testing ? (isEn ? "Testing…" : "Menguji…") : isEn ? "Test connection" : "Tes koneksi"}</span></button>` +
+        `<button type="button" class="btn primary" id="p-save" ${settingsRuntime.provider.saving || settingsRuntime.provider.testing ? "disabled" : ""}>${biIcon(settingsRuntime.provider.saving ? "arrow-repeat spin" : "floppy2-fill")}<span>${settingsRuntime.provider.saving ? (isEn ? "Saving…" : "Menyimpan…") : isEn ? "Save" : "Simpan"}</span></button>` +
         `</div></div>`
-      : `<div class="provider-list${providerDrillClass}">${provList || `<span class="f-meta">${isEn ? "No providers added yet." : "Belum ada provider."}</span>`}</div>`
+      : `<div class="provider-list${providerDrillClass}">${provList || `<span class="f-meta">${isEn ? "No providers added yet." : "Belum ada provider."}</span>`}</div>` +
+        `<span id="p-search-empty" class="f-meta hidden">${isEn ? "No matching providers" : "Tidak ada provider cocok"}</span>`
     const modelSearchLabel = isEn ? "Search models" : "Cari model"
     const modelsHead =
-      `<div class="settings-page-head model-picker-heading${modelSearchOpen ? " is-search-open" : ""}">` +
+      `<div class="settings-page-head model-picker-heading${settingsRuntime.models.searchOpen ? " is-search-open" : ""}">` +
       `<div class="settings-page-head-text"><h2 class="pane-section-title">${isEn ? "Choose model" : "Pilih model"}</h2></div>` +
-      `<div class="model-search-slot${modelSearchOpen ? " is-open" : ""}">` +
-      `<button type="button" class="model-search-toggle" data-toggle-model-search aria-expanded="${modelSearchOpen}" aria-controls="model-search-field" tabindex="${modelSearchOpen ? "-1" : "0"}" aria-hidden="${modelSearchOpen ? "true" : "false"}" title="${modelSearchLabel}" aria-label="${modelSearchLabel}">${biIcon("search")}</button>` +
+      `<div class="model-search-slot${settingsRuntime.models.searchOpen ? " is-open" : ""}">` +
+      `<button type="button" class="model-search-toggle" data-toggle-model-search aria-expanded="${settingsRuntime.models.searchOpen}" aria-controls="model-search-field" tabindex="${settingsRuntime.models.searchOpen ? "-1" : "0"}" aria-hidden="${settingsRuntime.models.searchOpen ? "true" : "false"}" title="${modelSearchLabel}" aria-label="${modelSearchLabel}">${biIcon("search")}</button>` +
       `<div class="model-search-bar" id="model-search-field">` +
-      `<div class="model-search-control">${biIcon("search")}<input id="model-filter" type="search" class="sb-search-input model-search-input" value="${escapeHtml(modelFilterQuery)}" aria-label="${modelSearchLabel}" placeholder="${isEn ? "Search models or providers..." : "Cari model atau provider..."}" autocomplete="off" spellcheck="false" tabindex="${modelSearchOpen ? "0" : "-1"}" />` +
+      `<div class="model-search-control">${biIcon("search")}<input id="model-filter" type="search" class="sb-search-input model-search-input" value="${escapeHtml(settingsRuntime.models.query)}" aria-label="${modelSearchLabel}" placeholder="${isEn ? "Search models or providers..." : "Cari model atau provider..."}" autocomplete="off" spellcheck="false" tabindex="${settingsRuntime.models.searchOpen ? "0" : "-1"}" />` +
       `</div></div></div>` +
       `</div>`
 
@@ -6851,8 +7796,11 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
     const searchSlot = pane.querySelector<HTMLElement>(".model-search-slot")
     const searchToggle = pane.querySelector<HTMLButtonElement>("[data-toggle-model-search]")
     const syncModelSearchUi = (): void => {
-      const open = modelSearchOpen
+      const open = settingsRuntime.models.searchOpen
       searchSlot?.classList.toggle("is-open", open)
+      pane
+        .querySelector<HTMLElement>(".settings-page-head.model-picker-heading")
+        ?.classList.toggle("is-search-open", open)
       searchToggle?.setAttribute("aria-expanded", String(open))
       searchToggle?.setAttribute("aria-hidden", String(open))
       if (searchToggle) searchToggle.tabIndex = open ? -1 : 0
@@ -6870,15 +7818,16 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
           const chosen = m.includes("::") ? m : res.live.model || m
           persistRecentModels(pushRecentModel(loadRecentModels(), chosen))
           renderFooter()
-          if (modelSearchOpen || modelFilterQuery) {
-            modelSearchOpen = false
-            modelFilterQuery = ""
+          if (settingsRuntime.models.searchOpen || settingsRuntime.models.query) {
+            settingsRuntime.models.searchOpen = false
+            settingsRuntime.models.query = ""
             if (filterInp) filterInp.value = ""
             syncModelSearchUi()
+            syncSettingsPaneSig("models")
           }
           const { flat } = getFiltered()
           const clickedIdx = flat.indexOf(chosen)
-          if (clickedIdx >= 0) modelNavIdx = clickedIdx
+          if (clickedIdx >= 0) settingsRuntime.models.navIndex = clickedIdx
           paintModels(false)
           // Repaint mengganti tombol yang diklik; kembalikan fokus ke baris aktif
           // agar navigasi keyboard tidak jatuh ke body.
@@ -6916,60 +7865,22 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
         toastError(e, tr("Gagal menyimpan mode reasoning", "Failed to save reasoning mode"))
       }
     }
-    type ModelOptionItem = {
-      provider: string
-      providerId: string
-      model: string
-      qualified: string
-      active: boolean
-      detail?: NonNullable<(typeof providers)[number]["modelDetails"]>[string]
-    }
-    const getFiltered = () => {
-      const q = modelFilterQuery.trim().toLowerCase()
-      const current = state.live?.model ?? ""
-      const unqualifiedActiveProvider = providers.find((provider) => provider.models.includes(current))?.id
-      const allItems: ModelOptionItem[] = []
-      const items: ModelOptionItem[] = []
-      for (const p of providers) {
-        const label = formatProviderDisplayName(p.id, p.baseUrl)
-        for (const model of p.models) {
-          const qualified = `${p.id}::${model}`
-          const entry: ModelOptionItem = {
-            provider: label,
-            providerId: p.id,
-            model,
-            qualified,
-            active: current === qualified || (current === model && p.id === unqualifiedActiveProvider),
-            detail: p.modelDetails?.[model],
-          }
-          allItems.push(entry)
-          const searchable = `${p.id} ${label} ${model} ${qualified}`.toLowerCase()
-      // Model aktif IKUT di list (centang + aria-pressed) — tidak dipisah ke
-      // kartu pinned, jadi memilih model langsung terselect di barisnya pada
-      // urutan stabil (tanpa lompat ke atas).
-      // Urutan stabil (provider + model) tanpa memindahkan item aktif ke atas agar tidak jitter saat klik.
-      if (searchable.includes(q)) {
-            items.push(entry)
-          }
-        }
-      }
-      items.sort(
-        (a, b) =>
-          a.provider.localeCompare(b.provider) ||
-          a.model.localeCompare(b.model),
+    const getFiltered = () =>
+      filterModelOptions(
+        providers,
+        settingsRuntime.models.query,
+        state.live?.model ?? "",
+        (provider) => formatProviderDisplayName(provider.id, provider.baseUrl),
       )
-      const activeItem = allItems.find((item) => item.active)
-      return { allItems, items, flat: items.map((item) => item.qualified), activeItem }
-    }
     const renderModelRowHtml = (item: ModelOptionItem, idx?: number): string => {
-      const focused = idx !== undefined && idx === modelNavIdx
+      const focused = idx !== undefined && idx === settingsRuntime.models.navIndex
       const detail = item.detail
       const hasContextWindow =
         typeof detail?.contextWindowTokens === "number" && detail.contextWindowTokens > 0
       const contextFallback = detail?.contextWindowSource?.startsWith("safe-default") === true
       const contextText = hasContextWindow
         ? `${formatContextWindow(detail!.contextWindowTokens!)}${contextFallback ? " · fallback" : ""}`
-        : `${isEn ? "Context unknown" : "Konteks tidak diketahui"}`
+        : ""
       const contextTitle = contextFallback
         ? `${isEn ? "Fallback context window; model metadata unavailable" : "Jendela konteks fallback; metadata model tidak tersedia"}: ${formatContextWindow(detail!.contextWindowTokens!)}`
         : detail?.contextWindowSource
@@ -6990,7 +7901,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       // Satu baris: provider (redup) → nama model → tanda aktif | reasoning → konteks.
       // `data-model-row` membuat area konteks/kosong tetap bisa diklik untuk memilih.
       return (
-        `<div class="model-entry${item.active ? " is-active" : ""}${focused ? " focused" : ""}${idx === undefined ? " model-recent-entry" : ""}" data-model-row="${escapeHtml(item.qualified)}">` +
+        `<div class="model-entry${item.active ? " is-active" : ""}${focused ? " focused" : ""}${idx === undefined ? " model-recent-entry" : ""}" data-model-row="${escapeHtml(item.qualified)}" data-active="${item.active ? "1" : "0"}">` +
         `<button type="button" class="model-option${item.active ? " active" : ""}${focused ? " focused" : ""}" data-focus="${focused ? "1" : "0"}" data-pick-model="${escapeHtml(item.qualified)}" aria-pressed="${item.active}">` +
         `<span class="model-option-text">` +
         `<span class="model-provider-name" title="${escapeHtml(item.provider)}">${escapeHtml(item.provider)}</span>` +
@@ -7005,35 +7916,37 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
     const renderModelEntryHtml = (item: ModelOptionItem, idx: number): string => renderModelRowHtml(item, idx)
     /** Baris "terakhir dipakai" memakai bentuk yang sama dengan daftar utama. */
     const renderRecentRowHtml = (item: ModelOptionItem): string => renderModelRowHtml(item)
-    const wireReasoningControls = (rootEl: HTMLElement) => {
-      for (const select of rootEl.querySelectorAll<HTMLSelectElement>("[data-model-reasoning]")) {
-        select.onchange = () => {
-          const qualified = select.dataset.modelReasoning ?? ""
-          const sep = qualified.indexOf("::")
-          if (sep > 0) {
-            void saveModelReasoning(qualified.slice(0, sep), qualified.slice(sep + 2), select.value)
-          }
-        }
-      }
-    }
     const wireModelRowSelection = (rootEl: HTMLElement): void => {
-      for (const btn of rootEl.querySelectorAll<HTMLButtonElement>("[data-pick-model]")) {
-        btn.onclick = () => void applyModelChoice(btn.dataset.pickModel ?? "")
-      }
-      // Klik area kanan (konteks/ruang kosong) tetap memilih model; select reasoning dikecualikan.
-      for (const row of rootEl.querySelectorAll<HTMLElement>("[data-model-row]")) {
-        row.onclick = (e) => {
-          const target = e.target as HTMLElement | null
-          if (!target || target.closest("button, select, option")) return
-          void applyModelChoice(row.dataset.modelRow ?? "")
+      if (rootEl.dataset.modelDelegated === "1") return
+      rootEl.dataset.modelDelegated = "1"
+      rootEl.addEventListener("click", (event) => {
+        const target = event.target as HTMLElement | null
+        if (!target) return
+        const pick = target.closest<HTMLElement>("[data-pick-model]")
+        if (pick) {
+          void applyModelChoice(pick.dataset.pickModel ?? "")
+          return
         }
-      }
-      wireReasoningControls(rootEl)
+        const row = target.closest<HTMLElement>("[data-model-row]")
+        if (!row || target.closest("button, select, option")) return
+        void applyModelChoice(row.dataset.modelRow ?? "")
+      })
+      rootEl.addEventListener("change", (event) => {
+        const select = (event.target as HTMLElement | null)?.closest<HTMLSelectElement>(
+          "[data-model-reasoning]",
+        )
+        if (!select) return
+        const qualified = select.dataset.modelReasoning ?? ""
+        const sep = qualified.indexOf("::")
+        if (sep > 0) {
+          void saveModelReasoning(qualified.slice(0, sep), qualified.slice(sep + 2), select.value)
+        }
+      })
     }
     const paintModels = (scrollFocused = false) => {
       const { allItems, items, flat, activeItem } = getFiltered()
-      if (flat.length === 0) modelNavIdx = 0
-      else modelNavIdx = Math.max(0, Math.min(flat.length - 1, modelNavIdx))
+      if (flat.length === 0) settingsRuntime.models.navIndex = 0
+      else settingsRuntime.models.navIndex = Math.max(0, Math.min(flat.length - 1, settingsRuntime.models.navIndex))
 
       // Daftar "terakhir dipakai" (maks 5). Belum ada riwayat → mulai dari model
       // aktif agar slot atas tidak kosong pada pemakaian pertama.
@@ -7047,25 +7960,66 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
         .map((q) => byQualified.get(q))
         .filter((it): it is ModelOptionItem => Boolean(it))
         .slice(0, MAX_RECENT_MODELS)
-      const searching = modelFilterQuery.trim().length > 0
+      const searching = settingsRuntime.models.query.trim().length > 0
       const showRecent = !searching && recentItems.length > 0
       recentBox.classList.toggle("hidden", !showRecent)
       if (showRecent) {
-        recentBox.innerHTML =
-          `<h3 class="pane-section-title model-recent-title">${isEn ? "Recently used" : "Terakhir dipakai"}</h3>` +
-          `<div class="model-recent-list">${recentItems.map((it) => renderRecentRowHtml(it)).join("")}</div>`
+        const recentSig = recentItems
+          .map((it) => `${it.qualified}:${it.active ? "1" : "0"}`)
+          .join("|")
+        if (recentBox.dataset.sig !== recentSig) {
+          recentBox.innerHTML =
+            `<h3 class="pane-section-title model-recent-title">${isEn ? "Recently used" : "Terakhir dipakai"}</h3>` +
+            `<div class="model-recent-list">${recentItems.map((it) => renderRecentRowHtml(it)).join("")}</div>`
+          recentBox.dataset.sig = recentSig
+        }
       } else {
         recentBox.innerHTML = ""
+        delete recentBox.dataset.sig
       }
 
-      const html = items.map((item, idx) => renderModelEntryHtml(item, idx)).join("")
       const noModelsAtAll = providers.length === 0 || providers.every((p) => p.models.length === 0)
-      listBox.innerHTML =
-        html || (
-          noModelsAtAll
-            ? `<div class="model-empty"><span class="f-meta">${isEn ? "No models yet. Add a provider to get started." : "Belum ada model. Tambahkan provider untuk memulai."}</span><button type="button" class="settings-link" data-open-providers>${isEn ? "Open providers" : "Buka provider"}</button></div>`
-            : `<span class="f-meta">${isEn ? "No matching models" : "Tidak ada model cocok"}</span>`
-        )
+      if (items.length === 0) {
+        listBox.innerHTML = noModelsAtAll
+          ? `<div class="model-empty"><span class="f-meta">${isEn ? "No models yet. Add a provider to get started." : "Belum ada model. Tambahkan provider untuk memulai."}</span><button type="button" class="settings-link" data-open-providers>${isEn ? "Open providers" : "Buka provider"}</button></div>`
+          : `<span class="f-meta">${isEn ? "No matching models" : "Tidak ada model cocok"}</span>`
+      } else {
+        // Keyed update: pakai ulang node baris yang sama saat mencari/memilih
+        // model agar fokus, scroll, dan select reasoning tidak ikut hancur.
+        const existing = new Map<string, HTMLElement>()
+        for (const row of listBox.querySelectorAll<HTMLElement>(".model-entry")) {
+          const key = row.dataset.modelRow
+          if (key) existing.set(key, row)
+        }
+        if (listBox.querySelector(".model-empty") || !existing.size) listBox.innerHTML = ""
+        const wanted = new Set(items.map((item) => item.qualified))
+        for (const [key, row] of existing) {
+          if (!wanted.has(key)) row.remove()
+        }
+        const template = document.createElement("template")
+        for (let idx = 0; idx < items.length; idx++) {
+          const item = items[idx]!
+          let row = existing.get(item.qualified)
+          const wantActive = item.active ? "1" : "0"
+          if (!row || row.dataset.active !== wantActive) {
+            template.innerHTML = renderModelEntryHtml(item, idx)
+            const created = template.content.firstElementChild as HTMLElement | null
+            if (!created) continue
+            if (row) row.remove()
+            row = created
+            existing.set(item.qualified, row)
+          } else {
+            const focusedNow = idx === settingsRuntime.models.navIndex
+            row.classList.toggle("focused", focusedNow)
+            const btn = row.querySelector<HTMLButtonElement>(".model-option")
+            if (btn) {
+              btn.classList.toggle("focused", focusedNow)
+              btn.dataset.focus = focusedNow ? "1" : "0"
+            }
+          }
+          listBox.appendChild(row)
+        }
+      }
       wireModelRowSelection(listBox)
       wireModelRowSelection(recentBox)
       if (scrollFocused) {
@@ -7076,30 +8030,37 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       // Fokus setelah kelas/lebar diterapkan (rAF) supaya input pasti menerima fokus
       // dan search tidak terlihat "membuka lalu menutup" saat animasi lebar berjalan.
       const focusInput = (): void => {
-        if (!modelSearchOpen || !filterInp?.isConnected) return
+        if (!settingsRuntime.models.searchOpen || !filterInp?.isConnected) return
         filterInp.focus()
         filterInp.setSelectionRange(filterInp.value.length, filterInp.value.length)
       }
       if (typeof requestAnimationFrame === "function") requestAnimationFrame(focusInput)
       else focusInput()
     }
+    const syncSettingsPaneSig = (activeTab: "models" | "providers"): void => {
+      if (activeModal?.kind === "settings" && activeModal.tab === activeTab) {
+        lastSettingsPaneSig = settingsPaneSig(activeTab)
+      }
+    }
     const openModelSearch = (): void => {
-      modelSearchOpen = true
+      settingsRuntime.models.searchOpen = true
       syncModelSearchUi()
+      syncSettingsPaneSig("models")
       focusModelSearchInput()
     }
     const closeModelSearch = (): void => {
-      if (!modelSearchOpen && !modelFilterQuery) return
-      const hadQuery = modelFilterQuery.length > 0
-      modelSearchOpen = false
-      modelFilterQuery = ""
+      if (!settingsRuntime.models.searchOpen && !settingsRuntime.models.query) return
+      const hadQuery = settingsRuntime.models.query.length > 0
+      settingsRuntime.models.searchOpen = false
+      settingsRuntime.models.query = ""
       if (filterInp) filterInp.value = ""
       syncModelSearchUi()
+      syncSettingsPaneSig("models")
       if (hadQuery) paintModels(false)
     }
     paintModels(false)
     syncModelSearchUi()
-    if (tab === "models" && modelSearchOpen) {
+    if (tab === "models" && settingsRuntime.models.searchOpen) {
       // Repaint bisa terjadi di tengah klik (mis. load data selesai saat tombol
       // ditekan); fokuskan field yang sudah terbuka di pane baru.
       focusModelSearchInput()
@@ -7111,17 +8072,20 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       // Buka lewat pointerdown: bila repaint pane terjadi di antara pointerdown
       // dan click, klik tidak hilang dan field tetap terbuka di pane baru.
       searchToggle.onclick = () => {
-        if (!modelSearchOpen) openModelSearch()
+        if (!settingsRuntime.models.searchOpen) openModelSearch()
       }
       searchToggle.onpointerdown = (e) => {
-        if (e.button !== 0 || modelSearchOpen) return
+        if (e.button !== 0 || settingsRuntime.models.searchOpen) return
+        // Cegah tombol yang langsung diberi aria-hidden menerima fokus sebelum rAF.
+        e.preventDefault()
         openModelSearch()
       }
       filterInp.oninput = () => {
-        modelFilterQuery = filterInp.value
-        modelSearchOpen = true
-        modelNavIdx = 0
+        settingsRuntime.models.query = filterInp.value
+        settingsRuntime.models.searchOpen = true
+        settingsRuntime.models.navIndex = 0
         syncModelSearchUi()
+        syncSettingsPaneSig("models")
         paintModels(false)
       }
       filterInp.onkeydown = (e) => {
@@ -7139,54 +8103,43 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
         if (flat.length === 0) return
         if (e.key === "ArrowDown") {
           e.preventDefault()
-          modelNavIdx = (modelNavIdx + 1) % flat.length
+          settingsRuntime.models.navIndex = (settingsRuntime.models.navIndex + 1) % flat.length
           paintModels(true)
         } else if (e.key === "ArrowUp") {
           e.preventDefault()
-          modelNavIdx = (modelNavIdx - 1 + flat.length) % flat.length
+          settingsRuntime.models.navIndex = (settingsRuntime.models.navIndex - 1 + flat.length) % flat.length
           paintModels(true)
         } else if (e.key === "Enter") {
           e.preventDefault()
-          void applyModelChoice(flat[modelNavIdx] ?? flat[0]!)
+          void applyModelChoice(flat[settingsRuntime.models.navIndex] ?? flat[0]!)
         }
-      }
-      // Klik area lain di pane (judul, ruang kosong, dsb.) langsung keluar dari
-      // mode ketik. Klik pada daftar hasil dibiarkan: pemilihan model menutup
-      // search setelah RPC sukses agar click tidak hilang karena repaint.
-      pane.onpointerdown = (e) => {
-        if (!modelSearchOpen) return
-        const target = e.target as Node | null
-        if (!target) return
-        if (searchSlot.contains(target)) return
-        if (listBox.contains(target) || recentBox.contains(target)) return
-        closeModelSearch()
       }
     }
 
     const clearInlineProviderError = (): void => {
-      if (!providerFormError) return
-      providerFormError = ""
+      if (!settingsRuntime.provider.error) return
+      settingsRuntime.provider.error = ""
       pane.querySelector(".provider-form-error")?.remove()
     }
     const pUrlEl = document.getElementById("p-url") as HTMLInputElement | null
     const pKeyEl = document.getElementById("p-key") as HTMLInputElement | null
     if (pUrlEl) {
       pUrlEl.oninput = () => {
-        providerDraft.baseUrl = pUrlEl.value
+        settingsRuntime.provider.draft.baseUrl = pUrlEl.value
         clearInlineProviderError()
       }
       pUrlEl.onkeydown = (e) => {
         if (e.isComposing || e.keyCode === 229) return
         if (e.key === "Enter") {
           e.preventDefault()
-          if (pKeyEl && !pKeyEl.value.trim() && !editingProviderId) pKeyEl.focus()
+          if (pKeyEl && !pKeyEl.value.trim() && !settingsRuntime.provider.editingId) pKeyEl.focus()
           else void submitProviderForm()
         }
       }
     }
     if (pKeyEl) {
       pKeyEl.oninput = () => {
-        providerDraft.apiKey = pKeyEl.value
+        settingsRuntime.provider.draft.apiKey = pKeyEl.value
         clearInlineProviderError()
       }
       pKeyEl.onkeydown = (e) => {
@@ -7222,8 +8175,8 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
     if (addProviderBtn) {
       addProviderBtn.onclick = () => {
         resetProviderFormState()
-        providerFormOpen = true
-        providerFormMorph = "enter"
+        settingsRuntime.provider.open = true
+        settingsRuntime.provider.morph = "enter"
         renderSettingsPane("providers")
         pane.querySelector<HTMLInputElement>("#p-url")?.focus()
       }
@@ -7232,11 +8185,15 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
     const cancelBtn = document.getElementById("p-cancel-edit")
     if (cancelBtn) {
       cancelBtn.onclick = () => {
-        if (providerSaving) {
+        if (settingsRuntime.provider.saving) {
           showToast(tr("Menyimpan provider… tunggu sebentar.", "Saving provider… please wait."), 1_800, "warn")
           return
         }
-        if (isProviderDraftDirty(providerDraftBaseline, providerDraft)) {
+        if (settingsRuntime.provider.testing) {
+          showToast(tr("Menguji koneksi… tunggu sebentar.", "Testing connection… please wait."), 1_800, "warn")
+          return
+        }
+        if (isProviderDraftDirty(settingsRuntime.provider.baseline, settingsRuntime.provider.draft)) {
           void inlineConfirm(cancelBtn, {
             question: tr("Buang perubahan?", "Discard changes?"),
             confirmLabel: tr("Buang", "Discard"),
@@ -7244,21 +8201,21 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
           }).then((confirmed) => {
             if (!confirmed) return
             resetProviderFormState()
-            providerFormMorph = "leave"
+            settingsRuntime.provider.morph = "enter"
             renderSettingsPane("providers")
           })
           return
         }
         resetProviderFormState()
-        providerFormMorph = "leave"
+        settingsRuntime.provider.morph = "enter"
         renderSettingsPane("providers")
       }
     }
     const syncBtn = document.getElementById("p-sync") as HTMLButtonElement | null
     if (syncBtn) {
       syncBtn.onclick = async () => {
-        if (providerSyncing) return
-        providerSyncing = true
+        if (settingsRuntime.provider.syncing) return
+        settingsRuntime.provider.syncing = true
         renderSettingsPane("providers", true)
         let synced = false
         try {
@@ -7286,7 +8243,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
         } catch (e) {
           toastError(e, tr("Gagal sinkronkan model", "Failed to sync models"))
         } finally {
-          providerSyncing = false
+          settingsRuntime.provider.syncing = false
           if (synced) await openSettings("providers")
           else if (activeModal?.kind === "settings" && activeModal.tab === "providers") {
             renderSettingsPane("providers", true)
@@ -7324,13 +8281,16 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
           const pid = editBtn.dataset.editProv ?? ""
           const found = providers.find((x) => x.id === pid)
           if (!found) return
-          editingProviderId = found.id
-          providerFormOpen = true
-          providerSaving = false
-          providerFormError = ""
-          providerDraft = { baseUrl: found.baseUrl, apiKey: "" }
-          providerDraftBaseline = { baseUrl: found.baseUrl, apiKey: "" }
-          providerFormMorph = "enter"
+          settingsRuntime.provider.editingId = found.id
+          settingsRuntime.provider.open = true
+          settingsRuntime.provider.saving = false
+          settingsRuntime.provider.error = ""
+          // Tutup & bersihkan search agar tidak muncul kembali saat menekan Kembali.
+          settingsRuntime.provider.searchOpen = false
+          settingsRuntime.provider.search = ""
+          settingsRuntime.provider.draft = { baseUrl: found.baseUrl, apiKey: "" }
+          settingsRuntime.provider.baseline = { baseUrl: found.baseUrl, apiKey: "" }
+          settingsRuntime.provider.morph = "enter"
           renderSettingsPane("providers")
           document.getElementById("p-url")?.focus()
         }
@@ -7343,12 +8303,12 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
           const found = providers.find((x) => x.id === pid)
           if (!found) return
           const prevRow = pane.querySelector<HTMLElement>(".provider-row-confirming")
-          if (prevRow && prevRow !== row && pendingDeleteProviderId) {
-            const prevP = providers.find((x) => x.id === pendingDeleteProviderId)
+          if (prevRow && prevRow !== row && settingsRuntime.provider.pendingDeleteId) {
+            const prevP = providers.find((x) => x.id === settingsRuntime.provider.pendingDeleteId)
             if (prevP) fillProviderRow(prevRow, prevP, false)
           }
-          pendingDeleteProviderId = pid
-          providerDeleting = false
+          settingsRuntime.provider.pendingDeleteId = pid
+          settingsRuntime.provider.deleting = false
           fillProviderRow(row, found, true)
           row.querySelector<HTMLButtonElement>("[data-delete-cancel]")?.focus()
         }
@@ -7369,9 +8329,9 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       }
     }
     function cancelProviderDeleteRow(row: HTMLElement): void {
-      if (providerDeleting) return
-      const pid = pendingDeleteProviderId
-      pendingDeleteProviderId = null
+      if (settingsRuntime.provider.deleting) return
+      const pid = settingsRuntime.provider.pendingDeleteId
+      settingsRuntime.provider.pendingDeleteId = null
       const found = pid ? providers.find((x) => x.id === pid) : undefined
       if (!found) {
         renderSettingsPane("providers", true)
@@ -7381,13 +8341,13 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       row.querySelector<HTMLButtonElement>("[data-rm-prov]")?.focus()
     }
     async function confirmProviderDeleteRow(row: HTMLElement): Promise<void> {
-      if (providerDeleting) return
-      const pid = pendingDeleteProviderId ?? ""
+      if (settingsRuntime.provider.deleting) return
+      const pid = settingsRuntime.provider.pendingDeleteId ?? ""
       if (!pid) return
       const removedEntry = providers.find((x) => x.id === pid)
       if (!removedEntry) return
       const provLabel = formatProviderDisplayName(pid, removedEntry.baseUrl)
-      providerDeleting = true
+      settingsRuntime.provider.deleting = true
       fillProviderRow(row, removedEntry, true)
       try {
         const curModel = state.live?.model ?? ""
@@ -7401,7 +8361,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
             ))
         const res = await rpc.request.saveConfig({ action: "provider.remove", id: pid })
         if (!res.ok) {
-          providerDeleting = false
+          settingsRuntime.provider.deleting = false
           toastError(res.error, tr("Gagal menghapus provider", "Failed to remove provider"))
           if (activeModal?.kind === "settings" && activeModal.tab === "providers") {
             if (row.isConnected) {
@@ -7413,9 +8373,9 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
           }
           return
         }
-        if (editingProviderId === pid) resetProviderFormState()
-        pendingDeleteProviderId = null
-        providerDeleting = false
+        if (settingsRuntime.provider.editingId === pid) resetProviderFormState()
+        settingsRuntime.provider.pendingDeleteId = null
+        settingsRuntime.provider.deleting = false
         if (activeOwnedByRemoved) {
           showToast(
             isEn
@@ -7432,7 +8392,7 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
         }
         await openSettings("providers")
       } catch (e) {
-        providerDeleting = false
+        settingsRuntime.provider.deleting = false
         toastError(e, tr("Gagal menghapus provider", "Failed to remove provider"))
         if (activeModal?.kind === "settings" && activeModal.tab === "providers") {
           if (row.isConnected) {
@@ -7445,26 +8405,130 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
       }
     }
     for (const row of pane.querySelectorAll<HTMLElement>(".provider-row")) bindProviderRow(row)
+    cancelProviderDeleteOnExternalClick = () => {
+      if (settingsRuntime.provider.deleting || !settingsRuntime.provider.pendingDeleteId) return
+      const activeRow = pane.querySelector<HTMLElement>(".provider-row-confirming")
+      if (activeRow) cancelProviderDeleteRow(activeRow)
+      else settingsRuntime.provider.pendingDeleteId = null
+    }
+    const applyProviderFilter = (): void => {
+      const q = settingsRuntime.provider.search.trim().toLowerCase()
+      const rows = [...pane.querySelectorAll<HTMLElement>(".provider-row")]
+      let shown = 0
+      for (const row of rows) {
+        const hay = (row.dataset.providerId ?? "").toLowerCase() + " " + (row.textContent ?? "").toLowerCase()
+        const match = !q || hay.includes(q)
+        row.classList.toggle("hidden", !match)
+        if (match) shown += 1
+      }
+      const emptyEl = pane.querySelector<HTMLElement>("#p-search-empty")
+      if (emptyEl) emptyEl.classList.toggle("hidden", shown > 0 || !q)
+    }
+    const providerSearchSlot = pane.querySelector<HTMLElement>(".settings-page-head.model-picker-heading .model-search-slot")
+    const providerSearchToggle = pane.querySelector<HTMLButtonElement>("[data-toggle-provider-search]")
+    const providerSearchEl = pane.querySelector<HTMLInputElement>("#provider-filter")
+    const providerHeading = pane.querySelector<HTMLElement>(".settings-page-head.model-picker-heading")
+    const syncProviderSearchUi = (): void => {
+      const open = settingsRuntime.provider.searchOpen
+      providerSearchSlot?.classList.toggle("is-open", open)
+      providerHeading?.classList.toggle("is-search-open", open)
+      providerSearchToggle?.setAttribute("aria-expanded", String(open))
+      providerSearchToggle?.setAttribute("aria-hidden", String(open))
+      if (providerSearchToggle) providerSearchToggle.tabIndex = open ? -1 : 0
+      if (providerSearchEl) providerSearchEl.tabIndex = open ? 0 : -1
+    }
+    const focusProviderSearch = (): void => {
+      const focusInput = (): void => {
+        if (!settingsRuntime.provider.searchOpen || !providerSearchEl?.isConnected) return
+        providerSearchEl.focus()
+        providerSearchEl.setSelectionRange(
+          providerSearchEl.value.length,
+          providerSearchEl.value.length,
+        )
+      }
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(focusInput)
+      else focusInput()
+    }
+    const openProviderSearch = (): void => {
+      settingsRuntime.provider.searchOpen = true
+      syncProviderSearchUi()
+      syncSettingsPaneSig("providers")
+      focusProviderSearch()
+    }
+    const closeProviderSearch = (): void => {
+      if (!settingsRuntime.provider.searchOpen && !settingsRuntime.provider.search) return
+      const hadQuery = settingsRuntime.provider.search.length > 0
+      settingsRuntime.provider.searchOpen = false
+      settingsRuntime.provider.search = ""
+      if (providerSearchEl) providerSearchEl.value = ""
+      syncProviderSearchUi()
+      syncSettingsPaneSig("providers")
+      if (hadQuery) applyProviderFilter()
+    }
+    // Satu handler luar-pencarian untuk tab aktif; sebelumnya handler Models
+    // selalu tertimpa handler Providers di blok render yang sama.
+    closeSettingsSearchOnExternalClick = () => {
+      if (tab === "models") closeModelSearch()
+      else if (tab === "providers") closeProviderSearch()
+    }
+    if (providerSearchEl) {
+      providerSearchEl.oninput = () => {
+        settingsRuntime.provider.search = providerSearchEl.value
+        settingsRuntime.provider.searchOpen = true
+        syncProviderSearchUi()
+        syncSettingsPaneSig("providers")
+        applyProviderFilter()
+      }
+      providerSearchEl.onkeydown = (e) => {
+        if (e.isComposing || e.keyCode === 229) return
+        if (e.key === "Escape") {
+          e.preventDefault()
+          e.stopPropagation()
+          closeProviderSearch()
+          providerSearchToggle?.focus()
+        }
+      }
+    }
+    if (providerSearchToggle && providerSearchEl && providerSearchSlot) {
+      providerSearchToggle.onclick = () => {
+        if (!settingsRuntime.provider.searchOpen) openProviderSearch()
+      }
+      providerSearchToggle.onpointerdown = (e) => {
+        if (e.button !== 0 || settingsRuntime.provider.searchOpen) return
+        // Cegah tombol yang langsung diberi aria-hidden menerima fokus sebelum rAF.
+        e.preventDefault()
+        openProviderSearch()
+      }
+    }
+    applyProviderFilter()
+    syncProviderSearchUi()
+    if (tab === "providers" && settingsRuntime.provider.searchOpen) focusProviderSearch()
     const submitProviderForm = async (): Promise<void> => {
-      if (providerSaving) return
-      const baseUrl = providerDraft.baseUrl.trim()
-      const id = editingProviderId ?? deriveProviderIdFromBaseUrl(baseUrl)
-      const apiKey = providerDraft.apiKey.trim()
-      if (!baseUrl || !id) {
-        providerFormError = tr("Masukkan Base URL yang valid.", "Enter a valid Base URL.")
+      if (settingsRuntime.provider.saving) return
+      const baseUrl = settingsRuntime.provider.draft.baseUrl.trim()
+      const id = settingsRuntime.provider.editingId ?? deriveProviderIdFromBaseUrl(baseUrl)
+      const apiKey = settingsRuntime.provider.draft.apiKey.trim()
+      const validation = validateProviderInput({
+        baseUrl,
+        apiKey,
+        editing: Boolean(settingsRuntime.provider.editingId),
+        hasSavedKey: editingHasKey,
+      })
+      if (validation === "url" || !id) {
+        settingsRuntime.provider.error = tr("Masukkan Base URL yang valid.", "Enter a valid Base URL.")
         renderSettingsPane("providers", true)
         pane.querySelector<HTMLInputElement>("#p-url")?.focus()
         return
       }
-      const keepExistingKey = Boolean(editingProviderId && !apiKey)
-      if (!apiKey && !keepExistingKey) {
-        providerFormError = tr("Masukkan API key.", "Enter an API key.")
+      if (validation === "key") {
+        settingsRuntime.provider.error = tr("Masukkan API key.", "Enter an API key.")
         renderSettingsPane("providers", true)
         pane.querySelector<HTMLInputElement>("#p-key")?.focus()
         return
       }
-      providerFormError = ""
-      providerSaving = true
+      const keepExistingKey = Boolean(settingsRuntime.provider.editingId && !apiKey)
+      settingsRuntime.provider.error = ""
+      settingsRuntime.provider.saving = true
       renderSettingsPane("providers", true)
       try {
         const res = await rpc.request.saveConfig({
@@ -7478,16 +8542,16 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
           },
         })
         if (!res.ok) {
-          providerSaving = false
+          settingsRuntime.provider.saving = false
           const friendly = formatFriendlyError(res.error, {
             lang: state.lang,
             fallback: tr("Gagal menyimpan pengaturan provider", "Failed to save provider"),
           })
-          providerFormError = friendly.hint ? `${friendly.summary} — ${friendly.hint}` : friendly.summary
+          settingsRuntime.provider.error = friendly.hint ? `${friendly.summary} — ${friendly.hint}` : friendly.summary
           renderSettingsPane("providers", true)
           return
         }
-        providerFormMorph = "leave"
+        settingsRuntime.provider.morph = "enter"
         resetProviderFormState()
         const detectedNote =
           res.models && res.models.length > 0
@@ -7515,464 +8579,127 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
           } catch {}
         }
         await openSettings("providers")
-        providerFormMorph = null
       } catch (e) {
-        providerSaving = false
+        settingsRuntime.provider.saving = false
         const friendly = formatFriendlyError(e, {
           lang: state.lang,
           fallback: tr("Gagal menyimpan pengaturan provider", "Failed to save provider"),
         })
-        providerFormError = friendly.hint ? `${friendly.summary} — ${friendly.hint}` : friendly.summary
+        settingsRuntime.provider.error = friendly.hint ? `${friendly.summary} — ${friendly.hint}` : friendly.summary
         renderSettingsPane("providers", true)
+      }
+    }
+    const clearKeyBtn = pane.querySelector<HTMLButtonElement>("#p-clear-key")
+    if (clearKeyBtn) {
+      clearKeyBtn.onclick = () => {
+        if (!settingsRuntime.provider.editingId) return
+        const targetId = settingsRuntime.provider.editingId
+        void inlineConfirm(clearKeyBtn, {
+          question: tr("Hapus API key provider ini?", "Clear this provider API key?"),
+          confirmLabel: tr("Hapus kunci", "Clear key"),
+          danger: true,
+        }).then(async (confirmed) => {
+          if (!confirmed) return
+          try {
+            const res = await rpc.request.saveConfig({ action: "provider.clearKey", id: targetId })
+            if (!res.ok) {
+              toastError(res.error, tr("Gagal menghapus API key", "Failed to clear API key"))
+              return
+            }
+            if (res.secretDeleted === false) {
+              showToast(
+                tr(
+                  "Referensi API key dihapus, tetapi secret keystore gagal dibersihkan",
+                  "API key reference cleared, but the keystore secret could not be removed",
+                ),
+                4_000,
+                "warn",
+              )
+            } else {
+              showToast(tr("API key dihapus", "API key cleared"), 2_200)
+            }
+            resetProviderFormState()
+            try {
+              cachedMeta = await rpc.request.getWorkspaceMeta({ refresh: true })
+            } catch {}
+            await openSettings("providers")
+          } catch (e) {
+            toastError(e, tr("Gagal menghapus API key", "Failed to clear API key"))
+          }
+        })
+      }
+    }
+    const testProviderBtn = pane.querySelector<HTMLButtonElement>("#p-test")
+    if (testProviderBtn) {
+      testProviderBtn.onclick = async () => {
+        if (settingsRuntime.provider.saving || settingsRuntime.provider.testing) return
+        const baseUrl = settingsRuntime.provider.draft.baseUrl.trim()
+        const id = settingsRuntime.provider.editingId ?? deriveProviderIdFromBaseUrl(baseUrl)
+        const apiKey = settingsRuntime.provider.draft.apiKey.trim()
+        const validation = validateProviderInput({
+          baseUrl,
+          apiKey,
+          editing: Boolean(settingsRuntime.provider.editingId),
+          hasSavedKey: editingHasKey,
+        })
+        if (validation === "url" || !id) {
+          settingsRuntime.provider.error = tr("Masukkan Base URL yang valid.", "Enter a valid Base URL.")
+          renderSettingsPane("providers", true)
+          pane.querySelector<HTMLInputElement>("#p-url")?.focus()
+          return
+        }
+        if (validation === "key") {
+          settingsRuntime.provider.error = tr("Masukkan API key untuk tes koneksi.", "Enter an API key to test the connection.")
+          renderSettingsPane("providers", true)
+          pane.querySelector<HTMLInputElement>("#p-key")?.focus()
+          return
+        }
+        const testEpoch = ++providerTestEpoch
+        settingsRuntime.provider.testing = true
+        renderSettingsPane("providers", true)
+        const activeTestBtn = pane.querySelector<HTMLButtonElement>("#p-test")
+        if (activeTestBtn) activeTestBtn.disabled = true
+        try {
+          const res = await rpc.request.saveConfig({
+            action: "provider.test",
+            keepExistingKey: editingHasKey && !apiKey,
+            provider: { id, baseUrl, ...(apiKey ? { apiKey } : {}) },
+          })
+          if (testEpoch !== providerTestEpoch) return
+          settingsRuntime.provider.testing = false
+          if (!res.ok) {
+            settingsRuntime.provider.error = res.error || tr("Koneksi gagal", "Connection failed")
+            renderSettingsPane("providers", true)
+            return
+          }
+          renderSettingsPane("providers", true)
+          const count = res.models?.length ?? 0
+          showToast(
+            isEn
+              ? `Connection OK${count > 0 ? ` — ${count} models found` : ""}`
+              : `Koneksi berhasil${count > 0 ? ` — ${count} model ditemukan` : ""}`,
+            2_600,
+          )
+        } catch (e) {
+          if (testEpoch !== providerTestEpoch) return
+          settingsRuntime.provider.testing = false
+          settingsRuntime.provider.error = formatFriendlyError(e, {
+            lang: state.lang,
+            fallback: tr("Koneksi gagal", "Connection failed"),
+          }).summary
+          renderSettingsPane("providers", true)
+        }
       }
     }
     const saveProviderBtn = pane.querySelector<HTMLButtonElement>("#p-save")
     if (saveProviderBtn) saveProviderBtn.onclick = () => void submitProviderForm()
-  } else if (tab === "sessions") {
-    const stored = cachedSessions?.stored ?? []
-    const turns = state.durableTurns ?? []
-    const isBuild = state.live?.workMode === "BUILD"
-    const SESS_CAP = 20
-    const TURN_CAP = 12
-    // Meta baris (usulan owner 2026-12-12): repo · jumlah turn · jam · tanggal;
-    // path penuh dan sid tetap hidup di tooltip agar baris tetap bersih.
-    const fmtClock = (ts: number): string =>
-      new Date(ts).toLocaleTimeString(isEn ? "en-US" : "id-ID", { hour: "2-digit", minute: "2-digit" })
-    const fmtDay = (ts: number): string =>
-      new Date(ts).toLocaleDateString(isEn ? "en-US" : "id-ID", { day: "numeric", month: "long", year: "numeric" })
-    const fmtTurnTime = (ts: number): string =>
-      new Date(ts).toLocaleString(isEn ? "en-US" : "id-ID", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })
-    // Nama proyek di Settings memakai rumus yang sama dengan sidebar supaya
-    // satu proyek tidak punya dua nama ("Minicode Core" vs "minicode-core").
-    const projectName = (cwd: string): string => {
-      const proper = projectDisplayName(cwd)
-      if (proper) return proper
-      const parts = cwd.split(/[\\/]/).filter(Boolean)
-      return parts[parts.length - 1] ?? cwd
-    }
-    // Disematkan lebih dulu lalu terbaru — urutan daftar stabil dan terprediksi.
-    const sortedStored = [...stored].sort(
-      (a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt,
-    )
-    const shownStored = sortedStored.slice(0, SESS_CAP)
-    const projectCount = new Set(stored.map((s) => (s.cwd ?? "").trim().toLowerCase()).filter(Boolean)).size
-    const sessWord = isEn ? (stored.length === 1 ? "session" : "sessions") : "sesi"
-    const projWord = isEn ? (projectCount === 1 ? "project" : "projects") : "proyek"
-    const sessRows = shownStored
-      .map((s) => {
-        const isCur = s.sid === state.live?.sid
-        const isRunning = !isCur && s.activeOwner?.running === true
-        const label = resolveSidebarSessionTitle({ title: s.title, preview: s.preview, lang: state.lang })
-        const chips = [
-          isCur ? `<span class="sess-flag is-live">${isEn ? "Active" : "Aktif"}</span>` : "",
-          isRunning ? `<span class="sess-flag is-live">${isEn ? "Running" : "Berjalan"}</span>` : "",
-          s.pinned ? `<span class="sess-flag">${isEn ? "Pinned" : "Disematkan"}</span>` : "",
-          s.archived ? `<span class="sess-flag">${isEn ? "Archived" : "Diarsipkan"}</span>` : "",
-        ]
-          .filter(Boolean)
-          .join("")
-        const meta = [
-          projectName(s.cwd),
-          s.turnCount !== undefined ? `${s.turnCount} ${isEn ? "turns" : "turn"}` : "",
-          fmtClock(s.updatedAt),
-          fmtDay(s.updatedAt),
-        ]
-          .filter(Boolean)
-          .join(" · ")
-        const rowTitle = [s.cwd, `sid: ${s.sid}`, new Date(s.updatedAt).toLocaleString()].filter(Boolean).join("\n")
-        return (
-          `<div class="list-item sess-row" data-open-row="${escapeHtml(s.sid)}" title="${escapeHtml(rowTitle)}">` +
-          `<div class="sess-row-main">` +
-          `<div class="sess-row-title"><strong>${escapeHtml(label)}</strong>${chips}</div>` +
-          `<div class="f-meta sess-row-meta">${escapeHtml(meta)}</div>` +
-          `</div>` +
-          `<button type="button" class="sess-rename-btn" data-rename-row="${escapeHtml(s.sid)}" title="${escapeHtml(isEn ? "Rename session" : "Ganti nama sesi")}" aria-label="${escapeHtml(isEn ? "Rename session" : "Ganti nama sesi")}">${biIcon("pencil")}</button>` +
-          `<button type="button" class="sess-open-btn${isCur ? " is-current" : ""}" data-open-sid="${escapeHtml(s.sid)}" title="${escapeHtml(isCur ? (isEn ? "Current session" : "Sesi saat ini") : isEn ? "Open session" : "Buka sesi")}" aria-label="${escapeHtml(isCur ? (isEn ? "Current session" : "Sesi saat ini") : isEn ? "Open session" : "Buka sesi")}">${biIcon(isCur ? "check-lg" : "box-arrow-up-right")}</button>` +
-          `<button type="button" class="sess-del-btn" data-del-sid="${escapeHtml(s.sid)}" title="${escapeHtml(isEn ? "Delete session" : "Hapus sesi")}" aria-label="${escapeHtml(isEn ? "Delete session" : "Hapus sesi")}">${biIcon("trash3")}</button>` +
-          `</div>`
-        )
-      })
-      .join("")
-    const sessMore =
-      sortedStored.length > shownStored.length
-        ? `<div class="f-meta">${isEn ? `Showing ${shownStored.length} of ${sortedStored.length} — the rest are managed from the sidebar.` : `Menampilkan ${shownStored.length} dari ${sortedStored.length} sesi — sisanya dikelola dari sidebar.`}</div>`
-        : ""
-    const shownTurns = [...turns].reverse().slice(0, TURN_CAP)
-    const turnRows = shownTurns
-      .map(
-        (t) =>
-          `<div class="list-item nested sess-turn">` +
-          `<span class="sess-turn-ord">#${t.ordinal}</span>` +
-          `<span class="sess-turn-prompt" title="${escapeHtml(t.prompt)}">${escapeHtml(t.prompt)}</span>` +
-          `<span class="sess-turn-time">${fmtTurnTime(t.ts)}</span>` +
-          `<button type="button" class="btn" data-undo-ord="${t.ordinal}">${biIcon("arrow-counterclockwise")}<span>${isEn ? "Undo here" : "Undo ke sini"}</span></button>` +
-          `</div>`,
-      )
-      .join("")
-    const turnMore =
-      turns.length > shownTurns.length
-        ? `<div class="f-meta">${isEn ? `Showing latest ${shownTurns.length} of ${turns.length} turns.` : `Menampilkan ${shownTurns.length} dari ${turns.length} turn terakhir.`}</div>`
-        : ""
-    pane.innerHTML = settingsPageShell(
-      settingsPageHead(
-        `${isEn ? "Saved sessions" : "Sesi tersimpan"}<span class="settings-title-meta">${stored.length} ${sessWord} · ${projectCount} ${projWord}</span>`,
-        `<button type="button" class="btn primary" id="s-new-sess">${biIcon("plus-lg")}<span>${isEn ? "New session" : "Sesi baru"}</span></button>`,
-      ),
-      `<div class="settings-card">` +
-      `<div class="sess-list">${sessRows || `<span class="f-meta">${isEn ? "No saved sessions yet." : "Belum ada sesi tersimpan."}</span>`}${sessMore}</div>` +
-      `</div>` +
-      `<div class="settings-card">` +
-      `<div class="providers-heading">` +
-      `<div><h3 class="pane-section-title">${isEn ? "Rewind per turn" : "Undo ke turn tertentu"}</h3>` +
-      `<div class="f-meta">${isBuild ? (isEn ? "BUILD mode: undo also restores workspace disk files." : "Mode BUILD: undo juga memulihkan berkas disk workspace.") : isEn ? "DISCUSS mode: rewinds conversation history only." : "Mode DISCUSS: hanya mengubah riwayat percakapan."}</div></div>` +
-      `<div class="settings-inline-actions"><button type="button" class="btn" id="s-redo">${biIcon("arrow-clockwise")}<span>${isEn ? "Redo" : "Ulangi"}</span></button></div>` +
-      `</div>` +
-      `<div class="sess-list">${turnRows || `<span class="f-meta">${isEn ? "No saved turns yet." : "Belum ada turn tersimpan."}</span>`}${turnMore}</div>` +
-      `</div>`
-    )
-
-    $("s-new-sess").onclick = async () => {
-      activeModal = null
-      renderModal()
-      await startNewSession()
-    }
-    $("s-redo").onclick = () => void doRewind("redo")
-    for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-open-sid]")) {
-      btn.onclick = async () => {
-        activeModal = null
-        renderModal()
-        await openSessionFromSidebar(btn.dataset.openSid ?? "")
-      }
-    }
-    for (const row of pane.querySelectorAll<HTMLElement>("[data-open-row]")) {
-      row.onclick = async (ev) => {
-        // Klik di tombol aksi ATAU di editor judul inline tidak boleh membuka sesi
-        // (klik input akan membuang fokus & memicu render ulang pane).
-        const target = ev.target as HTMLElement | null
-        if (target?.closest("button") || target?.closest(".sess-rename-input")) return
-        activeModal = null
-        renderModal()
-        await openSessionFromSidebar(row.dataset.openRow ?? "")
-      }
-    }
-    // Rename inline di tempat: judul baris berubah jadi input (tanpa modal),
-    // Enter/blur simpan, Esc batal. Baris Settings dirender ulang setelah selesai.
-    for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-rename-row]")) {
-      btn.onclick = () => {
-        const sid = btn.dataset.renameRow ?? ""
-        const rowEl = btn.closest<HTMLElement>(".sess-row")
-        const titleEl = rowEl?.querySelector<HTMLElement>(".sess-row-title")
-        if (!sid || !rowEl || !titleEl || titleEl.querySelector(".sess-rename-input")) return
-        const value = currentSessionTitle(sid)
-        const targetCwd = cachedSessions?.stored.find((s) => s.sid === sid)?.cwd
-        titleEl.innerHTML = `<input type="text" class="sess-rename-input" value="${escapeHtml(value)}" maxlength="60" spellcheck="false" autocomplete="off" aria-label="${escapeHtml(isEn ? "Session name" : "Nama sesi")}" />`
-        const input = titleEl.querySelector<HTMLInputElement>(".sess-rename-input")
-        if (!input) return
-        let settled = false
-        const finish = async (save: boolean) => {
-          if (settled) return
-          settled = true
-          const next = input.value
-          if (save && next.trim() && !normalizeUserSessionTitle(next)) {
-            showToast(tr("Nama sesi tidak valid", "Invalid session name"), 2_000)
-          } else if (save && normalizeUserSessionTitle(next) && next.trim() !== value.trim()) {
-            await renameSession(sid, next, targetCwd)
-          }
-          if (tab === "sessions") renderSettingsPane("sessions", true)
-        }
-        input.onkeydown = (e) => {
-          if (e.key === "Enter" && !e.isComposing) {
-            e.preventDefault()
-            e.stopPropagation()
-            void finish(true)
-          } else if (e.key === "Escape") {
-            e.preventDefault()
-            e.stopPropagation()
-            void finish(false)
-          }
-        }
-        input.onblur = () => void finish(true)
-        input.focus()
-        input.select()
-      }
-    }
-    for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-del-sid]")) {
-      btn.onclick = async () => {
-        const sid = btn.dataset.delSid ?? ""
-        const storedSession = cachedSessions?.stored.find((s) => s.sid === sid)
-        const confirmed = await inlineConfirm(btn, {
-          question: isEn ? "Delete this session?" : "Hapus sesi ini?",
-          confirmLabel: isEn ? "Delete" : "Hapus",
-          danger: true,
-        })
-        if (!confirmed) return
-        await runSessionManageAction(sid, "delete", storedSession?.cwd)
-        if (tab === "sessions") renderSettingsPane("sessions", true)
-      }
-    }
-    for (const btn of pane.querySelectorAll<HTMLButtonElement>("[data-undo-ord]")) {
-      btn.onclick = async () => {
-        const ord = Number(btn.dataset.undoOrd)
-        const confirmed = await inlineConfirm(btn, {
-          question: isBuild
-            ? isEn
-              ? `Undo to turn #${ord}? History and disk files are rewound.`
-              : `Undo ke turn #${ord}? Riwayat dan berkas disk dikembalikan.`
-            : isEn
-              ? `Undo to turn #${ord}? History is rewound.`
-              : `Undo ke turn #${ord}? Riwayat dikembalikan.`,
-          confirmLabel: isEn ? "Undo" : "Urungkan",
-          danger: true,
-        })
-        if (!confirmed) return
-        void doRewind("undo", ord)
-      }
-    }
-  } else if (tab === "status") {
-    const view = resolveStatusUsage({
-      live: state.live,
-      kernelKnown: Boolean(state.live) && !state.kernelPartial,
-      lang: state.lang,
-    })
-    // Lebar bar selalu 0-100: resolver melaporkan pct apa adanya (bisa >100 saat
-    // jendela terlampaui), dan aria-valuenow/width di luar rentang tidak sah.
-    const barPct = Math.min(100, Math.max(0, view.contextPct ?? 0))
-    const barLevel = view.unknown ? "unknown" : view.contextLevel
-    const tasks = cachedMeta?.tasks ?? []
-    const mcp = cachedMeta?.mcpServers ?? []
-    const mcpView = resolveMcpServersView({
-      configured: mcp,
-      statuses: cachedMeta?.mcpStatus ?? [],
-      lang: state.lang,
-    })
-    const lsp = cachedMeta?.lspServers ?? []
-    const modelDisplay = state.live?.model
-      ? formatModelDisplay(state.live.model, cachedMeta?.providers)
-      : { providerLabel: "", modelLabel: "—", displayText: "—" }
-    const modelShown = modelDisplay.displayText
-    const workMode = state.live?.workMode ?? "DISCUSS"
-    const workModeShown = workMode === "BUILD" ? tr("Bangun", "Build") : tr("Diskusi", "Discuss")
-    const permissionShown = permissionModeLabel(state.live?.permissionMode ?? "ask")
-    // Kartu Kesehatan memakai fungsi murni yang sama dengan sinkronisasi live.
-    const health = resolveStatusHealth({
-      daemon: state.daemon,
-      live: state.live,
-      readOnlyWatch: state.readOnlyWatch,
-      kernelPartial: state.kernelPartial || !state.live,
-      pendingApprovals: state.pendingApprovals.length,
-      pendingAsks: state.pendingAsks.length,
-      lastError: state.failureBanner
-        ? {
-            message: state.failureBanner.message,
-            ...(state.failureBanner.hint ? { hint: state.failureBanner.hint } : {}),
-          }
-        : null,
-      lang: state.lang,
-    })
-    const taskShown = tasks.slice(0, STATUS_TASK_LIMIT)
-    const taskTitle = statusTaskTitle(tasks.length, taskShown.length, state.lang)
-    // Diagnostik memakai resolver yang sama dengan layar: hasil salin tidak boleh
-    // berbeda dari angka yang dilihat pengguna (dulu dihitung ulang dengan 0).
-    const diagText = [
-      `Session: ${state.live?.sid ?? "—"}`,
-      `Workspace: ${state.live?.cwd ?? "—"}`,
-      `Provider: ${modelDisplay.providerLabel || "—"}`,
-      `Model: ${modelShown}`,
-      `Work mode: ${workMode} · Tool access: ${state.live?.permissionMode ?? "ask"}`,
-      `Daemon: ${health.daemon.value}`,
-      `Watch: ${health.watch.value}`,
-      `Kernel: ${health.kernel.value}`,
-      `Run: ${health.turn.value}`,
-      `Pending dialogs: ${health.queue.value}`,
-      `Last error: ${health.lastError.value}`,
-      `Context: ${view.contextLine}`,
-      `Tokens (in/out/total): ${view.input.text} / ${view.output.text} / ${view.total.text}`,
-      ...(view.cacheVisible
-        ? [`Cache (read/write): ${view.cacheRead.text} / ${view.cacheWrite.text}`]
-        : []),
-      `Cost: ${view.cost.text}`,
-      `Tools: ${state.live?.toolsCount ?? 0} · MCP: ${mcp.length} · LSP: ${lsp.length}`,
-      ...mcpView.map((m) => `MCP ${m.id}: ${m.value}`),
-      `Tasks: ${tasks.length}`,
-    ].join("\n")
-
-    // Baris status seragam: label di kiri, nilai mono redup di kanan (tanpa frame).
-    // `key` adalah pegangan `syncStatusPaneLive()` supaya nilai bisa diperbarui
-    // tanpa membangun ulang DOM (fokus & scroll aman).
-    const statusRow = (label: string, value: string, key = "", attrs = ""): string =>
-      `<div class="field-row"${attrs}><div><strong>${label}</strong></div>` +
-      `<span class="settings-version-value"${key ? ` data-status-value="${key}"` : ""}>${value}</span></div>`
-    // Baris kesehatan membawa level warna dan judul lengkap (nilainya bisa panjang).
-    const healthRow = (label: string, row: StatusHealthRow): string =>
-      `<div class="field-row"><div><strong>${label}</strong></div>` +
-      `<span class="settings-version-value" data-status-value="health-${row.key}" data-level="${row.level}" title="${escapeHtml(row.value)}">${escapeHtml(row.value)}</span></div>`
-
-
-    // Log hanya menampilkan ekor 60 baris; judulnya wajib jujur soal totalnya.
-    const logShown = state.logs.slice(-60)
-    const logTitle = logTitleText(state.logs.length, logShown.length, isEn)
-    pane.innerHTML = settingsPageShell(
-      settingsPageHead(
-        isEn ? "Status" : "Status",
-        `<button type="button" class="btn primary" id="s-copy-diag">${biIcon("copy")}<span>${isEn ? "Copy diagnostics" : "Salin diagnostik"}</span></button>`,
-      ),
-      `<div class="settings-card">` +
-        `<h3 class="pane-section-title">${isEn ? "Session" : "Sesi"}</h3>` +
-        `<div class="field-row"><div><strong>${isEn ? "Session ID" : "ID sesi"}</strong><div class="f-meta">${isEn ? "Active session" : "Sesi aktif"}</div></div><span class="settings-version-value" data-status-value="sid">${escapeHtml(state.live?.sid ?? "—")}</span></div>` +
-        `<div class="field-row"><div><strong>Workspace</strong><div class="f-meta settings-path">${escapeHtml(state.live?.cwd ?? "—")}</div></div></div>` +
-        `<div class="field-row"><div><strong>Provider</strong></div><span class="settings-version-value">${escapeHtml(modelDisplay.providerLabel || "—")}</span></div>` +
-        `<div class="field-row"><div><strong>Model</strong></div><span class="settings-version-value">${escapeHtml(modelDisplay.modelLabel || modelShown)}</span></div>` +
-        `<div class="field-row"><div><strong>${isEn ? "Work mode" : "Mode kerja"}</strong></div><span class="settings-version-value" data-status-value="workmode">${escapeHtml(workModeShown)}</span></div>` +
-        `<div class="field-row"><div><strong>${isEn ? "Tool access" : "Akses alat"}</strong></div><span class="settings-version-value" data-status-value="permission">${escapeHtml(permissionShown)}</span></div>` +
-      `</div>` +
-      `<div class="settings-card">` +
-        `<h3 class="pane-section-title">${isEn ? "Health" : "Kesehatan"}</h3>` +
-        healthRow(isEn ? "Background service" : "Layanan latar", health.daemon) +
-        healthRow(isEn ? "Watch mode" : "Mode pantau", health.watch) +
-        healthRow(isEn ? "Kernel state" : "State kernel", health.kernel) +
-        healthRow(isEn ? "Run" : "Turn", health.turn) +
-        healthRow(isEn ? "Pending dialogs" : "Dialog tertunda", health.queue) +
-        healthRow(isEn ? "Last error" : "Kesalahan terakhir", health.lastError) +
-      `</div>` +
-      `<div class="settings-card">` +
-        `<h3 class="pane-section-title">${isEn ? "Context" : "Konteks"}</h3>` +
-        `<div class="ctx-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${barPct}" aria-valuetext="${escapeHtml(view.contextPct === null ? (isEn ? "unknown" : "tidak diketahui") : `${view.contextPct}%`)}" aria-label="${escapeHtml(isEn ? "Context usage" : "Pemakaian konteks")}" data-status-bar data-level="${barLevel}"><div class="ctx-bar-fill" style="--ctx-fill:${(barPct / 100).toFixed(3)}"></div></div>` +
-        `<div class="f-meta" data-status-value="ctx-text">${escapeHtml(view.contextLine)}</div>` +
-        `<div class="f-meta" data-status-note${view.unknown ? "" : " hidden"}>${isEn ? "Kernel state is not available yet (preview/watch): context and usage are unknown, not zero." : "State kernel belum tersedia (pratinjau/pantau): konteks dan pemakaian belum diketahui, bukan nol."}</div>` +
-      `</div>` +
-      `<div class="settings-card">` +
-        `<h3 class="pane-section-title">${isEn ? "Session usage" : "Pemakaian sesi"}</h3>` +
-        `<div class="f-meta">${isEn ? "Cumulative for this session — not the last turn." : "Kumulatif sesi ini — bukan turn terakhir."}</div>` +
-        statusRow(isEn ? "Input tokens" : "Token masuk", view.input.text, "input") +
-        statusRow(isEn ? "Output tokens" : "Token keluar", view.output.text, "output") +
-        statusRow(isEn ? "Total tokens" : "Total token", view.total.text, "total") +
-        statusRow(
-          isEn ? "Cache (read / write)" : "Cache (baca / tulis)",
-          `${view.cacheRead.text} / ${view.cacheWrite.text}`,
-          "cache",
-          ` data-status-row="cache"${view.cacheVisible ? "" : " hidden"}`,
-        ) +
-        statusRow(isEn ? "Cost" : "Biaya", view.cost.text, "cost") +
-      `</div>` +
-      `<div class="settings-card">` +
-        `<h3 class="pane-section-title">${isEn ? "Tools & servers" : "Alat & server"}</h3>` +
-        statusRow(isEn ? "Active tools" : "Alat aktif", String(state.live?.toolsCount ?? 0), "tools") +
-        `<div class="field-row"><div><strong>${isEn ? "MCP / LSP servers" : "Server MCP/LSP"}</strong><div class="f-meta">${mcp.length + lsp.length === 0 ? (isEn ? "No active MCP/LSP server." : "Tidak ada server MCP/LSP aktif.") : `${mcp.length} MCP · ${lsp.length} LSP`}</div></div><span class="settings-version-value" data-status-value="servers">${mcp.length + lsp.length}</span></div>` +
-        (mcp.length || lsp.length
-          ? [
-              ...mcpView.map((m) => `<div class="field-row"><div><strong>${escapeHtml(m.id)}</strong><div class="f-meta">MCP${m.command ? ` · ${escapeHtml(m.command)}` : ""}</div></div><span class="settings-version-value" data-status-mcp-id="${escapeHtml(m.id)}" data-level="${m.level}" title="${escapeHtml(m.value)}">${escapeHtml(m.value)}</span></div>`),
-              ...lsp.map((l) => `<div class="field-row"><div><strong>${escapeHtml(l.ext)}</strong><div class="f-meta">LSP · ${escapeHtml(l.command)}</div></div></div>`),
-            ].join("")
-          : "") +
-      `</div>` +
-      `<div class="settings-card">` +
-        `<h3 class="pane-section-title" data-status-value="task-title">${taskTitle}</h3>` +
-        (tasks.length
-          ? `<div class="status-task-list">` +
-            taskShown
-              .map((t) => {
-                const reason = t.blockedReason
-                  ? `<div class="status-task-reason">${escapeHtml(t.blockedReason)}</div>`
-                  : ""
-                return (
-                  `<div class="status-task-row">` +
-                  `<div class="status-task-main">` +
-                  `<div class="status-task-title">${escapeHtml(t.title)}</div>${reason}` +
-                  `</div>` +
-                  `<span class="status-task-state">${escapeHtml(taskStatusLabel(t.status, state.lang))}</span>` +
-                  `</div>`
-                )
-              })
-              .join("") +
-            `</div>` +
-            (tasks.length > taskShown.length
-              ? `<div class="status-task-more">${isEn ? `+${tasks.length - taskShown.length} more not shown` : `+${tasks.length - taskShown.length} lagi tidak ditampilkan`}</div>`
-              : "")
-          : `<div class="status-task-empty">${isEn ? "No tasks yet" : "Belum ada tugas"}</div>`) +
-      `</div>` +
-      `<div class="settings-card">` +
-        `<div class="providers-heading"><h3 class="pane-section-title" data-status-value="log-title">${logTitle}</h3>` +
-        `<div class="settings-inline-actions"><button type="button" class="btn" id="s-copy-logs">${biIcon("copy")}<span>${isEn ? "Copy logs" : "Salin log"}</span></button><button type="button" class="btn" id="s-clear-logs">${biIcon("trash3")}<span>${isEn ? "Clear logs" : "Bersihkan log"}</span></button></div></div>` +
-        `<div class="act-detail log-view" data-status-logs>${renderLogLines(logShown, isEn)}</div>` +
-      `</div>`,
-    )
-
-    $("s-copy-diag").onclick = () => {
-      const full = `${diagText}\n\nLogs:\n${logShown.join("\n")}`
-      void navigator.clipboard
-        .writeText(full)
-        .then(() => showToast(tr("Diagnostik disalin", "Diagnostics copied")))
-        .catch((e) => toastError(e, tr("Gagal menyalin diagnostik", "Failed to copy diagnostics")))
-    }
-    $("s-copy-logs").onclick = () => {
-      if (state.logs.length === 0) {
-        showToast(tr("Belum ada log untuk disalin", "No logs to copy yet"))
-        return
-      }
-      void navigator.clipboard
-        .writeText(state.logs.join("\n"))
-        .then(() => showToast(tr("Log disalin", "Logs copied")))
-        .catch((e) => toastError(e, tr("Gagal menyalin log", "Failed to copy logs")))
-    }
-    const clearLogsBtn = $("s-clear-logs")
-    clearLogsBtn.onclick = () => {
-      if (state.logs.length === 0) {
-        showToast(tr("Log sudah kosong", "Logs are already empty"))
-        return
-      }
-      // Menghapus log tidak bisa dibatalkan dan menghilangkan bukti masalah:
-      // satu konfirmasi lebih murah daripada kehilangan jejak.
-      void inlineConfirm(clearLogsBtn, {
-        question: tr(
-          "Bersihkan log? Salinan diagnostik ikut kehilangan baris lama.",
-          "Clear logs? Copied diagnostics lose the older lines.",
-        ),
-        confirmLabel: tr("Bersihkan", "Clear"),
-        danger: true,
-      }).then((confirmed) => {
-        if (!confirmed) return
-        state.logs = []
-        renderSettingsPane("status", true)
-        showToast(tr("Log dibersihkan", "Logs cleared"))
-      })
-    }
   } else {
-    const rows: Array<[string, string]> = isEn
-      ? [
-          ["Enter", "Send / steer"],
-          ["Shift+Enter / Ctrl+J", "New line"],
-          ["Tab / Shift+Tab", "Work mode / Permission"],
-          ["Ctrl+R", "Search history"],
-          ["Ctrl+B", "Sidebar"],
-          ["Ctrl+,", "Settings"],
-          ["Alt+1..4", "Switch tab"],
-          ["A / Shift+A / N / Esc", "Approval"],
-          ["1..9", "Ask option"],
-          ["Esc", "Close / stop / clear"],
-        ]
-      : [
-          ["Enter", "Kirim / steer"],
-          ["Shift+Enter / Ctrl+J", "Baris baru"],
-          ["Tab / Shift+Tab", "Mode kerja / Permission"],
-          ["Ctrl+R", "Cari riwayat"],
-          ["Ctrl+B", "Sidebar"],
-          ["Ctrl+,", "Pengaturan"],
-          ["Alt+1..4", "Pindah tab"],
-          ["A / Shift+A / N / Esc", "Approval"],
-          ["1..9", "Pilih opsi Ask"],
-          ["Esc", "Tutup / stop / bersihkan"],
-        ]
     pane.innerHTML = settingsPageShell(
       settingsPageHead(
         isEn ? "Keyboard shortcuts" : "Pintasan keyboard",
         "",
       ),
-      `<section class="settings-card"><div class="kbd-grid">${rows
-        .map(
-          ([k, d]) =>
-            `<div class="kbd-row"><span>${escapeHtml(d)}</span><kbd>${escapeHtml(k)}</kbd></div>`,
-        )
-        .join("")}</div></section>`
+      renderShortcutsBody(isEn)
     )
   }
 
@@ -7984,14 +8711,14 @@ function renderSettingsPane(tab: SettingsTab, preservePaneScroll = false, skipIf
 function renderModal(): void {
   if (!activeModal) {
     syncToastLayer()
-    setSmoothVisible(elModalBackdrop, false, 160, () => {
+    setSmoothVisible(elModalBackdrop, false, getMotionTokens().exitMs, () => {
       elModalBackdrop.innerHTML = ""
     })
     return
   }
 
   const isEn = state.lang === "en"
-  setSmoothVisible(elModalBackdrop, true, 160)
+  setSmoothVisible(elModalBackdrop, true, getMotionTokens().exitMs)
 
   if (activeModal.kind === "histSearch") {
     promptHistory = collectPromptHistory(state, promptHistory)
@@ -8076,35 +8803,15 @@ function renderModal(): void {
   }
 
   const tab = activeModal.tab
-  const settingsGroups: Array<{ id: SettingsTabGroup; label: string }> = [
-    { id: "workspace", label: isEn ? "Workspace" : "Ruang kerja" },
-    { id: "help", label: isEn ? "Help" : "Bantuan" },
-  ]
   const settingsTabs = getSettingsTabs()
-  const sideNavHtml = settingsGroups
-    .map((group) => {
-      const tabsHtml = settingsTabs
-        .filter((t) => t.group === group.id)
-        .map(
-          (t) =>
-            `<button type="button" id="settings-tab-${t.id}" role="tab" aria-controls="settings-pane" aria-keyshortcuts="Alt+${t.key}" title="Alt+${t.key}" aria-selected="${t.id === tab ? "true" : "false"}" tabindex="${t.id === tab ? "0" : "-1"}" class="side-btn ${t.id === tab ? "active" : ""}" data-stab="${t.id}">` +
-            `<span class="side-main">${biIcon(t.icon)}<span>${t.label}</span></span></button>`,
-        )
-        .join("")
-      return `<div class="settings-side-group" role="presentation"><div class="settings-side-label" role="presentation">${group.label}</div>${tabsHtml}</div>`
-    })
-    .join("")
   const settingsNavOrientation = window.matchMedia("(max-width: 680px)").matches ? "horizontal" : "vertical"
 
-  elModalBackdrop.innerHTML =
-    `<div class="modal settings-modal" role="dialog" aria-modal="true" aria-label="${isEn ? "Settings" : "Pengaturan"}">` +
-    `<div class="modal-head"><span class="settings-title">${isEn ? "Settings" : "Pengaturan"}</span><button type="button" class="settings-close" id="m-close" title="${isEn ? "Close settings (Esc)" : "Tutup pengaturan (Esc)"}" aria-label="${isEn ? "Close settings" : "Tutup pengaturan"}">${biIcon("x-lg")}</button></div>` +
-    `<div class="settings-shell">` +
-    `<aside class="settings-sidebar">` +
-    `<nav class="side-nav" role="tablist" aria-orientation="${settingsNavOrientation}">${sideNavHtml}</nav>` +
-    `</aside>` +
-    `<div id="settings-pane" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-${tab}"></div>` +
-    `</div></div>`
+  elModalBackdrop.innerHTML = buildSettingsShellHtml({
+    isEn,
+    tab,
+    tabs: settingsTabs,
+    navOrientation: settingsNavOrientation,
+  })
 
   $("m-close").onclick = () => {
     closeSettingsModal()
@@ -8266,9 +8973,30 @@ elTranscript.addEventListener("click", (e) => {
     pinBottomUntilUserScroll = false
     const prevHeight = elTranscript.scrollHeight
     const prevTop = elTranscript.scrollTop
-    visibleTurnsLimit += TRANSCRIPT_LOAD_STEP
+    const clickedSid = state.live?.sid ?? null
+    const needFetch =
+      visibleTurnsLimit >= state.turns.length &&
+      state.historyWindow?.hasMore === true &&
+      state.historyWindow.nextBeforeOrdinal !== null
     // Anchoring dimatikan selama kompensasi manual di bawah (lihat helper).
     suspendTranscriptScrollAnchor()
+    if (needFetch) {
+      void (async () => {
+        const ok = await loadEarlierHistoryPage()
+        if ((state.live?.sid ?? null) !== clickedSid) return
+        if (!ok) {
+          renderTranscript(false)
+          return
+        }
+        visibleTurnsLimit += TRANSCRIPT_LOAD_STEP
+        renderTranscript(false)
+        lastProgrammaticScrollAt = Date.now()
+        elTranscript.scrollTop = prevTop + (elTranscript.scrollHeight - prevHeight)
+        updateScrollBottomBtn()
+      })()
+      return
+    }
+    visibleTurnsLimit += TRANSCRIPT_LOAD_STEP
     renderTranscript(false)
     lastProgrammaticScrollAt = Date.now()
     elTranscript.scrollTop = prevTop + (elTranscript.scrollHeight - prevHeight)
@@ -8279,7 +9007,7 @@ elTranscript.addEventListener("click", (e) => {
   if (quickBtn) {
     const act = quickBtn.dataset.quickCmd
     if (act === "project") void pickAndOpenWorkspaceFolder()
-    else if (act === "settings") void openSettings("workspace")
+    else if (act === "settings") void openSettings(preferredSettingsTab())
     else if (act === "models") void openSettings("models")
     else if (act === "sessions") focusSidebarSessions()
     else if (act === "mention") {
@@ -8297,21 +9025,73 @@ elTranscript.addEventListener("click", (e) => {
     const toolCallId = activityDetailBtn.dataset.activityId
     const turnEl = activityDetailBtn.closest<HTMLElement>("[data-turn-id]")
     if (clusterKey && toolCallId && turnEl) {
+      const detailKey = `${clusterKey}:${toolCallId}`
       const open = expandedActivityDetails.get(clusterKey) ?? new Set<string>()
-      if (open.has(toolCallId)) open.delete(toolCallId)
-      else open.add(toolCallId)
-      if (open.size === 0) expandedActivityDetails.delete(clusterKey)
-      else expandedActivityDetails.set(clusterKey, open)
       const turnId = Number(turnEl.dataset.turnId)
-      const turn = state.turns.find((item) => item.turnId === turnId)
-      if (turn) turn.revision++
-      renderTranscript(false)
+      const parentPanel = activityDetailBtn.closest<HTMLElement>("[data-expand-scroll]")
+      const prevPanelH = parentPanel?.getBoundingClientRect().height ?? 0
+      const commitDetailRender = () => {
+        const turn = state.turns.find((item) => item.turnId === turnId)
+        if (turn) turn.revision++
+        renderTranscript(false)
+      }
+      if (open.has(toolCallId)) {
+        const existingDetail = activityDetailBtn
+          .closest(".tool-recap-entry")
+          ?.querySelector<HTMLElement>(".tool-recap-detail")
+        const seq = (collapsingDetailSeq.get(detailKey) ?? 0) + 1
+        collapsingDetailSeq.set(detailKey, seq)
+        // Putar chevron langsung agar respons klik terasa instan.
+        activityDetailBtn.setAttribute("aria-expanded", "false")
+        if (existingDetail && !existingDetail.dataset.collapsing) {
+          animateExpandCollapse(existingDetail, () => {
+            if (collapsingDetailSeq.get(detailKey) !== seq) return
+            const cur = expandedActivityDetails.get(clusterKey)
+            cur?.delete(toolCallId)
+            if (cur && cur.size === 0) expandedActivityDetails.delete(clusterKey)
+            commitDetailRender()
+          })
+          return
+        }
+        open.delete(toolCallId)
+        if (open.size === 0) expandedActivityDetails.delete(clusterKey)
+        else expandedActivityDetails.set(clusterKey, open)
+        commitDetailRender()
+        return
+      }
+      // Membuka detail (batalkan animasi tutup yang mungkin masih jalan).
+      collapsingDetailSeq.set(detailKey, (collapsingDetailSeq.get(detailKey) ?? 0) + 1)
+      open.add(toolCallId)
+      expandedActivityDetails.set(clusterKey, open)
+      commitDetailRender()
+      // Ukur tinggi akhir panel sebelum morph; detail baru cukup fade+geser
+      // (compositor-only) agar tidak terjadi double height animation.
+      const nextPanel = parentPanel
+        ? elTranscript.querySelector<HTMLElement>(
+            `[data-expand-scroll="${CSS.escape(parentPanel.dataset.expandScroll ?? "")}"]`,
+          )
+        : null
+      const nextPanelH = nextPanel?.getBoundingClientRect().height ?? 0
+      const newDetailId = `activity-detail-${clusterKey}-${toolCallId}`
+      const newDetail = document.getElementById(newDetailId)
+      if (nextPanel && prevPanelH > 0 && nextPanelH > 0) {
+        animatePanelHeightMorph(nextPanel, prevPanelH, nextPanelH)
+        animatePanelContentSwap(newDetail)
+      } else if (newDetail) {
+        animateExpandOpen(newDetail, getMotionTokens().fastMs)
+      }
     }
     return
   }
   const copyTextBtn = target.closest<HTMLElement>("[data-copy-text]")
   if (copyTextBtn) {
-    const text = copyTextBtn.dataset.copyText ?? ""
+    let text = copyTextBtn.dataset.copyText ?? ""
+    if (!text) {
+      // Blok kode streaming belum punya data-copy-text (isi berubah tiap delta);
+      // salin dari isi code yang sudah ter-render.
+      const codeEl = copyTextBtn.closest(".md-code-block")?.querySelector("pre code")
+      text = codeEl?.textContent ?? ""
+    }
     if (text) {
       void navigator.clipboard
         .writeText(text)
@@ -8326,11 +9106,23 @@ elTranscript.addEventListener("click", (e) => {
     const mode = filterBtn.dataset.filterMode === "failed" ? "failed" : "all"
     const turnEl = filterBtn.closest<HTMLElement>("[data-turn-id]")
     if (key) {
+      const prevPanel = filterBtn.closest<HTMLElement>("[data-expand-scroll]")
+      const prevScrollKey = prevPanel?.dataset.expandScroll ?? ""
+      const prevH = prevPanel?.getBoundingClientRect().height ?? 0
       expandedClusterFilters.set(key, mode)
       const tid = turnEl ? Number(turnEl.dataset.turnId) : NaN
       const t = state.turns.find((x) => x.turnId === tid)
       if (t) t.revision++
       renderTranscript(false)
+      if (prevScrollKey) {
+        const nextPanel = elTranscript.querySelector<HTMLElement>(
+          `[data-expand-scroll="${CSS.escape(prevScrollKey)}"]`,
+        )
+        if (nextPanel) {
+          animatePanelHeightMorph(nextPanel, prevH, nextPanel.getBoundingClientRect().height)
+          animatePanelContentSwap(nextPanel.querySelector<HTMLElement>(".turn-expand-list"))
+        }
+      }
     }
     return
   }
@@ -8340,15 +9132,53 @@ elTranscript.addEventListener("click", (e) => {
     const tab = clusterBtn.dataset.clusterTab as ClusterPanelKind | undefined
     const turnEl = clusterBtn.closest<HTMLElement>("[data-turn-id]")
     if (key && tab) {
-      if (expandedClusterPanels.get(key) === tab) {
-        expandedClusterPanels.delete(key)
-      } else {
-        expandedClusterPanels.set(key, tab)
-      }
       const tid = turnEl ? Number(turnEl.dataset.turnId) : NaN
-      const t = state.turns.find((x) => x.turnId === tid)
-      if (t) t.revision++
-      renderTranscript(false)
+      const blockEl = clusterBtn.closest<HTMLElement>(".turn-act-block")
+      const existingPanel = blockEl?.querySelector<HTMLElement>(".turn-expand-panel")
+      const prevH = existingPanel?.getBoundingClientRect().height ?? 0
+      const commitClusterRender = () => {
+        const t = state.turns.find((x) => x.turnId === tid)
+        if (t) t.revision++
+        renderTranscript(false)
+      }
+      if (expandedClusterPanels.get(key) === tab) {
+        const seq = (collapsingClusterSeq.get(key) ?? 0) + 1
+        collapsingClusterSeq.set(key, seq)
+        // Putar chevron langsung agar respons klik terasa instan.
+        clusterBtn.classList.remove("open")
+        clusterBtn.setAttribute("aria-expanded", "false")
+        if (existingPanel && !existingPanel.dataset.collapsing) {
+          animateExpandCollapse(existingPanel, () => {
+            if (collapsingClusterSeq.get(key) !== seq) return
+            if (expandedClusterPanels.get(key) === tab) {
+              expandedClusterPanels.delete(key)
+              commitClusterRender()
+            }
+          })
+          return
+        }
+        expandedClusterPanels.delete(key)
+        commitClusterRender()
+        return
+      }
+      // Buka baru atau ganti tab dalam cluster yang sama.
+      const switchingTab = expandedClusterPanels.has(key)
+      collapsingClusterSeq.set(key, (collapsingClusterSeq.get(key) ?? 0) + 1)
+      expandedClusterPanels.set(key, tab)
+      commitClusterRender()
+      const nextPanel = elTranscript.querySelector<HTMLElement>(
+        `[data-expand-scroll="${CSS.escape(`${key}:${tab}`)}"]`,
+      )
+      if (nextPanel) {
+        if (switchingTab && prevH > 0) {
+          animatePanelHeightMorph(nextPanel, prevH, nextPanel.getBoundingClientRect().height)
+          animatePanelContentSwap(
+            nextPanel.querySelector<HTMLElement>(".turn-expand-list, .turn-expand-think"),
+          )
+        } else {
+          animateExpandOpen(nextPanel)
+        }
+      }
     }
     return
   }
@@ -8477,6 +9307,19 @@ $("btn-send-stop").onclick = () => {
 $("f-workmode").onclick = () => void toggleWorkMode()
 $("f-permmode").onclick = () => void togglePermissionMode()
 $("f-model").onclick = () => void openSettings("models")
+// Fallback runtime: bila aset SVG lokal gagal dimuat, ganti <img> ke ikon robot.
+$("f-model").addEventListener(
+  "error",
+  (event) => {
+    const img = event.target
+    if (!(img instanceof HTMLImageElement) || !img.classList.contains("model-brand-icon")) return
+    const fallback = document.createElement("i")
+    fallback.className = "bi bi-robot bi-icon"
+    fallback.setAttribute("aria-hidden", "true")
+    img.replaceWith(fallback)
+  },
+  true,
+)
 $("f-bg").onclick = (e) => {
   const items = deriveBackgroundWorkItems({
     curSid: state.live?.sid ?? "",
@@ -8516,7 +9359,7 @@ function backgroundWorkMenuLabel(it: BackgroundWorkItem, showProject: boolean): 
 }
 
 elSidebarToggle.onclick = () => toggleSidebar()
-elTbSettings.onclick = () => void openSettings("workspace")
+elTbSettings.onclick = () => void openSettings(preferredSettingsTab())
 elTbNewSession.onclick = () => void startNewSession()
 elTbDrag.ondblclick = () => {
   void invokeWindowAction("toggleMaximize")
@@ -8525,29 +9368,51 @@ elWinMin.onclick = () => void invokeWindowAction("minimize")
 elWinMax.onclick = () => void invokeWindowAction("toggleMaximize")
 elWinClose.onclick = () => void invokeWindowAction("close")
 elSidebarAddProject.onclick = () => void pickAndOpenWorkspaceFolder()
-$("sb-settings").onclick = () => void openSettings("workspace")
+$("sb-settings").onclick = () => void openSettings(preferredSettingsTab())
 elSidebarUpdate.onclick = () => void installDesktopUpdateFromUi()
 
 function syncSidebarSearchUi(): void {
-  elSidebarHeadLabel.classList.toggle("hidden", sidebarSearchOpen)
-  elSidebarSearchWrap.classList.toggle("hidden", !sidebarSearchOpen)
-  elSidebarSearchToggle.setAttribute("aria-expanded", String(sidebarSearchOpen))
+  const open = sidebarSearchOpen
+  elSidebarHead.classList.toggle("is-search-open", open)
+  elSidebarSearchWrap.classList.toggle("is-open", open)
+  elSidebarSearchWrap.setAttribute("aria-hidden", String(!open))
+  elSidebarHeadLabel.setAttribute("aria-hidden", String(open))
+  elSidebarHeadActions.setAttribute("aria-hidden", String(open))
+  elSidebarAddProject.tabIndex = open ? -1 : 0
+  elSidebarSearchToggle.tabIndex = open ? -1 : 0
+  elSidebarSearchToggle.setAttribute("aria-expanded", String(open))
+  elSidebarSearch.tabIndex = open ? 0 : -1
   const isEn = state.lang === "en"
-  const title = sidebarSearchOpen
-    ? isEn ? "Close search" : "Tutup pencarian"
-    : isEn ? "Search sessions" : "Cari sesi"
+  const title = isEn ? "Search sessions" : "Cari sesi"
   elSidebarSearchToggle.title = title
   elSidebarSearchToggle.setAttribute("aria-label", title)
   const icon = elSidebarSearchToggle.querySelector(".bi-icon")
-  if (icon) icon.className = `bi bi-icon ${sidebarSearchOpen ? "bi-x-lg" : "bi-search"}`
+  if (icon) icon.className = "bi bi-icon bi-search"
+}
+
+function focusSidebarSearchInput(): void {
+  const focusInput = (): void => {
+    if (!sidebarSearchOpen) return
+    elSidebarSearch.focus()
+    try {
+      elSidebarSearch.setSelectionRange(
+        elSidebarSearch.value.length,
+        elSidebarSearch.value.length,
+      )
+    } catch {}
+  }
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(focusInput)
+  else focusInput()
 }
 
 function openSidebarSearch(): void {
+  if (sidebarSearchOpen) {
+    focusSidebarSearchInput()
+    return
+  }
   sidebarSearchOpen = true
   syncSidebarSearchUi()
-  renderSidebarSessionsList()
-  elSidebarSearch.focus()
-  elSidebarSearch.select()
+  focusSidebarSearchInput()
 }
 
 function focusSidebarSessions(): void {
@@ -8568,25 +9433,99 @@ function focusSidebarSessions(): void {
 
 function closeSidebarSearch(clearQuery = true): void {
   if (!sidebarSearchOpen && !sidebarSearchQuery) return
+  const hadQuery = sidebarSearchQuery.length > 0
   sidebarSearchOpen = false
   if (clearQuery) {
     sidebarSearchQuery = ""
     elSidebarSearch.value = ""
   }
   syncSidebarSearchUi()
-  renderSidebarSessionsList()
+  if (clearQuery && hadQuery) renderSidebarSessionsList()
 }
 
+// Saat pointerdown di #sb-search-toggle memicu pointer-events: none pada
+// #sb-head-actions, browser mengirim event click ke LCA (#sb-head) — bukan ke
+// tombol — sehingga listener klik-luar akan langsung menutup search yang baru
+// dibuka. Flag ini menelan tepat satu click pasangan pembukaan tersebut.
+let suppressNextSidebarSearchClickClose = false
+
+const SIDEBAR_DEFER_CLOSE_SELECTOR =
+  "[data-sb-sid], [data-project-toggle], [data-project-add], [data-sb-unpin-sid], [data-toggle-archived], .sb-sess-rename-input"
+
+function handleSidebarSearchExternalEvent(
+  phase: "pointerdown" | "click",
+  event: Event,
+): void {
+  if (!sidebarSearchOpen && !sidebarSearchQuery) return
+  const target = event.target as HTMLElement | null
+  if (!target) return
+  if (phase === "click" && suppressNextSidebarSearchClickClose) {
+    suppressNextSidebarSearchClickClose = false
+    return
+  }
+  if (target.closest("#sb-search-wrap, #sb-search-toggle")) return
+  // Pada klik baris/aksi sidebar, tunda penutupan ke setelah handler click
+  // selesai agar (1) DOM hasil pencarian tidak berubah sebelum event mendarat
+  // dan (2) tombol yang memanggil stopPropagation() tetap menutup search.
+  if (target.closest(SIDEBAR_DEFER_CLOSE_SELECTOR)) {
+    if (phase === "click") {
+      setTimeout(() => {
+        if (!sidebarSearchOpen && !sidebarSearchQuery) return
+        // Jangan tutup bila fokus baru saja pindah kembali ke input pencarian
+        // atau sedang berada di editor rename inline.
+        if (
+          document.activeElement === elSidebarSearch ||
+          document.activeElement?.classList.contains("sb-sess-rename-input")
+        ) {
+          return
+        }
+        closeSidebarSearch(true)
+      }, 0)
+    }
+    return
+  }
+  closeSidebarSearch(true)
+}
+
+document.addEventListener("pointerdown", (e) => handleSidebarSearchExternalEvent("pointerdown", e), true)
+document.addEventListener("click", (e) => handleSidebarSearchExternalEvent("click", e), true)
+window.addEventListener(
+  "pointerup",
+  () => {
+    if (!suppressNextSidebarSearchClickClose) return
+    setTimeout(() => {
+      suppressNextSidebarSearchClickClose = false
+    }, 0)
+  },
+  true,
+)
+window.addEventListener(
+  "pointercancel",
+  () => {
+    suppressNextSidebarSearchClickClose = false
+  },
+  true,
+)
+
+elSidebarSearchToggle.onpointerdown = (e) => {
+  if (e.button !== 0 || sidebarSearchOpen) return
+  // Cegah tombol yang langsung diberi aria-hidden menerima fokus sebelum rAF.
+  e.preventDefault()
+  suppressNextSidebarSearchClickClose = true
+  openSidebarSearch()
+}
 elSidebarSearchToggle.onclick = (e) => {
   e.stopPropagation()
-  if (sidebarSearchOpen) closeSidebarSearch(true)
-  else openSidebarSearch()
+  if (!sidebarSearchOpen) openSidebarSearch()
 }
 elSidebarSearch.oninput = () => {
   sidebarSearchQuery = elSidebarSearch.value
+  sidebarSearchOpen = true
+  syncSidebarSearchUi()
   renderSidebarSessionsList()
 }
 elSidebarSearch.onkeydown = (e) => {
+  if (e.isComposing || e.keyCode === 229) return
   if (e.key === "Escape") {
     e.preventDefault()
     e.stopPropagation()
@@ -9003,10 +9942,11 @@ function setupSidebarResizer(): void {
 setupSidebarResizer()
 
 function scrollTranscriptTo(top: number): void {
-  elTranscript.scrollTo({
-    top,
-    behavior: prefersReducedMotion() ? "auto" : "smooth",
-  })
+  // Lompatan Home/End yang sangat jauh pakai auto agar tidak "terbang" lama;
+  // jarak dekat tetap smooth. PageUp/Down (0.75 layar) tetap halus.
+  const maxSmoothDistance = elTranscript.clientHeight * 2.5
+  const smooth = !prefersReducedMotion() && Math.abs(top - elTranscript.scrollTop) <= maxSmoothDistance
+  elTranscript.scrollTo({ top, behavior: smooth ? "smooth" : "auto" })
 }
 
 function scrollTranscriptBy(delta: number): void {
@@ -9244,7 +10184,7 @@ elComposer.addEventListener("keydown", (e) => {
       ddItems = []
       elComposer.setAttribute("aria-expanded", "false")
       elComposer.removeAttribute("aria-activedescendant")
-      setSmoothVisible(elDropdown, false, 100, () => {
+      setSmoothVisible(elDropdown, false, getMotionTokens().instantMs, () => {
         elDropdown.innerHTML = ""
         updateScrollBottomBtn()
       })
@@ -9480,11 +10420,42 @@ window.addEventListener("keydown", (e) => {
     if (activeModal?.kind === "settings") {
       closeSettingsModal()
     } else {
-      void openSettings("workspace")
+      void openSettings(preferredSettingsTab())
     }
     return
   }
   if (activeModal?.kind === "settings") {
+    if (e.key === "Tab") {
+      // Focus trap sederhana agar fokus keyboard tetap di dalam dialog modal.
+      const modal = elModalBackdrop.querySelector<HTMLElement>(".settings-modal")
+      if (modal) {
+        const focusables = [
+          ...modal.querySelectorAll<HTMLElement>(
+            'button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"]):not([disabled])',
+          ),
+        ].filter((el) => el.offsetParent !== null && !el.closest("[hidden], [inert], [aria-hidden='true']"))
+        if (focusables.length > 0) {
+          const first = focusables[0]!
+          const last = focusables[focusables.length - 1]!
+          const active = document.activeElement as HTMLElement | null
+          if (!active || !modal.contains(active)) {
+            e.preventDefault()
+            ;(e.shiftKey ? last : first).focus()
+            return
+          }
+          if (e.shiftKey && active === first) {
+            e.preventDefault()
+            last.focus()
+            return
+          }
+          if (!e.shiftKey && active === last) {
+            e.preventDefault()
+            first.focus()
+            return
+          }
+        }
+      }
+    }
     const order = getSettingsTabs().map((t) => t.id)
     if (e.altKey && /^[1-9]$/.test(e.key)) {
       e.preventDefault()
@@ -9542,53 +10513,297 @@ window.addEventListener("keydown", (e) => {
 })
 
 const composerBox = $("composer-box")
-const composerDropOverlay = $("composer-drop-overlay")
+const appMain = document.querySelector<HTMLElement>(".app-main")
+const appDropOverlay = $("app-drop-overlay")
 function dragHasFiles(e: DragEvent): boolean {
   return Array.from(e.dataTransfer?.types ?? []).includes("Files")
 }
 
-composerBox.addEventListener("dragenter", (e: DragEvent) => {
-  if (!dragHasFiles(e)) return
-  e.preventDefault()
-  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy"
-  composerDropOverlay.textContent = tr("Lepaskan file untuk melampirkan", "Drop files to attach")
-  composerBox.classList.add("drag-over")
-})
-composerBox.addEventListener("dragover", (e: DragEvent) => {
-  if (!dragHasFiles(e)) return
-  e.preventDefault()
-  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy"
-  composerBox.classList.add("drag-over")
-})
-composerBox.addEventListener("dragleave", (e: DragEvent) => {
-  const related = e.relatedTarget
-  if (related instanceof Node && composerBox.contains(related)) return
-  composerBox.classList.remove("drag-over")
-})
-composerBox.addEventListener("drop", (e: DragEvent) => {
-  if (!dragHasFiles(e)) return
-  e.preventDefault()
-  composerBox.classList.remove("drag-over")
-  // Salin FileList sebelum async karena DataTransfer.files hanya tersedia saat drop.
-  const files = Array.from(e.dataTransfer?.files ?? [])
-  if (files.length === 0) return
+interface DroppedFsEntry {
+  isFile: boolean
+  isDirectory: boolean
+  name: string
+  file?: (ok: (file: File) => void, fail?: (error: unknown) => void) => void
+  createReader?: () => {
+    readEntries: (ok: (entries: DroppedFsEntry[]) => void, fail?: (error: unknown) => void) => void
+  }
+}
+
+function readEntryFile(entry: DroppedFsEntry): Promise<File> {
+  return new Promise((resolve, reject) => {
+    if (!entry.file) return reject(new Error("File entry unavailable"))
+    entry.file(resolve, reject)
+  })
+}
+
+function readAllDirectoryEntries(dir: DroppedFsEntry): Promise<DroppedFsEntry[]> {
+  return new Promise((resolve, reject) => {
+    if (!dir.createReader) return resolve([])
+    const reader = dir.createReader()
+    const out: DroppedFsEntry[] = []
+    const next = () => {
+      reader.readEntries((batch) => {
+        if (batch.length === 0) {
+          resolve(out)
+          return
+        }
+        out.push(...batch)
+        next()
+      }, reject)
+    }
+    next()
+  })
+}
+
+async function collectDroppedFolder(
+  entry: DroppedFsEntry,
+  prefix = "",
+): Promise<Array<{ relativePath: string; file: File }>> {
+  const out: Array<{ relativePath: string; file: File }> = []
+  let totalBytes = 0
+  const walk = async (node: DroppedFsEntry, rel: string, depth: number): Promise<void> => {
+    if (depth > MAX_ATTACHMENT_FOLDER_DEPTH) {
+      throw new Error(tr("Folder terlalu dalam", "Folder is nested too deeply"))
+    }
+    if (node.isFile) {
+      if (out.length >= MAX_ATTACHMENT_FOLDER_FILES) {
+        throw new Error(
+          tr(
+            `Maksimal ${MAX_ATTACHMENT_FOLDER_FILES} berkas per folder`,
+            `At most ${MAX_ATTACHMENT_FOLDER_FILES} files per folder`,
+          ),
+        )
+      }
+      const file = await readEntryFile(node)
+      totalBytes += file.size
+      if (totalBytes > MAX_ATTACHMENT_TOTAL_BYTES) {
+        throw new Error(tr("Ukuran folder maksimal 30 MiB", "Folder size limit is 30 MiB"))
+      }
+      out.push({ relativePath: rel || file.name, file })
+      return
+    }
+    if (!node.isDirectory) return
+    const children = await readAllDirectoryEntries(node)
+    for (const child of children) {
+      await walk(child, rel ? `${rel}/${child.name}` : child.name, depth + 1)
+    }
+  }
+  if (entry.isDirectory) {
+    const children = await readAllDirectoryEntries(entry)
+    for (const child of children) {
+      await walk(child, child.name, 1)
+    }
+  } else if (entry.isFile) {
+    const file = await readEntryFile(entry)
+    if (file.size > MAX_ATTACHMENT_TOTAL_BYTES) {
+      throw new Error(tr("Ukuran folder maksimal 30 MiB", "Folder size limit is 30 MiB"))
+    }
+    out.push({ relativePath: prefix ? `${prefix}/${entry.name}` : file.name, file })
+  }
+  return out
+}
+
+function setDropActive(active: boolean): void {
+  appMain?.classList.toggle("drag-over", active)
+  if (active) {
+    appDropOverlay.textContent = tr(
+      "Lepaskan file atau folder untuk melampirkan",
+      "Drop files or folders to attach",
+    )
+  }
+}
+
+const FOLDER_UPLOAD_CHUNK_BYTES = 1024 * 1024
+let activeFolderUpload: { uploadId: string; sid: string; cancelled: boolean } | null = null
+
+async function uploadDroppedFolder(
+  sid: string,
+  folder: { name: string; files: Array<{ relativePath: string; file: File }> },
+): Promise<void> {
+  const totalBytes = folder.files.reduce((sum, item) => sum + item.file.size, 0)
+  // Batalkan upload sebelumnya bila pengguna menjatuhkan folder baru sebelum selesai
+  // agar entri #folderUploads di main process tidak menggantung sampai TTL.
+  if (activeFolderUpload) {
+    activeFolderUpload.cancelled = true
+    const prev = activeFolderUpload
+    activeFolderUpload = null
+    await rpc.request.cancelDroppedFolder({ sid: prev.sid, uploadId: prev.uploadId }).catch(() => {})
+  }
+  const begin = await rpc.request.beginDroppedFolder({
+    sid,
+    name: folder.name,
+    fileCount: folder.files.length,
+    totalBytes,
+  })
+  if (begin.error || !begin.uploadId) {
+    toastError(begin.error ?? tr("Gagal memulai upload folder", "Failed to start folder upload"))
+    return
+  }
+  const uploadId = begin.uploadId
+  const active = { uploadId, sid, cancelled: false }
+  activeFolderUpload = active
+  const sessionSwitched = (): boolean => (state.live?.sid ?? null) !== sid
+  let processed = 0
+  let lastProgressPct = -1
+  let lastProgressToastAt = 0
+  let ok = true
+  try {
+    for (const item of folder.files) {
+      if (active.cancelled || sessionSwitched()) {
+        ok = false
+        break
+      }
+      const file = item.file
+      let offset = 0
+      if (file.size === 0) {
+        const res = await rpc.request.appendDroppedFolderChunk({
+          sid,
+          uploadId,
+          relativePath: item.relativePath,
+          offset: 0,
+          base64: "",
+        })
+        if (!res.ok) {
+          if (!sessionSwitched() && !active.cancelled) {
+            toastError(res.error ?? tr("Gagal mengunggah folder", "Failed to upload folder"))
+          }
+          ok = false
+          break
+        }
+      }
+      while (offset < file.size) {
+        if (active.cancelled || sessionSwitched()) {
+          ok = false
+          break
+        }
+        const end = Math.min(file.size, offset + FOLDER_UPLOAD_CHUNK_BYTES)
+        const buffer = await file.slice(offset, end).arrayBuffer()
+        if (active.cancelled || sessionSwitched()) {
+          ok = false
+          break
+        }
+        const res = await rpc.request.appendDroppedFolderChunk({
+          sid,
+          uploadId,
+          relativePath: item.relativePath,
+          offset,
+          base64: arrayBufferToBase64(buffer),
+        })
+        if (!res.ok) {
+          if (!sessionSwitched() && !active.cancelled) {
+            toastError(res.error ?? tr("Gagal mengunggah folder", "Failed to upload folder"))
+          }
+          ok = false
+          break
+        }
+        offset = end
+        processed += buffer.byteLength
+        const pct = totalBytes > 0 ? Math.min(99, Math.round((processed / totalBytes) * 100)) : 0
+        const now = Date.now()
+        if (pct !== lastProgressPct && now - lastProgressToastAt >= 150) {
+          lastProgressPct = pct
+          lastProgressToastAt = now
+          showToast(
+            tr(`Mengunggah ${folder.name}... ${pct}%`, `Uploading ${folder.name}... ${pct}%`),
+            2_000,
+          )
+        }
+      }
+      if (!ok) break
+    }
+    if (!ok) {
+      await rpc.request.cancelDroppedFolder({ sid, uploadId }).catch(() => {})
+      if (active.cancelled) {
+        showToast(tr("Upload folder dibatalkan", "Folder upload cancelled"), 1_500)
+      }
+      return
+    }
+    showToast(tr(`Menyiapkan folder ${folder.name}...`, `Preparing folder ${folder.name}...`), 2_000)
+    const res = await rpc.request.finishDroppedFolder({ sid, uploadId })
+    if (res.error || res.selections.length === 0) {
+      toastError(res.error ?? tr("Gagal menyelesaikan upload folder", "Failed to finish folder upload"))
+      return
+    }
+    appendAttachmentSelections(res.selections, sid)
+  } catch (err) {
+    await rpc.request.cancelDroppedFolder({ sid, uploadId }).catch(() => {})
+    throw err
+  } finally {
+    if (activeFolderUpload === active) activeFolderUpload = null
+  }
+}
+
+window.addEventListener(
+  "keydown",
+  (e) => {
+    if (e.key !== "Escape" || !activeFolderUpload) return
+    activeFolderUpload.cancelled = true
+    showToast(tr("Membatalkan upload folder...", "Cancelling folder upload..."), 1_500)
+    e.preventDefault()
+    e.stopPropagation()
+  },
+  true,
+)
+
+async function handleDroppedItems(items: DataTransferItem[], fallbackFiles: File[]): Promise<void> {
   const sid = state.live?.sid
   if (!sid) {
     showToast(tr("Sesi workspace belum siap", "Workspace session is not ready yet"))
     return
   }
-  const quotaError = validateAttachmentSizes([
-    ...attachedFiles.map((file) => file.sizeBytes),
-    ...files.map((file) => file.size),
+  const entries = items
+    .map((item) => {
+      const withEntry = item as DataTransferItem & { webkitGetAsEntry?: () => DroppedFsEntry | null }
+      try {
+        return (withEntry.webkitGetAsEntry?.() as DroppedFsEntry | null | undefined) ?? null
+      } catch {
+        return null
+      }
+    })
+    .filter((entry): entry is DroppedFsEntry => Boolean(entry))
+
+  const plainFiles: File[] = []
+  const folders: Array<{ name: string; files: Array<{ relativePath: string; file: File }> }> = []
+  if (entries.length > 0) {
+    for (const entry of entries) {
+      if (entry.isDirectory) {
+        const files = await collectDroppedFolder(entry)
+        folders.push({ name: entry.name, files })
+      } else if (entry.isFile) {
+        plainFiles.push(await readEntryFile(entry))
+      }
+    }
+  } else {
+    plainFiles.push(...fallbackFiles)
+  }
+  if (plainFiles.length === 0 && folders.length === 0) return
+  showToast(tr("Menyiapkan lampiran...", "Preparing attachments..."), 2_000)
+
+  // Folder dihitung sebagai SATU lampiran (ukuran total isinya), sama seperti host.
+  const droppedEntries = [
+    ...plainFiles.map((file) => ({ sizeBytes: file.size, kind: "file" as const, mode: "inline" as const })),
+    ...folders.map((folder) => ({
+      sizeBytes: folder.files.reduce((sum, item) => sum + item.file.size, 0),
+      kind: "folder" as const,
+      mode: "inline" as const,
+    })),
+  ]
+  const quotaError = validateAttachmentEntries([
+    ...attachedFiles.map((file) => ({
+      sizeBytes: file.sizeBytes,
+      kind: file.kind === "folder" ? ("folder" as const) : ("file" as const),
+      mode: file.mode === "linked" ? ("linked" as const) : ("inline" as const),
+    })),
+    ...droppedEntries,
   ])
   if (quotaError) {
     toastError(quotaError)
     return
   }
-  void (async () => {
-    try {
+  try {
+    if (plainFiles.length > 0) {
       const payload = []
-      for (const file of files) {
+      for (const file of plainFiles) {
         payload.push({
           name: file.name,
           sizeBytes: file.size,
@@ -9598,16 +10813,53 @@ composerBox.addEventListener("drop", (e: DragEvent) => {
       const res = await rpc.request.stageDroppedFiles({ sid, files: payload })
       if (res.error) toastError(res.error)
       else appendAttachmentSelections(res.selections, sid)
-    } catch (err) {
-      toastError(err, tr("Gagal membaca berkas yang dijatuhkan", "Failed to read dropped files"))
     }
-  })()
-})
+    for (const folder of folders) {
+      await uploadDroppedFolder(sid, folder)
+    }
+  } catch (err) {
+    toastError(err, tr("Gagal membaca lampiran yang dijatuhkan", "Failed to read dropped attachments"))
+  }
+}
+
+function wireDropZone(zone: HTMLElement): void {
+  zone.addEventListener("dragenter", (e: DragEvent) => {
+    if (!dragHasFiles(e)) return
+    e.preventDefault()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy"
+    setDropActive(true)
+  })
+  zone.addEventListener("dragover", (e: DragEvent) => {
+    if (!dragHasFiles(e)) return
+    e.preventDefault()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy"
+    setDropActive(true)
+  })
+  zone.addEventListener("dragleave", (e: DragEvent) => {
+    if (!dragHasFiles(e)) return
+    const related = e.relatedTarget
+    if (related instanceof Node && zone.contains(related)) return
+    setDropActive(false)
+  })
+  zone.addEventListener("drop", (e: DragEvent) => {
+    if (!dragHasFiles(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    setDropActive(false)
+    // Snapshot item/FileList sinkron sebelum handler async.
+    const items = Array.from(e.dataTransfer?.items ?? [])
+    const files = Array.from(e.dataTransfer?.files ?? [])
+    void handleDroppedItems(items, files).catch((err) => {
+      toastError(err, tr("Gagal membaca lampiran yang dijatuhkan", "Failed to read dropped attachments"))
+    })
+  })
+}
+wireDropZone(appMain ?? composerBox)
 
 // Cegah WebView menavigasi keluar ketika berkas dijatuhkan di luar composer.
 window.addEventListener("dragover", (e) => e.preventDefault())
 window.addEventListener("drop", (e) => {
-  composerBox.classList.remove("drag-over")
+  setDropActive(false)
   e.preventDefault()
 })
 
@@ -9644,8 +10896,9 @@ function closeContextMenu(): void {
   const trigger = contextMenuTrigger
   contextMenuTrigger = null
   const focusInside = elContextMenu.contains(document.activeElement)
-  setSmoothVisible(elContextMenu, false, 110, () => {
+  setSmoothVisible(elContextMenu, false, getMotionTokens().instantMs, () => {
     elContextMenu.innerHTML = ""
+    elContextMenu.style.width = ""
     // Fokus yang berada di menu tidak boleh jatuh ke body: kembalikan ke pemicu.
     if (trigger && trigger.isConnected && focusInside) {
       try {
@@ -10001,7 +11254,7 @@ function openContextMenu(
     .join("")
   elContextMenu.style.left = "0px"
   elContextMenu.style.top = "0px"
-  setSmoothVisible(elContextMenu, true, 110)
+  setSmoothVisible(elContextMenu, true, getMotionTokens().instantMs)
   const rect = elContextMenu.getBoundingClientRect()
   const pos = clampContextMenuPosition(
     clientX,
@@ -10024,27 +11277,28 @@ function openContextMenu(
 /** Morph tinggi menu konteks ke tinggi konten barunya tanpa mengubah lebarnya. */
 function animateContextMenuMorph(fromHeight: number, onDone?: () => void): void {
   const toHeight = elContextMenu.getBoundingClientRect().height
-  const reduce =
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  if (
-    reduce ||
-    typeof elContextMenu.animate !== "function" ||
-    Math.abs(toHeight - fromHeight) < 0.5
-  ) {
+  if (prefersReducedMotion() || typeof elContextMenu.animate !== "function" || Math.abs(toHeight - fromHeight) < 0.5) {
     onDone?.()
     return
   }
   elContextMenu.classList.add("is-morphing")
-  const anim = elContextMenu.animate(
+  const anim = playLayoutAnimation(
+    elContextMenu,
     [{ height: `${fromHeight}px` }, { height: `${toHeight}px` }],
-    { duration: MOTION_DURATION_MORPH, easing: MOTION_EASE_MORPH },
+    { duration: getMotionTokens().smoothMs, easing: getMotionTokens().easeMorph },
   )
+  if (!anim) {
+    elContextMenu.classList.remove("is-morphing")
+    onDone?.()
+    return
+  }
   let settled = false
   const finish = (): void => {
     if (settled) return
     settled = true
-    elContextMenu.classList.remove("is-morphing")
+    if (activeLayoutAnimations.get(elContextMenu) === undefined) {
+      elContextMenu.classList.remove("is-morphing")
+    }
     onDone?.()
   }
   anim.finished.then(finish).catch(finish)
@@ -10172,9 +11426,20 @@ window.addEventListener("focus", triggerFocusSync)
 const syncDocHiddenClass = (): void => {
   document.body.classList.toggle("doc-hidden", document.visibilityState !== "visible")
 }
+function syncDocFocusClass(): void {
+  const inactive =
+    document.visibilityState === "visible" &&
+    typeof document.hasFocus === "function" &&
+    !document.hasFocus()
+  document.body.classList.toggle("doc-inactive", inactive)
+}
 syncDocHiddenClass()
+syncDocFocusClass()
+window.addEventListener("focus", syncDocFocusClass)
+window.addEventListener("blur", syncDocFocusClass)
 document.addEventListener("visibilitychange", () => {
   syncDocHiddenClass()
+  syncDocFocusClass()
   if (document.visibilityState === "visible") triggerFocusSync()
 })
 
@@ -10218,6 +11483,18 @@ window.addEventListener("resize", scheduleWindowResizeLayout)
 // saat jendela kembali fokus, dan hanya repaint bila state benar-benar berubah.
 window.addEventListener("focus", () => {
   if (syncSidebarAutoLayout()) syncSidebarLayout()
+})
+
+// Bersihkan glyph lama morph angka setelah animasi selesai: DOM tetap bersih,
+// textContent tidak menggandakan digit, dan class is-morphing tidak menumpuk.
+document.addEventListener("animationend", (event) => {
+  const target = event.target
+  if (!(target instanceof HTMLElement) || !target.classList.contains("num-morph-old")) return
+  const morph = target.closest<HTMLElement>(".num-morph.is-morphing")
+  if (!morph) return
+  for (const old of morph.querySelectorAll<HTMLElement>(".num-morph-old")) old.remove()
+  morph.classList.remove("is-morphing")
+  morph.removeAttribute("data-morph-dir")
 })
 
 // ── Trace boot (opt-in, Fase E plan motion) ────────────────────────────────
@@ -10264,9 +11541,31 @@ let bootSplashRevealedAt = 0
 let bootSplashRevealTimer: ReturnType<typeof setTimeout> | null = null
 let bootWatchdogTimer: ReturnType<typeof setTimeout> | null = null
 
-function setBootSplashStatus(text: string): void {
-  const el = document.getElementById("boot-splash-status")
-  if (el && el.textContent !== text) el.textContent = text
+type BootSplashStatusKey = "preparing" | "connecting" | "still"
+let bootSplashStatusKey: BootSplashStatusKey | null = null
+
+function syncBootSplashCopy(): void {
+  const isEn = state.lang === "en"
+  if (bootSplashStatusKey) {
+    const text =
+      bootSplashStatusKey === "preparing"
+        ? isEn ? "Preparing workspace…" : "Menyiapkan workspace…"
+        : bootSplashStatusKey === "connecting"
+          ? isEn ? "Connecting session…" : "Menghubungkan sesi…"
+          : isEn ? "Still connecting…" : "Masih menghubungkan…"
+    const el = document.getElementById("boot-splash-status")
+    if (el && el.textContent !== text) el.textContent = text
+  }
+  const retry = document.getElementById("boot-splash-retry")
+  if (retry) {
+    retry.textContent = isEn ? "Retry" : "Coba lagi"
+    retry.setAttribute("aria-label", isEn ? "Try connecting again" : "Coba lagi menghubungkan")
+  }
+}
+
+function setBootSplashStatus(key: BootSplashStatusKey): void {
+  bootSplashStatusKey = key
+  syncBootSplashCopy()
 }
 
 function revealBootSplash(): void {
@@ -10293,7 +11592,7 @@ function armBootWatchdog(): void {
     bootWatchdogTimer = null
     if (bootSplashDismissed) return
     revealBootSplash()
-    setBootSplashStatus(tr("Masih menghubungkan…", "Still connecting…"))
+    setBootSplashStatus("still")
     const retry = document.getElementById("boot-splash-retry")
     if (retry) {
       retry.classList.remove("hidden")
@@ -10336,7 +11635,7 @@ function dismissBootSplash(): void {
     ? 0
     : Math.max(0, bootSplashRevealedAt + BOOT_SPLASH_MIN_VISIBLE_MS - Date.now())
   setTimeout(() => {
-    setSmoothVisible(splash, false, 220, () => {
+    setSmoothVisible(splash, false, getMotionTokens().splashMs, () => {
       splash.setAttribute("aria-hidden", "true")
       endBooting()
       markBoot("splash-hidden")
@@ -10352,12 +11651,12 @@ async function boot(): Promise<void> {
   applySidebarWidth(sidebarWidth)
   syncSidebarAutoLayout()
   syncSidebarLayout()
-  setBootSplashStatus(tr("Menyiapkan workspace…", "Preparing workspace…"))
+  setBootSplashStatus("preparing")
   void invokeWindowAction("state")
   switchingSessionDepth++
   try {
     elComposer.disabled = false
-    setBootSplashStatus(tr("Menghubungkan sesi…", "Connecting session…"))
+    setBootSplashStatus("connecting")
     const dto = await rpc.request.bootstrap(undefined)
     markBoot("bootstrap-resolve")
     void rpc.request

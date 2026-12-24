@@ -183,7 +183,22 @@ function inRanges(cp: number, ranges: [number, number][]): boolean {
 }
 
 /** Lebar kolom satu code point: 0, 1, 2, atau 8 (tab). */
+const charWidthCache = new Map<number, number>()
+const CHAR_WIDTH_CACHE_MAX = 4096
+
 export function charWidth(cp: number): number {
+  const cachedWidth = charWidthCache.get(cp)
+  if (cachedWidth !== undefined) return cachedWidth
+  const width = computeCharWidth(cp)
+  if (charWidthCache.size >= CHAR_WIDTH_CACHE_MAX) {
+    const oldest = charWidthCache.keys().next().value
+    if (oldest !== undefined) charWidthCache.delete(oldest)
+  }
+  charWidthCache.set(cp, width)
+  return width
+}
+
+function computeCharWidth(cp: number): number {
   if (cp === 0) return 0
   // Tab dirender terminal sebagai lompatan ke stop berikutnya (kelipatan 8).
   // Tanpa posisi kolom, hitung 8 = batas atas: tak pernah undercount (arah

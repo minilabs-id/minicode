@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { readText } from "./eol.ts"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join, resolve } from "node:path"
 import { probeDaemon } from "../../src/daemon/client.ts"
@@ -8,6 +9,7 @@ import { readConsumerOffset } from "../../src/daemon/store.ts"
 import { startFakeProvider } from "../../test/helpers/fake-provider.ts"
 import {
   appendSharedPromptHistory,
+  flushSharedPromptHistory,
   DaemonManager,
   discardStagedClipboardImage,
   formatWindowTitle,
@@ -227,7 +229,7 @@ describe("DaemonManager — background daemon lifecycle", () => {
     // Simulasikan sesi terakhir repoA yang tersimpan agar pembersihan
     // lastSessionByCwd saat hide ikut teruji.
     const statePath = join(home, ".minicode", "desktop-state.json")
-    const before = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>
+    const before = JSON.parse(readText(statePath, "utf8")) as Record<string, unknown>
     const keyA = resolve(repoA).replace(/[\\/]+$/, "").toLowerCase()
     writeFileSync(
       statePath,
@@ -241,7 +243,7 @@ describe("DaemonManager — background daemon lifecycle", () => {
     expect(loadRecentDesktopWorkspaces().map((w) => w.name)).toEqual(["repo-beta"])
     expect(loadHiddenDesktopProjects().map((p) => resolve(p))).toEqual([resolve(repoA)])
 
-    const afterHide = JSON.parse(readFileSync(statePath, "utf8")) as {
+    const afterHide = JSON.parse(readText(statePath, "utf8")) as {
       lastCwd?: string
       lastSessionByCwd?: Record<string, string>
     }
@@ -609,7 +611,7 @@ describe("DaemonManager — background daemon lifecycle", () => {
     }
   })
 
-  test("readWorkspaceSessionsSnapshotReadOnly tidak membuat .minicode pada folder kosong & shared prompt history sinkron", () => {
+  test("readWorkspaceSessionsSnapshotReadOnly tidak membuat .minicode pada folder kosong & shared prompt history sinkron", async () => {
     const { dir } = makeEnv()
     const emptyProj = join(dir, "empty-proj")
     mkdirSync(emptyProj, { recursive: true })
@@ -622,6 +624,7 @@ describe("DaemonManager — background daemon lifecycle", () => {
     appendSharedPromptHistory("prompt pertama dari desktop")
     appendSharedPromptHistory("prompt kedua\ndengan baris baru")
     appendSharedPromptHistory("prompt pertama dari desktop")
+    await flushSharedPromptHistory()
     const hist = loadSharedPromptHistory(10)
     expect(hist).toEqual(["prompt kedua\ndengan baris baru", "prompt pertama dari desktop"])
   })

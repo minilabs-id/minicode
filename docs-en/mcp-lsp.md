@@ -32,7 +32,7 @@ Permissions: dynamic MCP tools `serverId.toolName` require a configured/authoris
 
 Trust model: permissions only control *invocation*. The capability behind a server (filesystem, network, processes, APIs) cannot be known statically — treat every `mcp_call` as arbitrary external capability. A known JSON-RPC error response is a known failure; a dropped connection, timeout, or abort after the request was sent can leave the remote result and effects unknown. Known results carry an optional `outcome` in `_meta.minicode`; an uncertain transport becomes `timeout_unknown`. Check the remote state before retrying and never blindly repeat a mutating operation.
 
-**Connection status is visible.** At session start (TUI/Desktop), each configured server's outcome appears in the transcript as `[mcp] <id> connected via … (N tools)` or `[mcp] <id> failed: <reason> — check \`minicode config mcp list\` or \`minicode doctor\`` — so a missing MCP tool is explained instead of silent. At any time, run `/mcp` in the TUI/CLI or open Settings → Status → "Tools & servers" in Desktop to see per-server status (connected + tool count, failed + reason, or not connected yet).
+**Connection status is visible.** At session start (TUI/Desktop), each configured server's outcome appears in the transcript as `[mcp] <id> connected via … (N tools)` or `[mcp] <id> failed: <reason> — check \`minicode config mcp list\` or \`minicode doctor\`` — so a missing MCP tool is explained instead of silent. At any time, run `/mcp` in the TUI/CLI to see per-server status (connected + tool count, failed + reason, or not connected yet); in Desktop, each server result also appears in the transcript at session start.
 
 Expose MiniCode back out (stdio only — no HTTP mode, so no network surface):
 

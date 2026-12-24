@@ -20,6 +20,7 @@ async function cleanup(dir: string): Promise<void> {
 interface RpcClient {
   send(obj: unknown): void
   sendRaw(line: string): void
+  writeBytes(chunk: Uint8Array): void
   next(timeoutMs?: number): Promise<Record<string, unknown>>
   kill(): void
   stderrText(): string
@@ -101,6 +102,9 @@ async function startServer(
     },
     sendRaw(line: string) {
       proc.stdin.write(`${line}\n`)
+    },
+    writeBytes(chunk: Uint8Array) {
+      proc.stdin.write(chunk)
     },
     next(timeoutMs = 15000): Promise<Record<string, unknown>> {
       const hit = queue.shift()
@@ -213,6 +217,36 @@ test("mcp-server: tools/list + initialize + ping", async () => {
     expect(names).not.toContain("delegate_task")
     c.send({ jsonrpc: "2.0", id: 3, method: "ping", params: {} })
     expect(await c.next()).toMatchObject({ id: 3 })
+  } finally {
+    c.kill()
+    await cleanup(dir)
+  }
+})
+
+test("mcp-server: stdin UTF-8 multibyte yang terpotong antar chunk tetap utuh", async () => {
+  const dir = tmpRoot()
+  const c = await startServer(["--cwd", dir])
+  try {
+    const content = "halo é 😀 中文 — selesai"
+    const line = `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 41,
+      method: "tools/call",
+      params: { name: "write_file", arguments: { path: "utf8.txt", content } },
+    })}\n`
+    const bytes = Buffer.from(line, "utf8")
+    const emoji = Buffer.from("😀", "utf8")
+    const at = bytes.indexOf(emoji)
+    expect(at).toBeGreaterThan(0)
+    // Potong tepat di tengah code point emoji (2 byte pertama, sisa 2 byte nanti).
+    const cut = at + 2
+    c.writeBytes(bytes.subarray(0, cut))
+    await Bun.sleep(120)
+    c.writeBytes(bytes.subarray(cut))
+    const res = await c.next()
+    expect(res.id).toBe(41)
+    expect((res.result as { isError?: boolean }).isError ?? false).toBe(false)
+    expect(readFileSync(join(dir, "utf8.txt"), "utf8")).toBe(content)
   } finally {
     c.kill()
     await cleanup(dir)

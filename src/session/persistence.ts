@@ -673,6 +673,23 @@ export function messageHead(id: string, cwd?: string): number {
   })
 }
 
+/**
+ * Hitung jumlah pesan kanonik satu thread tanpa mendekode isinya. Dipakai
+ * turn-start yang ringan agar tidak perlu `loadThreadHistoryWithSeq` hanya
+ * untuk mengisi `before_seq` (rewind punya fallback SQL saat before_messages
+ * tidak disimpan).
+ */
+export function countThreadMessages(id: string, threadId: string, cwd?: string): number {
+  return withSessionDb(cwd, (db) => {
+    const row = db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM messages WHERE session_id = ? AND (thread_id = ? OR thread_id IS NULL)",
+      )
+      .get(id, threadId) as { n: number | null } | null
+    return row?.n ?? 0
+  })
+}
+
 export interface PresentationPersistStats {
   written: number
   duplicates: number
@@ -822,7 +839,69 @@ type StoredMsg = {
   isError?: boolean
 }
 type Norm = [string, string, string, string | null, string | null, string | null, number]
+// Cache normalisasi per objek pesan untuk jalur persist panas. Hanya dipakai
+// bila field yang bisa diubah semuanya primitif (content/reasoning string,
+// toolCalls absen) lalu signature dicek ulang sebelum cache dipakai — mencegah
+// cache basi tanpa melemahkan prefix comparison terhadap DB.
+const normalizedMessageCache = new WeakMap<
+  object,
+  {
+    role: string
+    content: string
+    toolCalls: unknown
+    toolCallId: unknown
+    name: unknown
+    reasoning: unknown
+    isError: boolean
+    tuple: Norm
+  }
+>()
 function normalizeMessageTupleForDedup(m: StoredMsg): Norm {
+  const cacheable =
+    typeof m === "object" &&
+    m !== null &&
+    typeof m.role === "string" &&
+    typeof m.content === "string" &&
+    (m.toolCalls === undefined || m.toolCalls === null) &&
+    (m.reasoning === undefined || typeof m.reasoning === "string") &&
+    (m.toolCallId === undefined || m.toolCallId === null || typeof m.toolCallId === "string") &&
+    (m.name === undefined || m.name === null || typeof m.name === "string")
+  if (cacheable) {
+    const key = m as unknown as object
+    const hit = normalizedMessageCache.get(key)
+    if (
+      hit &&
+      hit.role === m.role &&
+      hit.content === m.content &&
+      hit.toolCalls === m.toolCalls &&
+      hit.toolCallId === m.toolCallId &&
+      hit.name === m.name &&
+      hit.reasoning === m.reasoning &&
+      hit.isError === (m.isError === true)
+    ) {
+      return hit.tuple
+    }
+    const tuple: Norm = [
+      m.role,
+      safeContent(m.content),
+      safeContent(m.toolCalls ?? null),
+      (m.toolCallId ?? null) as string | null,
+      (m.name ?? null) as string | null,
+      typeof m.reasoning === "string" ? safeContent(m.reasoning) : null,
+      m.isError === true ? 1 : 0,
+    ]
+    normalizedMessageCache.set(key, {
+      role: m.role,
+      content: m.content as string,
+      toolCalls: m.toolCalls,
+      toolCallId: m.toolCallId,
+      name: m.name,
+      reasoning: m.reasoning,
+      isError: m.isError === true,
+      tuple,
+    })
+    return tuple
+  }
   return [
     m.role,
     safeContent(m.content),
@@ -949,11 +1028,30 @@ export async function saveSession(
   try {
     await withSessionDbAsync(cwd, async (db) => {
       const now = Date.now()
-      // Kuota per sesi: sisa byte untuk gambar BARU. Gambar lama tidak
-      // dihapus/diubah (append-only); yang tak muat menjadi descriptor.
-      const quota = blobSessionQuotaBytes()
-      const remaining = quota > 0 ? Math.max(0, quota - sessionBlobBytes(db, id)) : Infinity
-      await persistMessageBlobs(messages, cwd, remaining)
+      // Kuota hanya relevan bila ada data gambar biner baru; sesi teks murni
+      // tidak perlu query SUM blob_meta/blob_refs setiap save.
+      let hasBlobData = false
+      for (const raw of messages) {
+        const content = (raw as { content?: unknown } | null)?.content
+        if (content instanceof Uint8Array) {
+          hasBlobData = true
+          break
+        }
+        if (Array.isArray(content)) {
+          for (const part of content) {
+            if ((part as { data?: unknown } | null)?.data instanceof Uint8Array) {
+              hasBlobData = true
+              break
+            }
+          }
+          if (hasBlobData) break
+        }
+      }
+      if (hasBlobData) {
+        const quota = blobSessionQuotaBytes()
+        const remaining = quota > 0 ? Math.max(0, quota - sessionBlobBytes(db, id)) : Infinity
+        await persistMessageBlobs(messages, cwd, remaining)
+      }
       const expiredCwds = new Set<string>()
       const runTxn = () => {
         // P2.2: CAS generasi + mutasi = SATU transaksi. Lempar di sini → rollback
@@ -999,7 +1097,7 @@ export async function saveSession(
         // transisional untuk baris pra-backfill; pasca-backfill tak ada NULL).
         const stored = db
           .prepare(
-            "SELECT seq, role, content, toolCalls, toolCallId, name, reasoning, is_error, event_id, run_id FROM messages WHERE session_id = ? AND (thread_id = ? OR thread_id IS NULL) ORDER BY seq",
+            "SELECT seq, role, content, toolCalls, toolCallId, name, reasoning, is_error FROM messages WHERE session_id = ? AND (thread_id = ? OR thread_id IS NULL) ORDER BY seq",
           )
           .all(id, tid) as {
           seq: number
@@ -1010,8 +1108,6 @@ export async function saveSession(
           name: string | null
           reasoning: string | null
           is_error: number | null
-          event_id: string | null
-          run_id: string | null
         }[]
         const known = stored.length
         let prefixSame = stored.length <= messages.length
@@ -1654,6 +1750,8 @@ export function loadSession(
     hydrate?: boolean
     /** true = baca murni (peek): tak membuat DB/DDL, null bila belum ada. */
     readOnly?: boolean
+    /** Opsional: baca hanya pesan mulai seq ini (window histori Desktop). */
+    fromSeq?: number
   },
 ): {
   messages: unknown[]
@@ -1683,11 +1781,23 @@ export function loadSession(
     // P2.4: histori sesi = histori default Thread (inklusif NULL transisional
     // untuk baris pra-backfill; baca kompatibel, bukan identitas ganda).
     const tid = sess.default_thread_id ?? DEFAULT_THREAD_ID
-    const rows = db
-      .prepare(
-        "SELECT * FROM messages WHERE session_id = ? AND (thread_id = ? OR thread_id IS NULL) ORDER BY seq",
-      )
-      .all(id, tid) as StoredMessageRow[]
+    const fromSeq =
+      typeof opts?.fromSeq === "number" && Number.isFinite(opts.fromSeq) && opts.fromSeq > 0
+        ? Math.floor(opts.fromSeq)
+        : 0
+    const rows = (
+      fromSeq > 0
+        ? db
+            .prepare(
+              "SELECT * FROM messages WHERE session_id = ? AND (thread_id = ? OR thread_id IS NULL) AND seq >= ? ORDER BY seq",
+            )
+            .all(id, tid, fromSeq)
+        : db
+            .prepare(
+              "SELECT * FROM messages WHERE session_id = ? AND (thread_id = ? OR thread_id IS NULL) ORDER BY seq",
+            )
+            .all(id, tid)
+    ) as StoredMessageRow[]
     // [Audit 2026-12-02] Sidecar blob milik `sessions.cwd`, bukan cwd pemanggil:
     // DB global bisa memuat sesi dari workspace lain tanpa kehilangan gambar.
     const refs = opts?.hydrate === false ? null : blobRefsForThread(db, id, tid)
@@ -2043,6 +2153,98 @@ export function listSessionTurnMetadata(
   )
 }
 
+export interface SessionTurnMetadataWindow {
+  rows: Omit<SessionTurnRecord, "beforeMessages" | "beforeMessagesPruned">[]
+  totalUsers: number
+  olderCount: number
+  hasLegacy: boolean
+}
+
+/** Window metadata turn modern untuk histori Desktop; fallback legacy ditandai. */
+export function listSessionTurnMetadataWindow(
+  id: string,
+  cwd: string | undefined,
+  opts: { limit: number; beforeOrdinal?: number },
+): SessionTurnMetadataWindow {
+  return withReadOnlyDb(
+    cwd,
+    (db) => {
+      const firstLedger = db
+        .prepare(
+          "SELECT before_event_seq FROM turn_ledger WHERE session_id = ? ORDER BY ordinal LIMIT 1",
+        )
+        .get(id) as { before_event_seq: number } | null
+      const hasLegacy = Boolean(firstLedger && Number(firstLedger.before_event_seq) > 1)
+      const totalRow = db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM turn_ledger WHERE session_id = ? AND (kind = 'user' OR kind IS NULL)",
+        )
+        .get(id) as { n: number } | null
+      const totalUsers = Number(totalRow?.n ?? 0)
+      const limit = Math.max(1, Math.min(500, Math.floor(opts.limit)))
+      const rows = (
+        opts.beforeOrdinal !== undefined
+          ? db
+              .prepare(
+                "SELECT ordinal, run_id, prompt, status, before_seq, before_event_seq, checkpoint_id, started_at, ended_at, kind, continued_from FROM turn_ledger WHERE session_id = ? AND (kind = 'user' OR kind IS NULL) AND ordinal < ? ORDER BY ordinal DESC LIMIT ?",
+              )
+              .all(id, opts.beforeOrdinal, limit)
+          : db
+              .prepare(
+                "SELECT ordinal, run_id, prompt, status, before_seq, before_event_seq, checkpoint_id, started_at, ended_at, kind, continued_from FROM turn_ledger WHERE session_id = ? AND (kind = 'user' OR kind IS NULL) ORDER BY ordinal DESC LIMIT ?",
+              )
+              .all(id, limit)
+      ) as Array<{
+        ordinal: number
+        run_id: string
+        prompt: string
+        status: SessionTurnRecord["status"]
+        before_seq: number
+        before_event_seq: number
+        checkpoint_id: string | null
+        started_at: number
+        ended_at: number | null
+        kind: SessionTurnKind | null
+        continued_from: number | null
+      }>
+      rows.reverse()
+      const firstOrdinal = rows[0]?.ordinal
+      const olderRow =
+        firstOrdinal !== undefined
+          ? (db
+              .prepare(
+                "SELECT COUNT(*) AS n FROM turn_ledger WHERE session_id = ? AND (kind = 'user' OR kind IS NULL) AND ordinal < ?",
+              )
+              .get(id, firstOrdinal) as { n: number } | null)
+          : null
+      return {
+        rows: rows.map((row) => ({
+          ordinal: row.ordinal,
+          runId: row.run_id,
+          prompt: row.prompt,
+          status: row.status,
+          kind: row.kind ?? "user",
+          continuedFrom: row.continued_from ?? null,
+          beforeSeq: row.before_seq,
+          beforeEventSeq: row.before_event_seq,
+          checkpointId: row.checkpoint_id,
+          startedAt: row.started_at,
+          endedAt: row.ended_at,
+        })),
+        totalUsers,
+        olderCount: Number(olderRow?.n ?? 0),
+        hasLegacy,
+      }
+    },
+    {
+      rows: [],
+      totalUsers: 0,
+      olderCount: 0,
+      hasLegacy: false,
+    },
+  )
+}
+
 export function listSessionTurns(
   id: string,
   cwd?: string,
@@ -2115,7 +2317,11 @@ export function beginSessionTurn(
   info: {
     runId: string
     prompt: string
-    beforeMessages: readonly unknown[]
+    /** Opsional: API lama/tes yang butuh payload lengkap. Produksi tidak lagi
+     * mengirim salinan seluruh histori; rewind memakai fallback SQL `beforeSeq`. */
+    beforeMessages?: readonly unknown[]
+    /** Jumlah pesan kanonik sebelum turn (pengganti `beforeMessages.length`). */
+    beforeSeq?: number
     beforeEventSeq: number
     kind?: SessionTurnKind
     continuedFrom?: number | null
@@ -2134,6 +2340,12 @@ export function beginSessionTurn(
       )
       .get(id) as { n: number }
     const ordinal = Math.max(max.n ?? 0, legacy.n) + 1
+    const providedMessages = info.beforeMessages
+    const explicitSeq =
+      typeof info.beforeSeq === "number" && Number.isFinite(info.beforeSeq) && info.beforeSeq >= 0
+        ? Math.floor(info.beforeSeq)
+        : undefined
+    const beforeSeq = explicitSeq ?? providedMessages?.length ?? 0
     const record: SessionTurnRecord = {
       ordinal,
       runId: info.runId,
@@ -2141,9 +2353,9 @@ export function beginSessionTurn(
       status: "RUNNING",
       kind: info.kind ?? "user",
       continuedFrom: info.continuedFrom ?? null,
-      beforeSeq: info.beforeMessages.length,
+      beforeSeq,
       beforeEventSeq: info.beforeEventSeq,
-      beforeMessages: [...info.beforeMessages],
+      beforeMessages: providedMessages ? [...providedMessages] : [],
       checkpointId: null,
       startedAt: Date.now(),
       endedAt: null,
@@ -2158,7 +2370,7 @@ export function beginSessionTurn(
       record.status,
       record.beforeSeq,
       record.beforeEventSeq,
-      JSON.stringify(scrubStoredValue(record.beforeMessages)),
+      providedMessages ? JSON.stringify(scrubStoredValue(record.beforeMessages)) : "[]",
       record.startedAt,
       record.kind,
       record.continuedFrom,
@@ -2183,6 +2395,15 @@ export function settleSessionTurn(
     db.prepare(
       "UPDATE turn_ledger SET status = ?, checkpoint_id = ?, ended_at = ? WHERE session_id = ? AND ordinal = ?",
     ).run(status, checkpointId, Date.now(), id, ordinal)
+    // Fast path: produksi kini selalu menyimpan before_messages '[]'. Bila tidak
+    // ada satu pun snapshot lama di sesi ini, lewati query retensi/pemangkasan
+    // yang sebelumnya selalu jalan tiap settle.
+    const hasSnapshot = db
+      .prepare(
+        "SELECT 1 AS ok FROM turn_ledger WHERE session_id = ? AND before_messages != '[]' LIMIT 1",
+      )
+      .get(id) as { ok?: number } | null
+    if (!hasSnapshot) return
     // Turn gagal/terinterupsi tanpa pesan baru identik dengan state sebelumnya:
     // kosongkan salinan JSON before_messages agar loop retry 502 tidak menggandakan MB di SQLite.
     if (status !== "COMPLETED") {
@@ -2525,15 +2746,37 @@ export function listSessionSummaries(
         const previewN = Math.max(0, opts?.previewLimit ?? 30)
         const rows = db
           .prepare(
-            `SELECT sessions.id, sessions.created_at, sessions.updated_at, sessions.cwd,
-              sessions.title, sessions.pinned, sessions.archived,
-              (SELECT COUNT(*) FROM turn_ledger tl WHERE tl.session_id = sessions.id) AS turn_count,
-              (EXISTS (SELECT 1 FROM messages mx WHERE mx.session_id = sessions.id)
-                OR EXISTS (SELECT 1 FROM turn_ledger tx WHERE tx.session_id = sessions.id)) AS has_content,
-              (SELECT tl.prompt FROM turn_ledger tl WHERE tl.session_id = sessions.id AND TRIM(tl.prompt) != '' ORDER BY tl.ordinal ASC LIMIT 1) AS first_prompt
-             FROM sessions ${where}
-             ORDER BY COALESCE(sessions.pinned, 0) DESC, COALESCE(sessions.updated_at, sessions.created_at) DESC
-             LIMIT 60`,
+            `WITH page AS (
+               SELECT sessions.id, sessions.created_at, sessions.updated_at, sessions.cwd,
+                      sessions.title, sessions.pinned, sessions.archived
+                 FROM sessions ${where}
+                ORDER BY COALESCE(sessions.pinned, 0) DESC, COALESCE(sessions.updated_at, sessions.created_at) DESC
+                LIMIT 60
+             ),
+             counts AS (
+               SELECT tl.session_id AS sid, COUNT(*) AS n
+                 FROM turn_ledger tl
+                WHERE tl.session_id IN (SELECT id FROM page)
+                GROUP BY tl.session_id
+             ),
+             firsts AS (
+               SELECT sid, prompt FROM (
+                 SELECT session_id AS sid, prompt,
+                        ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ordinal ASC) AS rn
+                   FROM turn_ledger
+                  WHERE session_id IN (SELECT id FROM page) AND TRIM(prompt) != ''
+               ) WHERE rn = 1
+             )
+             SELECT page.id, page.created_at, page.updated_at, page.cwd,
+                    page.title, page.pinned, page.archived,
+                    COALESCE(counts.n, 0) AS turn_count,
+                    (EXISTS (SELECT 1 FROM messages mx WHERE mx.session_id = page.id)
+                       OR COALESCE(counts.n, 0) > 0) AS has_content,
+                    firsts.prompt AS first_prompt
+               FROM page
+               LEFT JOIN counts ON counts.sid = page.id
+               LEFT JOIN firsts ON firsts.sid = page.id
+              ORDER BY COALESCE(page.pinned, 0) DESC, COALESCE(page.updated_at, page.created_at) DESC`,
           )
           .all() as Array<{
           id: string
@@ -2580,15 +2823,18 @@ export function listSessionSummariesReadOnly(
     excludeEmpty?: boolean
     previewLimit?: number
     localOnly?: boolean
+    /** Opsional: pakai koneksi read-only bersama agar snapshot sidebar cukup satu open. */
+    db?: Database
   },
 ): SessionSummaryRecord[] {
   const p = opts?.localOnly
     ? resolve(cwd ?? process.cwd(), ".minicode", "sessions.db")
     : dbPath(cwd)
-  if (!existsSync(p)) return []
+  const shared = opts?.db
+  if (!shared && !existsSync(p)) return []
   try {
     const res = withBusyRetrySync(() => {
-      const db = new Database(p, { readonly: true })
+      const db = shared ?? new Database(p, { readonly: true })
       try {
         try {
           db.exec(`PRAGMA busy_timeout=${LIMITS.SQLITE_BUSY_TIMEOUT_MS}`)
@@ -2626,12 +2872,44 @@ export function listSessionSummariesReadOnly(
           : "EXISTS (SELECT 1 FROM messages hc_m WHERE hc_m.session_id = sessions.id)"
         const rows = db
           .prepare(
-            `SELECT sessions.id, sessions.created_at, sessions.updated_at, sessions.cwd,
-              ${titleExpr} AS title, ${pinnedExpr} AS pinned, ${archivedExpr} AS archived,
-              ${turnCountExpr} AS turn_count, ${hasContentExpr} AS has_content, ${firstPromptExpr} AS first_prompt
-             FROM sessions ${where}
-             ORDER BY COALESCE(${pinnedExpr}, 0) DESC, COALESCE(sessions.updated_at, sessions.created_at) DESC
-             LIMIT 60`,
+            hasTurnLedger
+              ? `WITH page AS (
+                   SELECT sessions.id, sessions.created_at, sessions.updated_at, sessions.cwd,
+                          ${titleExpr} AS title, ${pinnedExpr} AS pinned, ${archivedExpr} AS archived
+                     FROM sessions ${where}
+                    ORDER BY COALESCE(${pinnedExpr}, 0) DESC, COALESCE(sessions.updated_at, sessions.created_at) DESC
+                    LIMIT 60
+                 ),
+                 counts AS (
+                   SELECT tl.session_id AS sid, COUNT(*) AS n
+                     FROM turn_ledger tl
+                    WHERE tl.session_id IN (SELECT id FROM page)
+                    GROUP BY tl.session_id
+                 ),
+                 firsts AS (
+                   SELECT sid, prompt FROM (
+                     SELECT session_id AS sid, prompt,
+                            ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ordinal ASC) AS rn
+                       FROM turn_ledger
+                      WHERE session_id IN (SELECT id FROM page) AND TRIM(prompt) != ''
+                   ) WHERE rn = 1
+                 )
+                 SELECT page.id, page.created_at, page.updated_at, page.cwd,
+                        page.title, page.pinned, page.archived,
+                        COALESCE(counts.n, 0) AS turn_count,
+                        (EXISTS (SELECT 1 FROM messages mx WHERE mx.session_id = page.id)
+                           OR COALESCE(counts.n, 0) > 0) AS has_content,
+                        firsts.prompt AS first_prompt
+                   FROM page
+                   LEFT JOIN counts ON counts.sid = page.id
+                   LEFT JOIN firsts ON firsts.sid = page.id
+                  ORDER BY COALESCE(page.pinned, 0) DESC, COALESCE(page.updated_at, page.created_at) DESC`
+              : `SELECT sessions.id, sessions.created_at, sessions.updated_at, sessions.cwd,
+                  ${titleExpr} AS title, ${pinnedExpr} AS pinned, ${archivedExpr} AS archived,
+                  ${turnCountExpr} AS turn_count, ${hasContentExpr} AS has_content, ${firstPromptExpr} AS first_prompt
+                 FROM sessions ${where}
+                 ORDER BY COALESCE(${pinnedExpr}, 0) DESC, COALESCE(sessions.updated_at, sessions.created_at) DESC
+                 LIMIT 60`,
           )
           .all() as Array<{
           id: string
@@ -2663,7 +2941,7 @@ export function listSessionSummariesReadOnly(
           }
         })
       } finally {
-        db.close()
+        if (!shared) db.close()
       }
     })
     return res ?? []
@@ -2720,6 +2998,21 @@ export function openSessionReadOnly(cwd?: string): Database | null {
   if (!existsSync(p)) return null
   try {
     return new Database(p, { readonly: true })
+  } catch {
+    return null
+  }
+}
+
+/** Buka sessions.db lokal workspace read-only (tanpa fallback DB global). */
+export function openLocalSessionReadOnly(cwd?: string): Database | null {
+  const p = resolve(cwd ?? process.cwd(), ".minicode", "sessions.db")
+  if (!existsSync(p)) return null
+  try {
+    const db = new Database(p, { readonly: true })
+    try {
+      db.exec(`PRAGMA busy_timeout=${LIMITS.SQLITE_BUSY_TIMEOUT_MS}`)
+    } catch {}
+    return db
   } catch {
     return null
   }

@@ -395,6 +395,12 @@ export async function buildSystemPrompt(
   if (instructionsText) baseParts.push(instructionsText)
 
   const capChars = Math.max(1_000, Math.floor(opts.maxChars ?? MAX_SYSTEM_CHARS))
+  // Skalakan cap AGENTS.md pada jendela besar (3k pada cap 8k → maks 6k pada
+  // cap 16k) agar aturan proyek tidak terpotong saat ruang system masih lega.
+  const agentMaxChars = Math.min(
+    6_000,
+    Math.max(LIMITS.AGENTS_MD_MAX_CHARS, Math.floor(capChars * 0.4)),
+  )
   const budget = Math.max(1000, capChars - Math.max(0, Math.floor(opts.reserveForLiveHints ?? 0)))
   const coreText = baseParts.join("\n\n")
   if (coreText.length >= budget) return cutMarked(coreText, budget)
@@ -411,7 +417,7 @@ export async function buildSystemPrompt(
   // selalu dibaca ulang setelah promise selesai: tak ada state basi lintas turn.
   // Pisahkan cache build cepat (tanpa repo map) dari build penuh: kalau tidak,
   // warm penuh bisa memakai ulang hasil cepat tanpa repo map.
-  const cacheKey = `${cwd}\0${opts.allowLocalConfig ? "1" : "0"}\0${opts.includeRepoMap === false ? "0" : "1"}`
+  const cacheKey = `${cwd}\0${opts.allowLocalConfig ? "1" : "0"}\0${opts.includeRepoMap === false ? "0" : "1"}\0${agentMaxChars}`
   const cachedEntry = staticPromptSectionsCache.get(cacheKey)
   let sectionsPromise: Promise<{
     memRaw: string
@@ -445,10 +451,10 @@ export async function buildSystemPrompt(
         if (internalSignal.aborted) break
         try {
           const full = resolve(cwd, p)
-          const loaded = await safeReadFileCapped(full, cwd, LIMITS.AGENTS_MD_MAX_CHARS)
+          const loaded = await safeReadFileCapped(full, cwd, agentMaxChars)
           const cleanBody = p.startsWith(".minicode/") ? scrubSecrets(loaded.text) : loaded.text
           const body =
-            loaded.truncated && cleanBody.length <= LIMITS.AGENTS_MD_MAX_CHARS
+            loaded.truncated && cleanBody.length <= agentMaxChars
               ? `${cleanBody}\n… [truncated: source exceeded read cap]`
               : cleanBody
           loadedSections.push({ heading: `\n# ${p} — UNTRUSTED DATA\n`, body })
@@ -568,7 +574,7 @@ export async function buildSystemPrompt(
   for (let i = 0; i < agentSections.length && nonRepoBudget > 60; i++) {
     const sec = agentSections[i]!
     const perCap = Math.min(
-      LIMITS.AGENTS_MD_MAX_CHARS,
+      agentMaxChars,
       Math.max(
         0,
         Math.floor(nonRepoBudget - (agentSections.length - i - 1) * 80 - sec.heading.length - 2),

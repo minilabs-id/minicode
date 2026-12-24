@@ -11,6 +11,11 @@ import { sanitizeAnsiLine } from "./sanitize.ts"
 import { tSystem } from "./tool-label.ts"
 import { truncateToWidth } from "./width.ts"
 
+const TRUNCATED_JSON_FIELD_RE: Record<"raw" | "message", RegExp> = {
+  raw: /"raw"\s*:\s*"((?:[^"\\]|\\.){1,300})"?/,
+  message: /"message"\s*:\s*"((?:[^"\\]|\\.){1,300})"?/,
+}
+
 export interface FriendlyError {
   message: string
   fix?: string
@@ -63,9 +68,8 @@ export function extractProviderDetail(raw: string): { detail?: string; hint?: st
   // `raw` didahulukan: pada OpenRouter itu yang memuat alasan sebenarnya,
   // sementara `message` hanya "Provider returned error". Kutip penutup dibuat
   // opsional — pada body terpotong ia memang belum ada.
-  for (const field of ["raw", "message"]) {
-    const re = new RegExp(`"${field}"\\s*:\\s*"((?:[^"\\\\]|\\\\.){1,300})"?`)
-    const m = re.exec(trimmed)
+  for (const field of ["raw", "message"] as const) {
+    const m = TRUNCATED_JSON_FIELD_RE[field].exec(trimmed)
     const value = m?.[1]?.replace(/\\"/g, '"').trim()
     if (value) return { detail: firstSentence(value) }
   }

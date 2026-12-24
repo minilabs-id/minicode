@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readText } from "./eol.ts"
 import { resolve } from "node:path"
 import { countRealWork, deriveBackgroundWorkItems } from "../src/mainview/format.ts"
 
 const read = (rel: string): string =>
-  readFileSync(resolve(import.meta.dir, "..", rel), "utf8")
+  readText(resolve(import.meta.dir, "..", rel), "utf8")
 
 describe("countRealWork (sumber kebenaran indikator kerja)", () => {
   test("kosong → nol semua", () => {
@@ -141,7 +141,7 @@ describe("indikator kerja berbasis kerja nyata (pola integrasi)", () => {
     expect(ts).toContain(
       's.activeOwner?.alive && s.activeOwner.source === "cli" && s.activeOwner.running',
     )
-    expect(ts).toContain("BG_POLL_IDLE_MS = 12_000")
+    expect(ts).toContain("BG_POLL_IDLE_MS = 30_000")
     expect(ts).toContain("bgSessionPollMs === ms")
     // Popover chip: satu sumber turunan untuk angka chip, popover, dan Live.
     expect(ts).toContain("deriveBackgroundWorkItems({")

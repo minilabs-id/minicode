@@ -7,7 +7,11 @@ import { sanitizeIncoming } from "../daemon/sanitize.ts"
 import { fenceUntrustedToolOutput, isAlreadyFenced, scrubSecrets } from "../policy/scrub.ts"
 import { readToolOutcome } from "../tools/outcome.ts"
 import { McpRemoteRpcError } from "./errors.ts"
-import { McpHttpTransport, type McpTransportLike } from "./http-transport.ts"
+import {
+  McpHttpSessionExpiredError,
+  McpHttpTransport,
+  type McpTransportLike,
+} from "./http-transport.ts"
 import { McpTransport } from "./transport.ts"
 
 /**
@@ -15,6 +19,21 @@ import { McpTransport } from "./transport.ts"
  * execution. A received JSON-RPC rejection is handled separately as a known
  * failure; only uncertain transport outcomes receive this type.
  */
+/** Sesi HTTP kedaluwarsa dan pemulihan (reconnect + retry) gagal. */
+class McpSessionRecoveryError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "McpSessionRecoveryError"
+  }
+}
+
+function isSessionExpiredError(e: unknown): boolean {
+  return (
+    e instanceof McpHttpSessionExpiredError ||
+    (e instanceof Error && /MCP session expired|session expired/i.test(e.message))
+  )
+}
+
 export class McpCallOutcomeUnknownError extends Error {
   readonly code = "MCP_CALL_OUTCOME_UNKNOWN"
 
@@ -443,6 +462,8 @@ class McpConnection {
   ready = false
   /** P2.3: reconnect single-flight + ownership. */
   private reconnectInFlight: Promise<void> | null = null
+  private reconnectAbort: AbortController | null = null
+  private reconnectWaiters = 0
   private closedByOwner = false
   /** Backoff yang tumbuh antar siklus reconnect; reset setelah sukses. */
   private reconnectFailures = 0
@@ -486,40 +507,146 @@ class McpConnection {
    */
   async reconnect(signal?: AbortSignal, maxAttempts = 6): Promise<void> {
     if (this.closedByOwner) throw new Error(`MCP server ${this.config.id} is closed`)
-    if (this.reconnectInFlight) return this.reconnectInFlight
-    const run = (async () => {
-      let lastError: Error | null = null
-      const baseAttempt = this.reconnectFailures
-      for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        signal?.throwIfAborted()
-        const step = baseAttempt + attempt
-        if (step > 0) {
-          const backoff = Math.min(8_000, 250 * 2 ** (step - 1))
-          const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(backoff / 4)))
-          await abortableSleep(backoff + jitter, signal)
+    if (signal?.aborted) throw new Error("aborted")
+    let flight = this.reconnectInFlight
+    if (!flight) {
+      // Loop reconnect dimiliki bersama, jadi TIDAK memakai AbortSignal satu
+      // pemanggil. Signal pemanggil hanya membatalkan penungguannya sendiri;
+      // loop dibatalkan saat penunggu terakhir keluar (lihat `leave`).
+      const controller = new AbortController()
+      const run = this.runReconnect(controller.signal, maxAttempts).finally(() => {
+        if (this.reconnectInFlight === run) {
+          this.reconnectInFlight = null
+          this.reconnectAbort = null
         }
-        try {
-          await this.transport.close().catch(() => {})
-          this.ready = false
-          this.transport = this.buildTransport()
-          await this.connect()
-          this.reconnectFailures = 0
-          return
-        } catch (e) {
-          lastError = e as Error
-          if (!isRecoverableMcpError(lastError)) throw lastError
+      })
+      // Semua penunggu bisa abort sebelum loop selesai; jangan biarkan
+      // rejection loop menjadi unhandledRejection.
+      void run.catch(() => {})
+      this.reconnectInFlight = run
+      this.reconnectAbort = controller
+      flight = run
+    }
+    this.reconnectWaiters += 1
+    let settled = false
+    const leave = (abort: boolean): void => {
+      if (settled) return
+      settled = true
+      this.reconnectWaiters -= 1
+      if (abort && this.reconnectWaiters === 0 && this.reconnectInFlight === flight) {
+        this.reconnectAbort?.abort(new Error("aborted"))
+      }
+    }
+    if (!signal) {
+      try {
+        await flight
+      } finally {
+        leave(false)
+      }
+      return
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = (): void => {
+        leave(true)
+        reject(new Error("aborted"))
+      }
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener("abort", onAbort, { once: true })
+      flight.then(
+        () => {
+          signal.removeEventListener("abort", onAbort)
+          leave(false)
+          resolve()
+        },
+        (e) => {
+          signal.removeEventListener("abort", onAbort)
+          leave(false)
+          reject(e)
+        },
+      )
+    })
+  }
+
+  private async runReconnect(signal: AbortSignal, maxAttempts: number): Promise<void> {
+    let lastError: Error | null = null
+    const baseAttempt = this.reconnectFailures
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      signal.throwIfAborted()
+      const step = baseAttempt + attempt
+      if (step > 0) {
+        const backoff = Math.min(8_000, 250 * 2 ** (step - 1))
+        const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(backoff / 4)))
+        await abortableSleep(backoff + jitter, signal)
+      }
+      try {
+        await this.transport.close().catch(() => {})
+        this.ready = false
+        this.transport = this.buildTransport()
+        await this.connect()
+        this.reconnectFailures = 0
+        return
+      } catch (e) {
+        lastError = e as Error
+        if (!isRecoverableMcpError(lastError)) throw lastError
+      }
+    }
+    this.reconnectFailures = Math.min(6, baseAttempt + maxAttempts)
+    throw new Error(
+      `MCP reconnect failed for ${this.config.id} after ${maxAttempts} attempts: ${lastError?.message ?? "unknown"}`,
+    )
+  }
+
+  /**
+   * Request publik yang pulih dari sesi HTTP kedaluwarsa: 404 berarti server
+   * tidak mengeksekusi request, jadi reconnect (initialize ulang) lalu ulangi
+   * SEKALI. Bila tool diminta, verifikasi existence + schema pin diulang
+   * setelah reconnect (fail-closed terhadap drift).
+   */
+  private async requestRecoveringSession(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number | undefined,
+    signal: AbortSignal | undefined,
+    verifyToolName?: string,
+  ): Promise<unknown> {
+    try {
+      return await this.transport.request(method, params, timeoutMs, signal)
+    } catch (e) {
+      if (!isSessionExpiredError(e) || this.closedByOwner) throw e
+      if (signal?.aborted) throw e
+      this.ready = false
+      try {
+        await this.reconnect(signal)
+      } catch (re) {
+        throw new McpSessionRecoveryError(
+          `MCP session expired and reconnect failed: ${(re as Error)?.message ?? String(re)}`,
+        )
+      }
+      if (verifyToolName !== undefined) {
+        const tool = this.tools.find((t) => t.name === verifyToolName)
+        if (!tool) {
+          throw new McpSessionRecoveryError(
+            `MCP tool ${this.config.id}.${verifyToolName} missing after session reinitialize`,
+          )
+        }
+        const hash = computeMcpToolSchemaHash(tool)
+        if (mcpSchemaPinRegistry.verify(this.config.id, verifyToolName, hash) === "drift") {
+          throw mcpSchemaDriftError(this.config.id, verifyToolName)
         }
       }
-      this.reconnectFailures = Math.min(6, baseAttempt + maxAttempts)
-      throw new Error(
-        `MCP reconnect failed for ${this.config.id} after ${maxAttempts} attempts: ${lastError?.message ?? "unknown"}`,
-      )
-    })()
-    this.reconnectInFlight = run
-    try {
-      await run
-    } finally {
-      this.reconnectInFlight = null
+      try {
+        return await this.transport.request(method, params, timeoutMs, signal)
+      } catch (retryErr) {
+        if (isSessionExpiredError(retryErr)) {
+          throw new McpSessionRecoveryError(
+            "MCP session expired again after reinitialize (HTTP 404)",
+          )
+        }
+        throw retryErr
+      }
     }
   }
 
@@ -654,9 +781,12 @@ class McpConnection {
 
   /** Baca satu resource. Return teks gabungan dari semua `contents`. */
   async readResource(uri: string, signal?: AbortSignal): Promise<string> {
-    const res = (await this.transport.request("resources/read", { uri }, undefined, signal)) as
-      | { contents?: unknown[] }
-      | undefined
+    const res = (await this.requestRecoveringSession(
+      "resources/read",
+      { uri },
+      undefined,
+      signal,
+    )) as { contents?: unknown[] } | undefined
     const contents = Array.isArray(res?.contents) ? res.contents : []
     if (contents.length === 0) return ""
     const parts: string[] = []
@@ -680,7 +810,7 @@ class McpConnection {
     args: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<string> {
-    const res = (await this.transport.request(
+    const res = (await this.requestRecoveringSession(
       "prompts/get",
       {
         name,
@@ -720,7 +850,7 @@ class McpConnection {
     signal?.throwIfAborted()
     let result: Record<string, unknown>
     try {
-      result = (await this.transport.request(
+      result = (await this.requestRecoveringSession(
         "tools/call",
         {
           name,
@@ -728,8 +858,20 @@ class McpConnection {
         },
         undefined,
         signal,
+        name,
       )) as Record<string, unknown>
     } catch (error) {
+      if (error instanceof McpSessionRecoveryError) {
+        throw new Error(
+          `MCP tool ${sanitizeIncoming(name)} failed: ${capMcpText(sanitizeIncoming(error.message))}`,
+        )
+      }
+      if (
+        error instanceof Error &&
+        (error as { code?: string }).code === "MCP_SCHEMA_DRIFT_DETECTED"
+      ) {
+        throw error
+      }
       if (error instanceof McpRemoteRpcError) {
         const rpcCode =
           typeof error.rpcCode === "number"

@@ -50,6 +50,16 @@ test("apply_patch: patch no-op DITOLAK (bukan sukses senyap)", async () => {
   await rm(tmp, { recursive: true, force: true })
 })
 
+test("apply_patch: daftar patches kosong ditolak (bukan sukses no-op)", async () => {
+  await mkdir(tmp, { recursive: true })
+  await writeFile(`${tmp}/empty.ts`, "const x = 1;\n")
+  await expect(
+    applyPatchTool.execute({ path: `${tmp}/empty.ts`, patches: [] }, ctx),
+  ).rejects.toThrow(/at least one/)
+  expect(await readFile(`${tmp}/empty.ts`, "utf8")).toBe("const x = 1;\n")
+  await rm(tmp, { recursive: true, force: true })
+})
+
 test("apply_patch: multiple patches", async () => {
   await mkdir(tmp, { recursive: true })
   await writeFile(`${tmp}/b.ts`, "function a() { return 1; }\nfunction b() { return 2; }\n")

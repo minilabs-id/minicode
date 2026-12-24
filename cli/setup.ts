@@ -191,6 +191,7 @@ import {
   beginSessionTurn,
   completeRun,
   countDurableCompactionEvents,
+  countThreadMessages,
   createRun,
   DEFAULT_THREAD_ID,
   ensureDefaultThread,
@@ -1720,6 +1721,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
             snapUsage,
             null,
             lastAceDecision,
+            budget ?? null,
           )
         } catch {}
 
@@ -3779,9 +3781,7 @@ export async function createCliSession(opts: CliSessionOptions): Promise<CliSess
           {
             runId: created.run_id,
             prompt: p,
-            beforeMessages: loadThreadHistoryWithSeq(sessionId, thread.thread_id, cwd).map(
-              (row) => row.message,
-            ),
+            beforeSeq: countThreadMessages(sessionId, thread.thread_id, cwd),
             beforeEventSeq: presentationHead(sessionId, cwd) + 1,
             kind: promptKind,
             continuedFrom: runOpts?.continuedFrom ?? null,

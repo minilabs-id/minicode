@@ -9,16 +9,31 @@
 
 import { randomUUID } from "node:crypto"
 import {
+  closeSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  rmdirSync,
   rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs"
+import {
+  copyFile as copyFileAsync,
+  lstat as lstatAsync,
+  mkdir as mkdirAsync,
+  open as openAsync,
+  readdir as readdirAsync,
+  rename as renameAsync,
+  stat as statAsync,
+  unlink as unlinkAsync,
+  writeFile as writeFileAsync,
+} from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path"
 import { issueCapabilityFromEndpoint } from "../../../src/daemon/capability.ts"
@@ -33,6 +48,7 @@ import {
 } from "../../../src/daemon/discovery.ts"
 import { ensureDaemonRunning, resolveDaemonSpawnCommand } from "../../../src/daemon/launcher.ts"
 import type { DaemonScope, ServerMessage } from "../../../src/daemon/protocol.ts"
+import { isPrivateHost } from "../../../src/lib/net.ts"
 import { isProcessAlive } from "../../../src/session/authority.ts"
 import { loadLocalWorkspaceMeta } from "../../../src/session/local-meta.ts"
 import { peekLatestSession, peekSession, type PeekedSession } from "../../../src/session/peek.ts"
@@ -40,6 +56,7 @@ import {
   deleteSessionPermanently,
   listRunningSessionsReadOnly,
   listSessionSummariesReadOnly,
+  openLocalSessionReadOnly,
   setSessionFlags,
   setSessionTitle,
 } from "../../../src/session/persistence.ts"
@@ -57,7 +74,10 @@ import { stopAppInstallLockProcesses } from "./win-update-locks.ts"
 import {
   MAX_ATTACHMENT_COUNT,
   MAX_ATTACHMENT_FILE_BYTES,
-  validateAttachmentSizes,
+  MAX_ATTACHMENT_FOLDER_DEPTH,
+  MAX_ATTACHMENT_FOLDER_FILES,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+  validateAttachmentEntries,
 } from "../shared/attachments.ts"
 import { AttachmentSelections, type AttachmentSelection } from "./attachment-selections.ts"
 import type {
@@ -65,6 +85,8 @@ import type {
   DesktopAttachmentSelectionDto,
   DesktopAskDto,
   DesktopDaemonInfo,
+  DesktopHistoryPageDto,
+  DesktopHistoryWindowDto,
   DesktopLang,
   DesktopLiveSummary,
   DesktopPermissionMode,
@@ -97,6 +119,25 @@ const MAX_POOLED_CLIENTS = 2
 // yang tidak lagi disentuh tetap dilepas agar RAM kembali ke OS.
 const POOLED_IDLE_REAP_MS = 120_000
 const REPLAY_BATCH_CHUNK = 400
+// Window awal histori Desktop: 40 turn terbaru (renderer menampilkan 14 lalu
+// memuat bertahap dari halaman berikutnya). Bisa diturunkan lewat env untuk uji.
+const DEFAULT_HISTORY_WINDOW_TURNS = 40
+const MAX_CROSS_PROJECT_CACHE = 24
+const MAX_WORKSPACE_CACHE = 12
+const CROSS_PROJECT_SNAPSHOT_TTL_MS = 15_000
+
+function desktopHistoryTurnLimit(): number {
+  const raw = Number(process.env.MINICODE_DESKTOP_HISTORY_TURNS ?? "")
+  return Number.isFinite(raw) && raw > 0 ? Math.min(120, Math.floor(raw)) : DEFAULT_HISTORY_WINDOW_TURNS
+}
+
+function trimLruMap<K, V>(map: Map<K, V>, max: number): void {
+  while (map.size > max) {
+    const oldest = map.keys().next()
+    if (oldest.done) break
+    map.delete(oldest.value)
+  }
+}
 
 // P3 (peek tanpa daemon) — default OFF sesuai rencana rilis: boot hanya membaca
 // SQLite/config lokal, daemon baru lahir saat ada kerja (prompt/rewind/aksi
@@ -140,6 +181,12 @@ export interface DaemonEmitSink {
     notice?: string
     sessionTitle?: string
     sessionReleased?: { sid: string; reason?: string }
+    attempt?: {
+      phase?: string
+      attemptId?: number
+      hadVisibleOutput?: boolean
+      reason?: string
+    }
   }) => void
   approvalRequested: (a: DesktopApprovalDto) => void
   approvalSettled?: (p: { approvalId: string; sid: string; state: string }) => void
@@ -358,18 +405,182 @@ export function loadSharedPromptHistory(limit = 200): string[] {
   }
 }
 
+const SHARED_HISTORY_LOCK_WAIT_MS = 2_000
+const SHARED_HISTORY_LOCK_STALE_MS = 5_000
+const SHARED_HISTORY_LOCK_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY", "EAGAIN", "ENOTEMPTY"])
+
+function isTransientSharedHistoryLockError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code
+  return typeof code === "string" && SHARED_HISTORY_LOCK_RETRY_CODES.has(code)
+}
+
+function unlinkSharedHistoryLockFile(path: string): boolean {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      unlinkSync(path)
+      return true
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return true
+      if (!isTransientSharedHistoryLockError(err)) return false
+      Bun.sleepSync(10 * (attempt + 1))
+    }
+  }
+  return false
+}
+
+function releaseSharedHistoryLock(path: string, token: string): void {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      if (readFileSync(path, "utf8") !== token) return
+      unlinkSharedHistoryLockFile(path)
+      return
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return
+      if (!isTransientSharedHistoryLockError(err)) return
+      Bun.sleepSync(10 * (attempt + 1))
+    }
+  }
+}
+
+function tryReclaimStaleSharedHistoryLock(lock: string, token: string): boolean {
+  const guard = `${lock}.reclaim`
+  let fd: number | undefined
+  try {
+    fd = openSync(guard, "wx", 0o600)
+    writeFileSync(fd, token, "utf8")
+    closeSync(fd)
+    fd = undefined
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+    if ((err as NodeJS.ErrnoException | null)?.code === "EEXIST") {
+      try {
+        const gst = statSync(guard)
+        if (Date.now() - gst.mtimeMs > SHARED_HISTORY_LOCK_STALE_MS) unlinkSharedHistoryLockFile(guard)
+      } catch {}
+    }
+    return false
+  }
+  try {
+    const st = statSync(lock)
+    if (Date.now() - st.mtimeMs > SHARED_HISTORY_LOCK_STALE_MS) {
+      unlinkSharedHistoryLockFile(lock)
+      return true
+    }
+    return false
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | null)?.code === "ENOENT"
+  } finally {
+    releaseSharedHistoryLock(guard, token)
+  }
+}
+
 /** Tambahkan entri prompt ke `~/.minicode/history` secara atomik agar sinkron ke CLI. */
+// Antrean tulis history: dipanggil per submit prompt dari main process.
+// Versi sinkron lama memblokir event loop (read+parse+tulis+lock sleepSync);
+// kini dijadwalkan berurutan secara async dan bisa di-flush di test.
+let sharedHistoryChain: Promise<void> = Promise.resolve()
+
+/** Tunggu antrean tulis history selesai (untuk test). */
+export function flushSharedPromptHistory(): Promise<void> {
+  return sharedHistoryChain
+}
+
+async function withSharedHistoryLockAsync<T>(file: string, fn: () => Promise<T>): Promise<T> {
+  const lock = `${file}.lock`
+  const token = randomUUID()
+  const deadline = Date.now() + SHARED_HISTORY_LOCK_WAIT_MS
+  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+  for (;;) {
+    try {
+      const handle = await openAsync(lock, "wx", 0o600)
+      try {
+        await handle.writeFile(token, "utf8")
+      } finally {
+        await handle.close()
+      }
+      break
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code
+      if (code !== "EEXIST") {
+        if (isTransientSharedHistoryLockError(err) && Date.now() < deadline) {
+          await sleep(15)
+          continue
+        }
+        throw err
+      }
+    }
+    try {
+      const st = await statAsync(lock)
+      if (Date.now() - st.mtimeMs > SHARED_HISTORY_LOCK_STALE_MS) {
+        tryReclaimStaleSharedHistoryLock(lock, token)
+        if (Date.now() < deadline) {
+          await sleep(5)
+          continue
+        }
+      }
+    } catch (err) {
+      if (isTransientSharedHistoryLockError(err) && Date.now() < deadline) {
+        await sleep(15)
+        continue
+      }
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") continue
+    }
+    if (Date.now() >= deadline) throw new Error(`shared history lock timeout: ${lock}`)
+    await sleep(10)
+  }
+  try {
+    return await fn()
+  } finally {
+    releaseSharedHistoryLock(lock, token)
+  }
+}
+
+async function appendSharedPromptHistoryAsync(clean: string): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const file = sharedHistoryPath()
+      await mkdirAsync(dirname(file), { recursive: true })
+      await withSharedHistoryLockAsync(file, async () => {
+        const existing = loadSharedPromptHistory(MAX_SHARED_HISTORY_ENTRIES).filter(
+          (e) => e !== clean,
+        )
+        existing.push(clean)
+        const capped = existing.slice(-MAX_SHARED_HISTORY_ENTRIES)
+        const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`
+        try {
+          const payload = `${capped.map((e) => JSON.stringify(e)).join("\n")}\n`
+          await writeFileAsync(tmp, payload, {
+            encoding: "utf8",
+            mode: 0o600,
+            flag: "wx",
+          })
+          await renameAsync(tmp, file)
+        } catch (err) {
+          try {
+            await unlinkAsync(tmp)
+          } catch {}
+          throw err
+        }
+      })
+      return
+    } catch (err) {
+      if (!isTransientSharedHistoryLockError(err) || attempt === 4) return
+      await new Promise<void>((r) => setTimeout(r, 15 * (attempt + 1)))
+    }
+  }
+}
+
+/** Tambahkan entri prompt ke `~/.minicode/history` secara atomik (async antre). */
 export function appendSharedPromptHistory(entry: string): void {
   const clean = entry.trim()
   if (!clean) return
-  try {
-    const file = sharedHistoryPath()
-    const existing = loadSharedPromptHistory(MAX_SHARED_HISTORY_ENTRIES).filter((e) => e !== clean)
-    existing.push(clean)
-    const capped = existing.slice(-MAX_SHARED_HISTORY_ENTRIES)
-    mkdirSync(dirname(file), { recursive: true })
-    writeFileSync(file, `${capped.map((e) => JSON.stringify(e)).join("\n")}\n`, "utf8")
-  } catch {}
+  sharedHistoryChain = sharedHistoryChain
+    .then(() => appendSharedPromptHistoryAsync(clean))
+    .catch(() => {})
 }
 
 /**
@@ -380,17 +591,32 @@ export function readWorkspaceSessionsSnapshotReadOnly(
   wsCwd: string,
   now = Date.now(),
 ): DesktopSessionListDto {
-  // Sesi tanpa pesan/turn (mount kosong yang belum pernah menerima prompt)
-  // tidak boleh muncul di sidebar; `hasContent` juga menutup sesi legacy yang
-  // punya histori tanpa baris turn_ledger.
-  const storedRows = listSessionSummariesReadOnly(wsCwd, {
-    excludeEmpty: false,
-    localOnly: true,
-  }).filter((s) => s.hasContent)
-  if (storedRows.length === 0) return { hosted: [], stored: [] }
+  // Satu koneksi read-only untuk ringkasan + running (sebelumnya dua open DB
+  // terpisah per proyek setiap poll). Handle selalu ditutup sebelum kembali.
+  const sessionsDb = openLocalSessionReadOnly(wsCwd)
+  let storedRows: ReturnType<typeof listSessionSummariesReadOnly>
+  let runningBySid: ReturnType<typeof listRunningSessionsReadOnly>
+  try {
+    // Sesi tanpa pesan/turn (mount kosong yang belum pernah menerima prompt)
+    // tidak boleh muncul di sidebar; `hasContent` juga menutup sesi legacy yang
+    // punya histori tanpa baris turn_ledger.
+    storedRows = listSessionSummariesReadOnly(wsCwd, {
+      excludeEmpty: false,
+      localOnly: true,
+      ...(sessionsDb ? { db: sessionsDb } : {}),
+    }).filter((s) => s.hasContent)
+    if (storedRows.length === 0) return { hosted: [], stored: [] }
+    runningBySid = listRunningSessionsReadOnly(wsCwd, {
+      localOnly: true,
+      ...(sessionsDb ? { db: sessionsDb } : {}),
+    })
+  } finally {
+    try {
+      sessionsDb?.close()
+    } catch {}
+  }
   const authorities = readActiveSessionAuthoritiesReadOnly(wsCwd, now)
   const authBySid = new Map(authorities.map((a) => [a.sessionId, a]))
-  const runningBySid = listRunningSessionsReadOnly(wsCwd, { localOnly: true })
   const disc = discover(wsCwd, now)
   const daemonPid = disc.lease?.pid ?? null
   const hosted: DesktopSessionListDto["hosted"] = []
@@ -644,21 +870,10 @@ export function isAllowedExternalUrl(raw: string): boolean {
   try {
     const u = new URL(raw)
     if (u.protocol !== "https:") return false
-    const host = u.hostname.toLowerCase()
     // Jangan arahkan browser ke admin lokal/plaintext dari link buatan model.
-    if (
-      host === "localhost" ||
-      host === "::1" ||
-      host === "[::1]" ||
-      host === "0.0.0.0" ||
-      host === "[::]" ||
-      host.endsWith(".local")
-    )
-      return false
-    if (/^(?:127\.|10\.|192\.168\.|169\.254\.)/.test(host)) return false
-    const m = /^172\.(\d{1,3})\./.exec(host)
-    if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return false
-    return true
+    // Satu sumber kebenaran dengan web_fetch/MCP: menormalkan trailing dot,
+    // bracket IPv6, .localhost, IPv4-mapped/ULA/link-local, dan rentang privat.
+    return !isPrivateHost(u.hostname)
   } catch {
     return false
   }
@@ -675,9 +890,17 @@ const MAX_CLIPBOARD_IMAGE_BYTES = 15 * 1024 * 1024
 const TEMP_ATTACHMENT_DIR = join(tmpdir(), "minicode-desktop-paste")
 const TEMP_ATTACHMENT_TTL_MS = 60 * 60 * 1000
 
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i
+
 function cleanAttachmentName(raw: string): string {
-  const leaf = raw.replace(/\\/g, "/").split("/").pop() ?? ""
-  const clean = leaf.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 180)
+  const leaf = String(raw ?? "").replace(/\\/g, "/").split("/").pop() ?? ""
+  let clean = leaf
+    .replace(/[<>:"|?*\u0000-\u001f\u007f]/g, "_")
+    .replace(/[. ]+$/g, "")
+    .trim()
+    .slice(0, 180)
+  if (!clean || clean === "." || clean === "..") return "attachment"
+  if (WINDOWS_RESERVED_NAME.test(clean)) clean = `_${clean}`
   return clean || "attachment"
 }
 
@@ -706,14 +929,35 @@ function pruneStaleTempAttachments(dir = TEMP_ATTACHMENT_DIR, maxAgeMs = TEMP_AT
     for (const name of readdirSync(dir)) {
       const full = join(dir, name)
       try {
-        const st = statSync(full)
-        if (st.isFile() && now - st.mtimeMs > maxAgeMs) unlinkSync(full)
+        const st = lstatSync(full)
+        if (now - st.mtimeMs <= maxAgeMs) continue
+        if (st.isDirectory()) rmSync(full, { recursive: true, force: true })
+        else if (st.isFile()) unlinkSync(full)
       } catch {}
     }
   } catch {}
 }
 
-/** Hapus berkas sementara hanya bila masih berada di direktori attachment Desktop. */
+/** Hapus path sementara + parent UUID kosong milik drop folder (tanpa mengikuti symlink). */
+function removeTempAttachmentPath(rawPath: string): void {
+  const target = resolve(rawPath)
+  const root = resolve(TEMP_ATTACHMENT_DIR)
+  const rel = relative(root, target)
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return
+  if (existsSync(target)) {
+    const st = lstatSync(target)
+    if (st.isDirectory()) rmSync(target, { recursive: true, force: true })
+    else unlinkSync(target)
+  }
+  const parent = dirname(target)
+  if (parent !== root && dirname(parent) === root && existsSync(parent)) {
+    try {
+      if (readdirSync(parent).length === 0) rmdirSync(parent)
+    } catch {}
+  }
+}
+
+/** Hapus berkas/folder sementara hanya bila masih berada di direktori attachment Desktop. */
 export function discardStagedTempAttachment(rawPath: string): { ok: boolean } {
   try {
     const target = resolve(rawPath)
@@ -721,10 +965,167 @@ export function discardStagedTempAttachment(rawPath: string): { ok: boolean } {
     const rel = relative(root, target)
     const inside = rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
     if (!inside) return { ok: false }
-    if (existsSync(target)) unlinkSync(target)
+    removeTempAttachmentPath(target)
     return { ok: true }
   } catch {
     return { ok: false }
+  }
+}
+
+interface FolderUploadSession {
+  sid: string
+  tempParent: string
+  folderRoot: string
+  name: string
+  fileCount: number
+  totalBytes: number
+  bytesReceived: number
+  seenPaths: Set<string>
+  createdAt: number
+}
+
+const MAX_FOLDER_UPLOAD_CHUNK_BYTES = 1024 * 1024
+const MAX_FOLDER_UPLOAD_BASE64_CHARS = Math.ceil(MAX_FOLDER_UPLOAD_CHUNK_BYTES / 3) * 4
+
+function normalizeSafeRelativeFolderPath(raw: unknown): string | null {
+  if (typeof raw !== "string") return null
+  const rel = raw.replace(/\\/g, "/")
+  const parts = rel.split("/")
+  if (
+    rel === "" ||
+    rel.startsWith("/") ||
+    parts.some(
+      (part) =>
+        part === "" ||
+        part === "." ||
+        part === ".." ||
+        part.includes("\0") ||
+        part.includes(":") ||
+        /[<>:"|?*\u0000-\u001f\u007f]/.test(part) ||
+        WINDOWS_RESERVED_NAME.test(part),
+    )
+  ) {
+    return null
+  }
+  return rel
+}
+
+interface FolderFileEntry {
+  relPath: string
+  absPath: string
+  sizeBytes: number
+}
+
+function collectFolderFiles(root: string): { files: FolderFileEntry[]; sizeBytes: number } | { error: string } {
+  const files: FolderFileEntry[] = []
+  let totalBytes = 0
+  const walk = (dir: string, prefix: string, depth: number): string | null => {
+    if (depth > MAX_ATTACHMENT_FOLDER_DEPTH) return "folder terlalu dalam"
+    let entries: string[]
+    try {
+      entries = readdirSync(dir)
+    } catch {
+      return "folder tidak dapat dibaca"
+    }
+    entries.sort()
+    for (const name of entries) {
+      const abs = join(dir, name)
+      const rel = prefix ? `${prefix}/${name}` : name
+      let st
+      try {
+        st = lstatSync(abs)
+      } catch {
+        return "isi folder tidak dapat dibaca"
+      }
+      if (st.isSymbolicLink()) return `symlink tidak didukung: ${rel}`
+      if (st.isDirectory()) {
+        const sub = walk(abs, rel, depth + 1)
+        if (sub) return sub
+        continue
+      }
+      if (!st.isFile()) continue
+      if (files.length >= MAX_ATTACHMENT_FOLDER_FILES) return `maksimal ${MAX_ATTACHMENT_FOLDER_FILES} berkas per folder`
+      if (st.size > MAX_ATTACHMENT_FILE_BYTES) return `${name} (lebih dari 15 MiB)`
+      totalBytes += st.size
+      files.push({ relPath: rel, absPath: abs, sizeBytes: st.size })
+    }
+    return null
+  }
+  const err = walk(root, "", 0)
+  if (err) return { error: err }
+  return { files, sizeBytes: totalBytes }
+}
+
+async function collectFolderFilesAsync(
+  root: string,
+): Promise<{ files: FolderFileEntry[]; sizeBytes: number } | { error: string }> {
+  const files: FolderFileEntry[] = []
+  let totalBytes = 0
+  const walk = async (dir: string, prefix: string, depth: number): Promise<string | null> => {
+    if (depth > MAX_ATTACHMENT_FOLDER_DEPTH) return "folder terlalu dalam"
+    let entries: import("node:fs").Dirent[]
+    try {
+      entries = await readdirAsync(dir, { withFileTypes: true })
+    } catch {
+      return "folder tidak dapat dibaca"
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      const name = entry.name
+      const abs = join(dir, name)
+      const rel = prefix ? `${prefix}/${name}` : name
+      let st
+      try {
+        st = await lstatAsync(abs)
+      } catch {
+        return "isi folder tidak dapat dibaca"
+      }
+      if (st.isSymbolicLink()) return `symlink tidak didukung: ${rel}`
+      if (st.isDirectory()) {
+        const sub = await walk(abs, rel, depth + 1)
+        if (sub) return sub
+        continue
+      }
+      if (!st.isFile()) continue
+      if (files.length >= MAX_ATTACHMENT_FOLDER_FILES) return `maksimal ${MAX_ATTACHMENT_FOLDER_FILES} berkas per folder`
+      if (st.size > MAX_ATTACHMENT_FILE_BYTES) return `${name} (lebih dari 15 MiB)`
+      totalBytes += st.size
+      if (totalBytes > MAX_ATTACHMENT_TOTAL_BYTES) return "ukuran folder melebihi 30 MiB"
+      files.push({ relPath: rel, absPath: abs, sizeBytes: st.size })
+    }
+    return null
+  }
+  const err = await walk(root, "", 0)
+  if (err) return { error: err }
+  return { files, sizeBytes: totalBytes }
+}
+
+async function copyFolderSecureAsync(src: string, dest: string): Promise<void> {
+  const measured = await collectFolderFilesAsync(src)
+  if ("error" in measured) throw new Error(measured.error)
+  mkdirSync(dest, { recursive: true })
+  for (const file of measured.files) {
+    // Cek ulang: jika file berubah menjadi symlink setelah pengukuran, jangan ikuti.
+    const st = await lstatAsync(file.absPath)
+    if (st.isSymbolicLink() || !st.isFile()) throw new Error("berkas berubah saat disalin")
+    const target = join(dest, ...file.relPath.split("/"))
+    const rel = relative(dest, target)
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) throw new Error("path folder tidak aman")
+    mkdirSync(dirname(target), { recursive: true })
+    await copyFileAsync(file.absPath, target)
+  }
+}
+
+function copyFolderSecure(src: string, dest: string): void {
+  const measured = collectFolderFiles(src)
+  if ("error" in measured) throw new Error(measured.error)
+  mkdirSync(dest, { recursive: true })
+  for (const file of measured.files) {
+    const target = join(dest, ...file.relPath.split("/"))
+    const rel = relative(dest, target)
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) throw new Error("path folder tidak aman")
+    mkdirSync(dirname(target), { recursive: true })
+    copyFileSync(file.absPath, target)
   }
 }
 
@@ -766,13 +1167,20 @@ export function stagePromptAttachments(
   }
   if (filePaths.length === 0) return { paths: [] }
   if (filePaths.length > MAX_ATTACHMENT_COUNT) {
-    return { paths: [], error: `Maksimal ${MAX_ATTACHMENT_COUNT} berkas per pesan.` }
+    return { paths: [], error: `Maksimal ${MAX_ATTACHMENT_COUNT} lampiran per pesan.` }
   }
   const wsRoot = resolve(cwd)
   const tempRoot = resolve(TEMP_ATTACHMENT_DIR)
   const safeSid = sid.replace(/[^A-Za-z0-9_-]/g, "_") || "session"
   const destDir = join(wsRoot, ".minicode", "attachments", safeSid)
-  const candidates: Array<{ src: string; insideWs: boolean; temporary: boolean; sizeBytes: number }> = []
+  const candidates: Array<{
+    src: string
+    name: string
+    insideWs: boolean
+    temporary: boolean
+    sizeBytes: number
+    isFolder: boolean
+  }> = []
   const failed: string[] = []
 
   for (const raw of filePaths) {
@@ -792,17 +1200,31 @@ export function stagePromptAttachments(
       continue
     }
     let sizeBytes: number
+    let isFolder = false
     try {
-      const stat = statSync(src)
-      if (!stat.isFile()) {
+      const stat = lstatSync(src)
+      if (stat.isSymbolicLink()) {
+        failed.push(`${basename(src) || "berkas"} (symlink tidak didukung)`)
+        continue
+      }
+      if (stat.isDirectory()) {
+        const measured = collectFolderFiles(src)
+        if ("error" in measured) {
+          failed.push(`${basename(src) || "folder"} (${measured.error})`)
+          continue
+        }
+        isFolder = true
+        sizeBytes = measured.sizeBytes
+      } else if (stat.isFile()) {
+        if (stat.size > MAX_ATTACHMENT_FILE_BYTES) {
+          failed.push(`${basename(src) || "berkas"} (lebih dari 15 MiB)`)
+          continue
+        }
+        sizeBytes = stat.size
+      } else {
         failed.push(basename(src) || "berkas")
         continue
       }
-      if (stat.size > MAX_ATTACHMENT_FILE_BYTES) {
-        failed.push(`${basename(src) || "berkas"} (lebih dari 15 MiB)`)
-        continue
-      }
-      sizeBytes = stat.size
     } catch {
       failed.push(basename(src) || "berkas")
       continue
@@ -811,9 +1233,21 @@ export function stagePromptAttachments(
     const insideWs = relWs !== "" && !relWs.startsWith("..") && !isAbsolute(relWs)
     const relTemp = relative(tempRoot, src)
     const temporary = relTemp !== "" && !relTemp.startsWith("..") && !isAbsolute(relTemp)
-    candidates.push({ src, insideWs, temporary, sizeBytes })
+    candidates.push({
+      src,
+      name: cleanAttachmentName(basename(src) || (isFolder ? "folder" : "berkas")),
+      insideWs,
+      temporary,
+      sizeBytes,
+      isFolder,
+    })
   }
-  const sizeError = validateAttachmentSizes(candidates.map((candidate) => candidate.sizeBytes))
+  const sizeError = validateAttachmentEntries(
+    candidates.map((candidate) => ({
+      sizeBytes: candidate.sizeBytes,
+      kind: candidate.isFolder ? ("folder" as const) : ("file" as const),
+    })),
+  )
   if (sizeError) failed.push(sizeError)
   if (failed.length > 0) {
     return {
@@ -835,8 +1269,12 @@ export function stagePromptAttachments(
       const rawExt = extname(candidate.src)
       const ext = /^\.[A-Za-z0-9_-]{1,24}$/.test(rawExt) ? rawExt.toLowerCase() : ""
       const stem = basename(candidate.src, rawExt).replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 48) || "attachment"
-      const dest = join(destDir, `${stem}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ext}`)
-      copyFileSync(candidate.src, dest)
+      const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      const dest = candidate.isFolder
+        ? join(destDir, `${stem}-${suffix}`)
+        : join(destDir, `${stem}-${suffix}${ext}`)
+      if (candidate.isFolder) copyFolderSecure(candidate.src, dest)
+      else copyFileSync(candidate.src, dest)
       out.push(dest)
       copiedPaths.push(dest)
       if (candidate.temporary) temporarySources.push(candidate.src)
@@ -844,7 +1282,7 @@ export function stagePromptAttachments(
       failed.push(basename(candidate.src) || "berkas")
       for (const copied of copiedPaths) {
         try {
-          unlinkSync(copied)
+          rmSync(copied, { recursive: true, force: true })
         } catch {}
       }
       return {
@@ -857,7 +1295,141 @@ export function stagePromptAttachments(
   if (!opts.deferTempCleanup) {
     for (const source of temporarySources) {
       try {
-        unlinkSync(source)
+        removeTempAttachmentPath(source)
+      } catch {}
+    }
+  }
+  return {
+    paths: out,
+    copiedPaths,
+    ...(opts.deferTempCleanup && temporarySources.length > 0 ? { temporarySources } : {}),
+  }
+}
+
+export async function stagePromptAttachmentsAsync(
+  cwd: string,
+  sid: string,
+  filePaths: string[],
+  opts: { deferTempCleanup?: boolean } = {},
+): Promise<StagedPromptAttachments> {
+  if (!Array.isArray(filePaths)) return { paths: [], error: "Daftar lampiran tidak valid." }
+  if (filePaths.length === 0) return { paths: [] }
+  if (filePaths.length > MAX_ATTACHMENT_COUNT) {
+    return { paths: [], error: `Maksimal ${MAX_ATTACHMENT_COUNT} lampiran per pesan.` }
+  }
+  const wsRoot = resolve(cwd)
+  const tempRoot = resolve(TEMP_ATTACHMENT_DIR)
+  const safeSid = sid.replace(/[^A-Za-z0-9_-]/g, "_") || "session"
+  const destDir = join(wsRoot, ".minicode", "attachments", safeSid)
+  const candidates: Array<{
+    src: string
+    insideWs: boolean
+    temporary: boolean
+    sizeBytes: number
+    isFolder: boolean
+  }> = []
+  const failed: string[] = []
+  for (const raw of filePaths) {
+    if (typeof raw !== "string" || !raw.trim()) {
+      failed.push("lampiran tidak valid")
+      continue
+    }
+    let src: string
+    try {
+      src = resolve(raw)
+    } catch {
+      failed.push("lampiran tidak valid")
+      continue
+    }
+    let sizeBytes: number
+    let isFolder = false
+    try {
+      const stat = await lstatAsync(src)
+      if (stat.isSymbolicLink()) {
+        failed.push(`${basename(src) || "lampiran"} (symlink tidak didukung)`)
+        continue
+      }
+      if (stat.isDirectory()) {
+        const measured = await collectFolderFilesAsync(src)
+        if ("error" in measured) {
+          failed.push(`${basename(src) || "folder"} (${measured.error})`)
+          continue
+        }
+        isFolder = true
+        sizeBytes = measured.sizeBytes
+      } else if (stat.isFile()) {
+        if (stat.size > MAX_ATTACHMENT_FILE_BYTES) {
+          failed.push(`${basename(src) || "berkas"} (lebih dari 15 MiB)`)
+          continue
+        }
+        sizeBytes = stat.size
+      } else {
+        failed.push(basename(src) || "lampiran")
+        continue
+      }
+    } catch {
+      failed.push(basename(src) || "lampiran")
+      continue
+    }
+    const relWs = relative(wsRoot, src)
+    const insideWs = relWs !== "" && !relWs.startsWith("..") && !isAbsolute(relWs)
+    const relTemp = relative(tempRoot, src)
+    const temporary = relTemp !== "" && !relTemp.startsWith("..") && !isAbsolute(relTemp)
+    candidates.push({ src, insideWs, temporary, sizeBytes, isFolder })
+  }
+  const sizeError = validateAttachmentEntries(
+    candidates.map((candidate) => ({
+      sizeBytes: candidate.sizeBytes,
+      kind: candidate.isFolder ? ("folder" as const) : ("file" as const),
+    })),
+  )
+  if (sizeError) failed.push(sizeError)
+  if (failed.length > 0) {
+    return {
+      paths: [],
+      error: `Gagal menyiapkan lampiran berkas: ${failed.join(", ")}. Periksa izin folder workspace dan coba lagi.`,
+    }
+  }
+
+  const out: string[] = []
+  const copiedPaths: string[] = []
+  const temporarySources: string[] = []
+  for (const candidate of candidates) {
+    if (candidate.insideWs) {
+      out.push(candidate.src)
+      continue
+    }
+    try {
+      mkdirSync(destDir, { recursive: true })
+      const rawExt = extname(candidate.src)
+      const ext = /^\.[A-Za-z0-9_-]{1,24}$/.test(rawExt) ? rawExt.toLowerCase() : ""
+      const stem = basename(candidate.src, rawExt).replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 48) || "attachment"
+      const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      const dest = candidate.isFolder
+        ? join(destDir, `${stem}-${suffix}`)
+        : join(destDir, `${stem}-${suffix}${ext}`)
+      if (candidate.isFolder) await copyFolderSecureAsync(candidate.src, dest)
+      else await copyFileAsync(candidate.src, dest)
+      out.push(dest)
+      copiedPaths.push(dest)
+      if (candidate.temporary) temporarySources.push(candidate.src)
+    } catch {
+      failed.push(basename(candidate.src) || "lampiran")
+      for (const copied of copiedPaths) {
+        try {
+          rmSync(copied, { recursive: true, force: true })
+        } catch {}
+      }
+      return {
+        paths: [],
+        error: `Gagal menyiapkan lampiran berkas: ${failed.join(", ")}. Periksa izin folder workspace dan coba lagi.`,
+      }
+    }
+  }
+  if (!opts.deferTempCleanup) {
+    for (const source of temporarySources) {
+      try {
+        removeTempAttachmentPath(source)
       } catch {}
     }
   }
@@ -899,6 +1471,7 @@ export class DaemonManager {
   static readonly MAX_RECONNECT_ATTEMPTS = 5
   readonly #sink: DaemonEmitSink
   readonly #attachmentSelections = new AttachmentSelections()
+  readonly #folderUploads = new Map<string, FolderUploadSession>()
   #lastAttachmentSweepAt = 0
   /** Pool LRU koneksi TCP daemon lintas proyek (maks 4) agar bolak-balik proyek instan tanpa handshake ulang. */
   readonly #clientPool = new Map<string, PooledClient>()
@@ -964,6 +1537,8 @@ export class DaemonManager {
     this.#sink = sink
     this.#cwd = resolve(initialCwd)
     this.#pooledIdleReapMs = Math.max(0, opts?.pooledIdleReapMs ?? POOLED_IDLE_REAP_MS)
+    // Sapu sisa file/folder sementara dari run sebelumnya sejak awal host hidup.
+    pruneStaleTempAttachments()
   }
 
   get cwd(): string {
@@ -1323,7 +1898,13 @@ export class DaemonManager {
       throw new Error("Aplikasi sedang memasang pembaruan")
     }
     const targetCwd = resolve(cwd)
+    this.#touchedCwds.delete(targetCwd)
     this.#touchedCwds.add(targetCwd)
+    while (this.#touchedCwds.size > MAX_WORKSPACE_CACHE) {
+      const oldest = this.#touchedCwds.values().next()
+      if (oldest.done) break
+      this.#touchedCwds.delete(oldest.value)
+    }
     const capFresh = Date.now() - this.#clientIssuedAt < CAPABILITY_TTL_MS - 10 * 60_000
     if (sameWorkspacePath(targetCwd, this.#cwd) && this.#client && !this.#client.closed && capFresh) {
       return this.#client
@@ -1646,6 +2227,31 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
           this.#sink.liveDelta({ sid: msg.sid, retry: msg.data })
         } else if (msg.kind === "metrics") {
           this.#sink.liveDelta({ sid: msg.sid, metrics: msg.data })
+        } else if (msg.kind === "attempt") {
+          // Flush delta teks/thinking yang tertunda dulu supaya rollback attempt
+          // invalidated diterapkan SETELAH delta milik attempt tersebut.
+          this.#flushDeltas()
+          const d = msg.data as
+            | {
+                phase?: unknown
+                attemptId?: unknown
+                hadVisibleOutput?: unknown
+                reason?: unknown
+              }
+            | undefined
+          if (d && typeof d === "object") {
+            this.#sink.liveDelta({
+              sid: msg.sid,
+              attempt: {
+                ...(typeof d.phase === "string" ? { phase: d.phase } : {}),
+                ...(typeof d.attemptId === "number" ? { attemptId: d.attemptId } : {}),
+                ...(typeof d.hadVisibleOutput === "boolean"
+                  ? { hadVisibleOutput: d.hadVisibleOutput }
+                  : {}),
+                ...(typeof d.reason === "string" ? { reason: d.reason } : {}),
+              },
+            })
+          }
         } else if (msg.kind === "notice") {
           const d = msg.data as
             | {
@@ -1919,6 +2525,22 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     return parts.join("|")
   }
 
+  /** Subscribe dengan opt-out snapshot bila daemon mendukung (Desktop tidak
+   * memakai snapshot 400 event; replay window tetap datang lewat `event`). */
+  #subscribeSession(client: DaemonClient, sid: string, fromEventSeq: number): void {
+    const caps = client.welcome?.capabilities ?? []
+    const canOptOut = caps.includes("subscribe.snapshot.optout")
+    const canBatch = caps.includes("subscribe.event_batch")
+    const from = Number.isFinite(fromEventSeq) && fromEventSeq > 0 ? Math.floor(fromEventSeq) : 0
+    client.subscribe(
+      sid,
+      from,
+      canOptOut || canBatch
+        ? { ...(canOptOut ? { snapshot: false } : {}), ...(canBatch ? { batch: true } : {}) }
+        : undefined,
+    )
+  }
+
   #mergeCrossProjectSessions(activeList: DesktopSessionListDto): DesktopSessionListDto {
     const activeCwd = this.#cwd
     const hostedBySid = new Map<string, DesktopSessionListDto["hosted"][number]>()
@@ -1938,7 +2560,6 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
         // `running`) yang bisa basi tanpa perubahan file (proses di-kill paksa,
         // lease kedaluwarsa karena waktu). Tanpa TTL, Live hantu bertahan
         // selamanya sampai kebetulan ada tulisan DB.
-        const CROSS_PROJECT_SNAPSHOT_TTL_MS = 5_000
         const cached = this.#crossProjectCache.get(cacheKey)
         const now = Date.now()
         const snap =
@@ -1946,7 +2567,9 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
             ? cached.snap
             : (() => {
                 const fresh = readWorkspaceSessionsSnapshotReadOnly(rw.cwd, now)
+                this.#crossProjectCache.delete(cacheKey)
                 this.#crossProjectCache.set(cacheKey, { stamp, snap: fresh, at: now })
+                trimLruMap(this.#crossProjectCache, MAX_CROSS_PROJECT_CACHE)
                 return fresh
               })()
         for (const h of snap.hosted) {
@@ -1983,7 +2606,10 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     this.#activeSid = watchSid
 
     const [histRes, metaRes, postListRes] = await Promise.all([
-      client.interactive("session.history", { sid: watchSid }),
+      client.interactive("session.history", {
+        sid: watchSid,
+        turnLimit: desktopHistoryTurnLimit(),
+      }),
       client.interactive("workspace.meta", { fast: true }),
       params.listDto ? Promise.resolve(null) : client.interactive("session.listAll", {}),
     ])
@@ -1993,6 +2619,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
           turns: DesktopTurnRecord[]
           usageSummary: DesktopSessionStateDto["usageSummary"]
           live?: DesktopLiveSummary
+          window?: DesktopHistoryWindowDto
         })
       : {
           messages: [],
@@ -2030,7 +2657,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       startupNotices: [],
     }
 
-    client.subscribe(watchSid, 0)
+    this.#subscribeSession(client, watchSid, hist.window?.fromEventSeq ?? 0)
     this.#setPhase("live", "watch")
     this.#recordBoot("live", watchSid)
 
@@ -2053,6 +2680,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       readOnlyWatch: watch,
       promptHistory: loadSharedPromptHistory(),
       uiPrefs: loadDesktopUiPrefs(),
+      ...(hist.window ? { historyWindow: hist.window } : {}),
     }
   }
 
@@ -2084,6 +2712,10 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     const targetCwd = resolve(opts.cwd ?? this.#cwd)
     const isStale = () => openSeq !== undefined && openSeq !== this.#openSeq
     if (isStale()) return this.#supersededState(targetCwd)
+    // Pindah proyek: bersihkan upload folder parsial milik proyek lama agar temp tidak tertahan.
+    if (!sameWorkspacePath(targetCwd, this.#cwd)) {
+      this.#abortAllFolderUploads()
+    }
     const recentWorkspaces = recordRecentDesktopCwd(targetCwd)
 
     // P3: sesi stored idle dibuka dari proyeksi lokal tanpa men-spawn daemon.
@@ -2307,7 +2939,12 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       this.#sessionHistoryCache.set(historyKey, cachedHistory)
     }
     const [histRes, metaRes, postListRes] = await Promise.all([
-      reuseHistory ? Promise.resolve(null) : client.interactive("session.history", { sid: live.sid }),
+      reuseHistory
+        ? Promise.resolve(null)
+        : client.interactive("session.history", {
+            sid: live.sid,
+            turnLimit: desktopHistoryTurnLimit(),
+          }),
       metaCacheValid
         ? Promise.resolve(null)
         : client.interactive("workspace.meta", { fast: true }),
@@ -2321,6 +2958,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
             turns: cachedHistory.turns,
             usageSummary: cachedHistory.usageSummary,
             ...(cachedHistory.live ? { live: cachedHistory.live } : {}),
+            ...(cachedHistory.historyWindow ? { window: cachedHistory.historyWindow } : {}),
           }
         : histRes?.ok
           ? (histRes.result as {
@@ -2328,6 +2966,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
               turns: DesktopTurnRecord[]
               usageSummary: DesktopSessionStateDto["usageSummary"]
               live?: DesktopLiveSummary
+              window?: DesktopHistoryWindowDto
             })
           : {
               messages: [],
@@ -2348,6 +2987,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
           cost: null,
         },
         ...("live" in hist && hist.live ? { live: hist.live } : {}),
+        ...("window" in hist && hist.window ? { historyWindow: hist.window } : {}),
       })
       trimHistoryCache(this.#sessionHistoryCache)
     }
@@ -2355,18 +2995,23 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     let metaDto: DesktopWorkspaceMetaDto | undefined
     if (metaRes?.ok) {
       metaDto = metaRes.result as DesktopWorkspaceMetaDto
+      this.#workspaceMetaCache.delete(cwdCacheKey)
       this.#workspaceMetaCache.set(cwdCacheKey, { at: Date.now(), meta: metaDto })
+      trimLruMap(this.#workspaceMetaCache, MAX_WORKSPACE_CACHE)
     } else if (metaCacheValid) {
       metaDto = cachedMetaEntry!.meta
     }
     const lang: DesktopLang = metaDto?.lang === "en" ? "en" : "id"
     if (postListRes?.ok) {
       listDto = postListRes.result as DesktopSessionListDto
+      this.#workspaceSessionsCache.delete(cwdCacheKey)
       this.#workspaceSessionsCache.set(cwdCacheKey, { at: Date.now(), list: listDto })
+      trimLruMap(this.#workspaceSessionsCache, MAX_WORKSPACE_CACHE)
     }
     const mergedSessions = listDto ? this.#mergeCrossProjectSessions(listDto) : undefined
 
-    client.subscribe(live.sid, 0)
+    const historyWindow = "window" in hist ? hist.window : undefined
+    this.#subscribeSession(client, live.sid, historyWindow?.fromEventSeq ?? 0)
     this.#setPhase("live", phaseBeforeOpen === "peek" ? "owner-live" : "open")
     this.#recordBoot("live", live.sid)
 
@@ -2404,7 +3049,63 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       hiddenProjects: loadHiddenDesktopProjects(),
       promptHistory: loadSharedPromptHistory(),
       uiPrefs: loadDesktopUiPrefs(),
+      ...(historyWindow ? { historyWindow } : {}),
     }
+  }
+
+  async loadEarlierHistory(params: {
+    sid: string
+    beforeOrdinal: number
+    turnLimit?: number
+  }): Promise<DesktopHistoryPageDto> {
+    return this.#withOpLock(async () => {
+      try {
+        const sid = params.sid.trim()
+        if (!sid) return { ok: false, messages: [], turns: [], error: "sid wajib diisi" }
+        const beforeOrdinal = Number.isFinite(params.beforeOrdinal)
+          ? Math.floor(params.beforeOrdinal)
+          : 0
+        if (beforeOrdinal <= 0)
+          return { ok: false, messages: [], turns: [], error: "beforeOrdinal tidak valid" }
+        if (!this.#client || this.#client.closed) {
+          if (this.#peekActive)
+            return { ok: true, messages: [], turns: [], historyWindow: undefined }
+          await this.#ensureClient(this.#cwd, "history-page")
+        }
+        const client = await this.#ensureClient(this.#cwd, "history-page")
+        const res = await client.interactive("session.history", {
+          sid,
+          beforeOrdinal,
+          turnLimit: Math.min(120, Math.max(1, Math.floor(params.turnLimit ?? desktopHistoryTurnLimit()))),
+        })
+        if (!res.ok) {
+          return {
+            ok: false,
+            messages: [],
+            turns: [],
+            error: res.refusal?.message ?? "gagal memuat histori sebelumnya",
+          }
+        }
+        const data = res.result as {
+          messages?: unknown[]
+          turns?: DesktopTurnRecord[]
+          window?: DesktopHistoryWindowDto
+        }
+        return {
+          ok: true,
+          messages: data.messages ?? [],
+          turns: data.turns ?? [],
+          ...(data.window ? { historyWindow: data.window } : {}),
+        }
+      } catch (e) {
+        return {
+          ok: false,
+          messages: [],
+          turns: [],
+          error: formatFriendlyError(e, { fallback: "Gagal memuat histori sebelumnya" }).summary,
+        }
+      }
+    })
   }
 
   async listSessions(): Promise<DesktopSessionListDto> {
@@ -2418,7 +3119,10 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     if (!res.ok) throw new Error(res.refusal?.message ?? "gagal memuat daftar sesi")
     const listDto = res.result as DesktopSessionListDto
     this.#pruneOrphanAttachmentDirs(listDto)
-    this.#workspaceSessionsCache.set(poolKeyForCwd(this.#cwd), { at: Date.now(), list: listDto })
+    const listKey = poolKeyForCwd(this.#cwd)
+    this.#workspaceSessionsCache.delete(listKey)
+    this.#workspaceSessionsCache.set(listKey, { at: Date.now(), list: listDto })
+    trimLruMap(this.#workspaceSessionsCache, MAX_WORKSPACE_CACHE)
     return this.#mergeCrossProjectSessions(listDto)
   }
 
@@ -2558,8 +3262,29 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     this.#pruneAttachmentSelections()
     const selections = this.#attachmentSelections.resolveMany(params.sid, ids)
     if (!selections) return { ok: false, error: "Lampiran tidak berlaku untuk sesi ini. Pilih ulang berkasnya." }
-    const quotaError = validateAttachmentSizes(selections.map((selection) => selection.sizeBytes))
+    const quotaError = validateAttachmentEntries(
+      selections.map((selection) => ({
+        sizeBytes: selection.sizeBytes,
+        kind: selection.kind === "folder" ? ("folder" as const) : ("file" as const),
+        mode: selection.mode === "linked" ? ("linked" as const) : ("inline" as const),
+      })),
+    )
     if (quotaError) return { ok: false, error: quotaError }
+    for (const selection of selections) {
+      if (selection.mode !== "linked") continue
+      try {
+        const st = lstatSync(selection.path)
+        if (st.isSymbolicLink()) {
+          return { ok: false, error: `Lampiran tautan tidak valid (symlink): ${selection.name}.` }
+        }
+        const wantFolder = selection.kind === "folder"
+        if (wantFolder ? !st.isDirectory() : !st.isFile()) {
+          return { ok: false, error: `Lampiran tautan berubah jenis: ${selection.name}. Pilih ulang.` }
+        }
+      } catch {
+        return { ok: false, error: `Lampiran tautan tidak ditemukan: ${selection.name}. Pilih ulang.` }
+      }
+    }
 
     const client = await this.#ensureClient(this.#cwd, "prompt")
     // P3/Fase 4: prompt pertama dari peek = satu-satunya spawn yang disengaja.
@@ -2588,31 +3313,43 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       this.#peekActive = false
       this.#stopPeekWatch()
       this.#setPhase("live", "first-prompt")
-      client.subscribe(live.sid, 0)
+      this.#subscribeSession(client, live.sid, 0)
     }
     let fullPrompt = params.prompt.trim()
     let staged: StagedPromptAttachments | undefined
-    if (selections.length > 0) {
-      const sourcePaths = selections.map((selection) => selection.stagedPath ?? selection.path)
-      staged = stagePromptAttachments(this.#cwd, promptSid, sourcePaths, {
+    const stagedBySelection = new Map<string, string>()
+    const inlineSelections = selections.filter((selection) => selection.mode !== "linked")
+    if (inlineSelections.length > 0) {
+      const sourcePaths = inlineSelections.map((selection) => selection.stagedPath ?? selection.path)
+      staged = await stagePromptAttachmentsAsync(this.#cwd, promptSid, sourcePaths, {
         deferTempCleanup: true,
       })
       if (staged.error) return { ok: false, error: staged.error }
       const safeSid = promptSid.replace(/[^A-Za-z0-9_-]/g, "_") || "session"
       const stagedRoot = join(this.#cwd, ".minicode", "attachments", safeSid)
-      for (let i = 0; i < selections.length; i++) {
-        const selection = selections[i]
+      for (let i = 0; i < inlineSelections.length; i++) {
+        const selection = inlineSelections[i]
         const stagedPath = staged.paths[i]
         if (selection && stagedPath) {
           this.#attachmentSelections.updateStagedPath(selection.selectionId, stagedPath, stagedRoot)
+          stagedBySelection.set(selection.selectionId, stagedPath)
         }
       }
-      const refs = staged.paths
-        .map((p) =>
-          READABLE_IMAGE_EXTS.has(extname(p).toLowerCase())
-            ? `[Attached image: ${p} — inspect via read_image if needed]`
-            : `[Attached file: ${p} — read or inspect this file as needed]`,
-        )
+    }
+    if (selections.length > 0) {
+      const refs = selections
+        .map((selection) => {
+          const p = selection.mode === "linked" ? selection.path : stagedBySelection.get(selection.selectionId) ?? ""
+          if (!p) return ""
+          const suffix = selection.mode === "linked" ? " (linked)" : ""
+          if (selection.kind === "folder") {
+            return `[Attached folder${suffix}: ${p} — inspect files with glob or read_file as needed]`
+          }
+          return READABLE_IMAGE_EXTS.has(extname(p).toLowerCase())
+            ? `[Attached image${suffix}: ${p} — inspect via read_image if needed]`
+            : `[Attached file${suffix}: ${p} — read or inspect this file as needed]`
+        })
+        .filter(Boolean)
         .join("\n")
       fullPrompt = fullPrompt ? `${fullPrompt}\n\n${refs}` : refs
     }
@@ -2627,15 +3364,17 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     const data = res.result as { mentionNotes?: string[]; deduplicated?: boolean }
     // Submit ter-dedup (retry ambigu): jangan duplikasi histori prompt lokal.
     if (params.prompt.trim() && data.deduplicated !== true) appendSharedPromptHistory(params.prompt)
-    for (let i = 0; i < selections.length; i++) {
-      const selection = selections[i]
-      const stagedPath = staged?.paths[i]
-      if (!selection || !stagedPath) continue
+    for (const selection of inlineSelections) {
+      const stagedPath = stagedBySelection.get(selection.selectionId)
+      if (!stagedPath) continue
       if (selection.temporary) discardStagedTempAttachment(selection.path)
       let sizeBytes = selection.sizeBytes
-      try {
-        sizeBytes = statSync(stagedPath).size
-      } catch {}
+      if (selection.kind !== "folder") {
+        try {
+          const st = statSync(stagedPath)
+          if (st.isFile()) sizeBytes = st.size
+        } catch {}
+      }
       this.#attachmentSelections.promote(selection.selectionId, stagedPath, sizeBytes)
     }
     return {
@@ -2645,27 +3384,70 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     }
   }
 
-  pickAttachmentFiles(sid: string, paths: string[]): { selections: DesktopAttachmentSelectionDto[]; error?: string } {
+  async pickAttachmentFiles(
+    sid: string,
+    paths: string[],
+    opts: { mode?: "inline" | "linked" } = {},
+  ): Promise<{ selections: DesktopAttachmentSelectionDto[]; error?: string }> {
+    const mode = opts.mode === "linked" ? "linked" : "inline"
     if (sid !== this.#activeSid) return { selections: [], error: "Sesi aktif berubah. Coba lampirkan lagi." }
     this.#pruneAttachmentSelections()
-    if (!Array.isArray(paths)) return { selections: [], error: "Daftar berkas tidak valid." }
+    if (!Array.isArray(paths)) return { selections: [], error: "Daftar lampiran tidak valid." }
     if (paths.length === 0) return { selections: [] }
     if (paths.length > MAX_ATTACHMENT_COUNT) {
-      return { selections: [], error: `Maksimal ${MAX_ATTACHMENT_COUNT} berkas per pesan.` }
+      return { selections: [], error: `Maksimal ${MAX_ATTACHMENT_COUNT} lampiran per pesan.` }
     }
 
-    const candidates: Array<{ path: string; name: string; sizeBytes: number }> = []
+    const candidates: Array<{
+      path: string
+      name: string
+      sizeBytes: number
+      kind: "file" | "folder"
+      mode: "inline" | "linked"
+    }> = []
     for (const rawPath of paths) {
       try {
         const path = resolve(rawPath)
-        const stat = statSync(path)
-        if (!stat.isFile()) return { selections: [], error: "Pilih berkas biasa, bukan folder." }
-        candidates.push({ path, name: cleanAttachmentName(basename(path)), sizeBytes: stat.size })
+        const st = await lstatAsync(path)
+        if (st.isSymbolicLink()) {
+          return { selections: [], error: "Symlink tidak dapat dilampirkan." }
+        }
+        if (st.isDirectory()) {
+          let sizeBytes = 0
+          if (mode !== "linked") {
+            const measured = await collectFolderFilesAsync(path)
+            if ("error" in measured) {
+              return { selections: [], error: `Folder tidak dapat dilampirkan: ${measured.error}.` }
+            }
+            sizeBytes = measured.sizeBytes
+          }
+          candidates.push({
+            path,
+            name: cleanAttachmentName(basename(path) || "folder"),
+            sizeBytes,
+            kind: "folder",
+            mode,
+          })
+          continue
+        }
+        if (!st.isFile()) return { selections: [], error: "Pilih berkas atau folder biasa." }
+        if (mode !== "linked" && st.size > MAX_ATTACHMENT_FILE_BYTES) {
+          return { selections: [], error: "Ukuran satu lampiran maksimal 15 MiB." }
+        }
+        candidates.push({
+          path,
+          name: cleanAttachmentName(basename(path)),
+          sizeBytes: st.size,
+          kind: "file",
+          mode,
+        })
       } catch {
-        return { selections: [], error: "Satu atau beberapa berkas tidak dapat dibaca." }
+        return { selections: [], error: "Satu atau beberapa lampiran tidak dapat dibaca." }
       }
     }
-    const quotaError = validateAttachmentSizes(candidates.map((item) => item.sizeBytes))
+    const quotaError = validateAttachmentEntries(
+      candidates.map((item) => ({ sizeBytes: item.sizeBytes, kind: item.kind, mode: item.mode })),
+    )
     if (quotaError) return { selections: [], error: quotaError }
 
     const issued: AttachmentSelection[] = []
@@ -2675,6 +3457,8 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
         path: candidate.path,
         name: candidate.name,
         sizeBytes: candidate.sizeBytes,
+        kind: candidate.kind,
+        mode: candidate.mode,
         temporary: false,
       })
       if (!selection) {
@@ -2693,7 +3477,12 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     if (params.sid !== this.#activeSid) return { selections: [], error: "Sesi aktif berubah. Coba jatuhkan berkas lagi." }
     this.#pruneAttachmentSelections()
     if (!Array.isArray(params.files)) return { selections: [], error: "Daftar berkas tidak valid." }
-    const quotaError = validateAttachmentSizes(params.files.map((file) => file?.sizeBytes))
+    const quotaError = validateAttachmentEntries(
+      params.files.map((file) => ({
+        sizeBytes: file?.sizeBytes,
+        kind: "file" as const,
+      })),
+    )
     if (quotaError) return { selections: [], error: quotaError }
 
     const prepared: Array<{ name: string; bytes: Buffer }> = []
@@ -2738,6 +3527,265 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       return { selections: [], error: "Tidak bisa menyiapkan lampiran sekarang. Hapus lampiran lama lalu coba lagi." }
     }
     return { selections: issued.map((selection) => this.#attachmentDto(selection)) }
+  }
+
+  stageDroppedFolder(params: {
+    sid: string
+    name: string
+    files: Array<{ relativePath: string; sizeBytes: number; base64: string }>
+  }): { selections: DesktopAttachmentSelectionDto[]; error?: string } {
+    if (params.sid !== this.#activeSid) {
+      return { selections: [], error: "Sesi aktif berubah. Coba jatuhkan folder lagi." }
+    }
+    this.#pruneAttachmentSelections()
+    if (!Array.isArray(params.files)) return { selections: [], error: "Daftar berkas folder tidak valid." }
+    if (params.files.length > MAX_ATTACHMENT_FOLDER_FILES) {
+      return { selections: [], error: `Maksimal ${MAX_ATTACHMENT_FOLDER_FILES} berkas per folder.` }
+    }
+    const folderName = cleanAttachmentName(typeof params.name === "string" ? params.name : "folder")
+    const tempParent = join(TEMP_ATTACHMENT_DIR, randomUUID())
+    const folderRoot = join(tempParent, folderName)
+    // Validasi seluruh metadata + ukuran kumulatif SEBELUM decode base64.
+    const prepared: Array<{ relPath: string; sizeBytes: number; base64: string }> = []
+    const seenPaths = new Set<string>()
+    let totalBytes = 0
+    for (const file of params.files) {
+      if (
+        typeof file?.relativePath !== "string" ||
+        typeof file.base64 !== "string" ||
+        !Number.isSafeInteger(file.sizeBytes) ||
+        file.sizeBytes < 0
+      ) {
+        return { selections: [], error: "Data folder yang dijatuhkan tidak valid." }
+      }
+      const rel = file.relativePath.replace(/\\/g, "/")
+      const parts = rel.split("/")
+      if (
+        rel === "" ||
+        rel.startsWith("/") ||
+        parts.some(
+          (p) =>
+            p === "" ||
+            p === "." ||
+            p === ".." ||
+            p.includes("\0") ||
+            p.includes(":") ||
+            /[<>:"|?*\u0000-\u001f\u007f]/.test(p) ||
+            WINDOWS_RESERVED_NAME.test(p),
+        )
+      ) {
+        return { selections: [], error: "Path folder yang dijatuhkan tidak aman." }
+      }
+      if (seenPaths.has(rel.toLowerCase())) {
+        return { selections: [], error: "Folder berisi path duplikat." }
+      }
+      seenPaths.add(rel.toLowerCase())
+      const expectedBase64Length = Math.ceil(file.sizeBytes / 3) * 4
+      if (file.base64.length !== expectedBase64Length || file.base64.length > Math.ceil(MAX_ATTACHMENT_FILE_BYTES / 3) * 4) {
+        return { selections: [], error: "Data berkas folder tidak lengkap atau rusak." }
+      }
+      totalBytes += file.sizeBytes
+      if (totalBytes > MAX_ATTACHMENT_TOTAL_BYTES) {
+        return { selections: [], error: "Ukuran folder maksimal 30 MiB." }
+      }
+      prepared.push({ relPath: rel, sizeBytes: file.sizeBytes, base64: file.base64 })
+    }
+    const quotaError = validateAttachmentEntries([{ sizeBytes: totalBytes, kind: "folder" }])
+    if (quotaError) return { selections: [], error: quotaError }
+    try {
+      mkdirSync(folderRoot, { recursive: true })
+      for (const file of prepared) {
+        const bytes = decodeAttachmentBase64(file.base64, file.sizeBytes)
+        if (!bytes) throw new Error("Data berkas folder tidak lengkap atau rusak.")
+        const target = resolve(folderRoot, ...file.relPath.split("/"))
+        const relCheck = relative(folderRoot, target)
+        if (!relCheck || relCheck.startsWith("..") || isAbsolute(relCheck)) {
+          throw new Error("path tidak aman")
+        }
+        mkdirSync(dirname(target), { recursive: true })
+        writeFileSync(target, bytes, { flag: "wx" })
+      }
+      const selection = this.#attachmentSelections.issue({
+        sid: params.sid,
+        path: folderRoot,
+        name: folderName,
+        sizeBytes: totalBytes,
+        kind: "folder",
+        temporary: true,
+      })
+      if (!selection) {
+        removeTempAttachmentPath(tempParent)
+        return { selections: [], error: "Terlalu banyak lampiran yang masih menunggu. Hapus lampiran lama lalu coba lagi." }
+      }
+      return { selections: [this.#attachmentDto(selection)] }
+    } catch (error) {
+      removeTempAttachmentPath(tempParent)
+      return { selections: [], error: `Gagal menyiapkan folder lampiran: ${(error as Error).message}` }
+    }
+  }
+
+  beginDroppedFolder(params: {
+    sid: string
+    name: string
+    fileCount: number
+    totalBytes: number
+  }): { uploadId?: string; error?: string } {
+    if (params.sid !== this.#activeSid) return { error: "Sesi aktif berubah. Coba jatuhkan folder lagi." }
+    this.#pruneFolderUploads()
+    if (!Number.isSafeInteger(params.fileCount) || params.fileCount < 0 || params.fileCount > MAX_ATTACHMENT_FOLDER_FILES) {
+      return { error: `Maksimal ${MAX_ATTACHMENT_FOLDER_FILES} berkas per folder.` }
+    }
+    if (
+      !Number.isSafeInteger(params.totalBytes) ||
+      params.totalBytes < 0 ||
+      params.totalBytes > MAX_ATTACHMENT_TOTAL_BYTES
+    ) {
+      return { error: "Ukuran folder maksimal 30 MiB." }
+    }
+    const folderName = cleanAttachmentName(typeof params.name === "string" ? params.name : "folder")
+    const tempParent = join(TEMP_ATTACHMENT_DIR, randomUUID())
+    const folderRoot = join(tempParent, folderName)
+    try {
+      mkdirSync(folderRoot, { recursive: true })
+    } catch {
+      return { error: "Gagal menyiapkan folder lampiran." }
+    }
+    const uploadId = randomUUID()
+    this.#folderUploads.set(uploadId, {
+      sid: params.sid,
+      tempParent,
+      folderRoot,
+      name: folderName,
+      fileCount: params.fileCount,
+      totalBytes: params.totalBytes,
+      bytesReceived: 0,
+      seenPaths: new Set(),
+      createdAt: Date.now(),
+    })
+    return { uploadId }
+  }
+
+  appendDroppedFolderChunk(params: {
+    sid: string
+    uploadId: string
+    relativePath: string
+    offset: number
+    base64: string
+  }): { ok: boolean; error?: string } {
+    const upload = this.#folderUploads.get(params.uploadId)
+    if (!upload || upload.sid !== params.sid || params.sid !== this.#activeSid) {
+      return { ok: false, error: "Upload folder sudah tidak berlaku." }
+    }
+    const rel = normalizeSafeRelativeFolderPath(params.relativePath)
+    if (!rel) {
+      this.#abortFolderUpload(params.uploadId)
+      return { ok: false, error: "Path folder yang dijatuhkan tidak aman." }
+    }
+    if (
+      typeof params.base64 !== "string" ||
+      params.base64.length > MAX_FOLDER_UPLOAD_BASE64_CHARS ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(params.base64)
+    ) {
+      this.#abortFolderUpload(params.uploadId)
+      return { ok: false, error: "Data chunk folder tidak valid." }
+    }
+    const bytes = Buffer.from(params.base64, "base64")
+    if (bytes.toString("base64") !== params.base64 || bytes.byteLength > MAX_FOLDER_UPLOAD_CHUNK_BYTES) {
+      this.#abortFolderUpload(params.uploadId)
+      return { ok: false, error: "Data chunk folder rusak." }
+    }
+    if (!Number.isSafeInteger(params.offset) || params.offset < 0) {
+      this.#abortFolderUpload(params.uploadId)
+      return { ok: false, error: "Offset chunk tidak valid." }
+    }
+    const nextTotal = upload.bytesReceived + bytes.byteLength
+    if (nextTotal > upload.totalBytes || nextTotal > MAX_ATTACHMENT_TOTAL_BYTES) {
+      this.#abortFolderUpload(params.uploadId)
+      return { ok: false, error: "Ukuran folder melebihi batas." }
+    }
+    const relKey = rel.toLowerCase()
+    const target = resolve(upload.folderRoot, ...rel.split("/"))
+    const relCheck = relative(upload.folderRoot, target)
+    if (!relCheck || relCheck.startsWith("..") || isAbsolute(relCheck)) {
+      this.#abortFolderUpload(params.uploadId)
+      return { ok: false, error: "Path folder yang dijatuhkan tidak aman." }
+    }
+    try {
+      if (params.offset === 0) {
+        if (upload.seenPaths.has(relKey)) throw new Error("duplikat")
+        if (upload.seenPaths.size >= upload.fileCount) throw new Error("terlalu banyak")
+        upload.seenPaths.add(relKey)
+        mkdirSync(dirname(target), { recursive: true })
+        writeFileSync(target, bytes, { flag: "wx" })
+      } else {
+        if (!upload.seenPaths.has(relKey)) throw new Error("offset tanpa awal")
+        const st = statSync(target)
+        if (!st.isFile() || st.size !== params.offset) throw new Error("offset tidak cocok")
+        writeFileSync(target, bytes, { flag: "a" })
+      }
+      upload.bytesReceived = nextTotal
+      return { ok: true }
+    } catch {
+      this.#abortFolderUpload(params.uploadId)
+      return { ok: false, error: "Gagal menulis chunk folder." }
+    }
+  }
+
+  finishDroppedFolder(params: { sid: string; uploadId: string }): {
+    selections: DesktopAttachmentSelectionDto[]
+    error?: string
+  } {
+    const upload = this.#folderUploads.get(params.uploadId)
+    if (!upload || upload.sid !== params.sid || params.sid !== this.#activeSid) {
+      return { selections: [], error: "Upload folder sudah tidak berlaku." }
+    }
+    if (upload.bytesReceived !== upload.totalBytes || upload.seenPaths.size !== upload.fileCount) {
+      this.#abortFolderUpload(params.uploadId)
+      return { selections: [], error: "Upload folder tidak lengkap." }
+    }
+    this.#folderUploads.delete(params.uploadId)
+    const selection = this.#attachmentSelections.issue({
+      sid: params.sid,
+      path: upload.folderRoot,
+      name: upload.name,
+      sizeBytes: upload.bytesReceived,
+      kind: "folder",
+      mode: "inline",
+      temporary: true,
+    })
+    if (!selection) {
+      removeTempAttachmentPath(upload.tempParent)
+      return { selections: [], error: "Terlalu banyak lampiran yang masih menunggu. Hapus lampiran lama lalu coba lagi." }
+    }
+    return { selections: [this.#attachmentDto(selection)] }
+  }
+
+  cancelDroppedFolder(params: { sid: string; uploadId: string }): { ok: boolean } {
+    const upload = this.#folderUploads.get(params.uploadId)
+    if (!upload || upload.sid !== params.sid) return { ok: false }
+    this.#abortFolderUpload(params.uploadId)
+    return { ok: true }
+  }
+
+  #abortFolderUpload(uploadId: string): void {
+    const upload = this.#folderUploads.get(uploadId)
+    if (!upload) return
+    this.#folderUploads.delete(uploadId)
+    try {
+      removeTempAttachmentPath(upload.tempParent)
+    } catch {}
+  }
+
+  #abortAllFolderUploads(): void {
+    for (const uploadId of [...this.#folderUploads.keys()]) {
+      this.#abortFolderUpload(uploadId)
+    }
+  }
+
+  #pruneFolderUploads(now = Date.now()): void {
+    for (const [uploadId, upload] of this.#folderUploads) {
+      if (now - upload.createdAt > TEMP_ATTACHMENT_TTL_MS) this.#abortFolderUpload(uploadId)
+    }
   }
 
   stageClipboardAttachment(params: {
@@ -2785,6 +3833,8 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       sid: selection.sid,
       name: selection.name,
       sizeBytes: selection.sizeBytes,
+      ...(selection.kind ? { kind: selection.kind } : {}),
+      ...(selection.mode ? { mode: selection.mode } : {}),
     }
   }
 
@@ -2814,6 +3864,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
   }
 
   #pruneAttachmentSelections(): void {
+    this.#pruneFolderUploads()
     for (const selection of this.#attachmentSelections.prune()) this.#cleanupAttachmentSelection(selection)
   }
 
@@ -2826,7 +3877,11 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
       isPathWithin(selection.stagedRoot, selection.stagedPath)
     ) {
       try {
-        if (existsSync(selection.stagedPath)) unlinkSync(selection.stagedPath)
+        if (existsSync(selection.stagedPath)) {
+          const st = lstatSync(selection.stagedPath)
+          if (st.isDirectory()) rmSync(selection.stagedPath, { recursive: true, force: true })
+          else unlinkSync(selection.stagedPath)
+        }
       } catch {}
     }
   }
@@ -2838,17 +3893,110 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
     return { ok: false, error: formatFriendlyError(refusal?.message, { fallback }).summary }
   }
 
-  async steerTurn(params: { sid: string; text: string }): Promise<{ steered: boolean; refusal?: string }> {
+  async steerTurn(params: {
+    sid: string
+    text: string
+    attachmentSelectionIds?: string[]
+  }): Promise<{ steered: boolean; refusal?: string }> {
+    const ids = params.attachmentSelectionIds ?? []
+    if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) {
+      return { steered: false, refusal: "Daftar lampiran tidak valid." }
+    }
+    this.#pruneAttachmentSelections()
+    const selections = ids.length > 0 ? this.#attachmentSelections.resolveMany(params.sid, ids) : []
+    if (selections === null) {
+      return { steered: false, refusal: "Lampiran tidak berlaku untuk sesi ini. Pilih ulang berkasnya." }
+    }
+    for (const selection of selections) {
+      if (selection.mode !== "linked") continue
+      try {
+        const st = lstatSync(selection.path)
+        if (st.isSymbolicLink()) {
+          return { steered: false, refusal: `Lampiran tautan tidak valid (symlink): ${selection.name}.` }
+        }
+        const wantFolder = selection.kind === "folder"
+        if (wantFolder ? !st.isDirectory() : !st.isFile()) {
+          return { steered: false, refusal: `Lampiran tautan berubah jenis: ${selection.name}. Pilih ulang.` }
+        }
+      } catch {
+        return { steered: false, refusal: `Lampiran tautan tidak ditemukan: ${selection.name}. Pilih ulang.` }
+      }
+    }
+
+    const inlineSelections = selections.filter((selection) => selection.mode !== "linked")
+    let staged: StagedPromptAttachments | undefined
+    const stagedBySelection = new Map<string, string>()
+    if (inlineSelections.length > 0) {
+      const sourcePaths = inlineSelections.map((selection) => selection.stagedPath ?? selection.path)
+      staged = await stagePromptAttachmentsAsync(this.#cwd, params.sid, sourcePaths, {
+        deferTempCleanup: true,
+      })
+      if (staged.error) return { steered: false, refusal: staged.error }
+      for (let i = 0; i < inlineSelections.length; i++) {
+        const selection = inlineSelections[i]
+        const stagedPath = staged.paths[i]
+        if (selection && stagedPath) {
+          stagedBySelection.set(selection.selectionId, stagedPath)
+        }
+      }
+    }
+    const refs = selections
+      .map((selection) => {
+        const p = selection.mode === "linked" ? selection.path : stagedBySelection.get(selection.selectionId) ?? ""
+        if (!p) return ""
+        const suffix = selection.mode === "linked" ? " (linked)" : ""
+        if (selection.kind === "folder") {
+          return `[Attached folder${suffix}: ${p} — inspect files with glob or read_file as needed]`
+        }
+        return READABLE_IMAGE_EXTS.has(extname(p).toLowerCase())
+          ? `[Attached image${suffix}: ${p} — inspect via read_image if needed]`
+          : `[Attached file${suffix}: ${p} — read or inspect this file as needed]`
+      })
+      .filter(Boolean)
+      .join("\n")
+    const fullText = refs ? `${params.text}\n\n${refs}` : params.text
     const client = await this.#ensureClient(this.#cwd, "control")
-    const res = await client.interactive("turn.steer", { sid: params.sid, text: params.text })
+    const res = await client.interactive("turn.steer", { sid: params.sid, text: fullText })
     if (!res.ok) {
+      for (const copied of staged?.copiedPaths ?? []) {
+        try {
+          rmSync(copied, { recursive: true, force: true })
+        } catch {}
+      }
       return {
         steered: false,
         refusal: formatFriendlyError(res.refusal?.message, { fallback: "Steer ditolak" }).summary,
       }
     }
     const result = res.result as { steered?: unknown } | null
-    return { steered: result?.steered === true }
+    const steered = result?.steered === true
+    if (!steered) {
+      for (const copied of staged?.copiedPaths ?? []) {
+        try {
+          rmSync(copied, { recursive: true, force: true })
+        } catch {}
+      }
+      return { steered: false }
+    }
+    for (const selection of inlineSelections) {
+      const stagedPath = stagedBySelection.get(selection.selectionId)
+      if (stagedPath) {
+        if (selection.temporary) discardStagedTempAttachment(selection.path)
+        let sizeBytes = selection.sizeBytes
+        if (selection.kind !== "folder") {
+          try {
+            const st = statSync(stagedPath)
+            if (st.isFile()) sizeBytes = st.size
+          } catch {}
+        }
+        this.#attachmentSelections.promote(selection.selectionId, stagedPath, sizeBytes)
+      }
+    }
+    // Lampiran sudah dikirim bersama steer: lepaskan tiket agar tidak terkirim dua kali.
+    for (const selection of selections) {
+      this.#attachmentSelections.discard(params.sid, selection.selectionId)
+    }
+    return { steered: true }
   }
 
   async interruptRun(params: {
@@ -3103,7 +4251,7 @@ if (this.#reconnectAttempts < DaemonManager.MAX_RECONNECT_ATTEMPTS) {
   }
 
   async saveConfig(params: {
-    action: "lang" | "provider.save" | "provider.remove" | "provider.sync" | "model.reasoning"
+    action: "lang" | "provider.save" | "provider.remove" | "provider.clearKey" | "provider.test" | "provider.sync" | "model.reasoning"
     lang?: DesktopLang
     id?: string
     providerId?: string

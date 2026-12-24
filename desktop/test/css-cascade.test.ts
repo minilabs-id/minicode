@@ -1,13 +1,13 @@
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readText, readMainviewSource } from "./eol.ts"
 import { resolve } from "node:path"
 
 // Test kaskade: memastikan fallback reduced-motion dan "sesi aktif menang atas
 // running" benar-benar berlaku, bukan sekadar ada di file. Test gaya `toContain`
 // tidak akan menangkap fallback yang tertimpa aturan dasar (spesifisitas sama,
 // urutan salah) — itu bug nyata yang pernah lolos.
-const css = readFileSync(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
-const ts = readFileSync(resolve(import.meta.dir, "../src/mainview/index.ts"), "utf8")
+const css = readText(resolve(import.meta.dir, "../src/mainview/styles.css"), "utf8")
+const ts = readMainviewSource()
 
 /** Indeks aturan dasar (selector diikuti blok `{`). */
 const ruleIndex = (selector: string): number => css.indexOf(`${selector} {`)
@@ -137,7 +137,8 @@ describe("kaskade CSS kilau turn", () => {
     const grab = (from: number) => css.slice(from, css.indexOf("}", from))
     const gradientOf = (body: string) => body.slice(body.indexOf("background-image"), body.indexOf(";", body.indexOf("background-image")))
     expect(gradientOf(grab(titleBlock))).toBe(gradientOf(grab(bannerBlock)))
-    expect(grab(titleBlock)).toContain("animation: running-shimmer-sweep 2.8s linear infinite;")
+    expect(grab(titleBlock)).toContain("animation: running-shimmer-sweep var(--dur-ambient) linear infinite;")
+    expect(css).toMatch(/--dur-ambient:\s*3\.6s;/)
     // Ubin ukuran tetap + geseran tepat satu ubin = sapuan mulus (tanpa lompatan).
     expect(grab(titleBlock)).toContain("background-size: 220px 100%;")
     expect(grab(titleBlock)).toContain("background-repeat: repeat-x;")

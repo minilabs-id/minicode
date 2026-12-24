@@ -150,6 +150,29 @@ export function isPathOutsideRoot(p: string, root: string): boolean {
  * Bila path belum ada (ENOENT — mis. write_file file baru), fallback ke cek
  * logis agar kasus penulisan file baru tetap diizinkan.
  */
+// Memo realpath root: dipanggil per entri direktori saat scan (repomap/skills/
+// memory/checkpoint); root jarang berubah sehingga syscall berulang terbuang.
+const REAL_ROOT_CACHE = new Map<string, string>()
+const REAL_ROOT_CACHE_MAX = 256
+
+function realRootOf(root: string): string {
+  const abs = resolve(root)
+  const cached = REAL_ROOT_CACHE.get(abs)
+  if (cached !== undefined) return cached
+  const real = realpathSync(abs)
+  if (REAL_ROOT_CACHE.size >= REAL_ROOT_CACHE_MAX) {
+    const oldest = REAL_ROOT_CACHE.keys().next().value
+    if (oldest !== undefined) REAL_ROOT_CACHE.delete(oldest)
+  }
+  REAL_ROOT_CACHE.set(abs, real)
+  return real
+}
+
+/** Buang memo realpath root (mis. setelah root symlink berubah di test). */
+export function resetJailRootCache(): void {
+  REAL_ROOT_CACHE.clear()
+}
+
 export function isRealPathOutsideRoot(p: string, root: string): boolean {
   if (!p) return false
   const abs = isAbsolute(p) ? resolve(p) : resolve(root, p)
@@ -157,7 +180,7 @@ export function isRealPathOutsideRoot(p: string, root: string): boolean {
   if (isSymlink(abs)) {
     try {
       const real = realpathSync(abs)
-      const realRoot = realpathSync(resolve(root))
+      const realRoot = realRootOf(root)
       return isPathOutsideRoot(real, realRoot)
     } catch {
       return true
@@ -165,7 +188,7 @@ export function isRealPathOutsideRoot(p: string, root: string): boolean {
   }
   try {
     const real = realpathSync(abs)
-    const realRoot = realpathSync(resolve(root))
+    const realRoot = realRootOf(root)
     return isPathOutsideRoot(real, realRoot)
   } catch {
     // Bila berkas/subdirektori belum ada (ENOENT), mundur ke ancestor terdekat
@@ -175,7 +198,7 @@ export function isRealPathOutsideRoot(p: string, root: string): boolean {
     for (let i = 0; i < 64; i++) {
       try {
         const realAncestor = realpathSync(probe)
-        const realRoot = realpathSync(resolve(root))
+        const realRoot = realRootOf(root)
         const real = resolve(realAncestor, tail)
         return isPathOutsideRoot(real, realRoot)
       } catch {
@@ -192,7 +215,7 @@ export function isRealPathOutsideRoot(p: string, root: string): boolean {
 export function isCwdOutsideRoot(cwd: string, root: string): boolean {
   try {
     const realCwd = realpathSync(resolve(root, cwd))
-    const realRoot = realpathSync(resolve(root))
+    const realRoot = realRootOf(root)
     return isPathOutsideRoot(realCwd, realRoot)
   } catch {
     // if realpath fails (ENOENT), fallback to logical check (treated as outside to be safe if non-existent)

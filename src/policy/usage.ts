@@ -420,8 +420,11 @@ export function createUsageCollector(
     // dan terapkan delta terhadap prev.cost.
     const prevCost = prev?.cost
     if (prevCost !== undefined && p.cost !== undefined) {
-      turnCost += p.cost - prevCost
-      sessionCost += p.cost - prevCost
+      // Seperti delta token (LF-3), pemakaian/snapshot yang menurun tidak boleh
+      // mengurangi biaya yang sudah tercatat.
+      const dCost = Math.max(0, p.cost - prevCost)
+      turnCost += dCost
+      sessionCost += dCost
       turnHasCost = true
       sessionHasCost = true
     } else if (prevCost === undefined && p.cost !== undefined) {

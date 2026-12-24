@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs"
+import { existsSync, statSync } from "node:fs"
 import { mkdir, readFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { atomicWriteText } from "./lib/atomic-write.ts"
@@ -368,7 +368,42 @@ export function isLocalConfigProvider(p: ProviderEntry): boolean {
   return localConfigProviders.has(p)
 }
 
+// Cache hasil loadConfig dengan stamp mtime+size file config: loadConfig
+// dipanggil berulang oleh provider-layer/provision tanpa perubahan file.
+interface ConfigCacheEntry {
+  stamp: string
+  value: MinicodeConfig
+}
+const configLoadCache = new Map<string, ConfigCacheEntry>()
+
+function configFileStamp(path: string): string {
+  try {
+    const st = statSync(path)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return "none"
+  }
+}
+
 export async function loadConfig(
+  cwd = process.cwd(),
+  opts: { allowLocal?: boolean } = {},
+): Promise<MinicodeConfig> {
+  const localPath = resolve(cwd, LOCAL)
+  const stamp = `${configFileStamp(globalConfigPath())}|${opts.allowLocal ? configFileStamp(localPath) : "-"}`
+  const cacheKey = `${cwd}|${opts.allowLocal ? 1 : 0}`
+  const cached = configLoadCache.get(cacheKey)
+  if (cached && cached.stamp === stamp) return cached.value
+  const value = await loadConfigUncached(cwd, opts)
+  if (configLoadCache.size >= 64) {
+    const oldest = configLoadCache.keys().next().value
+    if (oldest !== undefined) configLoadCache.delete(oldest)
+  }
+  configLoadCache.set(cacheKey, { stamp, value })
+  return value
+}
+
+async function loadConfigUncached(
   cwd = process.cwd(),
   opts: { allowLocal?: boolean } = {},
 ): Promise<MinicodeConfig> {

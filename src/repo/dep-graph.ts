@@ -4,7 +4,7 @@
 // - Bahasa lain memakai ekstraktor regex sadar-komentar per ekstensi.
 // - Resolusi presisi membaca alias `package.json#imports` dan `tsconfig.json#paths`,
 //   mendeteksi siklus (Tarjan SCC), dan menghitung centrality berbobot non-test.
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, statSync } from "node:fs"
 import { posix, resolve } from "node:path"
 
 export type EdgeKind = "value" | "type" | "dynamic" | "reexport"
@@ -389,10 +389,33 @@ function flattenTargetValues(val: unknown): string[] {
   return []
 }
 
+// Cache alias proyek dengan stamp mtime file config; rebuild graf tidak perlu
+// membaca ulang package.json/tsconfig.json yang jarang berubah.
+const projectAliasCache = new Map<
+  string,
+  { stamp: string; value: { rules: AliasRule[]; baseUrl?: string } }
+>()
+
+function projectAliasStamp(cwd: string): string {
+  const parts: string[] = []
+  for (const name of ["package.json", "tsconfig.json", "jsconfig.json"]) {
+    try {
+      const st = statSync(resolve(cwd, name))
+      parts.push(`${name}:${st.mtimeMs}:${st.size}`)
+    } catch {
+      parts.push(`${name}:-`)
+    }
+  }
+  return parts.join("|")
+}
+
 function loadProjectAliases(cwd: string): {
   rules: AliasRule[]
   baseUrl?: string
 } {
+  const stamp = projectAliasStamp(cwd)
+  const cached = projectAliasCache.get(cwd)
+  if (cached && cached.stamp === stamp) return cached.value
   const rules: AliasRule[] = []
   let baseUrl: string | undefined
 
@@ -455,7 +478,13 @@ function loadProjectAliases(cwd: string): {
 
   // Aturan paling spesifik (prefix terpanjang) dicek terlebih dahulu.
   rules.sort((a, b) => b.prefix.length - a.prefix.length)
-  return { rules, baseUrl }
+  const value = { rules, baseUrl }
+  if (projectAliasCache.size >= 64) {
+    const oldest = projectAliasCache.keys().next().value
+    if (oldest !== undefined) projectAliasCache.delete(oldest)
+  }
+  projectAliasCache.set(cwd, { stamp, value })
+  return value
 }
 
 function createModuleResolver(cwd: string, knownFiles: ReadonlySet<string>) {

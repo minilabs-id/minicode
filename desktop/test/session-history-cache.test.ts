@@ -3,7 +3,7 @@
 // lebih baik lambat sedikit daripada menampilkan histori yang salah.
 
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readText } from "./eol.ts"
 import { join } from "node:path"
 
 import {
@@ -55,11 +55,13 @@ describe("cache histori sesi", () => {
   })
 
   test("pindah sesi benar-benar memakai cache (bukan hanya modul yatim)", () => {
-    const src = readFileSync(join(ROOT, "src/bun/daemon-manager.ts"), "utf8")
+    const src = readText(join(ROOT, "src/bun/daemon-manager.ts"), "utf8")
     expect(src).toContain("canReuseHistory")
     expect(src).toContain("#sessionHistoryCache")
     // `session.history` harus dilewati saat cache dipakai.
-    expect(src).toContain("reuseHistory ? Promise.resolve(null) : client.interactive(\"session.history\"")
+    expect(src).toContain("reuseHistory")
+    expect(src).toContain("? Promise.resolve(null)")
+    expect(src).toContain("client.interactive(\"session.history\"")
     // Instrumentasi biaya switch tetap terpasang.
     expect(src).toContain('metric: "switch_ms"')
   })

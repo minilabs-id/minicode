@@ -25,7 +25,7 @@ import { DAEMON_CAPABILITIES, type DaemonScope } from "./protocol.ts"
 import { ResourceMonitor } from "./resource.ts"
 import { sanitizeLabel } from "./sanitize.ts"
 import { DaemonServer, type FeedRegistry } from "./server.ts"
-import { markPendingApprovalsUnknown } from "./store.ts"
+import { beginDaemonStoreScope, endDaemonStoreScope, markPendingApprovalsUnknown } from "./store.ts"
 import { Telemetry } from "./telemetry.ts"
 
 export type ShutdownStep =
@@ -177,11 +177,13 @@ export class DaemonHost {
 
   static async start(opts: DaemonHostOptions): Promise<DaemonHost> {
     const host = new DaemonHost(opts)
+    beginDaemonStoreScope()
     try {
       await host.#boot()
       return host
     } catch (error) {
       await host.server.close().catch(() => {})
+      endDaemonStoreScope()
       throw error
     }
   }
@@ -368,6 +370,7 @@ export class DaemonHost {
     clearDiscovery(this.incarnation, this.#opts.cwd)
     this.#track("clear-discovery")
 
+    endDaemonStoreScope()
     this.telemetry.inc("shutdown.ordered")
     void reason
     // Laporkan kegagalan sesudah semua cleanup: sisa langkah tak boleh dilewati,

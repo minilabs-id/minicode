@@ -12,6 +12,7 @@ import {
 import { readdir } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, relative, resolve, sep } from "node:path"
+import { StringDecoder } from "node:string_decoder"
 import { fileURLToPath } from "node:url"
 import { LIMITS, LSP_SYMBOL_KINDS } from "../constants.ts"
 import { homeDir } from "../lib/db-path.ts"
@@ -367,6 +368,7 @@ async function gitListFiles(cwd: string, limit: number): Promise<string[] | null
           return
         }
         const chunks: string[] = []
+        const decoder = new StringDecoder("utf8")
         let totalBytes = 0
         const MAX_GIT_LIST_BYTES = 4 * 1024 * 1024
         const timer = setTimeout(() => {
@@ -384,10 +386,12 @@ async function gitListFiles(cwd: string, limit: number): Promise<string[] | null
             try {
               child.kill("SIGKILL")
             } catch {}
+            const tail = decoder.end()
+            if (tail) chunks.push(tail)
             done(chunks.join(""))
             return
           }
-          chunks.push(d.toString("utf8"))
+          chunks.push(decoder.write(d))
         })
         const finish = () => {
           clearTimeout(timer)
@@ -396,6 +400,8 @@ async function gitListFiles(cwd: string, limit: number): Promise<string[] | null
         child.on("error", finish)
         child.on("close", () => {
           clearTimeout(timer)
+          const tail = decoder.end()
+          if (tail) chunks.push(tail)
           if (!chunks.length) {
             done(null)
             return
@@ -612,6 +618,19 @@ async function fetchLspSymbolExtras(cwd: string): Promise<Map<string, string[]> 
     return byFile.size > 0 ? byFile : undefined
   } catch {
     return undefined
+  }
+}
+
+const REPOMAP_MEMO_MAX = 6
+
+/** LRU terbatas untuk memo repomap; eviction hanya membuang cache turunan. */
+function rememberMemo<K, V>(map: Map<K, V>, key: K, value: V, max = REPOMAP_MEMO_MAX): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > max) {
+    const oldest = map.keys().next()
+    if (oldest.done) break
+    map.delete(oldest.value)
   }
 }
 
@@ -840,7 +859,7 @@ export async function loadDependencyGraph(
       const extracted = await readSourceExtractions(cwd, files)
       const graph = buildDependencyGraphFromExtracted(cwd, extracted.items)
       const stamp = quickStamp(cwd, files)
-      depGraphMemo.set(memoKey, {
+      rememberMemo(depGraphMemo, memoKey, {
         graph,
         contentsByPath: new Map(),
         symbolsByPath: extracted.symbols,
@@ -857,7 +876,7 @@ export async function loadDependencyGraph(
   const graph = buildDependencyGraphFromContents(cwd, contents)
   const contentsByPath = new Map(contents.map((c) => [c.path, c.content]))
   const stamp = quickStamp(cwd, files)
-  depGraphMemo.set(memoKey, { graph, contentsByPath, stamp, files, at: Date.now() })
+  rememberMemo(depGraphMemo, memoKey, { graph, contentsByPath, stamp, files, at: Date.now() })
   return { graph, contentsByPath }
 }
 
@@ -929,7 +948,7 @@ export async function loadCompactRepoMap(
             perfEnabled() ? performance.now() - __valT : 0,
             files.length,
           )
-          compactMapMemo.set(memoKey, {
+          rememberMemo(compactMapMemo, memoKey, {
             map: cached.map,
             files: [...files],
             stamp: quickStamp(cwd, files),
@@ -961,7 +980,7 @@ export async function loadCompactRepoMap(
     symbolsByPath ? (p: string) => symbolsByPath.get(p) ?? null : undefined,
   )
   if (files && files.length > 0) {
-    compactMapMemo.set(memoKey, {
+    rememberMemo(compactMapMemo, memoKey, {
       map,
       files: [...files],
       stamp: quickStamp(cwd, files),
@@ -1063,7 +1082,7 @@ export async function loadRepoMap(cwd: string = process.cwd()): Promise<string> 
           lsp?: boolean
         }
         if (cached.sig === sig && typeof cached.map === "string") {
-          repomapMemo.set(memoKey, {
+          rememberMemo(repomapMemo, memoKey, {
             map: cached.map,
             at: Date.now(),
             stamp: freshStamp || stamp,
@@ -1074,7 +1093,7 @@ export async function loadRepoMap(cwd: string = process.cwd()): Promise<string> 
       } catch {}
     }
     const graph = buildDependencyGraphFromContents(cwd, contents)
-    depGraphMemo.set(memoKey, {
+    rememberMemo(depGraphMemo, memoKey, {
       graph,
       contentsByPath: new Map(contents.map((c) => [c.path, c.content])),
       stamp: freshStamp || stamp,
@@ -1095,7 +1114,7 @@ export async function loadRepoMap(cwd: string = process.cwd()): Promise<string> 
         }
       } catch {}
     }
-    repomapMemo.set(memoKey, { map, at: Date.now(), stamp: freshStamp || stamp, files })
+    rememberMemo(repomapMemo, memoKey, { map, at: Date.now(), stamp: freshStamp || stamp, files })
     return map
   } finally {
     perfCount("repomap.load", perfEnabled() ? performance.now() - __t : 0)

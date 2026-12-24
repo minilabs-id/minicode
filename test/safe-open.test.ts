@@ -8,6 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   assertSafeWriteTarget,
+  createSafeScanReader,
   resolveSafePath,
   safeOpenRead,
   safeReadFile,
@@ -226,5 +227,34 @@ test("trash: prune menjaga maksimal 100 file terbaru", async () => {
     expect(entries.length).toBeGreaterThan(90)
   } finally {
     rmSync(w, { recursive: true, force: true })
+  }
+})
+
+test("createSafeScanReader: membaca capped, menolak path sensitif/luar/direktori", async () => {
+  const w = makeRoot()
+  const o = makeRoot()
+  try {
+    writeFileSync(join(w, "a.txt"), "hello world")
+    writeFileSync(join(w, "b.txt"), "z".repeat(128))
+    writeFileSync(join(o, "outside.txt"), "secret")
+    const { mkdirSync } = await import("node:fs")
+    mkdirSync(join(w, "subdir"))
+
+    const reader = createSafeScanReader(w)
+    const a = await reader.readCapped(join(w, "a.txt"), 32)
+    expect(a).toEqual({ text: "hello world", truncated: false })
+
+    const b = await reader.readCapped(join(w, "b.txt"), 32)
+    expect(b.text).toBe("z".repeat(32))
+    expect(b.truncated).toBe(true)
+
+    await expect(reader.readCapped(join(w, "a.txt"), 0)).rejects.toThrow(RangeError)
+    await expect(reader.readCapped(join(w, ".env"), 32)).rejects.toThrow(/sensitive/)
+    await expect(reader.readCapped(join(o, "outside.txt"), 32)).rejects.toThrow(/outside/)
+    await expect(reader.readCapped(join(w, "subdir"), 32)).rejects.toThrow(/non-regular/)
+    await expect(reader.readCapped(join(w, "missing.txt"), 32)).rejects.toThrow()
+  } finally {
+    rmSync(w, { recursive: true, force: true })
+    rmSync(o, { recursive: true, force: true })
   }
 })

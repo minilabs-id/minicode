@@ -1000,6 +1000,55 @@ describe("host daemon end-to-end", () => {
     client.close()
   })
 
+  test("subscribe opt-out snapshot tetap mengirim frontier, cursor, replay, dan tail", async () => {
+    await appendPresentationEvents("s1", dir, [toolStarted(1)])
+    await appendPresentationEvents("s1", dir, [toolCompleted(2)])
+    await startHost()
+    const ep = readEndpoint(dir)!
+    const cap = issueCapabilityFromEndpoint(ep, { scopes: ["subscribe"], who: "optout" })
+    const client = await DaemonClient.connect({
+      target: { host: ep.host, port: ep.port },
+      capability: cap,
+      consumer: "optout",
+    })
+    const seen: ServerMessage[] = []
+    client.on((e) => {
+      if (e.kind === "message") seen.push(e.msg)
+    })
+    client.subscribe("s1", 0, { snapshot: false })
+    await Bun.sleep(200)
+    expect(seen.some((m) => m.t === "snapshot")).toBe(false)
+    const types = seen.map((m) => m.t)
+    expect(types[0]).toBe("frontiers")
+    expect(types[1]).toBe("subscribed")
+    expect(types.filter((t) => t === "event")).toHaveLength(2)
+    expect(types[types.length - 1]).toBe("tail_marker")
+    const sub = seen.find((m) => m.t === "subscribed")
+    if (sub?.t === "subscribed") expect(sub.snapshotRejected).toBe(0)
+    client.close()
+  })
+
+  test("subscribe batch mengirim event_batch yang tetap terekpansi berurutan", async () => {
+    await appendPresentationEvents("s1", dir, [toolStarted(1)])
+    await appendPresentationEvents("s1", dir, [toolCompleted(2)])
+    await startHost()
+    const ep = readEndpoint(dir)!
+    const cap = issueCapabilityFromEndpoint(ep, { scopes: ["subscribe"], who: "batcher" })
+    const client = await DaemonClient.connect({
+      target: { host: ep.host, port: ep.port },
+      capability: cap,
+      consumer: "batcher",
+    })
+    const seqs: number[] = []
+    client.on((e) => {
+      if (e.kind === "message" && e.msg.t === "event") seqs.push(e.msg.seq)
+    })
+    client.subscribe("s1", 0, { snapshot: false, batch: true })
+    await Bun.sleep(200)
+    expect(seqs).toEqual([1, 2])
+    client.close()
+  })
+
   test("F-DAEMON-1: tail_marker membawa badge transisi fase live", async () => {
     await appendPresentationEvents("s1", dir, [toolStarted(1)])
     await appendPresentationEvents("s1", dir, [toolCompleted(2)])

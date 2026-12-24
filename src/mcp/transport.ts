@@ -15,7 +15,8 @@ export class McpTransport {
   }
   private proc: ChildProcess | null = null
   private winCmdTree = false
-  private stdoutFrame = Buffer.alloc(0)
+  private stdoutChunks: Buffer[] = []
+  private stdoutBytes = 0
   private pending = new Map<
     string | number,
     {
@@ -95,7 +96,8 @@ export class McpTransport {
       const clean = sanitizeIncoming(d.toString()).trim().slice(0, 1000)
       if (clean) process.stderr.write(`[mcp:${sanitizeIncoming(command)}] ${clean}\n`)
     })
-    this.stdoutFrame = Buffer.alloc(0)
+    this.stdoutChunks = []
+    this.stdoutBytes = 0
     this.proc.stdout!.on("data", (chunk: Buffer) => this.consumeStdout(chunk))
   }
 
@@ -258,26 +260,31 @@ export class McpTransport {
     for (let i = 0; i < chunk.length; i++) {
       if (chunk[i] !== 0x0a) continue
       const part = chunk.subarray(start, i)
-      if (this.stdoutFrame.length + part.length > this.maxFrameBytes) {
-        this.rejectOversizedFrame(this.stdoutFrame.length + part.length)
+      const frameBytes = this.stdoutBytes + part.length
+      if (frameBytes > this.maxFrameBytes) {
+        this.rejectOversizedFrame(frameBytes)
         return
       }
-      const frame = this.stdoutFrame.length === 0 ? part : Buffer.concat([this.stdoutFrame, part])
-      this.stdoutFrame = Buffer.alloc(0)
+      // Kumpulkan potongan buffer lalu concat SEKALI saat newline ditemukan:
+      // menghindari penyalinan ulang seluruh prefiks tiap chunk untuk frame besar.
+      const frame =
+        this.stdoutChunks.length === 0
+          ? part
+          : Buffer.concat([...this.stdoutChunks, part], frameBytes)
+      this.stdoutChunks = []
+      this.stdoutBytes = 0
       this.handleFrame(frame)
       if (this.closed) return
       start = i + 1
     }
     if (start < chunk.length) {
       const remainder = chunk.subarray(start)
-      if (this.stdoutFrame.length + remainder.length > this.maxFrameBytes) {
-        this.rejectOversizedFrame(this.stdoutFrame.length + remainder.length)
+      if (this.stdoutBytes + remainder.length > this.maxFrameBytes) {
+        this.rejectOversizedFrame(this.stdoutBytes + remainder.length)
         return
       }
-      this.stdoutFrame =
-        this.stdoutFrame.length === 0
-          ? Buffer.from(remainder)
-          : Buffer.concat([this.stdoutFrame, remainder])
+      this.stdoutChunks.push(Buffer.from(remainder))
+      this.stdoutBytes += remainder.length
     }
   }
 
@@ -318,7 +325,8 @@ export class McpTransport {
       `MCP stdio frame exceeds ${this.maxFrameBytes} bytes (at least ${size})`,
     )
     this.closed = true
-    this.stdoutFrame = Buffer.alloc(0)
+    this.stdoutChunks = []
+    this.stdoutBytes = 0
     this.writeQueue = []
     this.draining = false
     this.failAll(error)

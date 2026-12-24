@@ -248,6 +248,9 @@ export async function executeTurn(
     // provider category (auth, rate_limit, …) instead of only the message.
     let providerError: ProviderError | undefined;
 
+    // Snapshot request sekali per step; retry memakai request yang sama selama
+    // store tidak berubah. Compaction paksa di bawah meng-invalidasi cache ini.
+    let cachedRequest: StreamRequest | null = null
     while (true) {
       attempt++;
       // Each attempt starts from a clean slate: a failed attempt must not leak
@@ -261,7 +264,8 @@ export async function executeTurn(
       let errorMessage: string | undefined;
       let completed: FinishReason | undefined;
       try {
-        for await (const ev of s.provider.stream(buildRequest(s, modelOverride), signal)) {
+        cachedRequest ??= buildRequest(s, modelOverride)
+        for await (const ev of s.provider.stream(cachedRequest, signal)) {
           if (signal.aborted) throw abortError(signal);
           // Setelah finish: hanya `extension` (mis. usage/reasoning tail dari
           // b.ai dll.) yang diterima — tidak boleh ada text/tool deltas baru,
@@ -344,6 +348,8 @@ export async function executeTurn(
               { cause: providerError ?? action },
             );
           await compactStore(s, signal);
+          // Invalidasi snapshot agar retry mengirim konteks hasil kompaksi.
+          cachedRequest = null;
           // The recovery flag is ALWAYS set (even on no-op):
           // force_compact_and_retry is exempt from maxProviderRetries, so a
           // repeated no-op would otherwise loop forever.
@@ -418,6 +424,7 @@ export async function executeTurn(
     };
     let rawResults: readonly ToolResult[];
     try {
+      // Clone khusus executor: tool bisa saja memutasi args; store/event tak boleh ikut berubah.
       rawResults = await s.executor.execute(actionCalls.map(snapshotToolCall), deps);
     } catch (error) {
       if (signal.aborted) throw abortError(signal);
@@ -437,7 +444,7 @@ export async function executeTurn(
 
     const step: Step = {
       index: stepIndex,
-      toolCalls: actionCalls.map(snapshotToolCall),
+      toolCalls: actionCalls,
       results: results.map(snapshotToolResult),
     };
     steps.push(step);

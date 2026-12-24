@@ -166,10 +166,12 @@ export function collectOperationalState(
   usage: { getSession(): UsageSession; getTurnCount(): number },
   maxTurns?: number | null,
   aceDecision?: ConsequenceDecision | null,
+  budgetUsd?: number | null,
 ): OperationalStateSnapshot | null {
   try {
     const store = new TaskStore(cwd)
     const tasks = store.listTasks(sessionId)
+    const sessionCost = usage.getSession().cost
 
     const inProgressTasks = tasks.filter((t) => t.status === "IN_PROGRESS").length
     const verifyingTasks = tasks.filter((t) => t.status === "VERIFYING").length
@@ -199,12 +201,16 @@ export function collectOperationalState(
       runId: undefined, // DIISI oleh caller dari session state
       turnCount: usage.getTurnCount(),
       maxTurns: maxTurns,
-      budgetRemainingUsd: (() => {
-        const c = usage.getSession().cost
-        return typeof maxTurns === "number" || typeof c !== "number"
-          ? undefined
-          : Math.max(0, 1 - c)
-      })(),
+      // Sisa budget hanya bermakna bila operator benar-benar menetapkan
+      // budget USD dan biaya sesi diketahui; jangan mengarang angka.
+      budgetRemainingUsd:
+        typeof budgetUsd === "number" &&
+        Number.isFinite(budgetUsd) &&
+        budgetUsd >= 0 &&
+        typeof sessionCost === "number" &&
+        Number.isFinite(sessionCost)
+          ? Math.max(0, budgetUsd - sessionCost)
+          : undefined,
       pendingToolIds: undefined, // DIISI oleh caller dari pending-tools state
       unknownOutcomeTools: undefined, // DIISI oleh caller dari journal state
       pendingApprovals: undefined, // DIISI oleh caller dari presentation_events

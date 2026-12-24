@@ -404,7 +404,8 @@ export async function serveMcp(opts: McpServeOptions = {}): Promise<void> {
       const { loadJournal } = await import("../session/journal.ts")
       const { records } = await loadJournal(JOURNAL_SESSION, root)
       let seen: "committed" | "failed" | "pending" | null = null
-      for (const r of records) {
+      for (let i = records.length - 1; i >= 0; i--) {
+        const r = records[i]!
         const n = r.outcome?.note
         if (typeof n !== "string") continue
         if (n !== noteKey && n !== idKey) continue
@@ -457,8 +458,12 @@ export async function serveMcp(opts: McpServeOptions = {}): Promise<void> {
       })
     pendingHandles.add(p)
   }
+  // Decoder streaming: chunk stdin bisa memotong karakter UTF-8 multibyte
+  // (mis. emoji/CJK di JSON yang lebih besar dari buffer pipe). Decode per
+  // chunk dengan toString() menghasilkan U+FFFD di batas chunk → konten rusak.
+  const stdinDecoder = new TextDecoder()
   const onStdinData = (chunk: Buffer | string) => {
-    const text = typeof chunk === "string" ? chunk : chunk.toString("utf8")
+    const text = typeof chunk === "string" ? chunk : stdinDecoder.decode(chunk, { stream: true })
     if (droppingOversizedLine) {
       const nl = text.indexOf("\n")
       if (nl < 0) return
@@ -571,6 +576,9 @@ export async function serveMcp(opts: McpServeOptions = {}): Promise<void> {
           replyError(msg.id, CODE_INVALID_PARAMS, `unknown tool: ${name}`)
           return
         }
+        // Tool read-only tidak butuh bukti jurnal durable untuk dedup: cukup
+        // cache/in-flight proses ini. Menghindari loadJournal+scan tiap call.
+        const mutatingTool = isMutationTool(tool.name)
         // Kunci idempotency = id JSON-RPC apa adanya (string/number beda).
         const idKey = `req:${JSON.stringify(msg.id)}`
         // Kunci bukti durable = id + hash argumen MENTAH (pre-validasi):
@@ -603,7 +611,7 @@ export async function serveMcp(opts: McpServeOptions = {}): Promise<void> {
           if (cached) return { kind: "reply", result: cached }
           // 3. Bukti durable (restart/crash di tengah): jangan eksekusi ulang
           // buta dan jangan klaim sukses palsu — error eksplisit per status.
-          const evidence = await journalEvidence(idKey, noteKey)
+          const evidence = mutatingTool ? await journalEvidence(idKey, noteKey) : null
           if (evidence === "committed") {
             return {
               kind: "replyError",
@@ -682,7 +690,7 @@ export async function serveMcp(opts: McpServeOptions = {}): Promise<void> {
           inflight.delete(idKey)
           // Finalize jurnal per panggilan (tak ada turn/persist di mode ini):
           // sweep hanya membuang yang finalized — best-effort, tak blokir reply.
-          void finalizeJournal(JOURNAL_SESSION, root).catch(() => {})
+          if (mutatingTool) void finalizeJournal(JOURNAL_SESSION, root).catch(() => {})
         }
         return
       }
@@ -710,6 +718,8 @@ export async function serveMcp(opts: McpServeOptions = {}): Promise<void> {
       if (!drainingEnd || pendingHandles.size === 0) done()
     }
     const onEnd = () => {
+      const tail = stdinDecoder.decode()
+      if (tail && !droppingOversizedLine) stdinBuf += tail
       if (!droppingOversizedLine && stdinBuf.trim()) {
         handleLine(stdinBuf.replace(/\r$/, ""))
         stdinBuf = ""

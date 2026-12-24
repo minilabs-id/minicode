@@ -5,10 +5,10 @@ import type { ToolSchema } from "#minicore/core/tool.ts"
 import type { Content, Message } from "#minicore/core/types.ts"
 import { thinkingFamily } from "./effort.ts"
 import {
-  appendToolArgument,
   boundedSseBody,
   parseProviderToolArguments,
   parseRetryAfterMs,
+  pushToolArgumentChunk,
   readProviderErrorBody,
 } from "./sse-bounds.ts"
 
@@ -225,7 +225,7 @@ export function createAnthropicProvider(config: AnthropicConfig): ModelProvider 
       // buffer for tool inputs across deltas — per-stream (was global, now isolated)
       const pendingTools = new Map<
         number,
-        { id: string; name: string; args: string; argsBytes: number }
+        { id: string; name: string; chunks: string[]; argsBytes: number }
       >()
       const pendingThinking = new Map<
         number,
@@ -328,7 +328,7 @@ export function createAnthropicProvider(config: AnthropicConfig): ModelProvider 
             pendingTools.set(idx, {
               id: block.id,
               name: block.name,
-              args: "",
+              chunks: [],
               argsBytes: 0,
             })
           } else if (block?.type === "thinking") {
@@ -351,14 +351,13 @@ export function createAnthropicProvider(config: AnthropicConfig): ModelProvider 
           if (d?.type === "input_json_delta") {
             const p = pendingTools.get(idx)
             if (p) {
-              const next = appendToolArgument(
-                p.args,
+              const next = pushToolArgumentChunk(
+                p.chunks,
                 p.argsBytes,
                 d.partial_json ?? "",
                 pendingToolArgBytes,
                 "Anthropic",
               )
-              p.args = next.value
               p.argsBytes = next.bytes
               pendingToolArgBytes = next.pendingBytes
             }
@@ -389,7 +388,7 @@ export function createAnthropicProvider(config: AnthropicConfig): ModelProvider 
           }
           const p = pendingTools.get(idx)
           if (p) {
-            const args = parseProviderToolArguments(p.args, "Anthropic")
+            const args = parseProviderToolArguments(p.chunks.join(""), "Anthropic")
             pendingToolArgBytes -= p.argsBytes
             yield { type: "tool_call", id: p.id, name: p.name, args }
             pendingTools.delete(idx)

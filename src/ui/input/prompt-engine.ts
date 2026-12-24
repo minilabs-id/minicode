@@ -101,15 +101,15 @@ let segmenter: Intl.Segmenter | undefined
  * adalah biaya terbesar di jalur ketik. Pemanggil MENGUBAH array hasil
  * (splice), jadi cache selalu disalin keluar — bukan dikembalikan langsung.
  */
-function segmentInto(s: string): string[] {
-  let ascii = true
+function isAsciiString(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
-    if (s.charCodeAt(i) > 0x7f) {
-      ascii = false
-      break
-    }
+    if (s.charCodeAt(i) > 0x7f) return false
   }
-  if (ascii) return s.split("")
+  return true
+}
+
+function segmentInto(s: string): string[] {
+  if (isAsciiString(s)) return s.split("")
   try {
     segmenter ??= new Intl.Segmenter("und", { granularity: "grapheme" })
     return [...segmenter.segment(s)].map((seg) => seg.segment)
@@ -131,7 +131,9 @@ export function toGraphemes(s: string): string[] {
 
 /** Panjang dalam satuan grapheme (bukan code point / UTF-16 unit). */
 export function pointLength(s: string): number {
-  return toGraphemes(s).length
+  // Jalur ASCII (mayoritas prompt): panjang grapheme = panjang string, tanpa
+  // segmentasi/array sementara yang membuat edit per-karakter O(n) mahal.
+  return isAsciiString(s) ? s.length : toGraphemes(s).length
 }
 
 /** Menghitung jumlah baris logis dalam teks prompt (berdasarkan separator \n). */
@@ -162,6 +164,10 @@ const THAI_DEPENDENT = new RegExp(
 )
 function deletePrevUnit(line: string, cursor: number): { line: string; cursor: number } {
   if (cursor <= 0) return { line, cursor }
+  if (isAsciiString(line)) {
+    const at = Math.min(cursor, line.length)
+    return { line: line.slice(0, at - 1) + line.slice(at), cursor: at - 1 }
+  }
   const pts = toGraphemes(line)
   const target = pts[cursor - 1] ?? ""
   if (THAI_DEPENDENT.test(target)) {
@@ -182,6 +188,9 @@ function deletePrevUnit(line: string, cursor: number): { line: string; cursor: n
 
 /** Konversi indeks grapheme -> indeks UTF-16, untuk slice(). */
 export function unitIndex(s: string, point: number): number {
+  if (isAsciiString(s)) {
+    return point < 0 ? 0 : point > s.length ? s.length : point
+  }
   const pts = toGraphemes(s)
   let units = 0
   for (let i = 0; i < point && i < pts.length; i++) units += pts[i]!.length
@@ -195,6 +204,10 @@ function clampCursor(line: string, cursor: number): number {
 
 /** Sisipkan `ins` pada posisi kursor; kursor maju sepanjang teks yang disisipkan. */
 function insertAt(line: string, cursor: number, ins: string): { line: string; cursor: number } {
+  if (isAsciiString(line) && isAsciiString(ins)) {
+    const at = cursor < 0 ? 0 : cursor > line.length ? line.length : cursor
+    return { line: line.slice(0, at) + ins + line.slice(at), cursor: at + ins.length }
+  }
   const at = unitIndex(line, cursor)
   return {
     line: line.slice(0, at) + ins + line.slice(at),

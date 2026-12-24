@@ -6,10 +6,12 @@ import {
   mkdtempSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
+import { StringDecoder } from "node:string_decoder"
 
 /** Template env publik non-rahasia yang tetap diizinkan terbaca di sandbox (Opsi A). */
 const SAFE_ENV_TEMPLATES: ReadonlySet<string> = new Set([
@@ -51,6 +53,27 @@ export interface SandboxMaskTargets {
  * Hanya mengembalikan path yang sudah eksis agar bind-mount read-only tidak pernah
  * menciptakan entri `.env` kosong di host.
  */
+// Cache hasil scan per root, divalidasi stamp mtime root (+ .minicode) agar
+// code_run berulang tidak menelusuri ulang hingga 2000 direktori. Perubahan
+// di subdirektori dalam tidak terdeteksi sampai root/isi berubah: karena itu
+// TTL pendek dipakai sebagai pengaman tambahan.
+const MASK_SCAN_CACHE = new Map<
+  string,
+  { stamp: string; at: number; targets: SandboxMaskTargets }
+>()
+const MASK_SCAN_CACHE_MAX = 32
+const MASK_SCAN_CACHE_TTL_MS = 2_000
+
+function maskRootStamp(abs: string): string {
+  try {
+    const st = statSync(abs)
+    const mini = existsSync(join(abs, ".minicode"))
+    return `${st.mtimeMs}:${st.size}:${mini ? 1 : 0}`
+  } catch {
+    return "missing"
+  }
+}
+
 export function discoverSandboxMaskTargets(
   cwd: string,
   opts?: { maxDirs?: number; maxDepth?: number },
@@ -64,6 +87,12 @@ export function discoverSandboxMaskTargets(
   }
   const maxDirs = opts?.maxDirs ?? MAX_SCAN_DIRS
   const maxDepth = opts?.maxDepth ?? MAX_SCAN_DEPTH
+  const cacheKey = `${abs}|${maxDirs}|${maxDepth}`
+  const stamp = maskRootStamp(abs)
+  const cached = MASK_SCAN_CACHE.get(cacheKey)
+  if (cached && cached.stamp === stamp && Date.now() - cached.at < MASK_SCAN_CACHE_TTL_MS) {
+    return cached.targets
+  }
   const envFiles: string[] = []
   const queue: { dir: string; depth: number }[] = [{ dir: abs, depth: 0 }]
   let visitedDirs = 0
@@ -123,12 +152,20 @@ export function discoverSandboxMaskTargets(
     }
   }
   envFiles.sort()
-  return {
+  const result: SandboxMaskTargets = {
     hasMinicode,
     envFiles,
     truncated,
     ...(truncationReason ? { truncationReason } : {}),
   }
+  if (!truncated) {
+    if (MASK_SCAN_CACHE.size >= MASK_SCAN_CACHE_MAX) {
+      const oldest = MASK_SCAN_CACHE.keys().next().value
+      if (oldest !== undefined) MASK_SCAN_CACHE.delete(oldest)
+    }
+    MASK_SCAN_CACHE.set(cacheKey, { stamp, at: Date.now(), targets: result })
+  }
+  return result
 }
 
 /**
@@ -178,8 +215,10 @@ export function createCappedOutputCollector(cap: number) {
   let out = ""
   let err = ""
   let truncated = false
-  const append = (target: "out" | "err", d: Buffer | string): void => {
-    const s = typeof d === "string" ? d : d.toString()
+  let flushed = false
+  const outDecoder = new StringDecoder("utf8")
+  const errDecoder = new StringDecoder("utf8")
+  const appendText = (target: "out" | "err", s: string): void => {
     const cur = target === "out" ? out : err
     if (cur.length >= cap) {
       truncated = true
@@ -191,7 +230,18 @@ export function createCappedOutputCollector(cap: number) {
     if (target === "out") out += piece
     else err += piece
   }
+  const append = (target: "out" | "err", d: Buffer | string): void => {
+    const s = typeof d === "string" ? d : (target === "out" ? outDecoder : errDecoder).write(d)
+    appendText(target, s)
+  }
+  const flush = (): void => {
+    if (flushed) return
+    flushed = true
+    appendText("out", outDecoder.end())
+    appendText("err", errDecoder.end())
+  }
   const format = () => {
+    flush()
     const marker = truncated ? "\n… [output truncated]" : ""
     return {
       marker,

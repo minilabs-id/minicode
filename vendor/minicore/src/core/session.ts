@@ -148,6 +148,11 @@ export interface Session {
    * read once per turn rather than polling.
    */
   readonly state: Readonly<SessionState>;
+  /**
+   * Ringkasan ringan (tanpa history) untuk host/UI yang hanya butuh hitungan
+   * turn/step dan model. O(1), tidak menyalin history seperti `state`.
+   */
+  readonly stateSummary: Readonly<Pick<SessionState, "turnCount" | "stepCount" | "model">>;
   readonly events: EventBus;
   /**
    * Current context size from the same source of truth as the loop's
@@ -273,6 +278,9 @@ export function createSession(config: SessionConfig): Session {
     // payloads). The kernel keeps the raw object internally via `impl.state`.
     get state() {
       return snapshotState(state);
+    },
+    get stateSummary() {
+      return { turnCount: state.turnCount, stepCount: state.stepCount, model: state.model };
     },
     get events() {
       return events;
@@ -435,12 +443,16 @@ function createTimeout(ms: number): Timeout {
  * tidak ada aktivitas kernel selama `ms`, dengan proteksi sleep/hibernate OS
  * agar lompatan jam dinding tidak memutus turn yang baru bangun.
  */
+const DEFAULT_IDLE_TIMEOUT_MS = 90_000;
+
 function createActivityTimeout(events: EventBus, ms?: number): Timeout {
   const controller = new AbortController();
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) {
+  // Explicit non-positive value disables the watchdog; undefined memakai default
+  // agar socket provider yang menggantung tidak mengikat turn sampai timeoutMs.
+  if (typeof ms === "number" && (!Number.isFinite(ms) || ms <= 0)) {
     return { signal: controller.signal, cancel: noop };
   }
-  const idleMs = Math.max(1, Math.floor(ms));
+  const idleMs = Math.max(1, Math.floor(typeof ms === "number" && Number.isFinite(ms) ? ms : DEFAULT_IDLE_TIMEOUT_MS));
   const JS_TIMER_MAX = 2_147_483_647;
   const WAKE_JUMP_MS = 15_000;
   let lastTouchMono = performance.now();

@@ -20,11 +20,13 @@
 // efek menunggu (jendela await yang nyata antara izin dan eksekusi).
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { FakeProvider, finish, text, toolCall } from "#minicore/test/fakes.ts"
 import { createMinicodeSession } from "../src/app/session.ts"
+import { resolveTrustedExecutable } from "../src/lib/trusted-exec.ts"
 import {
   ApprovalBindingStore,
   captureApprovalBinding,
@@ -138,6 +140,38 @@ describe("Area B: preview approval Mewakili operasi nyata", () => {
 })
 
 describe("Area B: TOCTOU target ditolak saat prompt (lapis-1)", () => {
+  test("git_restore/checkout & lsp_rename/code_action terikat ke fingerprint target", () => {
+    const dir = ws()
+    const file = join(ext(), "target.ts")
+    writeFileSync(file, "const v = 1\n", "utf8")
+    for (const tool of ["git_restore", "git_checkout", "lsp_rename", "lsp_code_action"]) {
+      const binding = captureApprovalBinding(tool, { path: file }, dir, `c-${tool}`)
+      expect(binding.targets).toHaveLength(1)
+      writeFileSync(file, `const v = ${tool.length}\n`, "utf8")
+      expect(verifyApprovalBinding(binding).kind).toBe("stale")
+    }
+  })
+
+  test("git_commit digest mendeteksi untracked file baru saat prompt", () => {
+    const dir = ws()
+    const git = resolveTrustedExecutable("git")
+    const init = spawnSync(git, ["init"], { cwd: dir, stdio: "ignore" })
+    if (init.status !== 0) return
+    spawnSync(git, ["config", "user.email", "t@example.com"], { cwd: dir, stdio: "ignore" })
+    spawnSync(git, ["config", "user.name", "t"], { cwd: dir, stdio: "ignore" })
+    writeFileSync(join(dir, "seed.txt"), "seed\n", "utf8")
+    spawnSync(git, ["add", "."], { cwd: dir, stdio: "ignore" })
+    spawnSync(git, ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" })
+    const binding = captureApprovalBinding(
+      "git_commit",
+      { message: "x", paths: ["new.ts"] },
+      dir,
+      "c-git",
+    )
+    expect(binding.gitState).toBeDefined()
+    writeFileSync(join(dir, "new.ts"), "export const x = 1\n", "utf8")
+    expect(verifyApprovalBinding(binding).kind).toBe("stale")
+  })
   test("file target berubah saat prompt terbuka → operasi basi DITOLAK", async () => {
     const dir = ws()
     const file = join(ext(), "a.ts")

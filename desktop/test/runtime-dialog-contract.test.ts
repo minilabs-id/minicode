@@ -3,20 +3,20 @@
 // multi-baris, dan antrean lintas sesi punya badge.
 
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readText } from "./eol.ts"
 import { resolve } from "node:path"
 
 const root = resolve(import.meta.dir, "..")
-const indexSrc = readFileSync(resolve(root, "src", "mainview", "index.ts"), "utf8")
-const css = readFileSync(resolve(root, "src", "mainview", "styles.css"), "utf8")
-const protocol = readFileSync(resolve(root, "..", "src", "daemon", "protocol.ts"), "utf8")
-const interactive = readFileSync(resolve(root, "..", "src", "daemon", "interactive.ts"), "utf8")
-const sharedRpc = readFileSync(resolve(root, "src", "shared", "rpc.ts"), "utf8")
-const daemonManager = readFileSync(resolve(root, "src", "bun", "daemon-manager.ts"), "utf8")
-const approvalsSrc = readFileSync(resolve(root, "..", "src", "daemon", "approvals.ts"), "utf8")
-const bunIndex = readFileSync(resolve(root, "src", "bun", "index.ts"), "utf8")
-const attentionSrc = readFileSync(resolve(root, "src", "bun", "attention.ts"), "utf8")
-const attentionShared = readFileSync(resolve(root, "src", "shared", "attention.ts"), "utf8")
+const indexSrc = readText(resolve(root, "src", "mainview", "index.ts"), "utf8")
+const css = readText(resolve(root, "src", "mainview", "styles.css"), "utf8")
+const protocol = readText(resolve(root, "..", "src", "daemon", "protocol.ts"), "utf8")
+const interactive = readText(resolve(root, "..", "src", "daemon", "interactive.ts"), "utf8")
+const sharedRpc = readText(resolve(root, "src", "shared", "rpc.ts"), "utf8")
+const daemonManager = readText(resolve(root, "src", "bun", "daemon-manager.ts"), "utf8")
+const approvalsSrc = readText(resolve(root, "..", "src", "daemon", "approvals.ts"), "utf8")
+const bunIndex = readText(resolve(root, "src", "bun", "index.ts"), "utf8")
+const attentionSrc = readText(resolve(root, "src", "bun", "attention.ts"), "utf8")
+const attentionShared = readText(resolve(root, "src", "shared", "attention.ts"), "utf8")
 
 function sliceBetween(start: string, end: string): string {
   const from = indexSrc.indexOf(start)
@@ -110,13 +110,15 @@ describe("antrean lintas sesi dan reconnect", () => {
 })
 
 describe("Fase 2: ringkasan manusiawi, canAlways, dialog ringan, race", () => {
-  test("kartu approval kecil tanpa detail, X = tolak", () => {
+  test("kartu approval menampilkan detail lengkap, X = tolak", () => {
     expect(indexSrc).toContain("describeApproval(")
     expect(indexSrc).toContain('id="apr-close"')
     expect(indexSrc).toContain('$("apr-close").onclick')
     expect(indexSrc).toContain('sendApprovalDecision(pendingApproval, "deny")')
     expect(indexSrc).not.toContain("Lihat detail")
-    expect(indexSrc).not.toContain('class="approval-detail"')
+    expect(indexSrc).toContain('class="approval-detail"')
+    expect(indexSrc).toContain("formatApprovalSummaryHtml")
+    expect(css).toContain(".approval-detail")
     expect(css).toContain(".modal.approval-mini")
     expect(css).toContain(".approval-close")
     expect(css).toContain(".approval-question")
@@ -124,7 +126,7 @@ describe("Fase 2: ringkasan manusiawi, canAlways, dialog ringan, race", () => {
     expect(css).toContain(".approval-ttl")
   })
 
-  test("backdrop dialog runtime lebih ringan (0.28) dan kartu di tengah", () => {
+  test("backdrop dialog runtime flat tanpa blur dan kartu di tengah", () => {
     const start = css.indexOf(".modal-backdrop.runtime")
     // Konfirmasi destruktif kini inline: blok berikutnya adalah .inline-confirm.
     const end = css.indexOf(".inline-confirm {")
@@ -132,9 +134,9 @@ describe("Fase 2: ringkasan manusiawi, canAlways, dialog ringan, race", () => {
     expect(end).toBeGreaterThan(start)
     expect(css).not.toContain(".modal-backdrop.confirm")
     const block = css.slice(start, end)
-    expect(block).toContain("rgba(10, 8, 6, 0.32)")
+    expect(block).toContain("rgba(10, 8, 6, 0.42)")
     expect(block).toContain("align-items: center")
-    expect(block).toContain("backdrop-filter: blur(6px)")
+    expect(block).not.toContain("backdrop-filter")
   })
 
   test("canAlways berasal dari policy/broker, bukan tebakan desktop", () => {
@@ -205,7 +207,7 @@ describe("notifikasi attention minimalis", () => {
   })
 
   test("prefs notifikasi tersimpan di desktop-state", () => {
-    const prefsSrc = readFileSync(resolve(root, "src", "bun", "daemon-manager.ts"), "utf8")
+    const prefsSrc = readText(resolve(root, "src", "bun", "daemon-manager.ts"), "utf8")
     expect(prefsSrc).toContain("notificationsEnabled?: boolean")
     expect(prefsSrc).toContain("notificationsPausedUntil?: number")
   })

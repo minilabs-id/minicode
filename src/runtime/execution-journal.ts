@@ -351,6 +351,8 @@ export interface ExecutionJournal {
   appendEvent(event: ExecutionEvent): Promise<AppendResult>
   noteIntent(intent: IntentInput): Promise<AppendResult>
   readAll(): JournalRecord[]
+  /** Cek keberadaan intent by id tanpa memuat seluruh jurnal. */
+  hasIntent(intentId: string): boolean
   readAfter(journalSequence: number): JournalRecord[]
   /** History execution (BUKAN current state — konsumen menafsirkan). */
   readExecutionHistory(executionId: string): JournalRecord[]
@@ -798,6 +800,10 @@ export function openExecutionJournal(
         unknown
       >[]
       return rows.map((r) => rowToRecord(r))
+    },
+
+    hasIntent(intentId: string): boolean {
+      return fetchByIntentId(intentId) !== null
     },
 
     readAfter(journalSequence: number): JournalRecord[] {

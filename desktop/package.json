@@ -1,6 +1,6 @@
 {
   "name": "minicode-desktop",
-  "version": "0.91.2",
+  "version": "0.92.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -17,6 +17,7 @@
     "electrobun": "^2.0.8"
   },
   "devDependencies": {
+    "@lobehub/icons-static-svg": "^1.107.0",
     "@types/bun": "^1.3.14",
     "@types/node": "^26.2.0",
     "typescript": "^7.0.2"

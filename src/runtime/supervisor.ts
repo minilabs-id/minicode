@@ -242,6 +242,18 @@ export function createSupervisor(deps: {
     supervisorRetrySuppressed: 0,
   }
 
+  const FAILURE_MEMORY_MAX = 512
+  const pruneFailureMemory = (): void => {
+    for (const key of failures.keys()) {
+      if (failures.size <= FAILURE_MEMORY_MAX) break
+      failures.delete(key)
+    }
+    for (const key of seenFingerprints.keys()) {
+      if (seenFingerprints.size <= FAILURE_MEMORY_MAX) break
+      seenFingerprints.delete(key)
+    }
+  }
+
   const trackFailure = (executionId: string): void => {
     const t = now()
     let rec = failures.get(executionId)
@@ -251,6 +263,9 @@ export function createSupervisor(deps: {
     }
     rec.count++
     rec.stamps.push(t)
+    // Batasi riwayat agar memori daemon berumur panjang tidak tumbuh terus.
+    if (rec.stamps.length > 256) rec.stamps.splice(0, rec.stamps.length - 256)
+    pruneFailureMemory()
   }
 
   return {

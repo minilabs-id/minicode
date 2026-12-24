@@ -5,9 +5,116 @@
 // perilaku daemon. Memisahkan keduanya membuat aturan "apa yang boleh berubah"
 // bisa diuji tanpa membuka SQLite, dan DDL tetap satu-satunya di `open()`.
 
+import type { Database } from "bun:sqlite"
+import { statSync } from "node:fs"
+import { resolve } from "node:path"
 import { openWorkspaceSessionDb } from "../session/persistence.ts"
 import type { ApprovalState } from "./protocol.ts"
 import { sanitizeLabel } from "./sanitize.ts"
+
+const daemonDbHandles = new Map<string, { db: Database; ino: bigint | null }>()
+let daemonDbScopeRefs = 0
+const MAX_DAEMON_DB_HANDLES = 4
+
+function daemonDbPath(cwd?: string): string {
+  return resolve(cwd ?? process.cwd(), ".minicode", "sessions.db")
+}
+
+function closeDaemonDbHandle(key: string): void {
+  const entry = daemonDbHandles.get(key)
+  daemonDbCheckedAt.delete(key)
+  if (!entry) return
+  daemonDbHandles.delete(key)
+  try {
+    entry.db.close()
+  } catch {}
+}
+
+/** Aktifkan pool handle SQLite selama daemon hidup; di luar scope kembali buka-tutup. */
+export function beginDaemonStoreScope(): void {
+  daemonDbScopeRefs++
+}
+
+export function endDaemonStoreScope(): void {
+  daemonDbScopeRefs = Math.max(0, daemonDbScopeRefs - 1)
+  if (daemonDbScopeRefs === 0) {
+    for (const key of [...daemonDbHandles.keys()]) closeDaemonDbHandle(key)
+  }
+}
+
+// Cache prepared statement per handle DB agar query berulang tidak dikompilasi ulang.
+const preparedByDb = new WeakMap<Database, Map<string, ReturnType<Database["prepare"]>>>()
+function prep(db: Database, sql: string): ReturnType<Database["prepare"]> {
+  let map = preparedByDb.get(db)
+  if (!map) {
+    map = new Map()
+    preparedByDb.set(db, map)
+  }
+  let stmt = map.get(sql)
+  if (!stmt) {
+    stmt = db.prepare(sql)
+    map.set(sql, stmt)
+  }
+  return stmt
+}
+
+const DAEMON_DB_STAT_TTL_MS = 1_000
+const daemonDbCheckedAt = new Map<string, number>()
+
+function withDaemonDb<T>(cwd: string | undefined, fn: (db: Database) => T): T {
+  if (daemonDbScopeRefs <= 0) {
+    const db = openWorkspaceSessionDb(cwd)
+    try {
+      return fn(db)
+    } finally {
+      db.close()
+    }
+  }
+  const key = daemonDbPath(cwd)
+  let entry = daemonDbHandles.get(key)
+  const now = Date.now()
+  const lastCheck = daemonDbCheckedAt.get(key) ?? 0
+  const shouldCheck = entry !== undefined && now - lastCheck >= DAEMON_DB_STAT_TTL_MS
+  if (entry && shouldCheck) {
+    try {
+      const st = statSync(key, { bigint: true })
+      daemonDbCheckedAt.set(key, now)
+      if (entry.ino === null || entry.ino !== st.ino) {
+        closeDaemonDbHandle(key)
+        entry = undefined
+      }
+    } catch (err) {
+      daemonDbCheckedAt.set(key, now)
+      // Berkas DB hilang (mis. dihapus/reset): jangan tahan handle ke inode lama.
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+        closeDaemonDbHandle(key)
+        entry = undefined
+      }
+      // Error sementara lain (mis. sedang di-rename/EPERM): cek ulang pada TTL berikutnya.
+    }
+  }
+  if (!entry) {
+    const db = openWorkspaceSessionDb(cwd)
+    let ino: bigint | null = null
+    try {
+      ino = statSync(key, { bigint: true }).ino
+    } catch {}
+    entry = { db, ino }
+    daemonDbHandles.set(key, entry)
+    while (daemonDbHandles.size > MAX_DAEMON_DB_HANDLES) {
+      const oldest = daemonDbHandles.keys().next().value
+      if (oldest === undefined || oldest === key) break
+      closeDaemonDbHandle(oldest)
+    }
+  }
+  daemonDbHandles.delete(key)
+  daemonDbHandles.set(key, entry)
+  return fn(entry.db)
+}
+
+export function closeDaemonDbHandlesForTest(): void {
+  for (const key of [...daemonDbHandles.keys()]) closeDaemonDbHandle(key)
+}
 
 // ---------------------------------------------------------------------------
 // Offset konsumen
@@ -18,17 +125,13 @@ import { sanitizeLabel } from "./sanitize.ts"
  * awal / tail sesuai permintaannya sendiri, bukan dari sini).
  */
 export function readConsumerOffset(consumerId: string, sid: string, cwd?: string): number {
-  const db = openWorkspaceSessionDb(cwd)
-  try {
-    const row = db
-      .prepare(
-        "SELECT last_acked_seq AS seq FROM consumer_offsets WHERE consumer_id = ? AND session_id = ?",
-      )
-      .get(consumerId, sid) as { seq: number | null } | null
+  return withDaemonDb(cwd, (db) => {
+    const row = prep(
+      db,
+      "SELECT last_acked_seq AS seq FROM consumer_offsets WHERE consumer_id = ? AND session_id = ?",
+    ).get(consumerId, sid) as { seq: number | null } | null
     return row?.seq ?? -1
-  } finally {
-    db.close()
-  }
+  })
 }
 
 /**
@@ -47,33 +150,31 @@ export function writeConsumerOffset(
   cwd?: string,
 ): number {
   if (!Number.isInteger(seq) || seq < -1) throw new Error("writeConsumerOffset: seq invalid")
-  const db = openWorkspaceSessionDb(cwd)
-  try {
+  return withDaemonDb(cwd, (db) => {
     const now = Date.now()
     return db
       .transaction(() => {
-        const cur = db
-          .prepare(
-            "SELECT last_acked_seq AS seq FROM consumer_offsets WHERE consumer_id = ? AND session_id = ?",
-          )
-          .get(consumerId, sid) as { seq: number | null } | null
+        const cur = prep(
+          db,
+          "SELECT last_acked_seq AS seq FROM consumer_offsets WHERE consumer_id = ? AND session_id = ?",
+        ).get(consumerId, sid) as { seq: number | null } | null
         const prev = cur?.seq ?? -1
         const next = Math.max(prev, seq)
         if (cur === null) {
-          db.prepare(
+          prep(
+            db,
             "INSERT INTO consumer_offsets(consumer_id, session_id, last_acked_seq, updated_at) VALUES(?,?,?,?)",
           ).run(consumerId, sid, next, now)
         } else if (next !== prev) {
-          db.prepare(
+          prep(
+            db,
             "UPDATE consumer_offsets SET last_acked_seq = ?, updated_at = ? WHERE consumer_id = ? AND session_id = ?",
           ).run(next, now, consumerId, sid)
         }
         return next
       })
       .immediate()
-  } finally {
-    db.close()
-  }
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -153,9 +254,9 @@ export function createApproval(
   cwd?: string,
 ): ApprovalRow {
   const state: ApprovalState = row.state ?? "requested"
-  const db = openWorkspaceSessionDb(cwd)
-  try {
-    db.prepare(
+  return withDaemonDb(cwd, (db) => {
+    prep(
+      db,
       `INSERT INTO daemon_approvals
         (approval_id, session_id, run_id, tool, summary, state, requested_at, expires_at, decided_at, decision, incarnation, args_hash, invocation_id)
        VALUES (?,?,?,?,?,?,?,?,NULL,NULL,?,?,?)`,
@@ -180,34 +281,27 @@ export function createApproval(
       argsHash: row.argsHash ?? null,
       invocationId: row.invocationId ?? null,
     }
-  } finally {
-    db.close()
-  }
+  })
 }
 
 export function getApproval(id: string, cwd?: string): ApprovalRow | null {
-  const db = openWorkspaceSessionDb(cwd)
-  try {
-    const r = db.prepare("SELECT * FROM daemon_approvals WHERE approval_id = ?").get(id) as Record<
+  return withDaemonDb(cwd, (db) => {
+    const r = prep(db, "SELECT * FROM daemon_approvals WHERE approval_id = ?").get(id) as Record<
       string,
       unknown
     > | null
     return r ? toRow(r) : null
-  } finally {
-    db.close()
-  }
+  })
 }
 
 export function listApprovals(sid: string, cwd?: string): ApprovalRow[] {
-  const db = openWorkspaceSessionDb(cwd)
-  try {
-    const rows = db
-      .prepare("SELECT * FROM daemon_approvals WHERE session_id = ? ORDER BY requested_at DESC")
-      .all(sid) as Record<string, unknown>[]
+  return withDaemonDb(cwd, (db) => {
+    const rows = prep(
+      db,
+      "SELECT * FROM daemon_approvals WHERE session_id = ? ORDER BY requested_at DESC",
+    ).all(sid) as Record<string, unknown>[]
     return rows.map(toRow)
-  } finally {
-    db.close()
-  }
+  })
 }
 
 /**
@@ -221,27 +315,25 @@ export function transitionApproval(
   opts: { decision?: string | null; decidedAt?: number | null },
   cwd?: string,
 ): ApprovalRow {
-  const db = openWorkspaceSessionDb(cwd)
-  try {
+  return withDaemonDb(cwd, (db) => {
     return db
       .transaction(() => {
-        const r = db
-          .prepare("SELECT * FROM daemon_approvals WHERE approval_id = ?")
-          .get(id) as Record<string, unknown> | null
+        const r = prep(db, "SELECT * FROM daemon_approvals WHERE approval_id = ?").get(
+          id,
+        ) as Record<string, unknown> | null
         if (!r) throw new Error(`approval ${id} tidak ditemukan`)
         const cur = toRow(r)
         if (!canTransition(cur.state, to)) throw new ApprovalTransitionError(id, cur.state, to)
         const decidedAt = opts.decidedAt ?? (to === "pending" ? null : Date.now())
         const decision = to === "pending" ? null : (opts.decision ?? null)
-        db.prepare(
+        prep(
+          db,
           "UPDATE daemon_approvals SET state = ?, decided_at = ?, decision = ? WHERE approval_id = ?",
         ).run(to, decidedAt, decision, id)
         return { ...cur, state: to, decidedAt, decision }
       })
       .immediate()
-  } finally {
-    db.close()
-  }
+  })
 }
 
 /**
@@ -257,19 +349,15 @@ export function transitionApproval(
  * Mengembalikan jumlah baris yang dipindahkan.
  */
 export function markPendingApprovalsUnknown(incarnation: string, cwd?: string): number {
-  const db = openWorkspaceSessionDb(cwd)
-  try {
-    const info = db
-      .prepare(
-        `UPDATE daemon_approvals
+  return withDaemonDb(cwd, (db) => {
+    const info = prep(
+      db,
+      `UPDATE daemon_approvals
             SET state = 'UNKNOWN', decided_at = ?, decision = 'daemon-restart', incarnation = ?
           WHERE state IN ('requested','pending')`,
-      )
-      .run(Date.now(), incarnation)
+    ).run(Date.now(), incarnation)
     return Number(info.changes ?? 0)
-  } finally {
-    db.close()
-  }
+  })
 }
 
 /** Persetujuan yang masih menunggu keputusan (dipakai saat replay attach). */

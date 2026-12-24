@@ -25,7 +25,12 @@ setDefaultTimeout(30_000)
 let server: ReturnType<typeof Bun.serve> | null = null
 const dirs: string[] = []
 
-type RpcHandler = (method: string, params: Record<string, unknown>) => unknown
+type RpcHandler = (
+  method: string,
+  params: Record<string, unknown>,
+  req: Request,
+  id: number | undefined,
+) => unknown
 
 function workspace(): string {
   const dir = mkdtempSync(join(tmpdir(), "mc-p2-mcp-"))
@@ -49,7 +54,7 @@ function serveMcp(handler: RpcHandler): string {
       if (body.id === undefined) return new Response("", { status: 202 })
       let result: unknown
       try {
-        result = handler(body.method, body.params ?? {})
+        result = await handler(body.method, body.params ?? {}, req, body.id)
       } catch (e) {
         return new Response(
           JSON.stringify({
@@ -60,6 +65,7 @@ function serveMcp(handler: RpcHandler): string {
           { headers: { "content-type": "application/json" } },
         )
       }
+      if (result instanceof Response) return result
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }), {
         headers: { "content-type": "application/json" },
       })
@@ -259,6 +265,94 @@ describe("P2.3 MCP pagination & multi-session", () => {
     const text = extractMcpText(raw)
     expect(text).toContain("ok")
     expect(text).toContain("[image image/png, 80 base64 chars — binary skipped]")
+  })
+
+  test("sesi HTTP kedaluwarsa (404) → initialize ulang dan tool call diulang sukses", async () => {
+    const dir = workspace()
+    let activeSession = ""
+    let initCount = 0
+    let toolCalls = 0
+    const jsonRpc = (id: unknown, result: unknown, headers: Record<string, string> = {}) =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
+        headers: { "content-type": "application/json", ...headers },
+      })
+    const url = serveMcp((method, _params, req, id) => {
+      if (method === "initialize") {
+        initCount += 1
+        activeSession = `sess-${initCount}`
+        return jsonRpc(
+          id,
+          { protocolVersion: "2025-06-18", capabilities: { tools: {} } },
+          { "mcp-session-id": activeSession },
+        )
+      }
+      if (activeSession.startsWith("dead") || req.headers.get("mcp-session-id") !== activeSession) {
+        return new Response("session not found", { status: 404 })
+      }
+      if (method === "tools/list") return { tools: [tool("ping")] }
+      if (method === "tools/call") {
+        toolCalls += 1
+        if (toolCalls === 1) {
+          // Server membuang sesi setelah request ini tiba → balasan 404.
+          activeSession = "dead-1"
+          return new Response("session expired", { status: 404 })
+        }
+        return { content: [{ type: "text", text: "pong-after-reinit" }] }
+      }
+      return {}
+    })
+    const tools = await connectAll([{ id: "s", url, allowPrivateHost: true }], dir)
+    expect(tools).toHaveLength(1)
+    const out = await tools[0]!.execute({ q: "x" }, {
+      signal: new AbortController().signal,
+    } as never)
+    expect(out).toContain("pong-after-reinit")
+    expect(initCount).toBe(2)
+    expect(toolCalls).toBe(2)
+    expect(mcpConnectionAlive("s")).toBe(true)
+  })
+
+  test("reconnect single-flight: abort pemanggil pertama tidak membatalkan pemanggil lain", async () => {
+    const dir = workspace()
+    let delayInit = false
+    let calls = 0
+    const url = serveMcp(async (method) => {
+      if (method === "initialize") {
+        if (delayInit) await Bun.sleep(300)
+        return { protocolVersion: "2025-06-18", capabilities: { tools: {} } }
+      }
+      if (method === "tools/list") return { tools: [tool("ping")] }
+      if (method === "tools/call") {
+        calls += 1
+        return { content: [{ type: "text", text: "pong" }] }
+      }
+      return {}
+    })
+    const tools = await connectAll([{ id: "s", url, allowPrivateHost: true }], dir)
+    await simulateMcpTransportFailure("s")
+    delayInit = true
+    const a = new AbortController()
+    const b = new AbortController()
+    const callA = tools[0]!.execute({ q: "a" }, { signal: a.signal } as never)
+    const callB = tools[0]!.execute({ q: "b" }, { signal: b.signal } as never)
+    const outcomeA = callA.then(
+      () => null,
+      (e: unknown) => e,
+    )
+    const outcomeB = callB.then(
+      (v) => ({ ok: true as const, v }),
+      (e: unknown) => ({ ok: false as const, e }),
+    )
+    await Bun.sleep(80)
+    a.abort(new Error("operator cancelled"))
+    const errA = await outcomeA
+    expect(errA).toBeInstanceOf(Error)
+    expect((errA as Error).message).toMatch(/abort/i)
+    const resB = await outcomeB
+    expect(resB.ok).toBe(true)
+    if (resB.ok) expect(resB.v).toContain("pong")
+    expect(calls).toBe(1)
+    expect(mcpConnectionAlive("s")).toBe(true)
   })
 
   test("McpTransport mendukung maxFrameBytes lebih besar untuk payload browser besar", async () => {

@@ -1,4 +1,5 @@
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
+import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { createInterface } from "node:readline"
@@ -57,24 +58,167 @@ export async function loadHistory(file = historyFile()): Promise<string[]> {
   }
 }
 
+const HISTORY_LOCK_WAIT_MS = 2_000
+const HISTORY_LOCK_STALE_MS = 5_000
+const HISTORY_LOCK_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY", "EAGAIN", "ENOTEMPTY"])
+
+function isTransientHistoryLockError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code
+  return typeof code === "string" && HISTORY_LOCK_RETRY_CODES.has(code)
+}
+
+function sleepHistoryLock(ms: number): Promise<void> {
+  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms))
+}
+
+async function unlinkHistoryLockFile(path: string): Promise<boolean> {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      await unlink(path)
+      return true
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return true
+      if (!isTransientHistoryLockError(err)) return false
+      await sleepHistoryLock(10 * (attempt + 1))
+    }
+  }
+  return false
+}
+
+async function releaseHistoryLock(path: string, token: string): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const current = await readFile(path, "utf8")
+      if (current !== token) return
+      await unlinkHistoryLockFile(path)
+      return
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return
+      if (!isTransientHistoryLockError(err)) return
+      await sleepHistoryLock(10 * (attempt + 1))
+    }
+  }
+}
+
+/** Rebut lock basi hanya lewat guard O_EXCL agar dua penantang tak saling unlink lock baru. */
+async function tryReclaimStaleHistoryLock(lock: string, token: string): Promise<boolean> {
+  const guard = `${lock}.reclaim`
+  let fh: Awaited<ReturnType<typeof open>> | undefined
+  try {
+    fh = await open(guard, "wx", 0o600)
+    await fh.writeFile(token, "utf8")
+    await fh.close()
+    fh = undefined
+  } catch (err) {
+    if (fh) await fh.close().catch(() => {})
+    if ((err as NodeJS.ErrnoException | null)?.code === "EEXIST") {
+      try {
+        const gst = await stat(guard)
+        if (Date.now() - gst.mtimeMs > HISTORY_LOCK_STALE_MS) await unlinkHistoryLockFile(guard)
+      } catch {}
+    }
+    return false
+  }
+  try {
+    const st = await stat(lock)
+    if (Date.now() - st.mtimeMs > HISTORY_LOCK_STALE_MS) {
+      await unlinkHistoryLockFile(lock)
+      return true
+    }
+    return false
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | null)?.code === "ENOENT"
+  } finally {
+    await releaseHistoryLock(guard, token)
+  }
+}
+
+async function withHistoryLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
+  const lock = `${file}.lock`
+  await mkdir(dirname(file), { recursive: true }).catch(() => {})
+  const token = `${process.pid}-${randomUUID()}`
+  const deadline = Date.now() + HISTORY_LOCK_WAIT_MS
+  for (;;) {
+    let fh: Awaited<ReturnType<typeof open>> | undefined
+    try {
+      fh = await open(lock, "wx", 0o600)
+      try {
+        await fh.writeFile(token, "utf8")
+        await fh.close()
+        fh = undefined
+        break
+      } catch (err) {
+        if (fh) await fh.close().catch(() => {})
+        fh = undefined
+        await unlinkHistoryLockFile(lock)
+        throw err
+      }
+    } catch (err) {
+      if (fh) await fh.close().catch(() => {})
+      const code = (err as NodeJS.ErrnoException | null)?.code
+      if (code !== "EEXIST") {
+        if (isTransientHistoryLockError(err) && Date.now() < deadline) {
+          await sleepHistoryLock(15)
+          continue
+        }
+        throw err
+      }
+    }
+    try {
+      const st = await stat(lock)
+      if (Date.now() - st.mtimeMs > HISTORY_LOCK_STALE_MS) {
+        await tryReclaimStaleHistoryLock(lock, token)
+        if (Date.now() < deadline) {
+          await sleepHistoryLock(5)
+          continue
+        }
+      }
+    } catch (err) {
+      if (isTransientHistoryLockError(err) && Date.now() < deadline) {
+        await sleepHistoryLock(15)
+        continue
+      }
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") continue
+    }
+    if (Date.now() >= deadline) throw new Error(`history lock timeout: ${lock}`)
+    await sleepHistoryLock(15)
+  }
+  try {
+    return await fn()
+  } finally {
+    await releaseHistoryLock(lock, token)
+  }
+}
+
 export async function appendHistory(entry: string, file = historyFile()): Promise<void> {
   const clean = entry.trim()
   if (!clean) return
-  try {
-    const existing = await loadHistory(file)
-    const filtered = existing.filter((e) => e !== clean)
-    filtered.push(clean)
-    const capped = filtered.slice(-MAX_HISTORY)
-    await mkdir(dirname(file), { recursive: true }).catch(() => {})
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+  for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      await writeFile(tmp, `${capped.map((e) => JSON.stringify(e)).join("\n")}\n`, "utf8")
-      await rename(tmp, file)
+      await withHistoryLock(file, async () => {
+        const existing = await loadHistory(file)
+        const filtered = existing.filter((e) => e !== clean)
+        filtered.push(clean)
+        const capped = filtered.slice(-MAX_HISTORY)
+        const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`
+        try {
+          await writeFile(tmp, `${capped.map((e) => JSON.stringify(e)).join("\n")}\n`, {
+            encoding: "utf8",
+            mode: 0o600,
+            flag: "wx",
+          })
+          await rename(tmp, file)
+        } catch (err) {
+          await unlink(tmp).catch(() => {})
+          throw err
+        }
+      })
+      return
     } catch (err) {
-      await unlink(tmp).catch(() => {})
-      throw err
+      if (!isTransientHistoryLockError(err) || attempt === 4) return
+      await sleepHistoryLock(15 * (attempt + 1))
     }
-  } catch {}
+  }
 }
 
 // ── ANSI support detection (sekali per process, cached) ──

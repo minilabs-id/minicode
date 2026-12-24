@@ -16,7 +16,7 @@
 // derived, observation, lifecycle, or watermark stores. It also never imports
 // presentation, context, persistence, task, or CLI modules.
 
-import { spawn, spawnSync } from "node:child_process"
+import { spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { lstat } from "node:fs/promises"
 import { isAbsolute, relative, resolve } from "node:path"
@@ -1195,17 +1195,12 @@ export async function observeGitCommit(
   }
   if (!repo) return "inconclusive"
   try {
-    const result = spawnSync(
-      resolveTrustedExecutable("git"),
+    const result = await spawnGitResultAsync(
+      root,
       [...GIT_SAFE_BASE, "cat-file", "-e", `${sha}^{commit}`],
-      {
-        cwd: root,
-        encoding: "utf8",
-        timeout: GIT_OBSERVE_TIMEOUT_MS,
-        env: sanitizeGitInternalEnv(process.env),
-        windowsHide: true,
-      },
+      { maxBytes: 4096 },
     )
+    if (result.errored) return "inconclusive"
     if (result.status === 0) return "present"
     if (typeof result.status === "number") return "absent"
     return "inconclusive"
@@ -1776,19 +1771,149 @@ export function __setEvaluationDirtyScanForTest(fn: DirtyScan | null): void {
   dirtyScanOverride = fn
 }
 
-function parseDirtyPorcelain(stdout: string): string[] {
+/** Decode path yang di-quote Git (C-style/oktal byte UTF-8, mis. `"test/\\303\\251.ts"`). */
+function unquoteGitPath(raw: string): string {
+  if (raw.length < 2 || raw[0] !== '"' || raw[raw.length - 1] !== '"') return raw
+  const body = raw.slice(1, -1)
+  const bytes: number[] = []
+  const simple: Record<string, number> = {
+    a: 7,
+    b: 8,
+    t: 9,
+    n: 10,
+    v: 11,
+    f: 12,
+    r: 13,
+    '"': 34,
+    "\\": 92,
+  }
+  let i = 0
+  while (i < body.length) {
+    const ch = body[i]!
+    if (ch !== "\\") {
+      const cp = body.codePointAt(i)!
+      const literal = String.fromCodePoint(cp)
+      for (const b of Buffer.from(literal, "utf8")) bytes.push(b)
+      i += literal.length
+      continue
+    }
+    const next = body[i + 1]
+    if (next === undefined) {
+      bytes.push(92)
+      i++
+      continue
+    }
+    if (next >= "0" && next <= "7") {
+      let oct = ""
+      let j = i + 1
+      while (j < body.length && oct.length < 3 && body[j]! >= "0" && body[j]! <= "7") {
+        oct += body[j]!
+        j++
+      }
+      bytes.push(Number.parseInt(oct, 8) & 0xff)
+      i = j
+      continue
+    }
+    const mapped = simple[next]
+    if (mapped !== undefined) {
+      bytes.push(mapped)
+      i += 2
+      continue
+    }
+    // Escape tak dikenal: pertahankan karakter literalnya (git memakai \xNN
+    // untuk kasus ini; decode heksadesimal jika berbentuk \xHH).
+    if (next === "x" && /^[0-9a-f]{2}$/i.test(body.slice(i + 2, i + 4))) {
+      bytes.push(Number.parseInt(body.slice(i + 2, i + 4), 16))
+      i += 4
+      continue
+    }
+    bytes.push(...Buffer.from(next, "utf8"))
+    i += 2
+  }
+  return Buffer.from(bytes).toString("utf8")
+}
+
+export function parseDirtyPorcelain(stdout: string): string[] {
   const out: string[] = []
   for (const rawLine of stdout.split(/\r?\n/)) {
     if (rawLine.length < 4) continue
-    let p = rawLine.slice(3).trim()
-    const arrow = p.indexOf(" -> ")
-    if (arrow !== -1) p = p.slice(arrow + 4).trim()
-    if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) {
-      p = p.slice(1, -1)
+    let p = rawLine.slice(3)
+    // Rename/copy porcelain: "old -> new" (nama bisa berisi spasi). Cari arrow
+    // di luar tanda kutip agar nama file yang memuat " -> " tidak salah potong.
+    let inQuotes = false
+    let arrowIdx = -1
+    for (let i = 0; i < p.length - 4; i++) {
+      const c = p[i]
+      if (c === '"' && p[i - 1] !== "\\") inQuotes = !inQuotes
+      if (!inQuotes && p.startsWith(" -> ", i)) {
+        arrowIdx = i
+        break
+      }
     }
+    if (arrowIdx !== -1) p = p.slice(arrowIdx + 4)
+    p = unquoteGitPath(p)
     if (p) out.push(p.replace(/\\/g, "/"))
   }
   return out
+}
+
+/** Jalankan git async; bedakan exit non-nol (absent) dari error/timeout. */
+function spawnGitResultAsync(
+  root: string,
+  gitArgs: readonly string[],
+  opts?: { maxBytes?: number },
+): Promise<{ status: number | null; stdout: string; errored: boolean }> {
+  const maxBytes = opts?.maxBytes ?? INTEGRITY_MAX_BYTES
+  return new Promise((resolvePromise) => {
+    let settled = false
+    let stdout = ""
+    let bytes = 0
+    let errored = false
+    const finish = (status: number | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolvePromise({ status, stdout, errored })
+    }
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(resolveTrustedExecutable("git"), [...gitArgs], {
+        cwd: root,
+        stdio: ["ignore", "pipe", "ignore"],
+        env: sanitizeGitInternalEnv(process.env),
+        windowsHide: true,
+      })
+    } catch {
+      resolvePromise({ status: null, stdout: "", errored: true })
+      return
+    }
+    const timer = setTimeout(() => {
+      errored = true
+      try {
+        child.kill()
+      } catch {}
+      finish(null)
+    }, GIT_OBSERVE_TIMEOUT_MS)
+    ;(timer as unknown as { unref?: () => void }).unref?.()
+    child.stdout?.setEncoding("utf8")
+    child.stdout?.on("data", (chunk: string) => {
+      bytes += Buffer.byteLength(chunk, "utf8")
+      if (bytes > maxBytes) {
+        errored = true
+        try {
+          child.kill()
+        } catch {}
+        finish(null)
+        return
+      }
+      stdout += chunk
+    })
+    child.on("error", () => {
+      errored = true
+      finish(null)
+    })
+    child.on("close", (code) => finish(code))
+  })
 }
 
 function spawnGitStdoutAsync(
@@ -1845,7 +1970,7 @@ async function listDirtyEvaluationPathsAsync(
   root: string,
 ): Promise<{ ok: boolean; paths: string[] }> {
   if (dirtyScanOverride) return dirtyScanOverride(root)
-  if (!isGitRepo(root)) return { ok: false, paths: [] }
+  if (!(await isGitRepo(root))) return { ok: false, paths: [] }
   try {
     const neutral = gitFilterNeutralizersSync(root)
     const r = await spawnGitStdoutAsync(root, [
@@ -1999,21 +2124,10 @@ function verificationScriptsFingerprint(text: string): string | null {
   }
 }
 
-function gitBaselineContent(root: string, rel: string): string | null {
+async function gitBaselineContentAsync(root: string, rel: string): Promise<string | null> {
   try {
-    const result = spawnSync(
-      resolveTrustedExecutable("git"),
-      [...GIT_SAFE_BASE, "show", `HEAD:${rel}`],
-      {
-        cwd: root,
-        encoding: "utf8",
-        timeout: GIT_OBSERVE_TIMEOUT_MS,
-        maxBuffer: INTEGRITY_MAX_BYTES,
-        env: sanitizeGitInternalEnv(process.env),
-        windowsHide: true,
-      },
-    )
-    return result.status === 0 && typeof result.stdout === "string" ? result.stdout : null
+    const result = await spawnGitResultAsync(root, [...GIT_SAFE_BASE, "show", `HEAD:${rel}`])
+    return !result.errored && result.status === 0 ? result.stdout : null
   } catch {
     return null
   }
@@ -2054,10 +2168,13 @@ export async function detectEvaluationTampering(
       let current: string
       try {
         current = await safeReadFile(abs, root)
-      } catch {
-        continue // file terhapus: bukan manipulasi script.
+      } catch (e) {
+        // File package.json terhapus = skrip test/verify/gate hilang; fail-closed.
+        if (isMissingPathError(e)) offending.push(rel)
+        continue
       }
-      const baselineText = opts.baselineContentByFile?.get(rel) ?? gitBaselineContent(root, rel)
+      const baselineText =
+        opts.baselineContentByFile?.get(rel) ?? (await gitBaselineContentAsync(root, rel))
       if (baselineText == null) {
         // Tanpa baseline bentuk script tak bisa dibuktikan → fail-closed.
         offending.push(rel)
@@ -2075,10 +2192,14 @@ export async function detectEvaluationTampering(
       let current: string
       try {
         current = await safeReadFile(abs, root)
-      } catch {
+      } catch (e) {
+        // Test yang dihapus adalah manipulasi permukaan evaluator (dulu
+        // di-skip sehingga `delete_file` lolos dari tamper guard).
+        if (isMissingPathError(e)) offending.push(rel)
         continue
       }
-      const baselineText = opts.baselineContentByFile?.get(rel) ?? gitBaselineContent(root, rel)
+      const baselineText =
+        opts.baselineContentByFile?.get(rel) ?? (await gitBaselineContentAsync(root, rel))
       const beforeSkip = baselineText == null ? 0 : countSkipTodo(baselineText)
       const beforeAsserts = baselineText == null ? 0 : countAssertions(baselineText)
       const beforeTaut = baselineText == null ? 0 : countTautologies(baselineText)
@@ -2124,9 +2245,12 @@ export function collectModifiedFilesFromJournal(records: readonly JournalRecord[
     if (intent.tool === "write_file" || intent.tool === "edit" || intent.tool === "apply_patch") {
       for (const p of paths) active.add(p)
     } else if (intent.tool === "delete_file") {
-      for (const p of paths) active.delete(p)
+      // Path yang dihapus tetap dimasukkan agar tamper guard bisa melihat
+      // hilangnya file test/evaluator (hashWorkspaceRel -> MISSING).
+      for (const p of paths) active.add(p)
     } else if (intent.tool === "move_file") {
-      if (paths[0]) active.delete(paths[0])
+      // Source yang hilang juga bukti (test dipindah/dihapus dari lokasi asal).
+      if (paths[0]) active.add(paths[0])
       if (paths[1]) active.add(paths[1])
     }
   }

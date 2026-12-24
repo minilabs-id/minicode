@@ -2,7 +2,7 @@
 // menyimpan metadata rollover untuk penanda UI, dan tidak menutup run saat replay.
 
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readText } from "./eol.ts"
 import {
   applyDomainEventToStore,
   createInitialDesktopStore,
@@ -77,7 +77,7 @@ describe("Desktop store: turn.continued", () => {
   })
 
   test("UI merender penanda rollover non-error dari metadata", () => {
-    const ts = readFileSync(new URL("../src/mainview/index.ts", import.meta.url), "utf8")
+    const ts = readText(new URL("../src/mainview/index.ts", import.meta.url), "utf8")
     expect(ts).toContain('turn.status === "continued" && turn.continued')
     expect(ts).toContain("continuing segment")
     expect(ts).toContain("lanjut segmen")

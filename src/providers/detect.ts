@@ -234,11 +234,12 @@ export async function detectModels(
   baseUrl: string,
   apiKey: string,
   signal?: AbortSignal,
+  opts: { bypassCache?: boolean } = {},
 ): Promise<DetectResult> {
   // serve dari cache bila masih segar (anti request redundant dalam 30 menit)
   const key = cacheKey(baseUrl, apiKey)
   const hit = cache.get(key)
-  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.result
+  if (!opts.bypassCache && hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.result
 
   // CAP global — jangan pernah biarkan user menunggu lama pada gateway offline
   const timeout = AbortSignal.timeout(LIMITS.DETECT_GLOBAL_TIMEOUT_MS)
@@ -269,7 +270,7 @@ export async function detectModels(
         providerHint: hint as DetectResult["providerHint"],
         authFailed: everAuthFailed,
       }
-      cache.set(key, { at: Date.now(), result })
+      if (!opts.bypassCache) cache.set(key, { at: Date.now(), result })
       return result
     }
   }

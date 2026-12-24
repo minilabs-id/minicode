@@ -74,10 +74,19 @@ export function boundedSseBody(
             `${provider} SSE stream exceeds ${maxTotalBytes} bytes`,
           )
         }
-        for (const byte of value) {
+        // Fast path: lompati run byte biasa dengan indexOf native, hanya
+        // kunjungi CR/LF. Semantik penghitungan harus identik dengan loop
+        // byte-per-byte (CR hanya menambah frameBytes; LF memeriksa batas dan
+        // me-reset frameBytes saat baris kosong).
+        const bytes = value
+        const len = bytes.byteLength
+        let i = 0
+        while (i < len) {
+          const byte = bytes[i]!
           if (byte === 0x0d) {
             // CRLF: 0x0D ikut dihitung frameBytes, bukan lineBytes
             frameBytes++
+            i++
             continue
           }
           if (byte === 0x0a) {
@@ -90,16 +99,24 @@ export function boundedSseBody(
             }
             if (lineBytes === 0) frameBytes = 0
             lineBytes = 0
-          } else {
-            lineBytes++
-            frameBytes++
-            if (lineBytes > maxFrameBytes || frameBytes > maxFrameBytes) {
-              throw new ProviderError(
-                "invalid_request",
-                `${provider} SSE frame exceeds ${maxFrameBytes} bytes`,
-              )
-            }
+            i++
+            continue
           }
+          let end = len
+          const nextLf = bytes.indexOf(0x0a, i)
+          if (nextLf >= 0 && nextLf < end) end = nextLf
+          const nextCr = bytes.indexOf(0x0d, i)
+          if (nextCr >= 0 && nextCr < end) end = nextCr
+          const run = end - i
+          lineBytes += run
+          frameBytes += run
+          if (lineBytes > maxFrameBytes || frameBytes > maxFrameBytes) {
+            throw new ProviderError(
+              "invalid_request",
+              `${provider} SSE frame exceeds ${maxFrameBytes} bytes`,
+            )
+          }
+          i = end
         }
         controller.enqueue(value)
       } catch (error) {
@@ -178,6 +195,39 @@ export function appendToolArgument(
     )
   }
   return { value: current + delta, bytes, pendingBytes: nextPendingBytes }
+}
+
+/**
+ * Varian inkremental: kumpulkan potongan di array lalu join sekali saat final,
+ * menghindari penyalinan string O(n²) untuk argumen tool streaming yang besar.
+ */
+export function pushToolArgumentChunk(
+  chunks: string[],
+  currentBytes: number,
+  delta: string,
+  pendingBytes: number,
+  provider: string,
+  bounds: ToolArgumentBounds = {},
+): { bytes: number; pendingBytes: number } {
+  const deltaBytes = Buffer.byteLength(delta, "utf8")
+  const bytes = currentBytes + deltaBytes
+  const nextPendingBytes = pendingBytes + deltaBytes
+  const maxArgumentBytes = bounds.maxArgumentBytes ?? LIMITS.PROVIDER_TOOL_ARGS_MAX_BYTES
+  const maxPendingBytes = bounds.maxPendingBytes ?? LIMITS.PROVIDER_TOOL_ARGS_PENDING_MAX_BYTES
+  if (bytes > maxArgumentBytes) {
+    throw new ProviderError(
+      "invalid_request",
+      `${provider} tool arguments exceed ${maxArgumentBytes} bytes`,
+    )
+  }
+  if (nextPendingBytes > maxPendingBytes) {
+    throw new ProviderError(
+      "invalid_request",
+      `${provider} pending tool arguments exceed ${maxPendingBytes} bytes`,
+    )
+  }
+  chunks.push(delta)
+  return { bytes, pendingBytes: nextPendingBytes }
 }
 
 export function parseProviderToolArguments(raw: string, provider: string): unknown {

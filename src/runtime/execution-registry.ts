@@ -187,24 +187,41 @@ export function createExecutionRegistry(opts: RegistryOptions = {}): ExecutionRe
 
   const copyOut = (stored: Stored): ExecutionSnapshot => freezeSnapshot({ ...stored.snapshot })
 
+  // Antrean kandidat eviksi (updatedAt naik monoton pada observe) agar
+  // enforceBound tidak memindai seluruh store tiap kali batas terlewati.
+  const order: { id: string; ts: number; terminal: boolean }[] = []
+  const noteOrder = (id: string, stored: Stored): void => {
+    order.push({ id, ts: stored.snapshot.updatedAt, terminal: stored.terminalAt !== null })
+  }
+  const rebuildOrder = (): void => {
+    order.length = 0
+    for (const [id, st] of store) noteOrder(id, st)
+  }
+  const takeVictim = (wantTerminal: boolean): string | null => {
+    for (let i = 0; i < order.length; i++) {
+      const cand = order[i]!
+      if (cand.terminal !== wantTerminal) continue
+      const cur = store.get(cand.id)
+      if (
+        !cur ||
+        cur.snapshot.updatedAt !== cand.ts ||
+        (cur.terminalAt !== null) !== cand.terminal
+      ) {
+        continue
+      }
+      order.splice(i, 1)
+      return cand.id
+    }
+    return null
+  }
+
   const enforceBound = (): void => {
+    if (store.size > maxEntries && order.length > maxEntries * 8 + 256) rebuildOrder()
     while (store.size > maxEntries) {
       // Evict terminal tertua dulu; live hanya bila tak ada pilihan.
-      let victim: string | null = null
-      let victimTs = Infinity
-      for (const [id, st] of store) {
-        if (st.terminalAt !== null && st.snapshot.updatedAt < victimTs) {
-          victim = id
-          victimTs = st.snapshot.updatedAt
-        }
-      }
+      let victim = takeVictim(true)
       if (victim === null) {
-        for (const [id, st] of store) {
-          if (st.snapshot.updatedAt < victimTs) {
-            victim = id
-            victimTs = st.snapshot.updatedAt
-          }
-        }
+        victim = takeVictim(false)
         if (victim !== null) m.evictedLive++
       }
       if (victim === null) break
@@ -224,7 +241,9 @@ export function createExecutionRegistry(opts: RegistryOptions = {}): ExecutionRe
         if (prevTerminal) {
           if (prev.snapshot.stateSnapshot === input.stateSnapshot) {
             // Refresh updatedAt terminal yang sama (bukan overwrite makna).
-            store.set(input.executionId, freezeStored({ ...prev.snapshot, updatedAt: now }))
+            const refreshed = freezeStored({ ...prev.snapshot, updatedAt: now })
+            store.set(input.executionId, refreshed)
+            noteOrder(input.executionId, refreshed)
             return
           }
           if (!nextTerminal) {
@@ -240,21 +259,23 @@ export function createExecutionRegistry(opts: RegistryOptions = {}): ExecutionRe
           // contested agar TAK ADA pembaca yang menjadikannya keputusan
           // lifecycle. Urutan observasi ≠ authority.
           m.conflictingTerminal++
-          store.set(
-            input.executionId,
-            freezeStored({ ...prev.snapshot, contested: true as const, updatedAt: now }),
-          )
+          const contested = freezeStored({
+            ...prev.snapshot,
+            contested: true as const,
+            updatedAt: now,
+          })
+          store.set(input.executionId, contested)
+          noteOrder(input.executionId, contested)
           return
         }
         if (!nextTerminal || prev.snapshot.stateSnapshot === input.stateSnapshot) {
-          store.set(
-            input.executionId,
-            freezeStored({
-              ...prev.snapshot,
-              ...stripUndefined(input),
-              updatedAt: now,
-            }),
-          )
+          const updated = freezeStored({
+            ...prev.snapshot,
+            ...stripUndefined(input),
+            updatedAt: now,
+          })
+          store.set(input.executionId, updated)
+          noteOrder(input.executionId, updated)
           return
         }
         // Transisi non-terminal → terminal: catat terminalAt (retensi TTL).
@@ -263,7 +284,9 @@ export function createExecutionRegistry(opts: RegistryOptions = {}): ExecutionRe
           ...stripUndefined(input),
           updatedAt: now,
         })
-        store.set(input.executionId, { snapshot: terminalSnapshot, terminalAt: now })
+        const terminalStored: Stored = { snapshot: terminalSnapshot, terminalAt: now }
+        store.set(input.executionId, terminalStored)
+        noteOrder(input.executionId, terminalStored)
         return
       }
       const snapshot = freezeSnapshot({
@@ -279,10 +302,12 @@ export function createExecutionRegistry(opts: RegistryOptions = {}): ExecutionRe
         createdAt: now,
         updatedAt: now,
       })
-      store.set(input.executionId, {
+      const initialStored: Stored = {
         snapshot,
         terminalAt: isTerminalSnapshot(input.stateSnapshot) ? now : null,
-      })
+      }
+      store.set(input.executionId, initialStored)
+      noteOrder(input.executionId, initialStored)
       m.registered++
       m.entryCount = store.size
       enforceBound()

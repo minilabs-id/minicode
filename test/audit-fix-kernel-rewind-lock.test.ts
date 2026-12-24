@@ -111,3 +111,98 @@ test("rewind: lock segar dengan PID hidup tetap memblokir", async () => {
   // (pola yang sama seperti test/session-rewind.test.ts).
   await rm(cwd, { recursive: true, force: true }).catch(() => {})
 })
+
+test("rewind: guard reclaim segar memblokir takeover lock basi (lock tidak dihapus)", async () => {
+  const cwd = await makeCwd()
+  const { id, target } = await setup(cwd)
+  const path = await lockPath(cwd)
+  const guardPath = `${path}.reclaim`
+  const prevBoot = process.env.MINICODE_BOOT_ID
+  process.env.MINICODE_BOOT_ID = "test-boot-guard-fresh"
+  try {
+    await writeFile(path, String(process.pid), "utf8")
+    const stale = new Date(Date.now() - 60 * 60 * 1000)
+    await utimes(path, stale, stale)
+    await writeFile(
+      guardPath,
+      JSON.stringify({
+        pid: process.pid,
+        bootId: "test-boot-guard-fresh",
+        createdAt: Date.now(),
+        token: "guard-live-token",
+      }),
+      "utf8",
+    )
+
+    await expect(rewindToTurn({ sourceSessionId: id, target, cwd, beforeSeq: 0 })).rejects.toThrow(
+      /another rewind operation is active/,
+    )
+    expect(existsSync(path)).toBe(true)
+    expect(existsSync(guardPath)).toBe(true)
+  } finally {
+    if (prevBoot === undefined) delete process.env.MINICODE_BOOT_ID
+    else process.env.MINICODE_BOOT_ID = prevBoot
+    await rm(cwd, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+test("rewind: guard reclaim basi (boot lama) dibersihkan lalu takeover berhasil", async () => {
+  const cwd = await makeCwd()
+  const { id, target } = await setup(cwd)
+  const path = await lockPath(cwd)
+  const guardPath = `${path}.reclaim`
+  const prevBoot = process.env.MINICODE_BOOT_ID
+  process.env.MINICODE_BOOT_ID = "test-boot-guard-current"
+  try {
+    await writeFile(path, String(process.pid), "utf8")
+    const stale = new Date(Date.now() - 60 * 60 * 1000)
+    await utimes(path, stale, stale)
+    await writeFile(
+      guardPath,
+      JSON.stringify({
+        pid: process.pid,
+        bootId: "boot-lama-yang-sudah-berubah",
+        createdAt: Date.now(),
+        token: "guard-stale-token",
+      }),
+      "utf8",
+    )
+
+    const result = await rewindToTurn({ sourceSessionId: id, target, cwd, beforeSeq: 0 })
+    expect(result.branchId).toBeTruthy()
+    expect(existsSync(guardPath)).toBe(false)
+    expect(existsSync(path)).toBe(false)
+  } finally {
+    if (prevBoot === undefined) delete process.env.MINICODE_BOOT_ID
+    else process.env.MINICODE_BOOT_ID = prevBoot
+    await rm(cwd, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+test("rewind: dua rewind paralel di atas lock basi tidak sama-sama lolos", async () => {
+  const cwd = await makeCwd()
+  const { id, target } = await setup(cwd)
+  const path = await lockPath(cwd)
+  const guardPath = `${path}.reclaim`
+  try {
+    await writeFile(path, String(process.pid), "utf8")
+    const stale = new Date(Date.now() - 60 * 60 * 1000)
+    await utimes(path, stale, stale)
+
+    const results = await Promise.allSettled([
+      rewindToTurn({ sourceSessionId: id, target, cwd, beforeSeq: 0 }),
+      rewindToTurn({ sourceSessionId: id, target, cwd, beforeSeq: 0 }),
+    ])
+    const fulfilled = results.filter((r) => r.status === "fulfilled")
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected")
+    expect(fulfilled).toHaveLength(1)
+    expect(rejected).toHaveLength(1)
+    expect(String(rejected[0]!.reason?.message ?? rejected[0]!.reason)).toMatch(
+      /another rewind operation is active/,
+    )
+    expect(existsSync(guardPath)).toBe(false)
+    expect(existsSync(path)).toBe(false)
+  } finally {
+    await rm(cwd, { recursive: true, force: true }).catch(() => {})
+  }
+})

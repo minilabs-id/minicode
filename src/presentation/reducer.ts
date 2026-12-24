@@ -99,28 +99,28 @@ function orderKeys(state: PresentationState): Set<string> {
 
 interface ActivityIndices {
   activities: Map<string, ActivityEntry>
-  byTurn: Map<string, ActivityEntry[]>
-  byChildSession: Map<string, ActivityEntry[]>
-  byRootToolCallId: Map<string, ActivityEntry[]>
+  // Set (bukan array): eviction menghapus aktivitas tertua tiap event; splice
+  // pada bucket turn berisi ribuan entri membuat reducer O(n²). Set menjaga
+  // urutan insersi dan delete O(1).
+  byTurn: Map<string, Set<ActivityEntry>>
+  byChildSession: Map<string, Set<ActivityEntry>>
+  byRootToolCallId: Map<string, Set<ActivityEntry>>
   syncedSize: number
 }
 
 const activityIndexCache = new WeakMap<PresentationState, ActivityIndices>()
 
-function pushBucket<K>(map: Map<K, ActivityEntry[]>, key: K, entry: ActivityEntry): void {
-  const arr = map.get(key)
-  if (arr) arr.push(entry)
-  else map.set(key, [entry])
+function pushBucket<K>(map: Map<K, Set<ActivityEntry>>, key: K, entry: ActivityEntry): void {
+  const bucket = map.get(key)
+  if (bucket) bucket.add(entry)
+  else map.set(key, new Set([entry]))
 }
 
-function removeBucket<K>(map: Map<K, ActivityEntry[]>, key: K, entry: ActivityEntry): void {
-  const arr = map.get(key)
-  if (!arr) return
-  const idx = arr.indexOf(entry)
-  if (idx >= 0) {
-    if (arr.length === 1) map.delete(key)
-    else arr.splice(idx, 1)
-  }
+function removeBucket<K>(map: Map<K, Set<ActivityEntry>>, key: K, entry: ActivityEntry): void {
+  const bucket = map.get(key)
+  if (!bucket) return
+  bucket.delete(entry)
+  if (bucket.size === 0) map.delete(key)
 }
 
 function addToIndices(indices: ActivityIndices, entry: ActivityEntry): void {
@@ -158,19 +158,257 @@ function indexActivity(state: PresentationState, entry: ActivityEntry): void {
   const cached = activityIndexCache.get(state)
   if (!cached || cached.activities !== state.activities) {
     buildActivityIndices(state)
+    syncSummaryAdd(state, entry)
     return
   }
   addToIndices(cached, entry)
   cached.syncedSize = state.activities.size
+  syncSummaryAdd(state, entry)
 }
 
 function unindexActivity(state: PresentationState, entry: ActivityEntry): void {
+  syncSummaryRemove(state, entry)
   const cached = activityIndexCache.get(state)
   if (!cached || cached.activities !== state.activities) return
   removeBucket(cached.byTurn, turnKey(entry.sessionId, entry.turnId), entry)
   if (entry.childSessionId) removeBucket(cached.byChildSession, entry.childSessionId, entry)
   if (!entry.parentToolCallId) removeBucket(cached.byRootToolCallId, entry.toolCallId, entry)
   cached.syncedSize = state.activities.size
+}
+
+// ── Ringkasan turn inkremental ────────────────────────────────────────────
+// `refreshTurnSummary` dulu memindai ulang seluruh aktivitas turn tiap event
+// terminal tool → O(n²) saat turn panjang (5000 tool: ~215 ms). Cache ini
+// menyimpan agregat per turn dan memperbaruinya saat aktivitas tambah/ubah/
+// evict; `deriveTurnSummary` tetap murni untuk pemanggil langsung.
+interface ActivitySummaryContribution {
+  status: ActivityEntry["status"]
+  denyReason?: string
+  mutationMissingReceipt: boolean
+  paths: string[]
+  checkpointId?: string
+  testPassed: number
+  testFailed: number
+  testSummary?: string
+}
+
+interface TurnSummaryAccumulator {
+  entries: Map<ActivityEntry, ActivitySummaryContribution>
+  toolsOk: number
+  toolsFailed: number
+  toolsDenied: number
+  toolsCancelled: number
+  toolsInterrupted: number
+  denialReasons: Record<string, number>
+  pathCounts: Map<string, number>
+  passed: number
+  failed: number
+  testEntries: Map<ActivityEntry, string>
+  checkpointEntries: Map<ActivityEntry, string>
+  mutationMissing: number
+}
+
+interface SummaryCache {
+  activities: Map<string, ActivityEntry>
+  turns: Map<string, TurnSummaryAccumulator>
+}
+
+const summaryCache = new WeakMap<PresentationState, SummaryCache>()
+
+function getSummaryCache(state: PresentationState): SummaryCache {
+  const cached = summaryCache.get(state)
+  if (cached && cached.activities === state.activities) return cached
+  const next: SummaryCache = { activities: state.activities, turns: new Map() }
+  summaryCache.set(state, next)
+  return next
+}
+
+function contributionOf(activity: ActivityEntry): ActivitySummaryContribution {
+  const receipt = activity.receipt
+  const test = receipt?.test
+  return {
+    status: activity.status,
+    denyReason:
+      activity.status === "denied" ? normalizeRecapDenial(activity.denyReason) : undefined,
+    mutationMissingReceipt: !receipt && MUTATION_TOOLS.has(activity.identity.qualified),
+    paths: receipt?.paths ? [...new Set(receipt.paths.map(normalizedPath))] : [],
+    checkpointId: receipt?.checkpointId,
+    testPassed: test?.passed ?? 0,
+    testFailed: test?.failed ?? 0,
+    testSummary: test?.summary,
+  }
+}
+
+function createSummaryAccumulator(): TurnSummaryAccumulator {
+  return {
+    entries: new Map(),
+    toolsOk: 0,
+    toolsFailed: 0,
+    toolsDenied: 0,
+    toolsCancelled: 0,
+    toolsInterrupted: 0,
+    denialReasons: {},
+    pathCounts: new Map(),
+    passed: 0,
+    failed: 0,
+    testEntries: new Map(),
+    checkpointEntries: new Map(),
+    mutationMissing: 0,
+  }
+}
+
+function applySummaryContribution(
+  agg: TurnSummaryAccumulator,
+  entry: ActivityEntry,
+  c: ActivitySummaryContribution,
+  delta: 1 | -1,
+): void {
+  if (c.status === "completed") agg.toolsOk += delta
+  else if (c.status === "failed") agg.toolsFailed += delta
+  else if (c.status === "denied") agg.toolsDenied += delta
+  else if (c.status === "cancelled") agg.toolsCancelled += delta
+  else if (c.status === "interrupted") agg.toolsInterrupted += delta
+  if (c.denyReason) {
+    const next = (agg.denialReasons[c.denyReason] ?? 0) + delta
+    if (next > 0) agg.denialReasons[c.denyReason] = next
+    else delete agg.denialReasons[c.denyReason]
+  }
+  if (c.mutationMissingReceipt) agg.mutationMissing += delta
+  for (const path of c.paths) {
+    const next = (agg.pathCounts.get(path) ?? 0) + delta
+    if (next > 0) agg.pathCounts.set(path, next)
+    else agg.pathCounts.delete(path)
+  }
+  agg.passed += c.testPassed * delta
+  agg.failed += c.testFailed * delta
+  if (c.testSummary !== undefined) {
+    if (delta > 0) agg.testEntries.set(entry, c.testSummary)
+    else agg.testEntries.delete(entry)
+  }
+  if (c.checkpointId) {
+    if (delta > 0) agg.checkpointEntries.set(entry, c.checkpointId)
+    else agg.checkpointEntries.delete(entry)
+  }
+}
+
+function syncSummaryAdd(state: PresentationState, entry: ActivityEntry): void {
+  const cache = summaryCache.get(state)
+  if (!cache || cache.activities !== state.activities) return
+  const agg = cache.turns.get(turnKey(entry.sessionId, entry.turnId))
+  if (!agg) return
+  if (agg.entries.has(entry)) return
+  const contribution = contributionOf(entry)
+  agg.entries.set(entry, contribution)
+  applySummaryContribution(agg, entry, contribution, 1)
+}
+
+function syncSummaryChange(state: PresentationState, entry: ActivityEntry): void {
+  const cache = summaryCache.get(state)
+  if (!cache || cache.activities !== state.activities) return
+  const agg = cache.turns.get(turnKey(entry.sessionId, entry.turnId))
+  if (!agg) return
+  const previous = agg.entries.get(entry)
+  if (previous) applySummaryContribution(agg, entry, previous, -1)
+  const contribution = contributionOf(entry)
+  agg.entries.set(entry, contribution)
+  applySummaryContribution(agg, entry, contribution, 1)
+}
+
+function syncSummaryRemove(state: PresentationState, entry: ActivityEntry): void {
+  const cache = summaryCache.get(state)
+  if (!cache || cache.activities !== state.activities) return
+  const agg = cache.turns.get(turnKey(entry.sessionId, entry.turnId))
+  if (!agg) return
+  const previous = agg.entries.get(entry)
+  if (!previous) return
+  applySummaryContribution(agg, entry, previous, -1)
+  agg.entries.delete(entry)
+}
+
+function invalidateTurnSummary(state: PresentationState, sessionId: string, turnId: number): void {
+  const cache = summaryCache.get(state)
+  if (cache && cache.activities === state.activities) cache.turns.delete(turnKey(sessionId, turnId))
+}
+
+function dropTurnSummaryKey(state: PresentationState, key: string): void {
+  const cache = summaryCache.get(state)
+  if (cache && cache.activities === state.activities) cache.turns.delete(key)
+}
+
+function resetSummaryCache(state: PresentationState): void {
+  summaryCache.delete(state)
+}
+
+function getTurnSummaryAccumulator(state: PresentationState, key: string): TurnSummaryAccumulator {
+  const cache = getSummaryCache(state)
+  const byTurn = getActivityIndices(state).byTurn.get(key)
+  let agg = cache.turns.get(key)
+  if (!agg || agg.entries.size !== (byTurn?.size ?? 0)) {
+    agg = createSummaryAccumulator()
+    if (byTurn) {
+      for (const activity of byTurn) {
+        const contribution = contributionOf(activity)
+        agg.entries.set(activity, contribution)
+        applySummaryContribution(agg, activity, contribution, 1)
+      }
+    }
+    cache.turns.set(key, agg)
+  }
+  return agg
+}
+
+function summarizeAccumulator(
+  state: PresentationState,
+  sessionId: string,
+  turnId: number,
+  fallback?: TurnSummary,
+): TurnSummary {
+  const turn = state.turns.get(turnKey(sessionId, turnId))
+  const agg = getTurnSummaryAccumulator(state, turnKey(sessionId, turnId))
+  let checkpointId = turn?.checkpointId
+  if (!checkpointId && agg.checkpointEntries.size > 0) {
+    if (agg.checkpointEntries.size === 1) {
+      checkpointId = agg.checkpointEntries.values().next().value
+    } else {
+      for (const c of agg.entries.values()) {
+        if (c.checkpointId) checkpointId = c.checkpointId
+      }
+    }
+  }
+  let testSummaries: string[]
+  if (agg.testEntries.size <= 1) {
+    testSummaries = agg.testEntries.size === 1 ? [agg.testEntries.values().next().value!] : []
+  } else {
+    testSummaries = []
+    for (const c of agg.entries.values()) {
+      if (c.testSummary !== undefined) testSummaries.push(c.testSummary)
+    }
+  }
+  const durationMs =
+    turn?.tsEnd !== undefined ? Math.max(0, turn.tsEnd - turn.tsStart) : (fallback?.durationMs ?? 0)
+  return {
+    toolsOk: agg.toolsOk,
+    toolsFailed: agg.toolsFailed,
+    toolsDenied: agg.toolsDenied,
+    toolsCancelled: agg.toolsCancelled,
+    toolsInterrupted: agg.toolsInterrupted,
+    filesChanged: agg.pathCounts.size,
+    ...(Object.keys(agg.denialReasons).length > 0
+      ? { denialReasons: { ...agg.denialReasons } }
+      : {}),
+    ...(checkpointId ? { checkpointId } : {}),
+    ...(testSummaries.length > 0
+      ? {
+          testSummary: {
+            passed: agg.passed,
+            failed: agg.failed,
+            summary: testSummaries.join("; "),
+          },
+        }
+      : {}),
+    evidenceComplete: (turn?.evidenceComplete ?? true) && agg.mutationMissing === 0,
+    durationMs,
+  }
 }
 
 function addOrder(
@@ -400,7 +638,7 @@ export function refreshTurnSummary(
   fallback?: TurnSummary,
 ): void {
   const turn = state.turns.get(turnKey(sessionId, turnId))
-  if (turn) turn.summary = deriveTurnSummary(state, sessionId, turnId, fallback)
+  if (turn) turn.summary = summarizeAccumulator(state, sessionId, turnId, fallback)
 }
 
 function forceCloseTurn(
@@ -425,6 +663,8 @@ function forceCloseTurn(
     a.error = undefined
     a.summary = a.summary ?? "cancelled (parent-ended)"
   }
+  // Perubahan massal saat turn ditutup: rebuild ringkasan sekali dari byTurn.
+  invalidateTurnSummary(state, sessionId, turnId)
 }
 
 // F-09 (audit performa 2026-11-22) — sengaja TIDAK diganti ring buffer /
@@ -479,6 +719,7 @@ function trimState(state: PresentationState): void {
       if (removedKey === undefined || removedValue === undefined) return
       values.delete(removedKey)
       if (kind === "tool") unindexActivity(state, removedValue as unknown as ActivityEntry)
+      if (kind === "turn") dropTurnSummaryKey(state, removedKey)
       state.evicted.push({ kind, id: removedKey, seq: removedValue.seq, reason: "bounded" })
       removeOrder(state, kind, removedKey)
     }
@@ -641,6 +882,7 @@ export function reduce(
           a.outcome = event.outcome ?? "cancelled"
           a.summary = a.summary ?? `cancelled (${event.reason})`
         }
+        syncSummaryChange(state, a)
         refreshTurnSummary(state, event.sessionId, event.turnId)
         return state
       }
@@ -769,6 +1011,7 @@ export function reduce(
           ...(previous?.test ? { test: { ...previous.test } } : {}),
           ...(previous?.cmd ? { cmd: { ...previous.cmd } } : {}),
         }
+        syncSummaryChange(state, activity)
         const turn = ensureTurn(state, event.sessionId, event.turnId, seq, event.ts)
         if (event.checkpointId) turn.checkpointId = event.checkpointId
         refreshTurnSummary(state, event.sessionId, event.turnId)
@@ -783,6 +1026,7 @@ export function reduce(
         }
         receipt.test = { passed: event.passed, failed: event.failed, summary: event.summary }
         activity.receipt = receipt
+        syncSummaryChange(state, activity)
         ensureTurn(state, event.sessionId, event.turnId, seq, event.ts)
         refreshTurnSummary(state, event.sessionId, event.turnId)
         return state
@@ -1120,6 +1364,7 @@ export function rebuildFromDurable(
     activity.durationMs = Math.max(0, activity.tsEnd - activity.tsStart)
     activity.summary = activity.summary ?? "interrupted — verify before retry"
   }
+  resetSummaryCache(state)
   for (const approval of state.approvals.values()) {
     if (approval.state !== "requested") continue
     approval.state = "settled"

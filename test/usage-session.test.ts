@@ -70,6 +70,18 @@ describe("usage: turn vs sesi", () => {
     expect(u.getSession().cost).toBeCloseTo(0.3, 6)
   })
 
+  test("snapshot usage menurun tidak mengurangi biaya yang sudah tercatat", () => {
+    const bus = createEventBus()
+    const u = createUsageCollector(bus, "claude-sonnet-4")
+    emitUsage(bus, 1_000_000, 0)
+    const before = u.getSession().cost!
+    expect(before).toBeCloseTo(3, 6)
+    // Request yang sama: total token tetap 1M tapi cacheRead naik → biaya per
+    // snapshot turun. Delta biaya tak boleh mengurangi akumulasi.
+    emitUsage(bus, 1_000_000, 0, { cacheReadTokens: 1_000_000 })
+    expect(u.getSession().cost!).toBeGreaterThanOrEqual(before)
+  })
+
   test("token cache diakumulasi di kedua akumulator", () => {
     const bus = createEventBus()
     const u = createUsageCollector(bus, "claude-sonnet-4")

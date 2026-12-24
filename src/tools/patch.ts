@@ -43,6 +43,10 @@ export const applyPatchTool: Tool = {
     const p = path as string
     let { root, realAbs, content } = await readSafeTextForEdit(p, ctx)
     const patchList = patches as { search: string; replace: string }[]
+    if (!Array.isArray(patchList) || patchList.length === 0)
+      throw new Error(
+        "patches must contain at least one {search, replace} block; nothing was written",
+      )
     if (patchList.length > 50) throw new Error(`too many patches: ${patchList.length} (max 50)`)
     const applied: string[] = []
 

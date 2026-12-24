@@ -10,13 +10,13 @@
 //   4. JS menyediakan ambang reveal + dwell, dan watchdog boot.
 
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readText } from "./eol.ts"
 import { join } from "node:path"
 
 const ROOT = join(import.meta.dir, "..")
-const css = readFileSync(join(ROOT, "src/mainview/styles.css"), "utf8")
-const html = readFileSync(join(ROOT, "src/mainview/index.html"), "utf8")
-const ts = readFileSync(join(ROOT, "src/mainview/index.ts"), "utf8")
+const css = readText(join(ROOT, "src/mainview/styles.css"), "utf8")
+const html = readText(join(ROOT, "src/mainview/index.html"), "utf8")
+const ts = readText(join(ROOT, "src/mainview/index.ts"), "utf8")
 
 describe("kontrak motion boot", () => {
   test("splash default tersembunyi dan hanya tampil lewat .is-revealed", () => {

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { resolve as resolvePath } from "node:path"
+import { StringDecoder } from "node:string_decoder"
 import type { Tool, ToolContext } from "#minicore"
 import { LIMITS } from "../constants.ts"
 import { sanitizeGitInternalEnv } from "../lib/git-hardening.ts"
@@ -25,14 +26,15 @@ import { osSandboxAvailable, runInOsSandbox } from "../sandbox/os.ts"
 // ── Output buffer dengan cap saat streaming ──
 // Cap diterapkan SAAT data masuk, bukan slice di akhir: command dengan output
 // raksasa (`yes`, `cat file-1GB`) tidak boleh membawa proses ke OOM.
-class CappedBuffer {
+export class CappedBuffer {
   private out = ""
   private err = ""
+  private readonly outDecoder = new StringDecoder("utf8")
+  private readonly errDecoder = new StringDecoder("utf8")
   truncated = false
   constructor(private readonly cap: number) {}
 
-  append(target: "out" | "err", chunk: Buffer | string): string {
-    const s = typeof chunk === "string" ? chunk : chunk.toString()
+  private appendText(target: "out" | "err", s: string): string {
     // v7.32 (L9): anggaran dipakai BERSAMA stdout+stderr. Dulu tiap stream
     // punya cap penuh 20k sehingga gabungannya bisa ~40k, melanggar klaim
     // "max 20k chars" di deskripsi tool. Sekarang yang tersisa dihitung dari
@@ -50,8 +52,26 @@ class CappedBuffer {
     return piece
   }
 
+  append(target: "out" | "err", chunk: Buffer | string): string {
+    // StringDecoder menyimpan byte sisa karakter multibyte antar-chunk;
+    // decode per-chunk dengan toString() memecah UTF-8 di batas pipe.
+    const s =
+      typeof chunk === "string"
+        ? chunk
+        : (target === "out" ? this.outDecoder : this.errDecoder).write(chunk)
+    return this.appendText(target, s)
+  }
+
+  /** Selesaikan byte sisa decoder untuk satu stream (idempoten). */
+  flush(target: "out" | "err"): string {
+    const s = (target === "out" ? this.outDecoder : this.errDecoder).end()
+    return s ? this.appendText(target, s) : ""
+  }
+
   /** Teks gabungan, sudah di-scrub, dengan marker truncation. */
   text(): string {
+    this.flush("out")
+    this.flush("err")
     const joined = (this.out + (this.err ? `\n[stderr]\n${this.err}` : "")).trim()
     return scrubSecrets(joined) + (this.truncated ? "\n… [output truncated]" : "")
   }
@@ -401,6 +421,10 @@ function startBackground(
   const emitOnce = (code: number | null): void => {
     if (emitted) return
     emitted = true
+    for (const target of ["out", "err"] as const) {
+      const piece = job.buffer.flush(target)
+      if (piece) job.chunks.push(scrubSecrets(piece))
+    }
     job.finishedAt = Date.now()
     job.cleanupTimer = setTimeout(() => {
       const current = jobs.get(id)

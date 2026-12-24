@@ -153,6 +153,39 @@ describe("LOOP-INV-16 / LOOP-G18 - Runtime State Header Survives Compaction", ()
     expect(snapshot?.blockedTasks).toBe(1)
     expect(snapshot?.completedVerifiedTasks).toBe(1)
     expect(snapshot?.activeTasks).toHaveLength(3)
+    // Tanpa budget operator, sisa budget TIDAK boleh dikarang.
+    expect(snapshot?.budgetRemainingUsd).toBeUndefined()
+  })
+
+  test("collectOperationalState: budgetRemainingUsd hanya dari budget USD aktual", () => {
+    const dir = tempDir()
+    const sid = "p15f4-budget-remaining"
+    const usageWithCost = (cost: number | undefined) => ({
+      getSession: () => ({ inputTokens: 100, outputTokens: 50, totalTokens: 150, cost }),
+      getTurnCount: () => 2,
+    })
+
+    expect(
+      collectOperationalState(sid, dir, usageWithCost(0.1), null)?.budgetRemainingUsd,
+    ).toBeUndefined()
+    expect(
+      collectOperationalState(sid, dir, usageWithCost(0.1), null, null, 5)?.budgetRemainingUsd,
+    ).toBeCloseTo(4.9, 6)
+    expect(
+      collectOperationalState(sid, dir, usageWithCost(7), null, null, 5)?.budgetRemainingUsd,
+    ).toBe(0)
+    expect(
+      collectOperationalState(sid, dir, usageWithCost(undefined), null, null, 5)
+        ?.budgetRemainingUsd,
+    ).toBeUndefined()
+
+    const header = buildRuntimeStateHeader({
+      turnCount: 2,
+      maxTurns: null,
+      budgetRemainingUsd: collectOperationalState(sid, dir, usageWithCost(0.1), null, null, 5)
+        ?.budgetRemainingUsd,
+    })
+    expect(header).toContain("budget_remaining_usd: $4.900000")
   })
 
   test("unbounded maxTurns renders current turn count with unbounded", () => {

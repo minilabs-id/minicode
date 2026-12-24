@@ -300,6 +300,14 @@ const TRANSCRIPT_TEXT_MAX_CHARS = 1_000_000
 const PENDING_MEMO_LINE_MAX = 4096
 /** Batas entri memo proyeksi pending sebelum dibuang seluruhnya. */
 const PENDING_MEMO_MAX_ENTRIES = 4000
+/**
+ * Pratinjau live untuk satu baris tunggal yang sangat panjang (mis. JSON/HTML
+ * minified tanpa newline). Tanpa batas ini tiap frame memproyeksikan ulang
+ * seluruh baris → O(n²); ambang tinggi agar teks normal tidak pernah dipotong.
+ * Teks lengkap tetap tersimpan di pending dan tampil utuh setelah turn commit.
+ */
+const PENDING_SINGLE_LINE_PREVIEW_CHARS = 8_192
+const PENDING_SINGLE_LINE_PREVIEW_TRIGGER = 16_384
 /** Baris thinking yang terlihat di area live (Fase 3). */
 const MAX_THINKING_ROWS = 10
 /**
@@ -1746,16 +1754,6 @@ export class Transcript {
     })
   }
 
-  /**
-   * Pelacak code fence per aliran teks: baris DI DALAM fence tidak kena
-   * render markdown (kode harus literal). Marker pembuka/penutup sendiri
-   * juga dilewati agar state tetap sinkron dengan decorateMarkdown.
-   */
-  private fenceTracker(): (line: string) => FenceState {
-    const cursor = emptyFence()
-    return (line: string): FenceState => advanceFence(cursor, line)
-  }
-
   /** Baris live area thinking (mode area): header `+ berpikir` + maks 10 baris
    * visual terakhir dari turn berjalan. Baris panjang dibungkus (bukan
    * dipotong). Kosong bila mode area off / belum ada thinking. */
@@ -2141,6 +2139,7 @@ export class Transcript {
     width: number
     rawPrefix: string
     rows: TranscriptRow[]
+    fence: FenceCursor
   } | null = null
 
   private touchPendingMemo(key: string): TranscriptRow[] | undefined {
@@ -2163,11 +2162,25 @@ export class Transcript {
     this.pendingRowMemo.set(key, rows)
   }
 
-  private renderNormalizedPending(normalized: string, w: number, out: TranscriptRow[]): void {
-    const pendingFence = this.fenceTracker()
-    for (const block of parseMarkdownBlocks(normalized)) {
+  private renderNormalizedPending(
+    normalized: string,
+    w: number,
+    out: TranscriptRow[],
+    seedFence?: FenceCursor,
+  ): FenceCursor {
+    const cursor = seedFence ? { ...seedFence } : emptyFence()
+    const startsInsideFence = Boolean(seedFence?.open)
+    let firstBlock = true
+    const blocks = parseMarkdownBlocks(normalized, {
+      initialFence: startsInsideFence ? { char: cursor.char, len: cursor.len } : null,
+    })
+    for (const block of blocks) {
       if (block.type === "table") {
-        if (out.length > 0 && out[out.length - 1]!.text !== "") {
+        if (
+          out.length > 0 &&
+          out[out.length - 1]!.text !== "" &&
+          !(firstBlock && startsInsideFence)
+        ) {
           out.push({
             text: "",
             sourceId: -1,
@@ -2193,7 +2206,12 @@ export class Transcript {
         }
       } else {
         const lineList = block.text.split("\n")
-        if (out.length > 0 && lineList[0] !== "" && out[out.length - 1]!.text !== "") {
+        if (
+          out.length > 0 &&
+          lineList[0] !== "" &&
+          out[out.length - 1]!.text !== "" &&
+          !(firstBlock && startsInsideFence)
+        ) {
           out.push({
             text: "",
             sourceId: -1,
@@ -2205,7 +2223,7 @@ export class Transcript {
           })
         }
         for (const line of lineList) {
-          const fenceState = pendingFence(line)
+          const fenceState = advanceFence(cursor, line)
           const memoKey =
             line.length <= PENDING_MEMO_LINE_MAX ? `${w}\u0000${fenceState}\u0000${line}` : null
           const memo = memoKey === null ? undefined : this.touchPendingMemo(memoKey)
@@ -2213,63 +2231,128 @@ export class Transcript {
             out.push(...memo)
             continue
           }
-          const clean = stripSgr(sanitizeAnsi(line))
-          const produced = this.projectText(line, clean, -1, w, false, "", true, fenceState)
+          let viewLine = line
+          if (line.length > PENDING_SINGLE_LINE_PREVIEW_TRIGGER) {
+            const start = clampCodeUnitBoundary(
+              line,
+              line.length - PENDING_SINGLE_LINE_PREVIEW_CHARS,
+            )
+            viewLine = line.slice(start)
+            out.push(this.pendingPreviewMarkerRow(start))
+          }
+          const clean = stripSgr(sanitizeAnsi(viewLine))
+          const produced = this.projectText(viewLine, clean, -1, w, false, "", true, fenceState)
           if (memoKey !== null) this.putPendingMemo(memoKey, produced)
           out.push(...produced)
         }
       }
+      firstBlock = false
+    }
+    return cursor
+  }
+
+  private pendingPreviewMarkerRow(omitted: number): TranscriptRow {
+    const text = c.gray(`… [live preview: ${omitted} chars earlier omitted]`)
+    return {
+      text,
+      sourceId: -1,
+      sourceStart: 0,
+      sourceEnd: 0,
+      displayStart: 0,
+      displayEnd: displayWidth(text),
+      selectable: false,
     }
   }
 
-  private findSafePendingSplit(raw: string, startFrom: number): number {
-    // Cari pemisah `\n\n` paling akhir sebelum ekor (~512 char) yang berada di
-    // luar fence dan tidak diikuti heading H1-H3 (yang menyisipkan 2 baris kosong).
+  private pendingTextWindow(raw: string): { raw: string; omitted: number } {
+    if (raw.length <= PENDING_SINGLE_LINE_PREVIEW_TRIGGER || raw.includes("\n")) {
+      return { raw, omitted: 0 }
+    }
+    const start = clampCodeUnitBoundary(raw, raw.length - PENDING_SINGLE_LINE_PREVIEW_CHARS)
+    return { raw: raw.slice(start), omitted: start }
+  }
+
+  /** Normalisasi potongan prefix/delta pending dengan state fence yang benar. */
+  private normalizePendingSlice(
+    raw: string,
+    startFence: FenceCursor | null,
+    endsInsideFence: boolean,
+  ): string {
+    let part = raw
+    if (endsInsideFence) {
+      if (part.endsWith("\r\n")) part = part.slice(0, -2)
+      else if (part.endsWith("\n")) part = part.slice(0, -1)
+    }
+    const clean = sanitizeAnsi(part)
+    if (startFence?.open) {
+      return formatAssistantSpacing(clean, {
+        initialFence: { char: startFence.char, len: startFence.len, lang: startFence.lang },
+      })
+    }
+    return normalizeAssistantOutput(clean)
+  }
+
+  private findSafePendingSplit(
+    raw: string,
+    startFrom: number,
+  ): { offset: number; inFence: boolean } | null {
+    // Cari pemisah paling akhir sebelum ekor (~256 char). Di luar fence hanya
+    // blank line yang aman (heading/list butuh konteks spacer). DI DALAM fence
+    // setiap batas baris aman: prefix memuat pembuka fence, tail dirender
+    // dengan state fence terbuka yang sama, sehingga isi kode tidak berubah.
+    // Offset dihitung pada baris RAW (termasuk \r) supaya CRLF tidak mematikan cache.
     const limit = raw.length - 256
-    if (limit <= startFrom + 512) return -1
-    const cleanText = raw.replace(/\r\n?/g, "\n")
-    const lines = cleanText.split("\n")
-    let openFence: { char: string; len: number } | null = null
+    if (limit <= startFrom + 512) return null
+    const lines = raw.split("\n")
+    const bare = (line: string): string => (line.endsWith("\r") ? line.slice(0, -1) : line)
+    const cursor = emptyFence()
     let inList = false
     let offset = 0
-    let lastSafeOffset = -1
+    let last: { offset: number; inFence: boolean } | null = null
     for (let i = 0; i + 1 < lines.length; i++) {
-      const line = lines[i]!
-      offset += line.length + 1
+      const rawLine = lines[i]!
+      const line = bare(rawLine)
+      offset += rawLine.length + 1
       if (offset > limit) break
-      const fence = parseFence(line)
-      if (openFence) {
-        if (fence && fence.char === openFence.char && fence.len >= openFence.len) {
-          openFence = null
+      const wasOpen = cursor.open
+      advanceFence(cursor, line)
+      if (wasOpen) {
+        if (cursor.open) {
+          // Baris isi fence: split setelah baris ini aman (tail mulai di dalam fence).
+          if (offset >= startFrom) last = { offset, inFence: true }
+        } else {
+          // Baris penutup fence: jangan split tepat sesudahnya (flow spacer).
+          inList = false
         }
         continue
       }
-      if (fence) {
-        openFence = fence
+      if (cursor.open) {
+        // Baris pembuka fence: prefix memuat header fence, tail mulai di isi fence.
+        if (offset >= startFrom) last = { offset, inFence: true }
         inList = false
         continue
       }
       if (line.trim() === "") {
-        // Sebelum `\n\n`, cek baris sebelumnya tidak kosong & bukan dalam list;
-        // setelah blank ini, pastikan baris berikutnya non-kosong dan bukan H1-H3.
-        const nextLine = lines[i + 1] ?? ""
+        // Sebelum blank line, cek baris sebelumnya tidak kosong & bukan dalam list;
+        // setelah blank ini, pastikan baris berikutnya non-kosong dan bukan heading/list.
+        const nextLine = bare(lines[i + 1] ?? "")
+        const prevLine = i > 0 ? bare(lines[i - 1]!) : ""
         if (
           offset >= startFrom &&
           !inList &&
           i > 0 &&
-          lines[i - 1]!.trim() !== "" &&
+          prevLine.trim() !== "" &&
           nextLine.trim() !== "" &&
           !/^\s*#{1,3}\s/.test(nextLine) &&
-          !parseFence(nextLine) &&
-          raw.slice(Math.max(0, offset - 2), offset) === "\n\n"
+          !parseFence(nextLine)
         ) {
-          lastSafeOffset = offset
+          last = { offset, inFence: false }
         }
         continue
       }
       inList = /^\s*(?:[-*+]|\d+[.)])\s+/.test(line) || (inList && /^\s+/.test(line))
     }
-    return lastSafeOffset
+    return last
   }
 
   /** Proyeksi `pending` (jawaban streaming) + marker truncasi. Di-cache per
@@ -2291,68 +2374,8 @@ export class Transcript {
       return this.pendingProjection.rows
     }
     const rows: TranscriptRow[] = []
-    if (
-      this.pendingPrefixCache &&
-      this.pendingPrefixCache.width === w &&
-      this.pending.startsWith(this.pendingPrefixCache.rawPrefix)
-    ) {
-      const tailRaw = this.pending.slice(this.pendingPrefixCache.rawPrefix.length)
-      const firstTailLine = tailRaw.split("\n", 1)[0] ?? ""
-      if (
-        tailRaw.length > 0 &&
-        firstTailLine.trim() !== "" &&
-        !/^\s*#{1,3}\s/.test(firstTailLine)
-      ) {
-        rows.push(...this.pendingPrefixCache.rows)
-        const tailNorm = normalizeAssistantOutput(sanitizeAnsi(tailRaw))
-        if (tailNorm) {
-          this.renderNormalizedPending(tailNorm, w, rows)
-        }
-      }
-    }
-    if (rows.length === 0) {
-      this.pendingPrefixCache = null
-      const pending = normalizeAssistantOutput(sanitizeAnsi(this.pending))
-      if (pending) {
-        this.renderNormalizedPending(pending, w, rows)
-      }
-      if (this.pending.length >= 4096) {
-        const splitAt = this.findSafePendingSplit(this.pending, 0)
-        if (splitAt > 0) {
-          const prefixNorm = normalizeAssistantOutput(sanitizeAnsi(this.pending.slice(0, splitAt)))
-          if (prefixNorm) {
-            const prefixRows: TranscriptRow[] = []
-            this.renderNormalizedPending(prefixNorm, w, prefixRows)
-            this.pendingPrefixCache = {
-              width: w,
-              rawPrefix: this.pending.slice(0, splitAt),
-              rows: prefixRows,
-            }
-          }
-        }
-      }
-    } else if (
-      this.pendingPrefixCache &&
-      this.pending.length - this.pendingPrefixCache.rawPrefix.length >= 4096
-    ) {
-      const nextSplit = this.findSafePendingSplit(
-        this.pending,
-        this.pendingPrefixCache.rawPrefix.length + 1024,
-      )
-      if (nextSplit > this.pendingPrefixCache.rawPrefix.length) {
-        const prefixNorm = normalizeAssistantOutput(sanitizeAnsi(this.pending.slice(0, nextSplit)))
-        if (prefixNorm) {
-          const prefixRows: TranscriptRow[] = []
-          this.renderNormalizedPending(prefixNorm, w, prefixRows)
-          this.pendingPrefixCache = {
-            width: w,
-            rawPrefix: this.pending.slice(0, nextSplit),
-            rows: prefixRows,
-          }
-        }
-      }
-    }
-    if (this.pendingTruncated) {
+    const appendTruncationMarker = (): void => {
+      if (!this.pendingTruncated) return
       rows.push({
         text: c.gray(TRANSCRIPT_TRUNCATION_MARKER),
         sourceId: -1,
@@ -2363,6 +2386,101 @@ export class Transcript {
         selectable: false,
       })
     }
+    // Jalur khusus satu baris raksasa: tampilkan jendela ekor agar biaya per
+    // frame terbatas; teks penuh tetap di `pending` dan utuh saat commit.
+    if (!this.pending.includes("\n") && this.pending.length > PENDING_SINGLE_LINE_PREVIEW_TRIGGER) {
+      this.pendingPrefixCache = null
+      const windowed = this.pendingTextWindow(this.pending)
+      if (windowed.omitted > 0) rows.push(this.pendingPreviewMarkerRow(windowed.omitted))
+      const pending = normalizeAssistantOutput(sanitizeAnsi(windowed.raw))
+      if (pending) this.renderNormalizedPending(pending, w, rows)
+      appendTruncationMarker()
+      this.pendingProjection = {
+        width: w,
+        version: this.pendingVersion,
+        truncated: this.pendingTruncated,
+        rows,
+      }
+      return rows
+    }
+    if (
+      this.pendingPrefixCache &&
+      this.pendingPrefixCache.width === w &&
+      this.pending.startsWith(this.pendingPrefixCache.rawPrefix)
+    ) {
+      const cache = this.pendingPrefixCache
+      const tailRaw = this.pending.slice(cache.rawPrefix.length)
+      const firstTailLine = tailRaw.split("\n", 1)[0] ?? ""
+      if (
+        tailRaw.length > 0 &&
+        (cache.fence.open || (firstTailLine.trim() !== "" && !/^\s*#{1,3}\s/.test(firstTailLine)))
+      ) {
+        rows.push(...cache.rows)
+        const tailWindow = this.pendingTextWindow(tailRaw)
+        if (tailWindow.omitted > 0) rows.push(this.pendingPreviewMarkerRow(tailWindow.omitted))
+        const tailNorm = this.normalizePendingSlice(tailWindow.raw, cache.fence, false)
+        if (tailNorm) {
+          this.renderNormalizedPending(tailNorm, w, rows, cache.fence)
+        }
+      }
+    }
+    if (rows.length === 0) {
+      this.pendingPrefixCache = null
+      const pending = normalizeAssistantOutput(sanitizeAnsi(this.pending))
+      if (pending) {
+        this.renderNormalizedPending(pending, w, rows)
+      }
+      if (this.pending.length >= 4096) {
+        const split = this.findSafePendingSplit(this.pending, 0)
+        if (split && split.offset > 0) {
+          const prefixRows: TranscriptRow[] = []
+          const prefixNorm = this.normalizePendingSlice(
+            this.pending.slice(0, split.offset),
+            null,
+            split.inFence,
+          )
+          let fence = emptyFence()
+          if (prefixNorm) {
+            fence = this.renderNormalizedPending(prefixNorm, w, prefixRows)
+          }
+          this.pendingPrefixCache = {
+            width: w,
+            rawPrefix: this.pending.slice(0, split.offset),
+            rows: prefixRows,
+            fence,
+          }
+        }
+      }
+    } else if (
+      this.pendingPrefixCache &&
+      this.pendingPrefixCache.width === w &&
+      this.pending.startsWith(this.pendingPrefixCache.rawPrefix) &&
+      this.pending.length - this.pendingPrefixCache.rawPrefix.length >= 4096
+    ) {
+      const cache = this.pendingPrefixCache
+      const prevPrefix = cache.rawPrefix
+      const nextSplit = this.findSafePendingSplit(this.pending, prevPrefix.length + 1024)
+      if (nextSplit && nextSplit.offset > prevPrefix.length) {
+        // Perluas cache INKREMENTAL: render hanya blok baru setelah rawPrefix
+        // lama, jangan normalize/render ulang seluruh prefix (O(N²) streaming).
+        const deltaNorm = this.normalizePendingSlice(
+          this.pending.slice(prevPrefix.length, nextSplit.offset),
+          cache.fence,
+          nextSplit.inFence,
+        )
+        const prefixRows = cache.rows.slice()
+        const nextFence = deltaNorm
+          ? this.renderNormalizedPending(deltaNorm, w, prefixRows, cache.fence)
+          : { ...cache.fence }
+        this.pendingPrefixCache = {
+          width: w,
+          rawPrefix: this.pending.slice(0, nextSplit.offset),
+          rows: prefixRows,
+          fence: nextFence,
+        }
+      }
+    }
+    appendTruncationMarker()
     this.pendingProjection = {
       width: w,
       version: this.pendingVersion,

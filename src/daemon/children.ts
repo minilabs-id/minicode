@@ -38,12 +38,23 @@ export interface ChildSupervisorDeps {
   now?: () => number
 }
 
+const MAX_CHILD_HISTORY = 500
+
 export class ChildSupervisor {
   readonly #children = new Map<string, ChildRecord>()
   readonly #deps: ChildSupervisorDeps
 
   constructor(deps: ChildSupervisorDeps) {
     this.#deps = deps
+  }
+
+  /** Batasi riwayat anak selesai agar daemon berumur panjang tidak menumpuk entri. */
+  #pruneHistory(): void {
+    if (this.#children.size <= MAX_CHILD_HISTORY) return
+    for (const [id, rec] of this.#children) {
+      if (this.#children.size <= MAX_CHILD_HISTORY) break
+      if (rec.status !== "running") this.#children.delete(id)
+    }
   }
 
   register(init: {
@@ -65,6 +76,7 @@ export class ChildSupervisor {
       token: init.token,
     }
     this.#children.set(rec.childId, rec)
+    this.#pruneHistory()
     this.#deps.telemetry.inc("child.registered")
     return rec
   }

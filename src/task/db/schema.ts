@@ -236,6 +236,25 @@ export function handle(cwd?: string): Database {
     throw new TaskError("TASK_DB_INIT_FAILURE", `schema init failed: ${(e as Error).message}`)
   }
   handles.set(p, db)
+  // Batas handle LRU: proyek yang tidak aktif tak boleh menahan koneksi
+  // SQLite selamanya. Handle dengan transaksi terbuka tidak pernah ditutup.
+  const MAX_HANDLES = 8
+  while (handles.size > MAX_HANDLES) {
+    const openTxs = new Set(openTxPaths())
+    let evicted = false
+    for (const key of handles.keys()) {
+      if (key === p || openTxs.has(key)) continue
+      const old = handles.get(key)
+      handles.delete(key)
+      initialized.delete(key)
+      try {
+        old?.close()
+      } catch {}
+      evicted = true
+      break
+    }
+    if (!evicted) break
+  }
   return db
 }
 

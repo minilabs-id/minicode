@@ -3,7 +3,8 @@
 // Bagian perilaku memakai DB lokal workspace sungguhan (bukan mock) supaya
 // kebijakan "judul operator menang" teruji pada kolom `sessions.title`.
 import { describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { readText } from "./eol.ts"
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import {
@@ -13,8 +14,8 @@ import {
 } from "../../src/session/persistence.ts"
 import { resolveSidebarSessionTitle } from "../src/mainview/format.ts"
 
-const repoFile = (rel: string): string => readFileSync(resolve(import.meta.dir, "..", rel), "utf8")
-const rootFile = (rel: string): string => readFileSync(resolve(import.meta.dir, "../..", rel), "utf8")
+const repoFile = (rel: string): string => readText(resolve(import.meta.dir, "..", rel), "utf8")
+const rootFile = (rel: string): string => readText(resolve(import.meta.dir, "../..", rel), "utf8")
 
 describe("rename sesi di Desktop", () => {
   test("RPC + main process + daemon menerima action rename dengan judul", () => {
@@ -29,27 +30,24 @@ describe("rename sesi di Desktop", () => {
     expect(rootFile("cli/commands/daemon-interactive.ts")).toContain('"rename"')
   })
 
-  test("UI sidebar menyediakan semua jalur rename (menu, inline, F2, Settings)", () => {
+  test("UI sidebar menyediakan semua jalur rename aktif (menu, inline, F2, arsip)", () => {
     const view = repoFile("src/mainview/index.ts")
     expect(view).toContain('id: "rename-session"')
     expect(view).toContain('action: "rename"')
     expect(view).toContain("beginInlineSessionRename")
     expect(view).toContain("commitInlineSessionRename")
     expect(view).toContain('e.key === "F2"')
-    expect(view).toContain('data-rename-row')
     // Rename SELALU di tempat: tidak ada dialog input untuk nama sesi.
     expect(view).not.toContain("openPromptModal")
     expect(view).not.toContain("prompt-modal")
     // Menu klik kanan memakai editor inline yang sama.
     expect(view).toContain("action: () => beginInlineSessionRename(sid)")
-    // Baris arsip & halaman Settings juga inline (bukan popup).
+    // Baris arsip tetap inline (tab Settings sessions sudah dibersihkan).
     expect(view).toContain("archRenaming")
-    expect(view).toContain('class="sess-rename-input"')
     // Judul sidebar memakai rumus bersama (bukan default Indonesia di UI EN).
     expect(view).toContain("lang: state.lang })")
     const css = repoFile("src/mainview/styles.css")
     expect(css).toContain(".sb-sess-rename-input")
-    expect(css).toContain(".sess-rename-input")
     expect(css).not.toContain(".prompt-modal-input")
   })
 

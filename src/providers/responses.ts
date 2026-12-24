@@ -2,10 +2,10 @@ import { ProviderError } from "#minicore/core/errors.ts"
 import type { ModelProvider, ProviderEvent, StreamRequest } from "#minicore/core/provider.ts"
 import { allowedEfforts, thinkingFamily } from "./effort.ts"
 import {
-  appendToolArgument,
   boundedSseBody,
   parseProviderToolArguments,
   parseRetryAfterMs,
+  pushToolArgumentChunk,
   readProviderErrorBody,
 } from "./sse-bounds.ts"
 
@@ -361,7 +361,7 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
       // request tidak pernah dieksekusi — agen tampak selesai padahal buta.
       const pendingCalls = new Map<
         string,
-        { id: string; name: string; args: string; argsBytes: number }
+        { id: string; name: string; chunks: string[]; argsBytes: number }
       >()
       let pendingToolArgBytes = 0
       let finished = false
@@ -404,7 +404,7 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
               // finish reason" + 3 retry sia-sia atas respons yang valid.
               if (payload === "[DONE]") {
                 for (const [, acc] of pendingCalls) {
-                  yield* yieldCall(acc.id, acc.name, acc.args)
+                  yield* yieldCall(acc.id, acc.name, acc.chunks.join(""))
                 }
                 pendingCalls.clear()
                 pendingToolArgBytes = 0
@@ -506,7 +506,7 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
                 if (dtype === "response.incomplete") {
                   const incReason = String(resp?.incomplete_details?.reason ?? "")
                   for (const [, acc] of pendingCalls) {
-                    yield* yieldCall(acc.id, acc.name, acc.args)
+                    yield* yieldCall(acc.id, acc.name, acc.chunks.join(""))
                   }
                   pendingCalls.clear()
                   pendingToolArgBytes = 0
@@ -571,8 +571,9 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
                 const prior = pendingCalls.get(key)
                 if (prior) pendingToolArgBytes -= prior.argsBytes
                 const initialArgs = typeof item.arguments === "string" ? item.arguments : ""
-                const boundedArgs = appendToolArgument(
-                  "",
+                const chunks: string[] = []
+                const boundedArgs = pushToolArgumentChunk(
+                  chunks,
                   0,
                   initialArgs,
                   pendingToolArgBytes,
@@ -582,7 +583,7 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
                 pendingCalls.set(key, {
                   id: cid,
                   name: typeof item.name === "string" ? item.name : "",
-                  args: boundedArgs.value,
+                  chunks,
                   argsBytes: boundedArgs.bytes,
                 })
               } else if (dtype === "response.function_call_arguments.delta") {
@@ -594,14 +595,13 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
                       : ""
                 const acc = pendingCalls.get(key)
                 if (acc && typeof data.delta === "string") {
-                  const boundedArgs = appendToolArgument(
-                    acc.args,
+                  const boundedArgs = pushToolArgumentChunk(
+                    acc.chunks,
                     acc.argsBytes,
                     data.delta,
                     pendingToolArgBytes,
                     "Responses",
                   )
-                  acc.args = boundedArgs.value
                   acc.argsBytes = boundedArgs.bytes
                   pendingToolArgBytes = boundedArgs.pendingBytes
                 }
@@ -616,7 +616,9 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
                 const id = (typeof item.call_id === "string" && item.call_id) || acc?.id || key
                 const name = (typeof item.name === "string" && item.name) || acc?.name || ""
                 const argsRaw =
-                  (typeof item.arguments === "string" && item.arguments) || acc?.args || ""
+                  (typeof item.arguments === "string" && item.arguments) ||
+                  acc?.chunks.join("") ||
+                  ""
                 pendingCalls.delete(key)
                 if (acc) pendingToolArgBytes -= acc.argsBytes
                 if (name) yield* yieldCall(id, name, argsRaw)
@@ -685,7 +687,7 @@ export function createResponsesProvider(config: ResponsesConfig): ModelProvider 
         )
       }
       for (const [, acc] of pendingCalls) {
-        yield* yieldCall(acc.id, acc.name, acc.args)
+        yield* yieldCall(acc.id, acc.name, acc.chunks.join(""))
       }
       pendingCalls.clear()
       pendingToolArgBytes = 0

@@ -199,7 +199,7 @@ export const EXECUTION_PATHS: Readonly<Record<string, RegisteredPath>> = {
   "src/session/checkpoint.ts": {
     cls: "legacy-durable",
     entry: "beginTurnSnapshot/recordCheckpoint* (git plumbing)",
-    proof: "spawnSync",
+    proof: "spawn",
     note: "Undo/redo workspace snapshots. Bridge ke runtime journal = M16+ (debt tercatat).",
   },
   "src/session/shadow-git.ts": {
@@ -250,8 +250,8 @@ export const EXECUTION_PATHS: Readonly<Record<string, RegisteredPath>> = {
   },
   "src/session/verification.ts": {
     cls: "external-integration",
-    entry: "observeGitCommit (spawnSync git cat-file -e)",
-    proof: "spawnSync",
+    entry: "observeGitCommit (spawn git cat-file -e)",
+    proof: "spawn",
     note: "P2.10: observasi read-only keberadaan commit untuk bukti verifikasi. Tanpa mutasi, tanpa network; via GIT_SAFE_BASE + trusted executable.",
   },
   "src/lib/net.ts": {

@@ -74,7 +74,7 @@
         <div id="sb-history" class="sb-history">
           <div id="sb-head" class="sb-sessions-head">
             <span id="sb-head-label" class="sb-group-title sb-head-label">Proyek</span>
-            <div id="sb-search-wrap" class="sb-search-wrap hidden">
+            <div id="sb-search-wrap" class="sb-search-wrap" aria-hidden="true">
               <i class="bi bi-search bi-icon" aria-hidden="true"></i>
               <input
                 id="sb-search"
@@ -82,7 +82,9 @@
                 class="sb-search-input"
                 placeholder="Cari sesi..."
                 aria-label="Cari sesi"
+                autocomplete="off"
                 spellcheck="false"
+                tabindex="-1"
               />
             </div>
             <div id="sb-head-actions" class="sb-head-actions">
@@ -99,6 +101,7 @@
                 class="sb-head-icon-btn"
                 title="Cari sesi"
                 aria-label="Cari sesi"
+                aria-controls="sb-search-wrap"
                 aria-expanded="false"
               ><i class="bi bi-search bi-icon" aria-hidden="true"></i></button>
             </div>
@@ -198,7 +201,8 @@
                     id="btn-attach"
                     type="button"
                     class="icon-btn"
-                    title="Lampirkan file (atau Ctrl+V screenshot)"
+                    title="Lampirkan file atau folder (atau Ctrl+V screenshot)"
+                    aria-label="Lampirkan file atau folder"
                   ><i class="bi bi-plus-lg bi-icon" aria-hidden="true"></i></button>
                   <button
                     id="btn-send-stop"
@@ -209,9 +213,9 @@
                 </div>
               </div>
             </footer>
-            <div id="composer-drop-overlay" class="composer-drop-overlay" aria-hidden="true"></div>
           </div>
         </section>
+        <div id="app-drop-overlay" class="app-drop-overlay" aria-hidden="true"></div>
       </div>
       </div>
     </div>

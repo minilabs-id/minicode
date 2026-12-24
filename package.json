@@ -1,7 +1,7 @@
 {
   "name": "minicode-ai",
-  "version": "0.91.2",
-  "description": "Open-source terminal coding agent on a vendored zero-dependency MiniCore kernel — layered permissions, path jail, sandboxing, MCP/LSP, and durable shadow-git checkpoints",
+  "version": "0.92.0",
+  "description": "Open-source terminal coding agent on a vendored zero-dependency MiniCore kernel \u2014 layered permissions, path jail, sandboxing, MCP/LSP, and durable shadow-git checkpoints",
   "type": "module",
   "private": false,
   "publishConfig": {
@@ -78,7 +78,8 @@
     "bench:microcompact": "bun scripts/bench-early-microcompact.ts",
     "gate:eval": "bun bench/eval-gate.ts",
     "audit:harness": "bun bench/harness-audit.ts",
-    "bench:runs": "bun bench/runner.ts --runs 2"
+    "bench:runs": "bun bench/runner.ts --runs 2",
+    "bench:backend": "bun scripts/bench-backend.ts"
   },
   "dependencies": {},
   "devDependencies": {

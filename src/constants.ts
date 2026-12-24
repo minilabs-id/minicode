@@ -192,6 +192,9 @@ export const LIMITS = {
   DEFAULT_MAX_STEPS: 200,
   EXECUTOR_CONCURRENCY: 6,
   EXECUTOR_WRITE_CONCURRENCY: 1,
+  /** Batas maksimum tool call per satu batch di sesi produksi agar model tak
+   * mengirim puluhan panggilan paralel sekaligus yang membakar anggaran. */
+  EXECUTOR_MAX_TOOLS_PER_BATCH: 20,
   /**
    * Slot konkuren untuk sub-agen. Default 5 (override via `MINICODE_SUB_AGENT_POOL_SIZE` 1..16).
    */

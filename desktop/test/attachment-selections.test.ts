@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { AttachmentSelections } from "../src/bun/attachment-selections.ts"
-import { validateAttachmentSizes } from "../src/shared/attachments.ts"
+import { validateAttachmentEntries, validateAttachmentSizes } from "../src/shared/attachments.ts"
 
 describe("Desktop attachment selection tickets", () => {
   test("tickets are bound to a session and reject duplicate ids", () => {
@@ -40,5 +40,38 @@ describe("Desktop attachment selection tickets", () => {
     expect(validateAttachmentSizes([15 * 1024 * 1024 + 1])).toContain("15 MiB")
     expect(validateAttachmentSizes([15 * 1024 * 1024, 15 * 1024 * 1024])).toBeNull()
     expect(validateAttachmentSizes([15 * 1024 * 1024, 15 * 1024 * 1024, 1])).toContain("30 MiB")
+  })
+
+  test("folder dihitung satu lampiran dengan batas total 30 MiB", () => {
+    const mib = 1024 * 1024
+    expect(validateAttachmentEntries([{ sizeBytes: 20 * mib, kind: "folder" }])).toBeNull()
+    expect(validateAttachmentEntries([{ sizeBytes: 30 * mib, kind: "folder" }])).toBeNull()
+    expect(validateAttachmentEntries([{ sizeBytes: 30 * mib + 1, kind: "folder" }])).toContain("30 MiB")
+    expect(validateAttachmentEntries([{ sizeBytes: 20 * mib, kind: "file" }])).toContain("15 MiB")
+    expect(
+      validateAttachmentEntries(Array.from({ length: 11 }, () => ({ sizeBytes: 0, kind: "folder" }))),
+    ).toContain("Maksimal 10")
+  })
+
+  test("lampiran linked tidak dihitung ke kuota ukuran inline", () => {
+    const mib = 1024 * 1024
+    expect(
+      validateAttachmentEntries([
+        { sizeBytes: 500 * mib, kind: "folder", mode: "linked" },
+        { sizeBytes: 500 * mib, kind: "file", mode: "linked" },
+      ]),
+    ).toBeNull()
+    expect(
+      validateAttachmentEntries([
+        { sizeBytes: 20 * mib, kind: "file", mode: "linked" },
+        { sizeBytes: 15 * mib, kind: "file", mode: "inline" },
+      ]),
+    ).toBeNull()
+    expect(
+      validateAttachmentEntries([
+        { sizeBytes: 25 * mib, kind: "folder", mode: "inline" },
+        { sizeBytes: 6 * mib, kind: "file", mode: "inline" },
+      ]),
+    ).toContain("30 MiB")
   })
 })

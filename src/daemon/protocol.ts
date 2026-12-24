@@ -53,6 +53,7 @@ export type RefusalCode =
   | "IDEMPOTENT_REPLAY"
   | "SHUTTING_DOWN"
   | "SCOPE_UNSUPPORTED"
+  | "INTERNAL"
 
 /** Alasan konsumen diminta berhenti mengirim pekerjaan baru. */
 export type HaltReason =
@@ -125,6 +126,12 @@ export type ServerMessage =
       seq: number
       provenance: Provenance
       event: unknown
+    }
+  | {
+      t: "event_batch"
+      sid: string
+      consumer: string
+      events: Array<{ seq: number; provenance: Provenance; event: unknown }>
     }
   | { t: "replay_done"; sid: string; consumer: string; upToSeq: number }
   | {
@@ -284,7 +291,14 @@ export function requiredScope(op: ControlOp): DaemonScope {
 // Ekstensi interaktif aditif (kompatibel P2.12 — tanpa mengubah CONTROL_OPS)
 // ---------------------------------------------------------------------------
 
-export type LiveDeltaKind = "text" | "thinking" | "progress" | "retry" | "metrics" | "notice"
+export type LiveDeltaKind =
+  | "text"
+  | "thinking"
+  | "progress"
+  | "retry"
+  | "metrics"
+  | "notice"
+  | "attempt"
 
 export type DaemonStateChangeKind = "session_state" | "sessions_changed" | "config_changed"
 
@@ -294,6 +308,11 @@ export const DAEMON_CAPABILITIES = [
   "session_context",
   "scheduler_action",
   "multi_session",
+  // Aditif: klien boleh mengirim `subscribe.snapshot=false` untuk melewati
+  // snapshot 400 event yang tidak dipakai konsumen; default tetap mengirim.
+  "subscribe.snapshot.optout",
+  // Aditif: klien boleh meminta replay dibatch dalam satu frame event_batch.
+  "subscribe.event_batch",
 ] as const
 
 export type DaemonCapability = (typeof DAEMON_CAPABILITIES)[number]

@@ -495,9 +495,7 @@ export function createRuntimeComposition(opts: RuntimeCompositionOptions): Runti
     // M13 jatuh ke UNCERTAIN_DUPLICATE (konservatif), bukan menebak.
     historyLookup: (dispatchId: string) => {
       if (!journal) return "unknown"
-      return journal
-        .readAll()
-        .some((r) => r.kind === "intent" && r.intentId === dispatchIntentId(dispatchId))
+      return journal.hasIntent(dispatchIntentId(dispatchId))
         ? ("admitted" as const)
         : ("unknown" as const)
     },
@@ -512,8 +510,13 @@ export function createRuntimeComposition(opts: RuntimeCompositionOptions): Runti
     const out: OutstandingExecution[] = []
     for (const executionId of ownedExecutions) {
       const record = kernel.get(executionId)
-      if (record && !isExecutionTerminalState(record.state))
-        out.push({ executionId, state: record.state })
+      if (!record || isExecutionTerminalState(record.state)) {
+        // Terminal sudah selesai: buang dari kepemilikan agar Set tidak tumbuh
+        // selama umur runtime.
+        ownedExecutions.delete(executionId)
+        continue
+      }
+      out.push({ executionId, state: record.state })
     }
     return out.sort((a, b) => (a.executionId < b.executionId ? -1 : 1))
   }

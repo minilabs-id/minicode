@@ -236,7 +236,10 @@ function tableBlock(table: MarkdownTable): MarkdownBlock {
   }
 }
 
-export function parseMarkdownBlocks(input: string): MarkdownBlock[] {
+export function parseMarkdownBlocks(
+  input: string,
+  opts: { initialFence?: { char: string; len: number } | null } = {},
+): MarkdownBlock[] {
   const text = normalizeLines(input)
   if (text.length === 0) return []
   const lines = text.split("\n")
@@ -244,7 +247,11 @@ export function parseMarkdownBlocks(input: string): MarkdownBlock[] {
   const blocks: MarkdownBlock[] = []
   let cursor = 0
   let i = 0
-  let fence: FenceInfo | null = null
+  // Potongan delta streaming bisa mulai di dalam fence yang dibuka chunk
+  // sebelumnya; tanpa state awal, baris tabel di dalam kode salah dikenali.
+  let fence: FenceInfo | null = opts.initialFence
+    ? { char: opts.initialFence.char, len: opts.initialFence.len }
+    : null
   const addText = (end: number, endLine: number): void => {
     if (end <= cursor) return
     const startLine = starts.indexOf(cursor)

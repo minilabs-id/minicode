@@ -25,6 +25,7 @@ import type { DaemonHost } from "../../src/daemon/host.ts"
 import type { InteractiveActions, InteractiveHandlerResult } from "../../src/daemon/interactive.ts"
 import type { LiveDeltaKind, RefusalBody } from "../../src/daemon/protocol.ts"
 import { homeDir } from "../../src/lib/db-path.ts"
+import { deleteSecret } from "../../src/lib/keystore.ts"
 import type { PermissionMode } from "../../src/policy/permission.ts"
 import { canAlwaysForCall } from "../../src/policy/permission.ts"
 import { DURABILITY } from "../../src/presentation/events.ts"
@@ -48,6 +49,7 @@ import {
   listRunningSessionsReadOnly,
   listSessionRuns,
   listSessionSummaries,
+  listSessionTurnMetadataWindow,
   loadSession,
   loadSessionUsageSummary,
   resolveUserTurnBoundary,
@@ -415,6 +417,7 @@ export function buildHostedSessionFeed(session: CliSession, cwd: string | undefi
           let kind: LiveDeltaKind | null = null
           if (ev?.kind === "minicode:retry") kind = "retry"
           else if (ev?.kind === "session-notice") kind = "notice"
+          else if (ev?.kind === "minicode:attempt") kind = "attempt"
           if (!kind) return
           fn({ kind, data: ev.data ?? {} })
         },
@@ -566,7 +569,43 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
     })
   }
 
+  let storedListCache: {
+    stamp: string
+    rows: ReturnType<typeof mapStoredSessionSummary>[]
+  } | null = null
+  const buildSessionsListStamp = (
+    authorities: ReturnType<typeof readActiveSessionAuthoritiesReadOnly>,
+    runningBySid: ReturnType<typeof listRunningSessionsReadOnly>,
+  ): string => {
+    const root = joinPath(dctx.cwd ?? process.cwd(), ".minicode")
+    const hostedPart = [...dctx.hosted.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([sid, h]) => `${sid}:${h.hosted ? 1 : 0}:${h.runStatus ?? ""}:${h.runId ?? ""}`)
+      .join(",")
+    const authPart = [...authorities]
+      .sort((a, b) => a.sessionId.localeCompare(b.sessionId))
+      .map((a) => `${a.sessionId}:${a.ownerPid}:${isProcessAlive(a.ownerPid) ? 1 : 0}`)
+      .join(",")
+    const runningPart = [...runningBySid.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([sid, r]) => `${sid}:${r.runId ?? ""}`)
+      .join(",")
+    return [
+      statFileStamp(joinPath(root, "sessions.db")),
+      statFileStamp(joinPath(root, "sessions.db-wal")),
+      statFileStamp(joinPath(root, "tasks.db")),
+      statFileStamp(joinPath(root, "tasks.db-wal")),
+      hostedPart,
+      authPart,
+      runningPart,
+    ].join("|")
+  }
+  const invalidateStoredListCache = (): void => {
+    storedListCache = null
+  }
+
   const broadcastSessionsChanged = (activeSid?: string | null): void => {
+    invalidateStoredListCache()
     const host = dctx.getHost()
     if (!host) return
     host.server.broadcastState({
@@ -652,14 +691,18 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
   }
 
   const listStoredWithOwners = () => {
+    // Baca authority & running sekali per panggilan lalu pakai ulang untuk stamp
+    // dan mapping agar `tasks.db` tidak dibuka dua kali saat cache miss.
     const authorities = readActiveSessionAuthoritiesReadOnly(dctx.cwd)
-    const authBySid = new Map(authorities.map((a) => [a.sessionId, a]))
     const runningBySid = listRunningSessionsReadOnly(dctx.cwd)
+    const stamp = buildSessionsListStamp(authorities, runningBySid)
+    if (storedListCache && storedListCache.stamp === stamp) return storedListCache.rows
+    const authBySid = new Map(authorities.map((a) => [a.sessionId, a]))
     const disc = discover(dctx.cwd)
     const daemonPid = disc.lease?.pid ?? process.pid
     // Sesi tanpa pesan/turn adalah sisa mount kosong (belum pernah dikirim
     // prompt). Jangan bocorkan ke daftar sidebar: labelnya hanya hex sid.
-    return listSessionSummaries(dctx.cwd, { excludeEmpty: false })
+    const rows = listSessionSummaries(dctx.cwd, { excludeEmpty: false })
       .filter((s) => s.hasContent)
       .map((s) => {
         const h = dctx.hosted.get(s.id)
@@ -702,6 +745,8 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         }
         return mapStoredSessionSummary(s, activeOwner)
       })
+    storedListCache = { stamp, rows }
+    return rows
   }
 
   const awaitSettlingIfDone = async (session: CliSession | null): Promise<void> => {
@@ -1011,6 +1056,7 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         dctx.hosted.delete(sid)
         deleteSessionPermanently(sid, rootCwd)
       }
+      invalidateStoredListCache()
       const stored = listStoredWithOwners()
       broadcastSessionsChanged()
       return ok({
@@ -1029,9 +1075,102 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
       const mountedTarget = dctx.getSession(reqSid)
       const sid = reqSid ?? mountedTarget?.sessionId ?? ""
       if (!sid) return err("SESSION_MISMATCH", "sid wajib diisi")
+      // Opsional window histori: `turnLimit`/`beforeOrdinal` additive; tanpa argumen
+      // perilaku lama (semua turn/pesan) dipertahankan untuk klien lama.
+      const limitRaw = args.turnLimit
+      const limitNum =
+        typeof limitRaw === "number" && Number.isFinite(limitRaw) && limitRaw > 0
+          ? Math.min(500, Math.floor(limitRaw))
+          : undefined
+      const beforeRaw = typeof args.beforeOrdinal === "number" ? args.beforeOrdinal : undefined
+      const beforeOrdinal =
+        typeof beforeRaw === "number" && Number.isFinite(beforeRaw) && beforeRaw > 0
+          ? Math.floor(beforeRaw)
+          : undefined
+      let allTurns: ReturnType<typeof listUserTurns> | null = null
+      let turns: ReturnType<typeof listUserTurns> = []
+      let totalTurns = 0
+      let windowFromSeq = 0
+      let windowFromEventSeq = 0
+      let windowFromOrdinal: number | null = null
+      let windowHasMore = false
+      let nextBeforeOrdinal: number | null = null
+      let windowNeedsFallback = false
+      if (limitNum !== undefined) {
+        const win = listSessionTurnMetadataWindow(sid, dctx.cwd, {
+          limit: limitNum,
+          ...(beforeOrdinal !== undefined ? { beforeOrdinal } : {}),
+        })
+        totalTurns = win.totalUsers
+        windowNeedsFallback = win.hasLegacy
+        if (!win.hasLegacy) {
+          turns = win.rows.map((turn) => ({
+            ordinal: turn.ordinal,
+            turnId: turn.ordinal - 1,
+            prompt: turn.prompt,
+            ts: turn.startedAt,
+            eventSeq: turn.beforeEventSeq,
+            beforeSeq: turn.beforeSeq,
+            checkpointId: turn.checkpointId,
+            status: turn.status,
+          }))
+          windowHasMore = win.olderCount > 0
+          const first = turns[0]
+          windowFromOrdinal = first ? first.ordinal : null
+          nextBeforeOrdinal = windowHasMore && first ? first.ordinal : null
+          if (first && typeof first.beforeSeq === "number") {
+            windowFromSeq = Math.max(0, Math.floor(first.beforeSeq))
+          }
+          if (first && typeof first.eventSeq === "number" && first.eventSeq > 0) {
+            windowFromEventSeq = Math.floor(first.eventSeq)
+          }
+        }
+      }
+      if (limitNum === undefined || windowNeedsFallback || (turns.length === 0 && totalTurns > 0)) {
+        allTurns = listUserTurns(sid, dctx.cwd, { includeMessages: false })
+        totalTurns = allTurns.length
+        turns = allTurns
+        if (limitNum !== undefined) {
+          const eligible =
+            beforeOrdinal !== undefined
+              ? allTurns.filter((t) => t.ordinal < beforeOrdinal)
+              : allTurns
+          const startIdx = Math.max(0, eligible.length - limitNum)
+          turns = eligible.slice(startIdx)
+          windowHasMore = startIdx > 0
+          const first = turns[0]
+          windowFromOrdinal = first ? first.ordinal : null
+          nextBeforeOrdinal = windowHasMore && first ? first.ordinal : null
+          windowFromSeq = 0
+          windowFromEventSeq = 0
+          if (first && typeof first.beforeSeq === "number") {
+            windowFromSeq = Math.max(0, Math.floor(first.beforeSeq))
+          }
+          if (first && typeof first.eventSeq === "number" && first.eventSeq > 0) {
+            windowFromEventSeq = Math.floor(first.eventSeq)
+          }
+        }
+      }
       // hydrate: false mencegah baca blob gambar sidecar dari disk hanya untuk daftar histori UI.
-      const loaded = loadSession(sid, dctx.cwd, { hydrate: false })
-      const turns = listUserTurns(sid, dctx.cwd, { includeMessages: false })
+      let loaded = loadSession(
+        sid,
+        dctx.cwd,
+        windowFromSeq > 0 ? { hydrate: false, fromSeq: windowFromSeq } : { hydrate: false },
+      )
+      // Sesi terkompaksi/legacy bisa punya beforeSeq lebih besar dari seq pesan
+      // kanonik saat ini; fallback full agar window tidak tampil kosong.
+      if (windowFromSeq > 0 && loaded && loaded.messages.length === 0 && turns.length > 0) {
+        loaded = loadSession(sid, dctx.cwd, { hydrate: false })
+        // Fallback konservatif: kirim seluruh turn/pesan agar mapping sebelumSeq
+        // lama/kompaksi tidak menghasilkan turn yatim dengan ID sintetis.
+        turns = allTurns ?? listUserTurns(sid, dctx.cwd, { includeMessages: false })
+        totalTurns = turns.length
+        windowFromSeq = 0
+        windowFromEventSeq = 0
+        windowFromOrdinal = turns[0]?.ordinal ?? null
+        windowHasMore = false
+        nextBeforeOrdinal = null
+      }
       const rawUsageSummary = loadSessionUsageSummary(sid, dctx.cwd)
       const usageSummary = {
         inputTokens: rawUsageSummary.inputTokens,
@@ -1048,6 +1187,19 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         messages: loaded ? sanitizeJsonMessages(loaded.messages) : [],
         turnCount: loaded?.turnCount ?? turns.length,
         turns,
+        ...(limitNum !== undefined
+          ? {
+              window: {
+                fromSeq: windowFromSeq,
+                fromEventSeq: windowFromEventSeq,
+                fromOrdinal: windowFromOrdinal,
+                hasMore: windowHasMore,
+                nextBeforeOrdinal,
+                turnLimit: limitNum,
+                totalTurns,
+              },
+            }
+          : {}),
         usageSummary,
         ...(mountedTarget && mountedTarget.sessionId === sid
           ? { live: liveSessionSummary(mountedTarget, host) }
@@ -1700,6 +1852,76 @@ export function createDaemonInteractiveActions(dctx: DaemonInteractiveContext): 
         }
         broadcastConfigChanged({ providersChanged: true })
         return ok({ saved: id, models })
+      }
+      if (action === "provider.clearKey") {
+        const id = typeof args.id === "string" ? args.id.trim() : ""
+        if (!id) return err("PROTOCOL_ERROR", "args.id wajib diisi")
+        let found = false
+        let previousKey = ""
+        await updateConfigAtomic({ global: true }, (target) => {
+          const entry = target.providers.find((item) => item.id === id)
+          if (!entry) return
+          found = true
+          previousKey = typeof entry.apiKey === "string" ? entry.apiKey : ""
+          entry.apiKey = ""
+        })
+        if (!found) return err("NOT_FOUND", `provider ${id} tidak ditemukan`)
+        let secretDeleted = true
+        if (previousKey.startsWith("keystore:")) {
+          secretDeleted = await deleteSecret(previousKey.slice("keystore:".length)).catch(
+            () => false,
+          )
+        } else if (previousKey.startsWith("local-keystore:")) {
+          secretDeleted = await deleteSecret(
+            `local-keystore-${previousKey.slice("local-keystore:".length)}`,
+          ).catch(() => false)
+        }
+        if (dctx.getSession()) {
+          await reloadProviders(dctx.cwd, { allowLocal: dctx.allowLocalConfig }).catch(() => {})
+        }
+        broadcastConfigChanged({ providersChanged: true })
+        return ok({ cleared: id, secretDeleted })
+      }
+      if (action === "provider.test") {
+        const entry = args.provider as Partial<ProviderEntry> | undefined
+        const baseUrl = typeof entry?.baseUrl === "string" ? entry.baseUrl.trim() : ""
+        const providerId = typeof entry?.id === "string" ? entry.id.trim() : ""
+        if (!baseUrl) return err("PROTOCOL_ERROR", "provider.baseUrl wajib diisi")
+        try {
+          const parsed = new URL(baseUrl)
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return err(
+              "PROTOCOL_ERROR",
+              "provider.baseUrl harus memakai protokol http:// atau https://",
+            )
+          }
+        } catch {
+          return err("PROTOCOL_ERROR", "provider.baseUrl bukan URL yang valid")
+        }
+        let key = typeof entry?.apiKey === "string" ? entry.apiKey.trim() : ""
+        if (!key && providerId) {
+          try {
+            const cfg = await loadConfig(dctx.cwd ?? process.cwd(), {
+              allowLocal: dctx.allowLocalConfig,
+            })
+            const existing = cfg.providers.find((item) => item.id === providerId)
+            key = existing?.apiKey ?? ""
+          } catch {}
+        }
+        if (!key) return err("PROTOCOL_ERROR", "API key wajib diisi untuk tes koneksi")
+        const resolvedKey = await resolveDetectApiKey(key)
+        if (resolvedKey === null) return err("PROTOCOL_ERROR", "API key keystore tidak ditemukan")
+        try {
+          const detected = await detectModels(baseUrl, resolvedKey, undefined, {
+            bypassCache: true,
+          })
+          if (detected.authFailed) {
+            return err("PROTOCOL_ERROR", `unauthorized: ${baseUrl} menolak API key (401/403)`)
+          }
+          return ok({ models: detected.models })
+        } catch (error) {
+          return err("PROTOCOL_ERROR", `Koneksi gagal: ${(error as Error).message}`)
+        }
       }
       if (action === "provider.sync") {
         const syncRes = await refreshProviderModels({

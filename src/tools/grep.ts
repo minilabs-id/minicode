@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process"
 import { readdir, realpath, stat } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve } from "node:path"
+import { StringDecoder } from "node:string_decoder"
 import type { Tool } from "#minicore"
 import { LIMITS } from "../constants.ts"
 import { isIgnored, loadIgnoreMatchers } from "../lib/ignore.ts"
@@ -656,6 +657,8 @@ function runRipgrep(
     const out: string[] = []
     let buf = ""
     let stderr = ""
+    const outDecoder = new StringDecoder("utf8")
+    const errDecoder = new StringDecoder("utf8")
     let done = false
     let matchCount = 0
     let hasMore = false
@@ -799,7 +802,7 @@ function runRipgrep(
     p.stdout.on("data", (d: Buffer) => {
       if (done) return
       const prevLen = buf.length
-      buf += d.toString()
+      buf += outDecoder.write(d)
       let scanFrom = prevLen
       let lineStart = 0
       let idx = buf.indexOf("\n", scanFrom)
@@ -816,9 +819,13 @@ function runRipgrep(
       if (lineStart > 0) buf = buf.slice(lineStart)
     })
     p.stderr.on("data", (d: Buffer) => {
-      if (stderr.length < 2000) stderr += d.toString()
+      if (stderr.length < 2000) stderr += errDecoder.write(d)
     })
     p.on("close", (code) => {
+      if (!done) {
+        buf += outDecoder.end()
+        if (stderr.length < 2000) stderr += errDecoder.end()
+      }
       if (!done && buf.trim()) consumeLine(buf.replace(/\r$/, ""))
       // rg: 0 = ada match, 1 = tak ada match, 2 = error (mis. regex invalid)
       if (code === 2 && out.length === 0) {

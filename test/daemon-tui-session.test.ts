@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { startDaemonHostedRuntime } from "../cli/commands/daemon.ts"
@@ -145,6 +145,39 @@ describe("Single-Engine Phase A: eligibility gate & cross-process spawn lock", (
     const recovered = tryAcquireDaemonStartLock(dir)
     expect(recovered).not.toBeNull()
     recovered!.release()
+  })
+
+  test("tryAcquireDaemonStartLock: menghormati marker reclaim (anti double-spawn) dan memulihkan marker basi", () => {
+    const dir = makeTempWorkspace()
+    const lockPath = join(dir, ".minicode", "daemon-start.lock")
+    const markerPath = `${lockPath}.reclaim`
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 999_999_999, token: "stale-token", createdAt: Date.now() }),
+      "utf8",
+    )
+    writeFileSync(
+      markerPath,
+      JSON.stringify({ pid: process.pid, token: "live-reclaim", createdAt: Date.now() }),
+      "utf8",
+    )
+
+    // Kontender lain sedang merebut lock stale: pemanggil ini harus mundur dan
+    // tidak boleh menghapus lock yang mungkin baru dibuat oleh perebut.
+    expect(tryAcquireDaemonStartLock(dir)).toBeNull()
+    expect(existsSync(lockPath)).toBe(true)
+    expect(existsSync(markerPath)).toBe(true)
+
+    // Marker reclaim basi (pemegang mati) boleh dibersihkan lalu takeover jalan.
+    writeFileSync(
+      markerPath,
+      JSON.stringify({ pid: 999_999_999, token: "dead-reclaim", createdAt: Date.now() }),
+      "utf8",
+    )
+    const lock = tryAcquireDaemonStartLock(dir)
+    expect(lock).not.toBeNull()
+    expect(existsSync(markerPath)).toBe(false)
+    lock!.release()
   })
 })
 

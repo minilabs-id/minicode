@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.92.0] - 2026-12-24
+
+### Added
+- **Desktop — ikon brand model monokrom (`desktop/src/mainview/model-icons.ts`, `desktop/src/mainview/icons/model/`):** ikon footer `#f-model` otomatis mendeteksi brand model/provider dari 66 SVG monokrom (`currentColor`) offline `@lobehub/icons-static-svg` (`devDependencies`), dengan fallback aman ke ikon robot saat tidak dikenali atau gagal muat.
+- **Desktop — drag & drop / lampiran folder dan linked attachments (`desktop/src/shared/attachments.ts`, `desktop/src/bun/daemon-manager.ts`, `desktop/src/mainview/`):** dukungan lampiran folder (dengan pembatalan & cleanup saat ganti workspace), streaming markdown incremental (`streaming-md.ts`), animasi angka (`number-morph.ts`), dan token motion terpusat (`motion.ts`).
+- **Desktop — modularisasi Pengaturan (`desktop/src/mainview/settings-*.ts`):** pemisahan shell, tab, state, models, providers, shortcuts, dan parts menjadi modul terpisah.
+
+### Changed
+- **Desktop — pencarian terpadu di Settings & Sidebar:** tab Models, Providers, dan sidebar proyek berbagi pola pencarian yang sama (ikon kaca pembesar → kolom melebar halus via GPU `clip-path`, tanpa tombol `X`, tutup otomatis & kosongkan query saat klik di luar, `Esc` aman IME).
+- **Desktop — kehalusan UI & tata letak:** chevron expand/minimize tool/rekap pindah ke kanan dan diperkecil dengan rotasi halus & transisi WAAPI; tombol undo user prompt dipindah ke kiri sementara copy tetap di kanan; tinggi composer & ask tumbuh halus via `setTextareaHeightSmooth`; transisi keluar halus `.closing` pada toast & notice card; eliminasi morph jitter saat streaming dan double-animation detail tool.
+- **Runtime tool & konteks (`src/constants.ts`, `src/app/session.ts`, `src/tools/read_file.ts`, `src/policy/context.ts`):** batas `EXECUTOR_MAX_TOOLS_PER_BATCH = 20` aktif di sesi produksi; `read_file` berhenti lebih awal pada file `> 2 MB` saat `limit` kecil; cap `AGENTS.md` berskala proporsional (`3.000c` pada cap `8k` → hingga `6.000c` pada cap `16k`).
+- **Performa backend & daemon:** dual-count token satu pass (`estimateMessagesDual`), `stateSummary` O(1) tanpa salin histori, cache stempel `storedListCache` & pembacaan tunggal `tasks.db`, pembersihan handle DB daemon yang basi, serta migrasi `spawnSync` → async `spawn` di `checkpoint.ts` dan `verification.ts` (inventaris `execution-path-inventory.test.ts` diselaraskan).
+
+### Fixed
+- **Data-loss guard pada `ContextStore.replace()` (`vendor/minicore/src/core/history.ts`):** menyalin `replacement` saat ber-alias dengan `#messages` agar kompaksi no-op yang mengembalikan `store.messages` tidak mengosongkan seluruh histori percakapan.
+- **Invalidasi cache request setelah kompaksi (`vendor/minicore/src/core/loop.ts`):** menambahkan `cachedRequest = null` di jalur `force_compact_and_retry` agar retry mengirim konteks hasil kompaksi, bukan snapshot pra-kompaksi.
+- **Stabilitas Sidebar & Settings:** perbaikan `pointerdown`/`click` capture-phase pada pencarian sidebar agar tidak menutup sendiri saat dibuka maupun tertahan `e.stopPropagation()`; guard `deleting`/`testing`, focus trap modal, token warna, dan pembersihan kode/CSS mati tab `sessions`/`status` di Settings; perbaikan narrowing `#broadcastApprove` di `src/daemon/server.ts`.
+
 ## [0.91.2] - 2026-12-21
 
 ### Fixed

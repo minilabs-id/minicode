@@ -271,6 +271,21 @@ export function allocatePasteToken(
   return `{paste text ${lineCount} ${unit} #${n}}`
 }
 
+// Memo regex per instance peta paste: dipanggil per baris composer per frame
+// selama paste menempel, jadi kompilasi ulang tiap panggilan terbuang.
+// Simpan juga tanda tangan kunci karena pemanggil (TuiApp.pastedBlocks) memutasi
+// Map yang sama lewat `.set()`/`.clear()`/`.delete()`.
+const pasteRegexCache = new WeakMap<object, { sig: string; re: RegExp | null }>()
+
+function pasteTokenRegexFor(pastes: ReadonlyMap<string, string>): RegExp | null {
+  const sig = Array.from(pastes.keys()).join("\0")
+  const cached = pasteRegexCache.get(pastes as unknown as object)
+  if (cached && cached.sig === sig) return cached.re
+  const re = pasteTokenRegex(pastes.keys())
+  pasteRegexCache.set(pastes as unknown as object, { sig, re })
+  return re
+}
+
 function pasteTokenRegex(keys: Iterable<string>): RegExp | null {
   const sorted = Array.from(keys)
     .filter((k) => k.length > 0)
@@ -285,7 +300,7 @@ function pasteTokenRegex(keys: Iterable<string>): RegExp | null {
  */
 export function expandPasteTokens(text: string, pastes: ReadonlyMap<string, string>): string {
   if (!pastes.size || !text) return text
-  const re = pasteTokenRegex(pastes.keys())
+  const re = pasteTokenRegexFor(pastes)
   if (!re) return text
   return text.replace(re, (match) => pastes.get(match) ?? match)
 }
@@ -297,7 +312,7 @@ export function highlightPasteTokens(
   paint: (s: string) => string,
 ): string {
   if (!pastes.size || !segment) return segment
-  const re = pasteTokenRegex(pastes.keys())
+  const re = pasteTokenRegexFor(pastes)
   if (!re) return segment
   return segment.replace(re, (match) => paint(match))
 }
@@ -313,7 +328,7 @@ export interface PasteTokenMatch {
 /** Cari seluruh token paste `{paste ...}` beserta rentang UTF-16 dan grapheme-nya. */
 function findPasteTokenSpans(line: string, pastes: ReadonlyMap<string, string>): PasteTokenMatch[] {
   if (!pastes.size || !line) return []
-  const re = pasteTokenRegex(pastes.keys())
+  const re = pasteTokenRegexFor(pastes)
   if (!re) return []
   const out: PasteTokenMatch[] = []
   for (const match of line.matchAll(re)) {

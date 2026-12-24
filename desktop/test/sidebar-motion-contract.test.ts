@@ -10,12 +10,12 @@
 //      mendapat entrance.
 
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readText } from "./eol.ts"
 import { join } from "node:path"
 
 const ROOT = join(import.meta.dir, "..")
-const css = readFileSync(join(ROOT, "src/mainview/styles.css"), "utf8")
-const ts = readFileSync(join(ROOT, "src/mainview/index.ts"), "utf8")
+const css = readText(join(ROOT, "src/mainview/styles.css"), "utf8")
+const ts = readText(join(ROOT, "src/mainview/index.ts"), "utf8")
 
 describe("kontrak motion sidebar", () => {
   test("folder: tinggi di-snap, isi yang beranimasi dua arah", () => {

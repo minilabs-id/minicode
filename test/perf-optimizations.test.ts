@@ -72,6 +72,73 @@ describe("performance optimization regressions", () => {
     expect(actual).toEqual(expected)
   })
 
+  test("Transcript incremental pendingRows CRLF juga identik dengan one-shot", () => {
+    const sample = [
+      "# Heading Utama\r\n\r\nParagraf pembuka dengan teks cukup panjang untuk prefiks streaming.",
+      "\r\n\r\n- item satu\r\n- item dua\r\n\r\n",
+      ...Array.from(
+        { length: 50 },
+        (_, i) => `Paragraf CRLF ke-${i} berisi uraian teknis dan metrik performa.\r\n\r\n`,
+      ),
+      "Paragraf ekor aktif yang masih berjalan",
+    ].join("")
+    const busFull = createFakeBus()
+    const tFull = new Transcript(busFull as never)
+    busFull.emit("provider:text", { text: sample })
+    const expected = tFull.viewport(80, 500, 0).rows.map((r) => r.text)
+
+    const busInc = createFakeBus()
+    const tInc = new Transcript(busInc as never)
+    for (let pos = 0; pos < sample.length; pos += 197) {
+      busInc.emit("provider:text", { text: sample.slice(pos, pos + 197) })
+      tInc.viewportMetrics(80, 40)
+    }
+    const actual = tInc.viewport(80, 500, 0).rows.map((r) => r.text)
+    expect(actual).toEqual(expected)
+  })
+
+  test("Transcript incremental pendingRows fence panjang identik dengan one-shot", () => {
+    const codeLines = Array.from(
+      { length: 90 },
+      (_, i) => `const nilai${i} = hitung(${i}) // komentar baris ${i}`,
+    )
+    // Baris mirip tabel di dalam fence harus tetap kode literal saat delta
+    // streaming dirender dengan state fence terbuka (bukan diparse jadi tabel).
+    codeLines.splice(40, 0, "| kolom | nilai |", "| --- | --- |", "| a | 1 |")
+    const code = codeLines.join("\n")
+    const sample = `Paragraf pembuka code block.\n\n\`\`\`ts\n${code}\n\nparagraf penutup`
+    const busFull = createFakeBus()
+    const tFull = new Transcript(busFull as never)
+    busFull.emit("provider:text", { text: sample })
+    const expected = tFull.viewport(80, 400, 0).rows.map((r) => r.text)
+
+    const busInc = createFakeBus()
+    const tInc = new Transcript(busInc as never)
+    for (let pos = 0; pos < sample.length; pos += 137) {
+      busInc.emit("provider:text", { text: sample.slice(pos, pos + 137) })
+      tInc.viewportMetrics(80, 40)
+    }
+    const actual = tInc.viewport(80, 400, 0).rows.map((r) => r.text)
+    expect(actual).toEqual(expected)
+  })
+
+  test("Transcript baris tunggal raksasa: pratinjau ekor saat live, teks utuh setelah commit", () => {
+    const bus = createFakeBus()
+    const t = new Transcript(bus as never)
+    const huge = `AWAL-${"x".repeat(30_000)}-AKHIR`
+    bus.emit("provider:text", { text: huge })
+    const live = t.view(80, 200, 0).join("\n")
+    expect(live).toContain("live preview:")
+    expect(live).toContain("AKHIR")
+    expect(live).not.toContain("AWAL")
+
+    bus.emit("turn:completed", {})
+    const committed = t.view(80, 500, 0).join("\n")
+    expect(committed).toContain("AWAL")
+    expect(committed).toContain("AKHIR")
+    expect(committed).not.toContain("live preview:")
+  })
+
   test("displayWidth & stripSgr preserve mixed ASCII/Unicode and SGR behavior", () => {
     expect(stripSgr("plain text")).toBe("plain text")
     expect(stripSgr("\u001b[32mgreen\u001b[0m plain")).toBe("green plain")

@@ -40,6 +40,24 @@ describe("describeApproval", () => {
     expect(d.detail).toBe("$ npm test")
   })
 
+  test("bash multiline mempertahankan semua baris di detail", () => {
+    const d = describeApproval("bash", "[LOCAL_ENV_MUTATION] $ printf ok\ncat /etc/hostname", "id")
+    expect(d.subject).toBe("bash · printf ok")
+    expect(d.detail).toBe("$ printf ok\ncat /etc/hostname")
+  })
+
+  test("edit mempertahankan path lengkap dan diff di detail", () => {
+    const d = describeApproval(
+      "edit",
+      '[WORKSPACE_MUTATION] {"path":"/home/demo/outside/example.ts","oldText":"old line","newText":"new line"}',
+      "id",
+    )
+    expect(d.title).toBe("Terapkan perubahan ke example.ts?")
+    expect(d.detail).toContain("/home/demo/outside/example.ts")
+    expect(d.detail).toContain("old line")
+    expect(d.detail).toContain("new line")
+  })
+
   test("edit menampilkan basename berkas", () => {
     const d = describeApproval(
       "edit",

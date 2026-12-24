@@ -3,6 +3,7 @@ import { lstatSync } from "node:fs"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { StringDecoder } from "node:string_decoder"
 import type { Tool } from "#minicore"
 import { LIMITS } from "../constants.ts"
 import {
@@ -87,18 +88,22 @@ export function runGit(
     let out = "",
       err = "",
       truncated = false
-    const push = (target: "out" | "err", d: Buffer): void => {
+    const outDecoder = new StringDecoder("utf8")
+    const errDecoder = new StringDecoder("utf8")
+    const appendText = (target: "out" | "err", s: string): void => {
       const used = out.length + err.length
       if (used >= cap) {
         truncated = true
         return
       }
       const room = cap - used
-      const s = d.toString()
       if (s.length > room) truncated = true
       const piece = s.slice(0, Math.max(0, room))
       if (target === "out") out += piece
       else err += piece
+    }
+    const push = (target: "out" | "err", d: Buffer): void => {
+      appendText(target, (target === "out" ? outDecoder : errDecoder).write(d))
     }
     const onAbort = () => killProcessTree(p, { env: sanitizeSpawnEnv(process.env) })
     p.stdout.on("data", (d) => push("out", d))
@@ -119,6 +124,8 @@ export function runGit(
         reject(effective.reason)
         return
       }
+      appendText("out", outDecoder.end())
+      appendText("err", errDecoder.end())
       const text = scrubSecrets((out + (err ? `\n${err}` : "")).trim())
       const marked = truncated ? `${text}\n… [git output truncated]` : text
       // Adapter presentasi mengklasifikasikan `exit N` sebagai kegagalan tool.

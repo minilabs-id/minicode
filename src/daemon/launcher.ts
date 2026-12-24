@@ -148,6 +148,7 @@ export function resolveDaemonSpawnCommand(
   cwd: string,
   opts?: { execPath?: string; moduleDir?: string; cliEntry?: string },
 ): ResolvedDaemonSpawnCommand {
+  void cwd // parameter dipertahankan untuk API; sengaja tidak dipakai memilih executable
   const envEntry = opts?.cliEntry?.trim() || process.env.MINICODE_CLI_ENTRY?.trim()
   const execPath = opts?.execPath ?? process.execPath
   const modDir = opts?.moduleDir ?? import.meta.dir
@@ -182,7 +183,10 @@ export function resolveDaemonSpawnCommand(
     return { cmd: bunBin, argsPrefix: [envEntry] }
   }
 
-  const starts = [modDir, execDir, process.cwd(), cwd]
+  // Hanya lokasi aplikasi/module tepercaya. Jangan pernah memindai process.cwd()
+  // atau cwd workspace: repo tak tepercaya yang berisi `cli/index.ts` bisa
+  // dieksekusi otomatis saat daemon di-spawn sebelum fallback global binary.
+  const starts = [modDir, execDir]
   if (isDevBuildExec && bunBin) {
     for (const start of starts) {
       let dir = resolve(start)

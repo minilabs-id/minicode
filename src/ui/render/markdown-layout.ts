@@ -299,11 +299,21 @@ export class MarkdownFlowStepper {
  * jeda berulang di luar fence, dan sisipkan jeda 1 baris antar-poin utama /
  * paragraf / heading / blok kode. Isi code fence tidak diformat ulang (selain normalisasi CRLF).
  */
-export function formatAssistantSpacing(text: string): string {
+export function formatAssistantSpacing(
+  text: string,
+  opts: { initialFence?: FenceMatch | null } = {},
+): string {
   const lines = text.replace(/\r\n?/g, "\n").split("\n")
   const out: string[] = []
   const flow = new MarkdownFlowStepper()
-  let openFence: { char: string; len: number } | null = null
+  // Potongan delta streaming bisa mulai DI DALAM fence yang dibuka chunk
+  // sebelumnya. Tanpa state awal, baris penutup fence dianggap pembuka baru dan
+  // sisa prosa ikut ter-render sebagai kode. `onFenceClose` menyiapkan state
+  // flow yang sama dengan fence yang baru ditutup (spacer sesudah blok kode).
+  let openFence: { char: string; len: number } | null = opts.initialFence
+    ? { char: opts.initialFence.char, len: opts.initialFence.len }
+    : null
+  if (openFence) flow.onFenceClose()
 
   for (const line of lines) {
     const fence = parseFence(line)

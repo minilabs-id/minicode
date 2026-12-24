@@ -138,7 +138,12 @@ export function mergeDiscoveredCapacity(
       windows[model] = meta.contextLength
       sources[model] = "endpoint"
     }
-    if (meta.maxOutputTokens !== undefined) maxOut[model] = meta.maxOutputTokens
+    // Config tidak punya map sumber terpisah untuk maxOutputTokens; nilai yang
+    // sudah ada dianggap milik operator/konfigurasi (sama seperti config lama
+    // tanpa contextWindowSources), jadi endpoint hanya mengisi yang kosong.
+    if (meta.maxOutputTokens !== undefined && prevMaxOut[model] === undefined) {
+      maxOut[model] = meta.maxOutputTokens
+    }
   }
   // Pertahankan yang tak dilaporkan endpoint kali ini (endpoint bisa parsial:
   // sebagian gateway hanya menyertakan kapasitas untuk model yang baru
@@ -166,13 +171,17 @@ export function mergeDiscoveredCapacity(
     if (maxOut[model] === undefined) maxOut[model] = tokens
   }
   // Fase 7.1: satu model mendukung = provider mendukung; false bila semua menolak.
+  // Preferensi explicit operator (`enablePromptCaching` sudah ada di config)
+  // tidak ditimpa hasil deteksi endpoint.
   let caching: boolean | undefined
-  for (const meta of Object.values(metadata)) {
-    if (meta.promptCaching === true) {
-      caching = true
-      break
+  if (previous?.enablePromptCaching === undefined) {
+    for (const meta of Object.values(metadata)) {
+      if (meta.promptCaching === true) {
+        caching = true
+        break
+      }
+      if (meta.promptCaching === false) caching ??= false
     }
-    if (meta.promptCaching === false) caching ??= false
   }
 
   return {
@@ -330,10 +339,17 @@ export async function refreshProviderModels(
 
   const updated = new Map<string, ProviderEntry>()
   const failed: { id: string; reason: string }[] = []
-  for (let i = 0; i < providers.length; i++) {
+  // Deteksi per provider paralel terbatas: tiap provider bisa butuh roundtrip
+  // jaringan bertimeout; serial membuat /sync O(N x timeout). Hasil tetap
+  // dirakit berurutan agar deterministik.
+  const CONCURRENCY = 4
+  type Outcome =
+    | { kind: "updated"; id: string; entry: ProviderEntry }
+    | { kind: "failed"; id: string; reason: string }
+    | { kind: "skip" }
+  const tasks = providers.map((p) => async (): Promise<Outcome> => {
     if (opts.signal?.aborted) throw new DOMException("aborted", "AbortError")
-    const p = providers[i]!
-    if (!p.apiKey || !p.baseUrl) continue
+    if (!p.apiKey || !p.baseUrl) return { kind: "skip" }
     // Selesaikan referensi keystore SEBELUM deteksi (sama seperti
     // buildProviderListAsync): tanpa ini literal "keystore:..." terkirim
     // sebagai Bearer → 401 → [] → sync diam-diam no-op selamanya — tak masuk
@@ -341,14 +357,14 @@ export async function refreshProviderModels(
     const apiKey = await resolveDetectApiKey(p.apiKey)
     if (opts.signal?.aborted) throw new DOMException("aborted", "AbortError")
     if (apiKey == null) {
-      failed.push({
+      return {
+        kind: "failed",
         id: p.id,
         reason: `keystore entry missing/unreadable — run: minicode config set-key ${p.id}`.slice(
           0,
           120,
         ),
-      })
-      continue
+      }
     }
     try {
       const detected = await detectModels(p.baseUrl, apiKey, opts.signal)
@@ -356,23 +372,41 @@ export async function refreshProviderModels(
       if (detected.models.length) {
         // Metadata kapasitas ikut disegarkan: gateway yang menambah/mengubah
         // model akan memperbarui jendela konteksnya tanpa user menyentuh apa pun.
-        updated.set(p.id, {
-          ...p,
-          models: detected.models,
-          providerHint: detected.providerHint,
-          ...mergeDiscoveredCapacity(p, detected),
-        })
-      } else if (detected.authFailed) {
+        return {
+          kind: "updated",
+          id: p.id,
+          entry: {
+            ...p,
+            models: detected.models,
+            providerHint: detected.providerHint,
+            ...mergeDiscoveredCapacity(p, detected),
+          },
+        }
+      }
+      if (detected.authFailed) {
         // Key ditolak (401/403): bedakan dari provider tanpa endpoint
         // (Anthropic-style, tetap diam) — operator harus periksa key-nya.
-        failed.push({ id: p.id, reason: "unauthorized (401/403) — periksa API key" })
+        return { kind: "failed", id: p.id, reason: "unauthorized (401/403) — periksa API key" }
       }
+      return { kind: "skip" }
     } catch (e) {
       if (opts.signal?.aborted || (e as { name?: string })?.name === "AbortError") {
         throw new DOMException("aborted", "AbortError")
       }
       // provider offline/timeout — catat, jangan diam. Daftar lama dibiarkan.
-      failed.push({ id: p.id, reason: String((e as Error)?.message ?? e).slice(0, 120) })
+      return {
+        kind: "failed",
+        id: p.id,
+        reason: String((e as Error)?.message ?? e).slice(0, 120),
+      }
+    }
+  })
+  for (let i = 0; i < tasks.length; i += CONCURRENCY) {
+    const chunk = tasks.slice(i, i + CONCURRENCY)
+    const outcomes = await Promise.all(chunk.map((t) => t()))
+    for (const o of outcomes) {
+      if (o.kind === "updated") updated.set(o.id, o.entry)
+      else if (o.kind === "failed") failed.push({ id: o.id, reason: o.reason })
     }
   }
 

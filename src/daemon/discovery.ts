@@ -125,9 +125,60 @@ export interface DaemonStartLock {
   release(): void
 }
 
+/** True bila lock start sudah ditinggalkan pemegang mati / kedaluwarsa. */
+function isStartLockStale(path: string, staleMs: number): boolean {
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as {
+      pid?: unknown
+      createdAt?: unknown
+    }
+    const pid = typeof raw.pid === "number" ? raw.pid : -1
+    const createdAt = typeof raw.createdAt === "number" ? raw.createdAt : 0
+    return isPidDead(pid) || Date.now() - createdAt >= staleMs
+  } catch {
+    try {
+      const st = statSync(path)
+      return Date.now() - st.mtimeMs >= staleMs
+    } catch {
+      return true
+    }
+  }
+}
+
+/** Hapus marker reclaim hanya bila pemegangnya sudah mati/kedaluwarsa. */
+function removeStaleReclaimMarker(markerPath: string, staleMs: number): boolean {
+  try {
+    const raw = JSON.parse(readFileSync(markerPath, "utf8")) as {
+      pid?: unknown
+      createdAt?: unknown
+    }
+    const pid = typeof raw.pid === "number" ? raw.pid : -1
+    const createdAt = typeof raw.createdAt === "number" ? raw.createdAt : 0
+    if (!isPidDead(pid) && Date.now() - createdAt < staleMs) return false
+  } catch {
+    try {
+      const st = statSync(markerPath)
+      if (Date.now() - st.mtimeMs < staleMs) return false
+    } catch {
+      return false
+    }
+  }
+  try {
+    unlinkSync(markerPath)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Kunci atomik lintas proses (`O_CREAT | O_EXCL`) untuk mencegah double-spawn
  * ketika CLI dan Desktop menyalakan daemon pada workspace yang sama secara serentak.
+ *
+ * Takeover lock stale diserialisasi lewat marker `<lock>.reclaim` (O_EXCL):
+ * hanya pemegang marker yang boleh unlink lock stale lalu membuat lock baru.
+ * Tanpa marker, dua penantang sama-sama bisa melihat lock stale, A unlink +
+ * membuat lock baru, lalu B (yang sudah memutuskan stale) meng-unlink lock A.
  */
 export function tryAcquireDaemonStartLock(
   cwd?: string,
@@ -140,7 +191,23 @@ export function tryAcquireDaemonStartLock(
   const token = randomBytes(8).toString("hex")
   const payload = JSON.stringify({ pid: process.pid, token, createdAt: Date.now() })
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const makeLock = (): DaemonStartLock => {
+    let released = false
+    return {
+      path,
+      release: () => {
+        if (released) return
+        released = true
+        try {
+          const raw = JSON.parse(readFileSync(path, "utf8")) as { token?: unknown }
+          if (raw.token !== token) return
+          unlinkSync(path)
+        } catch {}
+      },
+    }
+  }
+
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const fd = openSync(path, "wx", 0o600)
       try {
@@ -150,44 +217,57 @@ export function tryAcquireDaemonStartLock(
           closeSync(fd)
         } catch {}
       }
-      let released = false
-      return {
-        path,
-        release: () => {
-          if (released) return
-          released = true
-          try {
-            const raw = JSON.parse(readFileSync(path, "utf8")) as { token?: unknown }
-            if (raw.token !== token) return
-            unlinkSync(path)
-          } catch {}
-        },
-      }
+      return makeLock()
     } catch (e) {
       const code = (e as NodeJS.ErrnoException | null)?.code
       if (code !== "EEXIST") return null
-      // Cek apakah pemegang lock sudah mati atau terlalu lama (stale).
-      let stale = false
+      if (!isStartLockStale(path, staleMs)) return null
+
+      const markerPath = `${path}.reclaim`
       try {
-        const raw = JSON.parse(readFileSync(path, "utf8")) as {
-          pid?: unknown
-          createdAt?: unknown
-        }
-        const pid = typeof raw.pid === "number" ? raw.pid : -1
-        const createdAt = typeof raw.createdAt === "number" ? raw.createdAt : 0
-        if (isPidDead(pid) || Date.now() - createdAt >= staleMs) stale = true
-      } catch {
+        const markerFd = openSync(markerPath, "wx", 0o600)
         try {
-          const st = statSync(path)
-          if (Date.now() - st.mtimeMs >= staleMs) stale = true
-        } catch {
-          stale = true
+          writeFileSync(
+            markerFd,
+            `${JSON.stringify({ pid: process.pid, token, createdAt: Date.now() })}\n`,
+            "utf8",
+          )
+        } finally {
+          try {
+            closeSync(markerFd)
+          } catch {}
         }
+      } catch (re) {
+        if ((re as NodeJS.ErrnoException | null)?.code === "EEXIST") {
+          // Kontender lain sedang merebut lock stale ini. Jangan ikut unlink;
+          // coba lagi hanya bila marker-nya sendiri sudah ditinggalkan.
+          if (removeStaleReclaimMarker(markerPath, staleMs)) continue
+        }
+        return null
       }
-      if (!stale) return null
       try {
-        unlinkSync(path)
-      } catch {}
+        // Cek ulang setelah memegang hak reclaim: lock bisa saja sudah diganti
+        // lock segar di antara pembacaan awal dan pembuatan marker.
+        if (!isStartLockStale(path, staleMs)) return null
+        try {
+          unlinkSync(path)
+        } catch {}
+        const fd = openSync(path, "wx", 0o600)
+        try {
+          writeFileSync(fd, `${payload}\n`, "utf8")
+        } finally {
+          try {
+            closeSync(fd)
+          } catch {}
+        }
+        return makeLock()
+      } catch {
+        return null
+      } finally {
+        try {
+          unlinkSync(markerPath)
+        } catch {}
+      }
     }
   }
   return null

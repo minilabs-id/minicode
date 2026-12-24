@@ -169,8 +169,12 @@ export function deriveContextIdentity(input: {
   const threadId = input.threadId ?? MAIN_THREAD_ID
   assertNonEmptyString(threadId, "threadId")
   assertSeq(input.baseSeq, "baseSeq")
-  if (input.baseSeq > input.head.seq)
-    throw new Error("context-identity: baseSeq must not exceed head seq (view is never inverted)")
+  // baseSeq == head.seq + 1 merepresentasikan ringkasan cakupan PENUH [0, head+1)
+  // (kontrak P2.8/`full_history`); lebih dari itu berarti view terinversi.
+  if (input.baseSeq > input.head.seq + 1)
+    throw new Error(
+      "context-identity: baseSeq must not exceed head seq + 1 (view is never inverted)",
+    )
   return Object.freeze({
     sessionId: input.sessionId,
     threadId,

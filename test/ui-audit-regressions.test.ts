@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { appendHistory, loadHistory } from "../src/ui/input/input.ts"
 import { countLogicalLines, cursorLineIndex } from "../src/ui/input/prompt-engine.ts"
 import { TuiApp } from "../src/ui/tui/app.ts"
@@ -23,6 +31,31 @@ describe("audit regresi UI/UX: input history & MINICODE_HOME", () => {
       delete process.env.MINICODE_HOME
     }
     rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  test("appendHistory paralel tidak kehilangan entri dan tidak menyisakan lock/tmp", async () => {
+    const file = join(tempDir, ".minicode", "history")
+    const entries = Array.from({ length: 24 }, (_, i) => `cmd-${i}`)
+    await Promise.all(entries.map((entry) => appendHistory(entry, file)))
+    const loaded = await loadHistory(file)
+    expect(new Set(loaded)).toEqual(new Set(entries))
+    expect(loaded).toHaveLength(entries.length)
+    expect(existsSync(`${file}.lock`)).toBe(false)
+  })
+
+  test("appendHistory merebut lock basi lewat guard dan membersihkan bekasnya", async () => {
+    const file = join(tempDir, ".minicode", "history")
+    const lock = `${file}.lock`
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(lock, "owner-lama", "utf8")
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(lock, old, old)
+
+    await appendHistory("setelah-lock-basi", file)
+
+    expect(await loadHistory(file)).toEqual(["setelah-lock-basi"])
+    expect(existsSync(lock)).toBe(false)
+    expect(existsSync(`${lock}.reclaim`)).toBe(false)
   })
 
   test("appendHistory dan loadHistory menghormati MINICODE_HOME secara dinamis", async () => {

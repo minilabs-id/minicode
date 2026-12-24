@@ -588,9 +588,11 @@ function fitSummaryToTokenBudget(
             keep + COMPACTION_ELISION.length,
             COMPACTION_ELISION,
           )
-    const candidate = [syntheticSummary({ ...first, content }, [first]), ...tail]
-    if (estimateMessages(candidate, minicodeEstimator) <= targetTokens) {
-      best = candidate
+    const summaryMessage = syntheticSummary({ ...first, content }, [first])
+    // Estimasi additive per pesan: tail sudah dihitung sekali, jadi cukup
+    // estimasi pesan ringkasan yang berubah (bukan seluruh candidate).
+    if (tailTokens + estimateMessages([summaryMessage], minicodeEstimator) <= targetTokens) {
+      best = [summaryMessage, ...tail]
       low = keep + 1
     } else {
       high = keep - 1

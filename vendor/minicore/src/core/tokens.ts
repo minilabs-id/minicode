@@ -163,6 +163,57 @@ export function estimateMessages(messages: readonly Message[], est: TokenEstimat
   return total;
 }
 
+export interface DualTokenEstimate {
+  raw: number;
+  calibrated: number;
+}
+
+const msgDualCache = new WeakMap<Message, Map<string, DualTokenEstimate>>();
+
+/**
+ * Estimasi raw + terkalibrasi dalam satu pass, dengan cache per objek pesan.
+ * Dipakai untuk mempertahankan pembulatan per-teks estimator kalibrasi tanpa
+ * memindai histori dua kali.
+ */
+export function estimateMessagesDual(
+  messages: readonly Message[],
+  rawEst: TokenEstimator,
+  factor: number,
+): DualTokenEstimate {
+  const key = `${rawEst.cacheKey?.() ?? "raw"}:${factor}`;
+  let raw = 0;
+  let calibrated = 0;
+  for (const message of messages) {
+    let byKey = msgDualCache.get(message);
+    let hit = byKey?.get(key);
+    if (!hit) {
+      let msgRaw = 0;
+      let msgCalibrated = 0;
+      const dual: TokenEstimator = (text: string) => {
+        const r = rawEst(text);
+        msgRaw += r;
+        const c = Math.ceil(r * factor);
+        msgCalibrated += c;
+        return c;
+      };
+      estimateMessageUncached(message, dual);
+      hit = { raw: msgRaw, calibrated: msgCalibrated };
+      if (!byKey) {
+        byKey = new Map();
+        msgDualCache.set(message, byKey);
+      }
+      if (!byKey.has(key) && byKey.size >= MAX_CACHE_KEYS_PER_ITEM) {
+        const oldest = byKey.keys().next();
+        if (!oldest.done) byKey.delete(oldest.value);
+      }
+      byKey.set(key, hit);
+    }
+    raw += hit.raw;
+    calibrated += hit.calibrated;
+  }
+  return { raw, calibrated };
+}
+
 /** The fixed per-request cost of the tool schemas sent with every call. */
 export function estimateTools(tools: readonly ToolSchema[], est: TokenEstimator): number {
   const key = est.cacheKey?.();

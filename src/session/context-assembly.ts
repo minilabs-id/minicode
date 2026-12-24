@@ -81,19 +81,40 @@ export function syntheticSummaryMessage(summary: string, coveredSeq: number): Me
  * Diekspor untuk dipakai bersama P3.3 selector (satu sumber kebenaran batas;
  * P3.3 memilih segmen kanonik, ia wajib memakai batas yang SAMA).
  */
+function hasToolCalls(m: unknown): boolean {
+  const toolCalls = (m as { toolCalls?: unknown } | undefined)?.toolCalls
+  return Array.isArray(toolCalls) && toolCalls.length > 0
+}
+
+/** Versi berindeks: O(1) per cek batas (dipakai selector dalam loop). */
+export function boundaryIsSafeIndexed(
+  bySeq: Map<number, { seq: number; message: unknown }>,
+  boundarySeq: number,
+): boolean {
+  if (boundarySeq <= 0) return true
+  const lastCovered = bySeq.get(boundarySeq - 1)
+  const firstTail = bySeq.get(boundarySeq)
+  if (lastCovered && hasToolCalls(lastCovered.message)) return false
+  if (firstTail && (firstTail.message as { role?: string } | undefined)?.role === "tool")
+    return false
+  return true
+}
+
 export function boundaryIsSafe(
   rows: { seq: number; message: unknown }[],
   boundarySeq: number,
 ): boolean {
   if (boundarySeq <= 0) return true
-  const lastCovered = rows.find((r) => r.seq === boundarySeq - 1)
-  const firstTail = rows.find((r) => r.seq === boundarySeq)
-  const hasCalls = (m: unknown): boolean => {
-    const toolCalls = (m as { toolCalls?: unknown } | undefined)?.toolCalls
-    return Array.isArray(toolCalls) && toolCalls.length > 0
+  let lastCovered: { seq: number; message: unknown } | undefined
+  let firstTail: { seq: number; message: unknown } | undefined
+  for (const r of rows) {
+    if (r.seq === boundarySeq - 1) lastCovered = r
+    if (r.seq === boundarySeq) firstTail = r
+    if (lastCovered && firstTail) break
   }
-  if (lastCovered && hasCalls(lastCovered.message)) return false
-  if (firstTail && (firstTail.message as { role?: string }).role === "tool") return false
+  if (lastCovered && hasToolCalls(lastCovered.message)) return false
+  if (firstTail && (firstTail.message as { role?: string } | undefined)?.role === "tool")
+    return false
   return true
 }
 

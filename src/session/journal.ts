@@ -7,7 +7,7 @@
 // resume memakai jalur advisory.
 
 import { createHash } from "node:crypto"
-import { unlinkSync } from "node:fs"
+import { closeSync, fsyncSync, openSync, statSync, unlinkSync, writeSync } from "node:fs"
 import { mkdir, open, readFile, stat } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { atomicWriteText } from "../lib/atomic-write.ts"
@@ -531,6 +531,7 @@ export function deleteJournalFile(sessionId: string, cwd?: string): void {
   // Best-effort sinkron: unlinkSync selesai sebelum fungsi kembali (kontrak
   // `: void`); jangan pakai import async — memicu race baca-jurnal.
   const p = journalPath(sessionId, cwd)
+  closeJournalHandleSync(p)
   invalidateJournalCache(p)
   try {
     unlinkSync(p)
@@ -692,22 +693,95 @@ function endJournalWrite(path: string): void {
 
 function invalidateJournalCache(path: string): void {
   journalCache.delete(path)
+  // Rewrite/quarantine memakai rename/atomic write; handle cached pada path
+  // lama harus ditutup dulu supaya rename di Windows tidak gagal (EBUSY/EPERM)
+  // dan tidak menulis ke inode yang sudah diganti.
+  closeJournalHandleSync(path)
   journalMutationSeq++
 }
 
+// Handle writer per-jurnal untuk menghindari open/fsync/close berulang pada
+// banyak tool dalam satu turn. Intent tetap di-fsync sebelum tool berjalan;
+// handle ditutup saat finalize/sweep/delete atau idle singkat agar cleanup
+// Windows tidak tertahan file handle. Memakai fd mentah agar tidak memicu
+// FileHandle GC error saat ditutup sinkron.
+const journalWriteHandles = new Map<
+  string,
+  { fd: number; timer: ReturnType<typeof setTimeout> | null }
+>()
+
+function closeJournalHandleSync(path: string): void {
+  const entry = journalWriteHandles.get(path)
+  if (!entry) return
+  journalWriteHandles.delete(path)
+  if (entry.timer) clearTimeout(entry.timer)
+  try {
+    closeSync(entry.fd)
+  } catch {}
+}
+
+function scheduleJournalHandleClose(path: string): void {
+  const entry = journalWriteHandles.get(path)
+  if (!entry) return
+  if (entry.timer) clearTimeout(entry.timer)
+  entry.timer = setTimeout(() => {
+    const current = journalWriteHandles.get(path)
+    if (current !== entry) return
+    journalWriteHandles.delete(path)
+    try {
+      closeSync(entry.fd)
+    } catch {}
+  }, 750)
+  entry.timer.unref?.()
+}
+
+function journalWriteHandle(path: string): number {
+  const cached = journalWriteHandles.get(path)
+  if (cached) {
+    // Handle yang sudah terbuka melewati atribut read-only pada Windows/POSIX.
+    // Hormati berkas yang jadi tidak bisa ditulis agar seam degraded tetap jalan.
+    let mode: number | null = null
+    try {
+      mode = statSync(path).mode
+    } catch {
+      mode = null
+    }
+    if (mode !== null && (mode & 0o222) === 0) {
+      closeJournalHandleSync(path)
+      throw new Error(`journal file is read-only: ${path}`)
+    }
+    if (mode === null) {
+      // Berkas hilang: buang handle lama, biar openSync di bawah memutuskan.
+      closeJournalHandleSync(path)
+    } else {
+      if (cached.timer) {
+        clearTimeout(cached.timer)
+        cached.timer = null
+      }
+      return cached.fd
+    }
+  }
+  const fd = openSync(path, "a")
+  journalWriteHandles.set(path, { fd, timer: null })
+  return fd
+}
+
 async function appendLine(path: string, obj: JournalRecord): Promise<boolean> {
-  const line = `${JSON.stringify(obj)}\n`
+  const line = `${JSON.stringify(obj)}
+`
   beginJournalWrite(path)
   // Baris kecil + O_APPEND = tulis atomik antar proses (POSIX).
   try {
     await mkdir(dirname(path), { recursive: true, mode: 0o700 }).catch(() => {})
-    const h = await open(path, "a")
     try {
-      await h.appendFile(line, "utf8")
-      await h.sync()
-    } finally {
-      await h.close().catch(() => {})
+      const fd = journalWriteHandle(path)
+      writeSync(fd, line, null, "utf8")
+      fsyncSync(fd)
+    } catch (error) {
+      closeJournalHandleSync(path)
+      throw error
     }
+    scheduleJournalHandleClose(path)
     const cached = journalCache.get(path)
     if (cached) {
       try {
@@ -730,7 +804,8 @@ async function appendLine(path: string, obj: JournalRecord): Promise<boolean> {
     return true
   } catch (e) {
     invalidateJournalCache(path)
-    process.stderr.write(`[warn] journal: write failed (${path}): ${(e as Error).message}\n`)
+    process.stderr.write(`[warn] journal: write failed (${path}): ${(e as Error).message}
+`)
     return false
   } finally {
     endJournalWrite(path)
@@ -1104,6 +1179,7 @@ export async function finalizeJournal(sessionId: string, cwd?: string): Promise<
   await sweepJournal(sessionId, root).catch((e) => {
     process.stderr.write(`[warn] journal: sweep failed: ${(e as Error).message}\n`)
   })
+  closeJournalHandleSync(path)
 }
 
 /** Sweep atomik (tmp → rename): buang terminal finalized dan marker lama.
@@ -1119,6 +1195,8 @@ export async function sweepJournal(sessionId: string, cwd?: string): Promise<num
 
 async function sweepInner(sessionId: string, root: string): Promise<number> {
   const path = journalPath(sessionId, root)
+  // RENAME/atomic replace di Windows gagal bila handle writer masih terbuka.
+  closeJournalHandleSync(path)
   const loaded = await loadJournal(sessionId, root)
   if (loaded.records.length === 0) return 0
   let maxUpto = -1

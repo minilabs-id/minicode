@@ -160,6 +160,35 @@ describe("mergeDiscoveredCapacity: presedensi nilai", () => {
     expect(merged.contextWindows).toEqual({ a: 111_111, b: 200_000 })
   })
 
+  test("nilai user maxOutputTokens & enablePromptCaching tidak ditimpa endpoint", () => {
+    const prev: ProviderEntry = {
+      id: "p",
+      baseUrl: "u",
+      apiKey: "k",
+      models: ["m"],
+      maxOutputTokens: { m: 4_096 },
+      enablePromptCaching: false,
+    }
+    const merged = mergeDiscoveredCapacity(prev, detected({ m: { maxOutputTokens: 32_768 } }))
+    expect(merged.maxOutputTokens?.m).toBe(4_096)
+    expect("enablePromptCaching" in merged).toBe(false)
+  })
+
+  test("nilai user maxOutputTokens model lain tetap dipertahankan", () => {
+    const prev: ProviderEntry = {
+      id: "p",
+      baseUrl: "u",
+      apiKey: "k",
+      models: ["a", "b"],
+      maxOutputTokens: { a: 2_048 },
+    }
+    const merged = mergeDiscoveredCapacity(
+      prev,
+      detected({ a: { maxOutputTokens: 8_192 }, b: { maxOutputTokens: 4_096 } }, ["a", "b"]),
+    )
+    expect(merged.maxOutputTokens).toEqual({ a: 2_048, b: 4_096 })
+  })
+
   test("tanpa metadata sama sekali → tidak mengubah apa pun", () => {
     const prev: ProviderEntry = {
       id: "p",

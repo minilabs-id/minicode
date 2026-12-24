@@ -133,16 +133,17 @@ export interface RunningSessionInfo {
  */
 export function listRunningSessionsReadOnly(
   cwd?: string,
-  opts?: { localOnly?: boolean },
+  opts?: { localOnly?: boolean; db?: Database },
 ): Map<string, RunningSessionInfo> {
   const out = new Map<string, RunningSessionInfo>()
   const p = opts?.localOnly
     ? resolve(cwd ?? process.cwd(), ".minicode", "sessions.db")
     : dbPath(cwd)
-  if (!existsSync(p)) return out
+  const shared = opts?.db
+  if (!shared && !existsSync(p)) return out
   try {
     const rows = withBusyRetrySync(() => {
-      const db = new Database(p, { readonly: true })
+      const db = shared ?? new Database(p, { readonly: true })
       try {
         try {
           db.exec(`PRAGMA busy_timeout=${LIMITS.SQLITE_BUSY_TIMEOUT_MS}`)
@@ -153,7 +154,7 @@ export function listRunningSessionsReadOnly(
           )
           .all() as Array<{ session_id: string; run_id: string; started_at: number }>
       } finally {
-        db.close()
+        if (!shared) db.close()
       }
     })
     for (const r of rows ?? []) {

@@ -6,7 +6,11 @@
 // (`updatedAt` + `turnCount`) sama dengan daftar sesi terbaru — artinya tidak
 // ada turn baru — sehingga isi histori identik.
 
-import type { DesktopLiveSummary, DesktopSessionStateDto } from "../shared/rpc.ts"
+import type {
+  DesktopHistoryWindowDto,
+  DesktopLiveSummary,
+  DesktopSessionStateDto,
+} from "../shared/rpc.ts"
 
 export interface SessionHistoryEntry {
   at: number
@@ -18,6 +22,7 @@ export interface SessionHistoryEntry {
   usageSummary: DesktopSessionStateDto["usageSummary"]
   /** `live` hasil `session.history` (berisi approval/ask terbuka saat itu). */
   live?: DesktopLiveSummary
+  historyWindow?: DesktopHistoryWindowDto
 }
 
 export interface SessionStamp {
