@@ -5041,8 +5041,9 @@ function sameStreamTailShape(a: StreamTailShape, b: StreamTailShape): boolean {
   return a.tag === b.tag && a.attrs === b.attrs && a.inner === b.inner
 }
 
-const STREAM_TYPE_MAX_UNITS = 36
-const STREAM_TYPE_TICK_MS = 10
+const STREAM_TYPE_MAX_UNITS = 64
+const STREAM_TYPE_TICK_MS = 12
+const STREAM_TYPE_MAX_QUEUE = 360
 
 interface StreamTypeState {
   root: Element
@@ -5067,18 +5068,28 @@ function streamTypeStateFor(el: Element): StreamTypeState {
   return state
 }
 
-function stopStreamTypewriter(el: Element): void {
+function stopStreamTypewriter(el: Element, revealPending = true): void {
   const root = streamTypeRoot(el)
   const state = streamTypeStates.get(root)
   if (!state) return
   if (state.timer !== null) clearTimeout(state.timer)
+  if (revealPending) {
+    // Pastikan unit yang masih antre tidak tertinggal pada opacity: 0 saat
+    // patch beralih ke jalur penggantian/finalisasi.
+    for (let i = state.head; i < state.queue.length; i++) {
+      const unit = state.queue[i]
+      if (unit?.isConnected) unit.classList.add("is-visible")
+    }
+  }
   state.queue = []
   streamTypeStates.delete(root)
 }
 
 function finishStreamTypewriter(root: Element): void {
-  unwrapTypewriterUnits(root)
-  for (const span of Array.from(root.querySelectorAll(".stream-flow"))) {
+  // Jangan sentuh node prefix yang sudah stabil; cukup rapikan wrapper di ekor.
+  const scope = root.querySelector<HTMLElement>(":scope > [data-md-tail]") ?? root
+  unwrapTypewriterUnits(scope)
+  for (const span of Array.from(scope.querySelectorAll(".stream-flow"))) {
     const frag = document.createDocumentFragment()
     while (span.firstChild) frag.appendChild(span.firstChild)
     span.replaceWith(frag)
@@ -5093,13 +5104,21 @@ function drainStreamTypewriter(state: StreamTypeState): void {
     return
   }
   const queue = state.queue
+  // Buang unit terlepas (node sudah diganti saat markdown berubah bentuk)
+  // dari kepala antrean agar tidak memicu jeda kosong di tengah ketikan.
+  while (state.head < queue.length && !queue[state.head]!.isConnected) {
+    state.head++
+  }
   const remaining = queue.length - state.head
-  // Laju adaptif: antrean pendek 1 unit/10ms, antrean panjang dipercepat
-  // bertahap tanpa reset/burst agar urutan dan spasi tetap terjaga.
-  const batch = remaining > 48 ? 4 : remaining > 20 ? 2 : 1
-  for (let i = 0; i < batch && state.head < queue.length; i++) {
+  // Laju ketik tegas & ritmis: 1 unit/12ms normal, naik bertahap saat burst
+  // besar agar tetap mengikuti stream tanpa loncatan belasan karakter sekaligus.
+  const batch = remaining > 180 ? 5 : remaining > 90 ? 3 : remaining > 40 ? 2 : 1
+  let shown = 0
+  while (shown < batch && state.head < queue.length) {
     const unit = queue[state.head++]!
-    if (unit.isConnected) unit.classList.add("is-visible")
+    if (!unit.isConnected) continue
+    unit.classList.add("is-visible")
+    shown++
   }
   if (state.head < queue.length) {
     state.timer = setTimeout(() => drainStreamTypewriter(state), STREAM_TYPE_TICK_MS)
@@ -5112,13 +5131,20 @@ function drainStreamTypewriter(state: StreamTypeState): void {
 function enqueueStreamTypewriter(el: Element, unitNodes: readonly HTMLElement[]): void {
   if (unitNodes.length === 0) return
   const state = streamTypeStateFor(el)
-  // Koalesens: bila antrean menumpuk (delta lebih cepat dari laju ketik),
-  // tampilkan sisanya langsung agar tidak tertinggal jauh dari streaming.
-  if (state.queue.length - state.head > 240) {
-    const rest = state.queue.slice(state.head)
-    state.queue = []
+  // Koalesens lembut: hanya pangkas kelebihan paling lama bila antrean jauh di
+  // belakang stream agar sisa teks tetap mengalir halus tanpa flush total.
+  const overflow = state.queue.length - state.head + unitNodes.length - STREAM_TYPE_MAX_QUEUE
+  if (overflow > 0) {
+    const end = Math.min(state.queue.length, state.head + overflow)
+    for (let i = state.head; i < end; i++) {
+      const unit = state.queue[i]
+      if (unit?.isConnected) unit.classList.add("is-visible")
+    }
+    state.head = end
+  }
+  if (state.head > 128 && state.head * 2 >= state.queue.length) {
+    state.queue = state.queue.slice(state.head)
     state.head = 0
-    for (const unit of rest) if (unit.isConnected) unit.classList.add("is-visible")
   }
   state.queue.push(...unitNodes)
   if (state.timer === null) {
@@ -5137,9 +5163,33 @@ function unwrapTypewriterUnits(root: ParentNode): void {
   unwrapTypewriterNodes(Array.from(root.querySelectorAll<HTMLElement>(".type-glyph")))
 }
 
+/** Hitung karakter non-spasi yang sudah benar-benar tampil pada sebuah elemen
+ *  (tidak berada di dalam `.type-glyph` yang belum `.is-visible`). */
+function countVisibleTypeChars(root: Element): number {
+  let count = 0
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  let node = walker.nextNode()
+  while (node) {
+    const parent = node.parentElement
+    const hiddenUnit = parent?.closest(".type-glyph:not(.is-visible)")
+    if (!hiddenUnit) {
+      for (const ch of (node as Text).data) {
+        if (!/\s/.test(ch)) count++
+      }
+    }
+    node = walker.nextNode()
+  }
+  return count
+}
+
 /** Bungkus text node dengan unit ketik bertahap (visibility, tanpa fade).
- *  Spasi dipertahankan sebagai text node langsung agar tidak pernah hilang. */
-function wrapTypewriterTextNodes(root: HTMLElement): {
+ *  `skipVisibleChars` membiarkan prefix yang sudah terlihat tetap tampil agar
+ *  saat markdown berubah bentuk (mis. `**bold**` tertutup) hanya ekor baru
+ *  yang diketik ulang. Spasi dipertahankan sebagai text node langsung. */
+function wrapTypewriterTextNodes(
+  root: HTMLElement,
+  skipVisibleChars = 0,
+): {
   units: number
   unitNodes: HTMLElement[]
 } {
@@ -5157,17 +5207,26 @@ function wrapTypewriterTextNodes(root: HTMLElement): {
     }
     node = walker.nextNode()
   }
-  if (totalVisible === 0) return { units: 0, unitNodes: [] }
-  const groupSize = Math.max(1, Math.ceil(totalVisible / STREAM_TYPE_MAX_UNITS))
+  const toWrap = Math.max(0, totalVisible - skipVisibleChars)
+  if (toWrap === 0) return { units: 0, unitNodes: [] }
+  const groupSize = Math.max(1, Math.ceil(toWrap / STREAM_TYPE_MAX_UNITS))
   const unitNodes: HTMLElement[] = []
+  let seenVisible = 0
   for (const textNode of textNodes) {
     const chars = Array.from(textNode.data)
     if (chars.length === 0) continue
     const frag = document.createDocumentFragment()
+    let plainBuf = ""
     let buffer = ""
     let bufferCount = 0
+    const flushPlain = (): void => {
+      if (!plainBuf) return
+      frag.appendChild(document.createTextNode(plainBuf))
+      plainBuf = ""
+    }
     const flush = (): void => {
       if (!buffer) return
+      flushPlain()
       const span = document.createElement("span")
       span.className = "type-glyph"
       span.textContent = buffer
@@ -5178,24 +5237,62 @@ function wrapTypewriterTextNodes(root: HTMLElement): {
     }
     for (const ch of chars) {
       if (/\s/.test(ch)) {
-        flush()
-        frag.appendChild(document.createTextNode(ch))
-      } else {
-        buffer += ch
-        bufferCount++
-        if (bufferCount >= groupSize) flush()
+        if (seenVisible < skipVisibleChars) {
+          plainBuf += ch
+        } else {
+          flush()
+          frag.appendChild(document.createTextNode(ch))
+        }
+        continue
       }
+      if (seenVisible < skipVisibleChars) {
+        plainBuf += ch
+        seenVisible++
+        continue
+      }
+      seenVisible++
+      buffer += ch
+      bufferCount++
+      if (bufferCount >= groupSize) flush()
     }
     flush()
+    flushPlain()
     textNode.replaceWith(frag)
   }
   return { units: unitNodes.length, unitNodes }
 }
 
+/** Ganti satu leaf yang struktur markdown-nya berubah (mis. `**bold**` tertutup)
+ *  sambil menjaga prefix yang sudah tampil tetap terlihat & mengalirkan ekor
+ *  baru ke antrean ketik tanpa menghentikan typewriter atau berkedip. */
+function replaceLeafKeepingVisibleText(
+  oldEl: Element,
+  nextEl: Element,
+  enqueueRoot: Element,
+): void {
+  const clone = nextEl.cloneNode(true)
+  if (
+    !prefersReducedMotion() &&
+    clone instanceof HTMLElement &&
+    !/^(PRE|TABLE)$/.test(clone.tagName) &&
+    !clone.querySelector("pre, table")
+  ) {
+    const alreadyVisible = countVisibleTypeChars(oldEl)
+    const typed = wrapTypewriterTextNodes(clone, alreadyVisible)
+    oldEl.replaceWith(clone)
+    if (typed.units > 0) enqueueStreamTypewriter(enqueueRoot, typed.unitNodes)
+    return
+  }
+  oldEl.replaceWith(clone)
+}
+
 /** Teks delta baru masuk antrean ketik global; tanpa delay CSS per-span. */
 function appendStreamFlowDelta(container: Element, deltaHtml: string): void {
   if (!deltaHtml) return
-  const hasBlockHtml = /<\/?(?:div|p|ul|ol|li|h[1-6]|pre|table|blockquote)\b/i.test(deltaHtml)
+  const hasBlockHtml =
+    /<\/?(?:div|p|ul|ol|li|h[1-6]|pre|table|thead|tbody|tfoot|tr|td|th|blockquote)\b/i.test(
+      deltaHtml,
+    )
   if (
     prefersReducedMotion() ||
     hasBlockHtml ||
@@ -5217,30 +5314,232 @@ function appendStreamFlowDelta(container: Element, deltaHtml: string): void {
   enqueueStreamTypewriter(container, typed.unitNodes)
 }
 
-function animateStreamTailBlock(el: Element | null): void {
-  if (!(el instanceof HTMLElement)) return
-  if (prefersReducedMotion()) return
-  const tokens = getMotionTokens()
-  // Blok teks baru (paragraf/heading/list) masuk antrean ketik yang sama;
-  // blok kompleks (kode/tabel) cukup reveal clip agar highlight tidak dibungkus.
-  if (/^(P|H[1-6]|LI)$/.test(el.tagName) && !el.querySelector("pre, code, table")) {
+/**
+ * Siapkan unit ketik sebelum ditempel ke DOM (cegah flash 1 frame).
+ * Mengembalikan `true` jika elemen membutuhkan `playLayoutAnimation`
+ * SETELAH ditempel ke DOM (animasi pada node detached dapat no-op di WebView2).
+ */
+function prepareStreamTailBlock(el: Element | null, enqueueRoot?: Element): boolean {
+  if (!(el instanceof HTMLElement)) return false
+  if (prefersReducedMotion()) return false
+  // Blok teks baru (paragraf/heading/list, termasuk inline `<code>`) masuk
+  // antrean ketik yang sama; blok kompleks (pre/table) cukup reveal clip.
+  if (/^(P|H[1-6]|LI)$/.test(el.tagName) && !el.querySelector("pre, table")) {
     const typed = wrapTypewriterTextNodes(el)
     if (typed.units > 0) {
-      enqueueStreamTypewriter(el, typed.unitNodes)
-      return
+      enqueueStreamTypewriter(enqueueRoot ?? el, typed.unitNodes)
+      return false
     }
   }
-  playLayoutAnimation(
-    el,
-    [{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0 0 0)" }],
-    { duration: tokens.fastMs, easing: tokens.easeOut },
-  )
+  return true
+}
+
+function animateStreamTailBlock(
+  parent: Element,
+  child: Node,
+  animate: boolean,
+  enqueueRoot?: Element,
+): void {
+  const needsClip =
+    animate && child instanceof HTMLElement && prepareStreamTailBlock(child, enqueueRoot)
+  parent.appendChild(child)
+  if (needsClip && child instanceof HTMLElement) {
+    const tokens = getMotionTokens()
+    playLayoutAnimation(
+      child,
+      [{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0 0 0)" }],
+      { duration: tokens.fastMs, easing: tokens.easeOut },
+    )
+  }
 }
 
 function rememberStreamFenceDom(el: HTMLElement, fence: StreamMdFencePatch | undefined): void {
   if (!fence) return
   const block = el.querySelector<HTMLElement>("[data-md-stream-fence]")
   if (block) streamFenceDom.set(block, { id: fence.id, doneLen: fence.doneLen })
+}
+
+const STREAM_NESTED_CONTAINERS = new Set([
+  "UL",
+  "OL",
+  "LI",
+  "BLOCKQUOTE",
+  "TABLE",
+  "THEAD",
+  "TBODY",
+  "TR",
+  "TH",
+  "TD",
+  "P",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "STRONG",
+  "EM",
+  "A",
+  "CODE",
+  "DEL",
+])
+
+function sameElementAttrs(a: Element, b: Element): boolean {
+  const namesA = a.getAttributeNames()
+  const namesB = b.getAttributeNames()
+  if (namesA.length !== namesB.length) return false
+  for (const name of namesA) {
+    if (!b.hasAttribute(name) || a.getAttribute(name) !== b.getAttribute(name)) return false
+  }
+  return true
+}
+
+/**
+ * Ambil HTML bersih dari elemen live tanpa wrapper animasi streaming
+ * (`.stream-flow` / `.type-glyph`) agar perbandingan terhadap HTML markdown
+ * baru tetap akurat selama typewriter berjalan.
+ */
+function cleanInnerHtmlOf(el: Element): string {
+  if (!el.querySelector(".stream-flow, .type-glyph")) return el.innerHTML
+  const clone = el.cloneNode(true) as Element
+  for (const unit of Array.from(clone.querySelectorAll(".type-glyph"))) {
+    unit.replaceWith(document.createTextNode(unit.textContent ?? ""))
+  }
+  for (const span of Array.from(clone.querySelectorAll(".stream-flow"))) {
+    const frag = document.createDocumentFragment()
+    while (span.firstChild) frag.appendChild(span.firstChild)
+    span.replaceWith(frag)
+  }
+  return clone.innerHTML
+}
+
+/**
+ * Ambil ekor karakter setelah prefix teks yang sudah ada, sambil menjaga
+ * agar tag inline di `nextEl` tetap utuh. Dipakai hanya saat `liveEl` adalah
+ * elemen teks/inline dan `nextEl` adalah elemen sejenis yang bertambah panjang.
+ */
+function tryPatchStreamingNodeInPlace(
+  liveEl: Element,
+  nextEl: Element,
+  enqueueRoot: Element,
+): boolean {
+  if (liveEl.tagName !== nextEl.tagName) return false
+  if (!STREAM_NESTED_CONTAINERS.has(liveEl.tagName)) return false
+  if (!sameElementAttrs(liveEl, nextEl)) return false
+
+  // Untuk elemen kontainer beranak (UL/OL/BLOCKQUOTE/TABLE/P/LI/dll.):
+  // pertahankan semua anak sebelumnya yang identik dan hanya patch atau tambah
+  // anak terakhir sehingga list panjang, tabel, bold, dan inline code tidak
+  // pernah di-wipe/re-parse penuh tiap token delta.
+  const isBlockListOrTable =
+    liveEl.tagName === "UL" ||
+    liveEl.tagName === "OL" ||
+    liveEl.tagName === "BLOCKQUOTE" ||
+    liveEl.tagName === "TABLE" ||
+    liveEl.tagName === "THEAD" ||
+    liveEl.tagName === "TBODY" ||
+    liveEl.tagName === "TR"
+
+  // Fast path: HTML baru adalah ekstensi langsung dari HTML bersih saat ini.
+  // Dibatasi ke elemen non-struktural agar <tr>/<td>/<li> tak pernah
+  // terbungkus <span class="stream-flow"> (akan dirusak parser HTML).
+  const liveCleanHtml = cleanInnerHtmlOf(liveEl)
+  const nextHtml = nextEl.innerHTML
+  if (nextHtml === liveCleanHtml) return true
+  if (!isBlockListOrTable && nextHtml.startsWith(liveCleanHtml)) {
+    appendStreamFlowDelta(liveEl, nextHtml.slice(liveCleanHtml.length))
+    return true
+  }
+
+  const liveKids = Array.from(liveEl.children)
+  const nextKids = Array.from(nextEl.children)
+  if (nextKids.length === 0) return false
+
+  if (isBlockListOrTable) {
+    if (nextKids.length < liveKids.length) return false
+    const checkCount = liveKids.length > 0 ? liveKids.length - 1 : 0
+    for (let i = 0; i < checkCount; i++) {
+      const a = liveKids[i]!
+      const b = nextKids[i]!
+      if (a.tagName !== b.tagName || !sameElementAttrs(a, b)) return false
+      if (cleanInnerHtmlOf(a) !== b.innerHTML) return false
+    }
+    if (liveKids.length > 0 && nextKids.length >= liveKids.length) {
+      const lastLive = liveKids[liveKids.length - 1]!
+      const lastNext = nextKids[liveKids.length - 1]!
+      if (nextKids.length === liveKids.length) {
+        if (tryPatchStreamingNodeInPlace(lastLive, lastNext, enqueueRoot)) return true
+        // Bila item terakhir berubah bentuk (mis. bold baru tertutup), ganti
+        // hanya item terakhir sambil mempertahankan teks yang sudah tampil dan
+        // mengetikkan ekor baru saja.
+        if (lastLive.tagName === lastNext.tagName && sameElementAttrs(lastLive, lastNext)) {
+          replaceLeafKeepingVisibleText(lastLive, lastNext, enqueueRoot)
+          return true
+        }
+        return false
+      }
+      // Ada item baru (`nextKids.length > liveKids.length`): pastikan item
+      // sebelumnya terfinalisasi, lalu tempel item baru dengan reveal halus.
+      if (cleanInnerHtmlOf(lastLive) !== lastNext.innerHTML) {
+        if (!tryPatchStreamingNodeInPlace(lastLive, lastNext, enqueueRoot)) {
+          replaceLeafKeepingVisibleText(lastLive, lastNext, enqueueRoot)
+        }
+      }
+      for (let i = liveKids.length; i < nextKids.length; i++) {
+        animateStreamTailBlock(
+          liveEl,
+          nextKids[i]!.cloneNode(true),
+          i === nextKids.length - 1,
+          enqueueRoot,
+        )
+      }
+      return true
+    }
+    // Kontainer tadinya kosong → tempel semua anak baru.
+    for (let i = 0; i < nextKids.length; i++) {
+      animateStreamTailBlock(
+        liveEl,
+        nextKids[i]!.cloneNode(true),
+        i === nextKids.length - 1,
+        enqueueRoot,
+      )
+    }
+    return true
+  }
+
+  // Jalur inline (`<p>Awal <strong>du</strong></p>` → `<p>Awal <strong>dunia</strong></p>`):
+  // hanya berlaku bila anak terakhir adalah elemen inline yang sama dan teks di
+  // antara anak-anak sebelumnya tidak berubah.
+  if (liveKids.length === nextKids.length && liveKids.length > 0) {
+    const lastIdx = liveKids.length - 1
+    const lastLive = liveKids[lastIdx]!
+    const lastNext = nextKids[lastIdx]!
+    // Pastikan tidak ada teks baru setelah elemen anak terakhir.
+    const liveHasTailText =
+      liveEl.lastChild?.nodeType === 3 && (liveEl.lastChild.textContent ?? "").length > 0
+    const nextHasTailText =
+      nextEl.lastChild?.nodeType === 3 && (nextEl.lastChild.textContent ?? "").length > 0
+    if (liveHasTailText || nextHasTailText) return false
+    for (let i = 0; i < lastIdx; i++) {
+      const a = liveKids[i]!
+      const b = nextKids[i]!
+      if (a.tagName !== b.tagName || !sameElementAttrs(a, b)) return false
+      if (cleanInnerHtmlOf(a) !== b.innerHTML) return false
+    }
+    // Pastikan panjang teks sebelum elemen terakhir sama (hindari perubahan teks di sela-sela).
+    const textBefore = (parent: Element, child: Element): string => {
+      let s = ""
+      for (const n of Array.from(parent.childNodes)) {
+        if (n === child) break
+        s += n.textContent ?? ""
+      }
+      return s
+    }
+    if (textBefore(liveEl, lastLive) !== textBefore(nextEl, lastNext)) return false
+    return tryPatchStreamingNodeInPlace(lastLive, lastNext, enqueueRoot)
+  }
+
+  return false
 }
 
 /**
@@ -5254,11 +5553,46 @@ function patchStreamingMarkdownEl(el: HTMLElement, streaming: StreamMdPart): boo
   const oldTail = el.querySelector<HTMLElement>(":scope > [data-md-tail]")
   const oldPrefix = streamMdDomPrefix.get(el)
   if (!oldTail || oldPrefix === undefined || !streaming.prefixHtml.startsWith(oldPrefix)) return false
+  const wasFence = Boolean(oldTail.querySelector("[data-md-stream-fence]"))
+  let prevShapes = wasFence
+    ? null
+    : (streamTailShapes.get(oldTail) ?? streamTailShapesOf(oldTail.innerHTML))
   const deltaHtml = streaming.prefixHtml.slice(oldPrefix.length)
   if (deltaHtml) {
-    const tpl = document.createElement("template")
-    tpl.innerHTML = deltaHtml
-    el.insertBefore(tpl.content, oldTail)
+    // Saat splitCompletedMarkdownPrefix memindahkan blok selesai dari ekor ke
+    // prefixHtml, pindahkan node DOM yang SUDAH ADA alih-alih parse ulang dan
+    // menghapus seluruh ekor — mencegah kedip tiap ~512 karakter.
+    const movedShapes = !wasFence ? streamTailShapesOf(deltaHtml) : null
+    const canMoveExisting =
+      Boolean(movedShapes) &&
+      movedShapes!.length > 0 &&
+      Boolean(prevShapes) &&
+      prevShapes!.length >= movedShapes!.length &&
+      oldTail.children.length >= movedShapes!.length &&
+      movedShapes!.every((shape, idx) => sameStreamTailShape(shape, prevShapes![idx]!))
+    if (canMoveExisting) {
+      const movedCount = movedShapes!.length
+      for (let m = 0; m < movedCount; m++) {
+        const first = oldTail.firstElementChild
+        if (!first) break
+        // Pastikan teks yang sudah pindah ke prefix selalu tampil penuh tanpa
+        // tertahan wrapper ketik/opacity sementara.
+        unwrapTypewriterUnits(first)
+        for (const span of Array.from(first.querySelectorAll(".stream-flow"))) {
+          const frag = document.createDocumentFragment()
+          while (span.firstChild) frag.appendChild(span.firstChild)
+          span.replaceWith(frag)
+        }
+        el.insertBefore(first, oldTail)
+      }
+      prevShapes = prevShapes!.slice(movedCount)
+      streamTailShapes.set(oldTail, prevShapes)
+    } else {
+      const tpl = document.createElement("template")
+      tpl.innerHTML = deltaHtml
+      el.insertBefore(tpl.content, oldTail)
+      prevShapes = null
+    }
   }
   if (streaming.fence) {
     streamTailShapes.delete(oldTail)
@@ -5283,12 +5617,57 @@ function patchStreamingMarkdownEl(el: HTMLElement, streaming: StreamMdPart): boo
         rememberStreamFenceDom(oldTail, fence)
       }
     } else {
+      stopStreamTypewriter(el)
       oldTail.innerHTML = streaming.tailHtml
       rememberStreamFenceDom(oldTail, fence)
     }
+  } else if (wasFence) {
+    // Fence baru saja ditutup: streaming.fence pada segmen hilang. Isi tail
+    // saat fence terbuka hanya blok kode ini, jadi node blok kode dipertahankan
+    // dan diubah di tempat (bukan rebuild seluruh oldTail); blok teks
+    // setelahnya dialirkan lewat animasi ketik yang sama.
+    const nextShapes = streamTailShapesOf(streaming.tailHtml)
+    const tpl = document.createElement("template")
+    tpl.innerHTML = streaming.tailHtml
+    const nextChildren = Array.from(tpl.content.children)
+    const liveFence = oldTail.querySelector<HTMLElement>("[data-md-stream-fence]")
+    const firstNext = nextChildren[0]
+    const liveCode = (liveFence?.querySelector("pre code")?.textContent ?? "").replace(/\n+$/, "")
+    const nextCode = (firstNext?.querySelector("pre code")?.textContent ?? "").replace(/\n+$/, "")
+    const fenceStaysInTail =
+      Boolean(liveFence) &&
+      firstNext !== undefined &&
+      firstNext.tagName === "DIV" &&
+      firstNext.classList.contains("md-code-block") &&
+      !firstNext.hasAttribute("data-md-stream-fence") &&
+      liveCode === nextCode
+    if (fenceStaysInTail && liveFence) {
+      const block = nextChildren.shift()!
+      liveFence.removeAttribute("data-md-stream-fence")
+      liveFence.removeAttribute("data-fence-marker")
+      const liveCodeEl = liveFence.querySelector("pre code")
+      const nextCodeEl = block.querySelector("pre code")
+      if (liveCodeEl && nextCodeEl) liveCodeEl.innerHTML = nextCodeEl.innerHTML
+      const liveCopy = liveFence.querySelector(".md-copy-btn")
+      const nextCopy = block.querySelector(".md-copy-btn")
+      const copyText = nextCopy?.getAttribute("data-copy-text")
+      if (liveCopy && copyText !== null && copyText !== undefined) {
+        liveCopy.setAttribute("data-copy-text", copyText)
+      }
+    } else if (liveFence) {
+      liveFence.remove()
+    }
+    for (let i = 0; i < nextChildren.length; i++) {
+      animateStreamTailBlock(
+        oldTail,
+        nextChildren[i]!.cloneNode(true),
+        i === nextChildren.length - 1,
+        el,
+      )
+    }
+    streamTailShapes.set(oldTail, nextShapes)
   } else {
     const nextShapes = streamTailShapesOf(streaming.tailHtml)
-    const prevShapes = streamTailShapes.get(oldTail) ?? streamTailShapesOf(oldTail.innerHTML)
     let appended = false
     if (nextShapes && prevShapes && nextShapes.length === prevShapes.length && nextShapes.length > 0) {
       const lastIdx = nextShapes.length - 1
@@ -5313,6 +5692,15 @@ function patchStreamingMarkdownEl(el: HTMLElement, streaming: StreamMdPart): boo
           streamTailShapes.set(oldTail, nextShapes)
           appended = true
         }
+      } else if (prefixSame && prevLast.tag === nextLast.tag && prevLast.attrs === nextLast.attrs) {
+        const child = oldTail.children[lastIdx]
+        const tpl = document.createElement("template")
+        tpl.innerHTML = streaming.tailHtml
+        const nextChild = tpl.content.children[lastIdx]
+        if (child && nextChild && tryPatchStreamingNodeInPlace(child, nextChild, el)) {
+          streamTailShapes.set(oldTail, nextShapes)
+          appended = true
+        }
       }
     }
     if (
@@ -5327,23 +5715,89 @@ function patchStreamingMarkdownEl(el: HTMLElement, streaming: StreamMdPart): boo
       const nextChildren = Array.from(tpl.content.children)
       if (nextChildren.length === nextShapes.length) {
         for (let i = prevShapes.length; i < nextChildren.length; i++) {
-          oldTail.appendChild(nextChildren[i]!.cloneNode(true))
+          animateStreamTailBlock(
+            oldTail,
+            nextChildren[i]!.cloneNode(true),
+            i === nextChildren.length - 1,
+            el,
+          )
         }
         streamTailShapes.set(oldTail, nextShapes)
-        const newLast = oldTail.lastElementChild
-        if (newLast) animateStreamTailBlock(newLast)
         appended = true
       }
     }
     if (!appended) {
-      const hadChildren = oldTail.childElementCount > 0
-      const prevLast = oldTail.lastElementChild
-      stopStreamTypewriter(el)
-      oldTail.innerHTML = streaming.tailHtml
-      streamTailShapes.set(oldTail, nextShapes)
-      if (hadChildren) {
-        const nextLast = oldTail.lastElementChild
-        if (nextLast && nextLast !== prevLast) animateStreamTailBlock(nextLast)
+      // Pertahankan blok awal yang tidak berubah; ganti hanya blok ekor yang
+      // berubah bentuk markdown-nya (mis. penutup **bold**, list, tabel) tanpa
+      // menghancurkan blok lain atau memicu efek sembunyi ulang.
+      let common = 0
+      if (prevShapes && nextShapes && oldTail.children.length === prevShapes.length) {
+        const maxCommon = Math.min(prevShapes.length, nextShapes.length)
+        while (common < maxCommon && sameStreamTailShape(prevShapes[common]!, nextShapes[common]!)) {
+          common++
+        }
+      }
+      if (common > 0 && nextShapes) {
+        const tpl = document.createElement("template")
+        tpl.innerHTML = streaming.tailHtml
+        const nextChildren = Array.from(tpl.content.children)
+        if (nextChildren.length === nextShapes.length) {
+          // Pertahankan blok 0..common-1 utuh; untuk blok common yang sama
+          // tagnya, jaga prefix yang sudah tampil dan ketikkan hanya ekor baru.
+          const replaceIdx = common
+          const canKeepPrefix =
+            replaceIdx < oldTail.children.length &&
+            replaceIdx < nextChildren.length &&
+            oldTail.children[replaceIdx]!.tagName === nextChildren[replaceIdx]!.tagName &&
+            oldTail.children.length === replaceIdx + 1 &&
+            nextChildren.length === replaceIdx + 1
+          if (canKeepPrefix) {
+            replaceLeafKeepingVisibleText(
+              oldTail.children[replaceIdx]!,
+              nextChildren[replaceIdx]!,
+              el,
+            )
+            streamTailShapes.set(oldTail, nextShapes)
+            appended = true
+          } else {
+            stopStreamTypewriter(el)
+            finishStreamTypewriter(el)
+            while (oldTail.children.length > common) {
+              oldTail.lastElementChild?.remove()
+            }
+            for (let i = common; i < nextChildren.length; i++) {
+              animateStreamTailBlock(
+                oldTail,
+                nextChildren[i]!.cloneNode(true),
+                i === nextChildren.length - 1,
+                el,
+              )
+            }
+            streamTailShapes.set(oldTail, nextShapes)
+            appended = true
+          }
+        }
+      }
+    }
+    if (!appended) {
+      // Fallback terakhir saat blok tunggal berubah tag (mis. paragraf jadi list):
+      // jaga karakter yang sudah tampil bila sama-sama blok teks, jangan flush paksa.
+      const prevSingle = oldTail.children.length === 1 ? oldTail.firstElementChild : null
+      const tpl = document.createElement("template")
+      tpl.innerHTML = streaming.tailHtml
+      const nextSingle = tpl.content.children.length === 1 ? tpl.content.firstElementChild : null
+      if (
+        prevSingle &&
+        nextSingle &&
+        prevSingle.tagName === nextSingle.tagName &&
+        sameElementAttrs(prevSingle, nextSingle)
+      ) {
+        replaceLeafKeepingVisibleText(prevSingle, nextSingle, el)
+        streamTailShapes.set(oldTail, nextShapes)
+      } else {
+        stopStreamTypewriter(el)
+        oldTail.innerHTML = streaming.tailHtml
+        streamTailShapes.set(oldTail, nextShapes)
       }
     }
   }
@@ -5356,21 +5810,23 @@ function rememberStreamMdPrefix(article: HTMLElement, next: TurnInnerParts): voi
   const el = article.children[next.streaming.index]
   if (el instanceof HTMLElement && el.classList.contains("assistant-md")) {
     streamMdDomPrefix.set(el, next.streaming.prefixHtml)
+    const tail = el.querySelector<HTMLElement>(":scope > [data-md-tail]")
+    if (tail && !next.streaming.fence) {
+      // Catat shape HTML bersih segera setelah rebuild agar patch pertama tidak
+      // mem-parse ulang DOM yang sudah terbungkus .type-glyph/.stream-flow.
+      streamTailShapes.set(tail, streamTailShapesOf(next.streaming.tailHtml))
+    }
     rememberStreamFenceDom(el, next.streaming.fence)
   }
 }
 
-/** Finalisasi turn: streaming .assistant-md dipakai ulang bila HTML final sudah sama. */
+/** Finalisasi turn: streaming .assistant-md dipakai ulang (termasuk yang punya
+ *  prefixHtml) bila HTML gabungannya sudah sama dengan HTML final. */
 function tryFinalizeStreamingAssistant(el: HTMLElement, finalHtml: string): boolean {
   if (!el.classList.contains("assistant-md") || el.dataset.mdStream !== "1") return false
   if (el.querySelector("[data-md-stream-fence]")) return false
   const tail = el.querySelector<HTMLElement>(":scope > [data-md-tail]")
   if (!tail) return false
-  for (const child of Array.from(el.childNodes)) {
-    if (child === tail) continue
-    if (child.nodeType === 3 && !(child.textContent ?? "").trim()) continue
-    return false
-  }
   stopStreamTypewriter(el)
   unwrapTypewriterUnits(tail)
   for (const span of Array.from(tail.querySelectorAll(".stream-flow"))) {
@@ -5382,12 +5838,18 @@ function tryFinalizeStreamingAssistant(el: HTMLElement, finalHtml: string): bool
   tpl.innerHTML = finalHtml
   const finalEl = tpl.content.firstElementChild
   if (!(finalEl instanceof HTMLElement) || !finalEl.classList.contains("assistant-md")) return false
-  if (finalEl.innerHTML !== tail.innerHTML) return false
+  const domPrefix = streamMdDomPrefix.get(el) ?? ""
+  const hasPrefixNodes = Array.from(el.childNodes).some(
+    (node) => node !== tail && !(node.nodeType === 3 && !(node.textContent ?? "").trim()),
+  )
+  if (hasPrefixNodes && !domPrefix) return false
+  if (finalEl.innerHTML !== domPrefix + tail.innerHTML) return false
   while (tail.firstChild) el.insertBefore(tail.firstChild, tail)
   tail.remove()
   el.removeAttribute("data-md-stream")
   streamMdDomPrefix.delete(el)
   streamTailShapes.delete(el)
+  streamTailShapes.delete(tail)
   return true
 }
 

@@ -31,7 +31,10 @@ interface OpenMarkdownFence {
 }
 
 const streamMdPrefixCache = new WeakMap<object, { prefix: string; html: string }>()
-const streamSplitCache = new WeakMap<object, { raw: string; splitLen: number }>()
+const streamSplitCache = new WeakMap<
+  object,
+  { raw: string; splitLen: number; lastCheckedLen: number }
+>()
 const streamFenceCache = new WeakMap<
   object,
   { baseId: string; generation: number; completed: number; doneHtml: string; rawLen: number; lastDoneLine: string }
@@ -240,12 +243,14 @@ export function renderStreamingTextSegment(seg: { id: string; text: string }): {
     }
   }
   // Cache split per segmen: boundary lama tetap sah saat teks bertambah;
-  // hitung ulang hanya bila ekor sudah cukup panjang untuk split baru.
+  // saat ekor > 512, tahan pemindaian ulang sampai ada >= 160 karakter baru
+  // agar list/tabel panjang tidak dipindai ulang tiap token delta.
   const cachedSplit = streamSplitCache.get(seg)
   let split: { prefix: string; tail: string } | null = null
   if (cachedSplit && seg.text.startsWith(cachedSplit.raw)) {
     const tailLen = seg.text.length - cachedSplit.splitLen
-    if (tailLen <= 512) {
+    const sinceCheck = seg.text.length - cachedSplit.lastCheckedLen
+    if (tailLen <= 512 || sinceCheck < 160) {
       split = {
         prefix: seg.text.slice(0, cachedSplit.splitLen),
         tail: seg.text.slice(cachedSplit.splitLen),
@@ -254,7 +259,13 @@ export function renderStreamingTextSegment(seg: { id: string; text: string }): {
   }
   if (!split) {
     split = splitCompletedMarkdownPrefix(seg.text)
-    if (split) streamSplitCache.set(seg, { raw: seg.text, splitLen: split.prefix.length })
+    if (split) {
+      streamSplitCache.set(seg, {
+        raw: seg.text,
+        splitLen: split.prefix.length,
+        lastCheckedLen: seg.text.length,
+      })
+    }
   }
   if (!split) {
     // Tetap bungkus dengan tail streaming agar delta pendek dipatch di tempat

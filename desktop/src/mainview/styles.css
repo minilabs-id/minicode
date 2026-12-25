@@ -1963,8 +1963,8 @@ body.project-dragging * {
   }
 }
 
-/* Ketikan narasi/jawaban: tiap unit muncul berurutan tanpa fade. Blok yang
-   sedang dianimasikan punya overflow clip sendiri; unit memakai visibility. */
+/* Reveal streaming per unit: visibility hidden -> visible agar terasa tegas
+   seperti ketikan (tanpa fade opacity 90ms yang bertumpuk). */
 .type-glyph {
   visibility: hidden;
 }
@@ -2401,6 +2401,16 @@ body.project-dragging * {
   text-wrap: pretty;
   hyphens: auto;
   -webkit-hyphens: auto;
+}
+
+/* Selama streaming aktif, nonaktifkan pretty-wrap & auto-hyphen agar kata
+   pada baris sebelumnya tidak melompat-lompat tiap kali teks baru tiba. */
+.assistant-md[data-md-stream="1"] .md-p,
+.assistant-md[data-md-stream="1"] .md-list,
+.assistant-md[data-md-stream="1"] .md-quote {
+  text-wrap: wrap;
+  hyphens: none;
+  -webkit-hyphens: none;
 }
 
 .md-p { margin: 0 0 var(--space-3); }

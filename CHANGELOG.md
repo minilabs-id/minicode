@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.92.1] - 2026-12-25
+
+### Fixed — Kedip render streaming jawaban panjang (Desktop)
+- **Patch markdown streaming (`desktop/src/mainview/index.ts`, `desktop/src/mainview/streaming-md.ts`):** patch in-place tiap node anak (`tryPatchStreamingNodeInPlace`) untuk list, tabel, blockquote, bold/italic, dan inline code; blok selesai dipindahkan dari ekor ke prefix tanpa parse ulang; shape tail dicatat ulang setelah rebuild (`rememberStreamMdPrefix`); pemindaian split ditahan tiap ≥160 karakter agar tidak memindai ulang setiap token.
+- **Typewriter & tail (`desktop/src/mainview/index.ts`, `desktop/src/mainview/styles.css`):** unit ketik yang tertahan pada `visibility: hidden` ditampilkan saat stream berhenti/finalisasi, antrean koalesens tidak lagi di-flush paksa saat menumpuk (batas 360 unit, batch bertahap), reveal blok baru disiapkan sebelum ditempel agar tidak berkedip satu frame, dan `text-wrap`/`hyphens` dimatikan sementara selama streaming agar kata tidak melompat.
+- **Penutupan code fence:** saat fence tertutup, node blok kode yang sudah ada diubah di tempat (atribut streaming dihapus, konten final disalin, `data-copy-text` diisi) alih-alih rebuild seluruh ekor, lalu blok teks setelahnya dialirkan lewat antrean ketik yang sama.
+- **Finalisasi turn (`tryFinalizeStreamingAssistant`):** jawaban panjang dengan `prefixHtml` kini memakai ulang DOM streaming yang ada bila HTML final sama, tanpa membongkar ulang seluruh jawaban.
+
+### Tests
+- `desktop/test/streaming-md.test.ts`: prefix tetap stabil saat ekor berupa list panjang tanpa split aman.
+
 ## [0.92.0] - 2026-12-24
 
 ### Added

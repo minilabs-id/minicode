@@ -66,3 +66,19 @@ test("teks pendek tetap memakai wrapper streaming agar delta dipatch di tempat",
   expect(first.html).toContain('data-md-stream="1"')
   expect(first.html).toContain("data-md-tail")
 })
+
+test("streaming panjang: prefix tetap stabil saat ekor berupa list panjang tanpa split aman", () => {
+  const intro =
+    `${"Paragraf pembuka pertama yang cukup panjang untuk melewati batas awal. ".repeat(14)}\n\n` +
+    `${"Paragraf pembuka kedua agar ada batas split aman sebelum daftar. ".repeat(6)}\n\n`
+  const listStart = Array.from({ length: 12 }, (_, i) => `- Item daftar ke-${i + 1} dengan penjelasan cukup panjang`).join("\n")
+  const seg = { id: "long-list", text: intro + listStart }
+  const first = renderStreamingTextSegment(seg)
+  expect(first.streaming?.prefixHtml.length).toBeGreaterThan(0)
+  const initialPrefix = first.streaming!.prefixHtml
+
+  seg.text += "\n- Item daftar ke-13 tambahan kecil"
+  const second = renderStreamingTextSegment(seg)
+  expect(second.streaming?.prefixHtml).toBe(initialPrefix)
+  expect(second.streaming?.tailHtml).toContain("Item daftar ke-13")
+})
