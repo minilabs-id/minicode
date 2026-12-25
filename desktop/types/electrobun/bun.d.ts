@@ -37,8 +37,20 @@ export class BrowserWindow {
   unmaximize(): void | Promise<void>
   minimize(): void | Promise<void>
   close(): void | Promise<void>
+  show(): void | Promise<void>
+  activate(): void | Promise<void>
   getFrame(): { x: number; y: number; width: number; height: number }
   on(name: string, handler: (event: unknown) => void): void
+}
+
+export interface NotificationOptions {
+  title: string
+  body?: string
+  subtitle?: string
+  silent?: boolean
+  id?: string
+  data?: unknown
+  showWhenFocused?: boolean
 }
 
 export const Utils: {
@@ -50,6 +62,25 @@ export const Utils: {
     allowsMultipleSelection?: boolean
   }): Promise<string[]>
   openExternal(url: string): boolean
+  showNotification(options: NotificationOptions): string
+}
+
+export interface TrayOptions {
+  title?: string
+  image?: string
+  template?: boolean
+  width?: number
+  height?: number
+}
+
+export class Tray {
+  constructor(options?: TrayOptions)
+  setVisible(visible: boolean): void
+  setTitle(title: string): void
+  setImage(image: string): void
+  setMenu(menu: unknown[]): void
+  remove(): void
+  on(name: "tray-clicked" | string, handler: (event: unknown) => void): void
 }
 
 export interface UpdateInfo {
